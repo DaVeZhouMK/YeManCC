@@ -1,0 +1,177 @@
+[CmdletBinding()]
+param([Parameter(Mandatory)][string]$CaptureDirectory)
+
+$ErrorActionPreference = 'Stop'
+
+function Require($Condition, [string]$Reason) {
+    if (!$Condition) { throw [IO.InvalidDataException]::new($Reason) }
+}
+
+function Is-Integer($Value, [long]$Min, [long]$Max) {
+    ($Value -is [int] -or $Value -is [long]) -and $Value -ge $Min -and $Value -le $Max
+}
+
+function Read-CaptureRows([string]$Name) {
+    $file = Get-Item -LiteralPath (Join-Path $CaptureDirectory $Name)
+    Require (!$file.PSIsContainer -and $file.Length -gt 0 -and $file.Length -le 64MB) "invalid-file-size:$Name"
+    Get-Content -LiteralPath $file.FullName -Encoding UTF8 | ForEach-Object {
+        Require ($_.Length -gt 0 -and $_.Length -le 16384) "invalid-row-size:$Name"
+        $row = ConvertFrom-Json -InputObject $_
+        Require ($row -is [pscustomobject]) "invalid-row:$Name"
+        $row
+    }
+}
+
+function Read-XInputWindow($Phase, [object[]]$Samples) {
+    $carry = [bool[]]::new(4)
+    $atOpen = [bool[]]::new(4)
+    $newActive = [bool[]]::new(4)
+    $button = [bool[]]::new(4)
+    $stick = [bool[]]::new(4)
+    foreach ($row in $Samples) {
+        if ($row.tick -ge $Phase.endTick) { break }
+        $i = $row.slot
+        $active = $row.result -eq 0 -and $row.active
+        if ($row.tick -le $Phase.startTick) { $atOpen[$i] = $active }
+        if ($row.tick -lt $Phase.startTick) { $carry[$i] = $active; continue }
+        if (!$active) { continue }
+        $newActive[$i] = $true
+        $button[$i] = $button[$i] -or (($row.controls[0] -band 0x5000) -ne 0)
+        $stick[$i] = $stick[$i] -or ([Math]::Abs($row.controls[3]) -gt 16000 -or [Math]::Abs($row.controls[4]) -gt 16000)
+    }
+    [ordered]@{
+        carriedActiveSlots = @(0..3 | Where-Object { $carry[$_] -and $atOpen[$_] })
+        activeRecordSlots = @(0..3 | Where-Object { $newActive[$_] })
+        gestureSlots = @(0..3 | Where-Object { $button[$_] -and $stick[$_] })
+    }
+}
+
+try {
+    $m = @(Read-CaptureRows 'xinput.jsonl')
+    $r = @(Read-CaptureRows 'raw-input.jsonl')
+    $marker = Get-Item -LiteralPath (Join-Path $CaptureDirectory 'phases.json')
+    Require (!$marker.PSIsContainer -and $marker.Length -le 64KB) 'invalid-phase-file'
+    $p = Get-Content -LiteralPath $marker.FullName -Raw -Encoding UTF8 | ConvertFrom-Json
+    $maxTick = [long]::MaxValue - 1000000
+    Require ($p.status -ceq 'CROSSING_CAPTURED' -and $p.clock -ceq 'GetTickCount64' -and
+        $p.backend -cin @('ymcc','joyxoff') -and $p.expectedNativeBuild -cmatch '^[a-f0-9]{64}$' -and
+        (Is-Integer $p.launchTick 1 $maxTick) -and $p.readerExitCodes.xinput -eq 0 -and $p.readerExitCodes.rawInput -eq 0) 'capture-not-complete'
+    Require ($m.Count -ge 6 -and $r.Count -ge 3) 'missing-capture-rows'
+    $xStart = $m[0]; $xEnd = $m[-1]
+    $rawStart = $r[0]; $registered = $r[1]; $rawEnd = $r[-1]
+    Require ($xStart.event -ceq 'start' -and $xStart.scope -ceq 'unprivileged external XInput 1.4 only' -and
+        $xStart.sampleMs -eq 25 -and (Is-Integer $xStart.seconds 30 180) -and
+        (Is-Integer $xStart.pid 1 0xffffffffL) -and $xStart.pid -eq $p.readerPids.xinput -and
+        (Is-Integer $xStart.tick $p.launchTick $maxTick) -and $xEnd.event -ceq 'end' -and
+        (Is-Integer $xEnd.elapsedMs ($xStart.seconds * 1000) 360000)) 'invalid-xinput-lifetime'
+    Require ($rawStart.event -ceq 'start' -and $rawStart.schema -eq 1 -and
+        $rawStart.scope -ceq 'generic_desktop_joystick_gamepad' -and $rawStart.durationMs -eq ($xStart.seconds * 1000) -and
+        $registered.event -ceq 'registered' -and (Is-Integer $registered.pid 1 0xffffffffL) -and
+        $registered.pid -eq $p.readerPids.rawInput -and $registered.pid -ne $xStart.pid -and
+        (Is-Integer $registered.tick $p.launchTick $maxTick) -and (Is-Integer $registered.ms 0 1000) -and
+        $rawEnd.event -ceq 'end' -and $rawEnd.complete -is [bool] -and $rawEnd.complete -and
+        (Is-Integer $rawEnd.ms $rawStart.durationMs 360000)) 'invalid-raw-lifetime'
+
+    $coverageStart = [Math]::Max([long]$xStart.tick, [long]($registered.tick + $registered.ms))
+    $coverageEnd = [Math]::Min([long]($xStart.tick + $xStart.seconds * 1000), [long]($registered.tick + $rawStart.durationMs))
+    $names = @('before-off','desktop-auto','after-off')
+    Require (@($p.phases).Count -eq $names.Count) 'missing-phase'
+    $lastEnd = $p.launchTick
+    for ($i = 0; $i -lt $names.Count; ++$i) {
+        $phase = $p.phases[$i]
+        Require ($phase.name -ceq $names[$i] -and
+            (Is-Integer $phase.modeAcknowledgedTick $lastEnd $coverageEnd) -and
+            (Is-Integer $phase.startTick ([Math]::Max([long]$phase.modeAcknowledgedTick, $coverageStart)) $coverageEnd) -and
+            (Is-Integer $phase.endTick ($phase.startTick + 1) $coverageEnd)) 'phase-order-or-coverage'
+        $lastEnd = $phase.endTick
+    }
+
+    $samples = $m[1..($m.Count-2)]
+    $seen = [bool[]]::new(4)
+    $activeRows = [int[]]::new(4)
+    $ms = 0
+    foreach ($row in $samples) {
+        Require ($row.event -ceq 'sample' -and (Is-Integer $row.slot 0 3) -and
+            (Is-Integer $row.ms $ms ($xStart.seconds * 1000 - 1)) -and $row.tick -eq ($xStart.tick + $row.ms) -and
+            $row.result -in @(0,1167)) 'invalid-xinput-sample'
+        $ms = $row.ms
+        if (!$seen[$row.slot]) { Require ($ms -eq 0) 'missing-initial-slot-state'; $seen[$row.slot] = $true }
+        if ($row.result -ne 0) { continue }
+        $c = @($row.controls)
+        Require ($c.Count -eq 7 -and $row.active -is [bool] -and (Is-Integer $c[0] 0 65535) -and
+            (Is-Integer $c[1] 0 255) -and (Is-Integer $c[2] 0 255)) 'invalid-xinput-controls'
+        foreach ($axis in $c[3..6]) { Require (Is-Integer $axis -32768 32767) 'invalid-xinput-axis' }
+        $active = $c[0] -ne 0 -or $c[1] -gt 30 -or $c[2] -gt 30 -or
+            [Math]::Abs($c[3]) -gt 7849 -or [Math]::Abs($c[4]) -gt 7849 -or
+            [Math]::Abs($c[5]) -gt 8689 -or [Math]::Abs($c[6]) -gt 8689
+        Require ($row.active -eq $active) 'xinput-active-flag-mismatch'
+        if ($active) { ++$activeRows[$row.slot] }
+    }
+    $slots = @($xEnd.slots | Sort-Object slot)
+    Require ($slots.Count -eq 4 -and $seen -notcontains $false) 'missing-xinput-slot'
+    for ($i = 0; $i -lt 4; ++$i) {
+        $s = $slots[$i]
+        Require ($s.slot -eq $i -and $null -ne $s.queryErrors -and $s.queryErrors -eq 0 -and
+            (Is-Integer $s.connectedSamples 0 10000) -and (Is-Integer $s.disconnectedSamples 0 10000) -and
+            (Is-Integer $s.activeSamples $activeRows[$i] $s.connectedSamples) -and
+            ($s.connectedSamples + $s.disconnectedSamples) -ge ($xStart.seconds * 10) -and
+            (($s.activeSamples -eq 0) -eq ($activeRows[$i] -eq 0))) 'invalid-xinput-summary'
+    }
+
+    $output = [ordered]@{}
+    foreach ($phase in $p.phases) {
+        $output[$phase.name] = [ordered]@{
+            startTick = $phase.startTick; endTick = $phase.endTick
+            xinput = Read-XInputWindow $phase $samples
+            rawInput = [ordered]@{ messages = 0L; reports = 0L; comparisons = 0L; changes = 0L; deviceCounts = [ordered]@{} }
+        }
+    }
+    $ms = $registered.ms
+    $total = @{ messages = 0L; reports = 0L; comparisons = 0L; changes = 0L }
+    for ($i = 2; $i -lt $r.Count - 1; ++$i) {
+        $row = $r[$i]
+        Require ($row.event -cin @('input','arrival','removal','device_summary') -and
+            (Is-Integer $row.ms $ms $rawEnd.ms) -and (Is-Integer $row.device 1 1000000)) 'invalid-raw-row'
+        $ms = $row.ms
+        if ($row.event -cne 'input') { continue }
+        Require ((Is-Integer $row.reports 1 65536) -and (Is-Integer $row.comparisons 0 $row.reports) -and
+            (Is-Integer $row.changes 0 $row.comparisons)) 'invalid-raw-counts'
+        ++$total.messages
+        foreach ($key in @('reports','comparisons','changes')) { $total[$key] += $row.$key }
+        $tick = $registered.tick + $ms
+        foreach ($phase in $output.Values) {
+            if ($tick -lt $phase.startTick -or $tick -ge $phase.endTick) { continue }
+            $counts = $phase.rawInput
+            ++$counts.messages
+            foreach ($key in @('reports','comparisons','changes')) { $counts[$key] += $row.$key }
+            $id = [string]$row.device
+            if (!$counts.deviceCounts.Contains($id)) { $counts.deviceCounts[$id] = [ordered]@{ reports = 0L; changes = 0L } }
+            $counts.deviceCounts[$id].reports += $row.reports
+            $counts.deviceCounts[$id].changes += $row.changes
+        }
+    }
+    foreach ($key in $total.Keys) {
+        Require ((Is-Integer $rawEnd.$key 0 ([long]::MaxValue)) -and $total[$key] -eq $rawEnd.$key) 'raw-summary-mismatch'
+    }
+
+    $before = $output['before-off']; $auto = $output['desktop-auto']; $after = $output['after-off']
+    $xVerdict = if ($auto.xinput.activeRecordSlots.Count) { 'ACTIVE_RECORD_IN_AUTO' }
+        elseif ($auto.xinput.carriedActiveSlots.Count) { 'ACTIVE_STATE_CARRIED_INTO_AUTO' }
+        elseif ($before.xinput.gestureSlots.Count -ne 1 -or $after.xinput.gestureSlots.Count -ne 1 -or
+            $before.xinput.activeRecordSlots.Count -ne 1 -or $after.xinput.activeRecordSlots.Count -ne 1) { 'NO_UNIQUE_OFF_GESTURE_CONTROLS' }
+        else { 'NO_ACTIVE_STATE_IN_AUTO_WITH_OFF_CONTROLS' }
+    $rawVerdict = if ($auto.rawInput.changes) { 'CHANGED_GAME_HID_REPORTS_IN_AUTO' }
+        elseif ($auto.rawInput.reports) { 'GAME_HID_REPORTS_WITHOUT_CHANGES_IN_AUTO' }
+        elseif (!$before.rawInput.changes -or !$after.rawInput.changes) { 'NO_CHANGED_OFF_REPORT_CONTROLS' }
+        else { 'NO_GAME_HID_REPORTS_IN_AUTO_WITH_OFF_CONTROLS' }
+    [ordered]@{
+        status = 'CAPTURE_PARSED'; backend = $p.backend; expectedNativeBuild = $p.expectedNativeBuild
+        xinput = $xVerdict; rawInput = $rawVerdict; phases = $output
+        operatorObservation = $p.operatorObservation
+        physicalIdentity = 'NOT_BOUND'; runningNativeBuild = 'NOT_VERIFIED'; productIsolation = 'NOT_DETERMINED'
+        scope = 'Reader observations only. Compare operator gestures, YMCC log identity, and Start11 separately.'
+    } | ConvertTo-Json -Depth 9
+} catch {
+    [ordered]@{ status = 'INCOMPLETE_CAPTURE'; reason = $_.Exception.Message; productIsolation = 'NOT_DETERMINED' } | ConvertTo-Json
+    exit 1
+}
