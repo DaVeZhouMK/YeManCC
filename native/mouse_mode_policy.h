@@ -293,6 +293,9 @@ class Runtime {
    Json result;const auto readEpoch=backendEpoch.load();
    if(!current()||backendEpoch.load()!=readEpoch){if(guard&&guard->expired.load()){expired();continue;}first=true;wake();continue;}
    try {result=context.steam?deps.release():deps.apply(d.on,valid);}catch(const std::exception& e){result={{"ok",false},{"on",false},{"stateKnown",false},{"error",e.what()}};}
+   const auto unchanged=result.find("joyEnableUnchanged");
+   const bool unchangedJoy=m==Mode::Auto&&unchanged!=result.end()&&*unchanged==true;
+   if(unchanged!=result.end())result.erase(unchanged);
    // Re-observe after bounded provider IO. A late enable is withdrawn immediately.
    const bool stillCurrent=current();
    // The provider already owns withdrawal of its just-submitted enable. An
@@ -300,7 +303,9 @@ class Runtime {
    if(guard&&guard->expired.load()){expired(std::move(result));continue;}
    // Acquisition has not enabled a provider. Its post-refresh read can race
    // this receipt; reconcile that new observation without undoing the hide.
-   if(d.on&&!stillCurrent&&!result.value("desktopInputPending",false)){
+   // A no-op did not start a process. Keep the previous Auto owner only until
+   // the next context decides; an explicit mode change still revokes normally.
+   if(d.on&&!stillCurrent&&!result.value("desktopInputPending",false)&&!(unchangedJoy&&selected.load()==Mode::Auto)){
     try{const auto withdrawn=deps.release();if(!withdrawn.value("ok",false)){result=withdrawn;result["ok"]=false;result["reason"]="stale_enable_cleanup_failed";publish(result,m,context,rev,d,readEpoch);}}catch(...){}
     previous={};first=true;wake();continue;
    }

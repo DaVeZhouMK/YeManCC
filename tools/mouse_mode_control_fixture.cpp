@@ -22,6 +22,8 @@ static std::mutex g_gamepadSettingsMx,g_inputHostPersonaMx,g_mouseModeMx;
 static std::string g_mouseBackend="joyxoff",g_inputHostBuildPersona,g_inputHostBoundPersona="xbox",requestedPersona="xbox";
 static bool requestedEnabled=true,joyRunning=false,joyKnown=true,joyAvailable=true,gamebarOn=false;
 static bool joyStartFails=false,joyStopFails=false,gamebarSetFails=false,switchToSdOnStart=false;
+static bool simulateJoyNoop=false;
+static unsigned joyEnableNoops=0;
 static bool settingsWriteFails=false;
 static HRESULT gamebarHr=S_OK;
 enum class YmccFamily { Unknown,AsusRogAllyX,AsusRogAlly,AsusRogAllyClassic,AsusRogAllyXClassic,AsusGeneric,ValveSteamDeck };
@@ -43,6 +45,11 @@ namespace ymcc::mouseProcess {
 struct Result {bool ok=false,running=false,known=false;DWORD error=0;const char* reason="fixture";};
 static Result observe(const std::wstring&){++reads;++joyReadCount;const bool known=joyKnown&&joyReadCount!=joyUnknownAt;return {known,joyRunning,known,0,"process-observed"};}
 template<class Creator>static Result set(const std::wstring&,bool enabled,Creator){
+ if(simulateJoyNoop&&enabled&&joyRunning){
+  ++joyEnableNoops;
+  if(switchToSdOnStart){requestedPersona="steamdeck";g_inputHostBoundPersona="steamdeck";}
+  return {true,true,true,0,"already-running"};
+ }
  ++writes;if(enabled)++joyStarts;else ++joyStops;
  if((enabled&&joyStartFails)||(!enabled&&joyStopFails))return {false,joyRunning,true,5,"fixture-process-failure"};
  joyRunning=enabled;
@@ -159,6 +166,7 @@ static void reset(){
  exclusiveSupported=returnedWhileRunning=false;exclusiveSource=true;exclusiveState=1;g_nativeDesktopMouseRequest.store({});
  g_desktopMouseFocusResume=resumedPointer=0;g_desktopMouseFeedSession=0;
  requestedEnabled=true;joyRunning=false;joyKnown=true;joyAvailable=true;gamebarOn=false;g_machineIdentity.family=YmccFamily::Unknown;
+ simulateJoyNoop=false;joyEnableNoops=0;
  joyStartFails=joyStopFails=gamebarSetFails=switchToSdOnStart=settingsWriteFails=false;gamebarHr=S_OK;
  readbackAdmissions=joyReadCount=joyUnknownAt=policyWakes=0; reads=writes=joyStarts=joyStops=gamebarStarts=gamebarStops=saves=0;lastEvent=lastFeedback=json::object();
 }
@@ -299,7 +307,21 @@ int main(){try{
  reset();switchToSdOnStart=joyStopFails=true;state=mouseModeApplyState(true);need(!state.value("ok",true)&&state.value("on",false)&&state.value("reason",std::string{})=="steamdeck_cleanup_failed","failed-sd-withdrawal-remains-visible");
  reset();state=handlers.at("mouseMode.set")(json{{"on","yes"}});need(!state.value("ok",true)&&writes==0,"invalid-explicit-state-rejected");
  reset();state=mouseModeApplyState(true,[]{return false;});need(!state.value("ok",true)&&joyStarts==0,"changed-foreground-prevents-enable");
- reset();state=mouseModeApplyState(true,[]{return !joyRunning;});need(!state.value("ok",true)&&!joyRunning&&joyStops==1,"changed-foreground-withdraws-late-enable");
+ reset();g_mousePolicyMode=1;state=mouseModeApplyState(true,[]{return !joyRunning;});need(!state.value("ok",true)&&!joyRunning&&joyStops==1,"changed-foreground-withdraws-late-enable");
+ reset();g_mousePolicyMode=1;joyRunning=simulateJoyNoop=true;exclusiveSupported=true;exclusiveState=2;
+ auto held=std::make_shared<NativeDesktopMouseRequest>();held->reader=JOYXOFF_EXE;g_nativeDesktopMouseRequest=held;
+ state=mouseModeApplyState(true,[]{return !joyEnableNoops;});
+ need(!state.value("ok",true)&&state.value("reason",std::string{})=="foreground_changed"&&state.value("joyEnableUnchanged",false)&&joyEnableNoops==1&&
+      joyRunning&&!joyStops&&!joyStarts&&g_nativeDesktopMouseRequest.load()==held,
+      "stale Auto no-op preserves the running Joy provider and its physical lease");
+ state=mouseModeApplyState(true);
+ need(state.value("ok",false)&&state.value("joyEnableUnchanged",false)&&joyEnableNoops==2&&
+      joyRunning&&!joyStops&&!joyStarts&&g_nativeDesktopMouseRequest.load()==held,
+      "fresh Auto no-op tells the policy it cannot withdraw a launch after a late focus change");
+ reset();g_mousePolicyMode=1;joyRunning=simulateJoyNoop=switchToSdOnStart=true;
+ state=mouseModeApplyState(true,[]{return !joyEnableNoops;});
+ need(!state.value("ok",true)&&!joyRunning&&joyEnableNoops==1&&joyStops==1,
+      "Steam takes precedence over an already-running Joy no-op");
  reset();g_mousePolicy.receipt={{"ok",false},{"error","owned-stop-failed"},{"mode","auto"},{"scene","ymcc"}};state=mousePolicyGet();need(!state.value("ok",true)&&state.value("error",std::string{})=="owned-stop-failed","refresh-preserves-policy-failure");
  reset();state=mouseModeSetBackend("bad");need(!state.value("ok",true)&&writes==0&&saves==0,"invalid-provider-rejected");
  reset();joyRunning=true;state=mouseModeSetBackend("steam");need(!state.value("ok",true)&&state.value("reason",std::string{})=="steam-desktop-mouse-retired"&&g_mouseBackend=="joyxoff"&&joyRunning&&reads==0&&writes==0&&saves==0,"retired-steam-backend-cannot-touch-working-provider");

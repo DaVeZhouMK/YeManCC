@@ -71276,6 +71276,7 @@ static json mouseModeApplyState(bool enabled,const std::function<bool()>& stillV
             {"stateKnown",false},{"controlAllowed",true},{"desktopInputPending",true},
             {"reason","desktop_exclusive_input_pending"}};
     }
+    bool joyEnableUnchanged=false;
     if (enabled) {
         if (stillValid && !stillValid()) return failure("foreground_changed", "前台已变化，本次开启已取消。");
         if (mouseModeSteamDeckBlocked()) return mouseModeSteamDeckState(true);
@@ -71285,6 +71286,8 @@ static json mouseModeApplyState(bool enabled,const std::function<bool()>& stillV
                 if(exclusive&&!started.running)nativeDesktopMouseFail();
                 return failure(started.reason, "JoyXoff 未能保持运行，启动未确认。");
             }
+            joyEnableUnchanged=started.known&&started.running&&std::string_view(started.reason)=="already-running"&&
+                g_mousePolicyMode.load(std::memory_order_acquire)==1;
         } else {
             auto context=mouseModeObserveForeground();
             if(!context.desktopOnly||!ymcc::mousePolicy::decide(ymcc::mousePolicy::mode(g_mousePolicyMode.load()==2?"on":"auto"),context).on)
@@ -71313,6 +71316,10 @@ static json mouseModeApplyState(bool enabled,const std::function<bool()>& stillV
     const bool targetChanged = mouseModeSteamDeckBlocked();
     const bool foregroundChanged = enabled && stillValid && !stillValid();
     if (enabled && (targetChanged || foregroundChanged)) {
+        if(!targetChanged&&joyEnableUnchanged&&g_mousePolicyMode.load(std::memory_order_acquire)==1){
+            // No launch to withdraw. Let Auto decide whether the existing owner must stop.
+            auto retired=requestRetired();retired["joyEnableUnchanged"]=true;return retired;
+        }
         bool withdrawn = false;
         if (backend == "joyxoff") withdrawn = ymcc::mouseProcess::set(JOYXOFF_EXE, false, &ymcc::processEfficiency::createProcess).ok;
         else withdrawn=desktopMouseDisarm();
@@ -71325,6 +71332,7 @@ static json mouseModeApplyState(bool enabled,const std::function<bool()>& stillV
         return state;
     }
     auto state = mouseModeStateLocked();
+    if(joyEnableUnchanged)state["joyEnableUnchanged"]=true;
     const bool actual = backend == "joyxoff" ? state.value("joyxoffOn", false) : state.value("ymccOn", false);
     if (!state.value("controlAllowed", false) || !state.value("stateKnown", false) ||
         (enabled ? !actual : state.value("on", true))) {

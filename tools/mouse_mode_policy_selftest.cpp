@@ -580,6 +580,46 @@ static void joyAutoPendingCases(){
  runtime.stop();
 }
 
+static void joyStaleNoopCases(){
+ Context desktop{1,10,100,true};desktop.identityKnown=true;
+ auto popup=desktop;popup.window=2;
+ auto pending=popup;pending.identityKnown=false;pending.foregroundPending=true;
+ auto game=popup;game.desktop=false;game.game=true;
+ auto steam=popup;steam.steam=true;
+ std::mutex mutex;Context observed=desktop;
+ Runtime runtime;
+ std::atomic<unsigned> reads{0},launches{0},noops{0},stops{0},releases{0};
+ std::atomic<int> race{0};std::atomic<bool> live{false};
+ const auto receipt=[](bool on){return Json{{"backend","joyxoff"},{"on",on},{"ok",true},{"stateKnown",true},{"controlAllowed",true}};};
+ const auto move=[&](Context next){ {std::lock_guard lock(mutex);observed=next;}runtime.wake(); };
+ const auto scene=[&](const char* expected){return until([&]{const auto state=runtime.state();
+     return !state.value("pending",true)&&state.value("scene",std::string{})==expected;});};
+ runtime.start({[&]{std::lock_guard lock(mutex);++reads;return observed;},[&](bool on,const std::function<bool()>&){
+   if(!on){if(live.exchange(false))++stops;return receipt(false);}
+   auto result=receipt(true);
+   if(live.exchange(true)){++noops;result["joyEnableUnchanged"]=true;}else ++launches;
+   const int boundary=race.exchange(0);
+   if(boundary==1)move(pending);else if(boundary==2)move(game);else if(boundary==3)move(steam);
+   else if(boundary==4)(void)runtime.request(Mode::Off);
+   return result;
+ },[&]{++releases;live=false;return receipt(false);},{},[](const Json&){return true;}},Mode::Auto);
+ need(scene("desktop")&&launches==1,"Joy is running before the forced Auto reapply");
+ race=1;const auto sampled=reads.load();(void)runtime.request(Mode::Auto);
+ need(until([&]{return noops==1&&reads>sampled+2;}),"stale no-op reaches a pending focus observation");
+ move(popup);
+ need(scene("desktop")&&live&&releases==0&&stops==0&&launches==1&&
+      !runtime.state().contains("joyEnableUnchanged"),"stale no-op is reconciled without releasing or restarting Joy");
+ race=2;(void)runtime.request(Mode::Auto);
+ need(scene("game")&&!live&&stops==1&&releases==0,"a known game still stops the pre-existing Joy provider");
+ move(desktop);need(scene("desktop")&&live,"Joy resumes before Steam control");
+ race=3;(void)runtime.request(Mode::Auto);
+ need(scene("steam")&&!live&&releases==1,"Steam still reaches the release-only boundary after a stale no-op");
+ move(desktop);need(scene("desktop")&&live,"Joy resumes before explicit Off");
+ race=4;(void)runtime.request(Mode::Auto);
+ need(scene("off")&&!live,"explicit Off still supersedes a stale no-op");
+ runtime.stop();
+}
+
 static void joyAutoNativeGameGateCases(){
  const auto savedForeground=applicationForeground;
  const auto savedWindow=applicationWindow;
@@ -996,7 +1036,7 @@ int main(int argc,char** argv){try{
    std::cout<<Json{{"status","PASS"},{"cases",cases},{"selection",selection}}.dump();return 0;
   }
   if(selection=="desktop-async-focus"){
-   asynchronousIdentityCases(true);asynchronousIdentityCases(false);joyAutoIdentityRetryCases();pendingFocusRuntimeCase();joyAutoPendingCases();joyAutoNativeGameGateCases();exclusivePendingCases();
+   asynchronousIdentityCases(true);asynchronousIdentityCases(false);joyAutoIdentityRetryCases();pendingFocusRuntimeCase();joyAutoPendingCases();joyStaleNoopCases();joyAutoNativeGameGateCases();exclusivePendingCases();
    std::cout<<Json{{"status","PASS"},{"cases",cases},{"selection",selection}}.dump();return 0;
   }
   if(selection=="desktop-focus"){
@@ -1019,7 +1059,7 @@ int main(int argc,char** argv){try{
  Context desktop{1,10,100,true,false,false},windowed{2,20,200,false,false,false},full{3,20,200,false,false,false},ymcc{4,30,300,false,true,false},unknown{};
  windowed.game=full.game=true;windowed.identityKnown=full.identityKnown=true;windowed.foregroundImage=full.foregroundImage="c:/games/title.exe";
  need(decide(Mode::Auto,desktop).on,"confirmed-desktop-enable");need(!decide(Mode::Auto,windowed).on,"windowed-game-off");need(!decide(Mode::Auto,full).on,"fullscreen-game-off");need(!decide(Mode::Auto,ymcc).on,"ymcc-pauses-auto");need(!decide(Mode::Auto,unknown).on,"null-foreground-never-desktop");need(decide(Mode::On,full).on,"manual-on-ignores-game");need(!decide(Mode::Off,desktop).on,"manual-off-ignores-desktop");auto sd=desktop;sd.steam=true;need(!decide(Mode::On,sd).on,"sd-admission-before-manual-on");
- desktopPowerOfferCases();desktopOffObserverCases();applicationScopeCases();asynchronousIdentityCases(true);asynchronousIdentityCases(false);joyAutoIdentityRetryCases();pendingFocusRuntimeCase();joyAutoPendingCases();joyAutoNativeGameGateCases();exclusivePendingCases();
+ desktopPowerOfferCases();desktopOffObserverCases();applicationScopeCases();asynchronousIdentityCases(true);asynchronousIdentityCases(false);joyAutoIdentityRetryCases();pendingFocusRuntimeCase();joyAutoPendingCases();joyStaleNoopCases();joyAutoNativeGameGateCases();exclusivePendingCases();
  auto custom=desktop;custom.customRule=-1;
  need(!decide(Mode::Auto,custom).on,"custom-blacklist-overrides-desktop");
  need(!decide(Mode::On,custom).on,"manual-on-inherits-custom-blacklist");
