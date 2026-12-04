@@ -197,7 +197,7 @@ export function feedbackOnChange<T>(event: MouseEvent, cue: 'ChangeTabs' | 'Inne
   if (!power || read() === expected) return apply();
   const target = event.currentTarget as HTMLElement;
   const finish = (delayed = false) => {
-    if (target.isConnected && read() === expected && (!delayed || visibleFeedbackTarget(target))) {
+    if (target.isConnected && read() === expected && (!delayed || ownsVisibleFeedback(target))) {
       sendKeyFeedback(cue === 'switch' ? expected ? 'ToggleOn' : 'ToggleOff' : cue, target, power);
     }
   };
@@ -208,6 +208,12 @@ export function feedbackOnChange<T>(event: MouseEvent, cue: 'ChangeTabs' | 'Inne
 
 function visibleFeedbackTarget(target: HTMLElement): boolean {
   return target.getClientRects().length > 0 && getComputedStyle(target).visibility === 'visible';
+}
+
+function ownsVisibleFeedback(target: HTMLElement): boolean {
+  if (!visibleFeedbackTarget(target)) return false;
+  const modal = topGamepadModal(target.getRootNode() as Document | ShadowRoot);
+  return !modal || modal.contains(target);
 }
 
 // A teleported popup cannot inherit the opener's DOM feedback exclusions.
@@ -227,9 +233,9 @@ export function feedbackOnSwitch(event: MouseEvent, expected: boolean, read: () 
     if (!pending) return;
     pending = false;
     void nextTick(() => {
-      if (!target.isConnected || read() !== expected || !visibleFeedbackTarget(target)) return;
-      const modal = topGamepadModal(target.getRootNode() as Document | ShadowRoot);
-      if (!modal || modal.contains(target)) sendKeyFeedback(expected ? 'ToggleOn' : 'ToggleOff', target, power);
+      if (target.isConnected && read() === expected && ownsVisibleFeedback(target)) {
+        sendKeyFeedback(expected ? 'ToggleOn' : 'ToggleOff', target, power);
+      }
     });
   }, power);
 }

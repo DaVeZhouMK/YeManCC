@@ -1857,7 +1857,7 @@ async function radialEditorFeedback(page,input,expected){
   assert.deepEqual(await sounds(),expected('DefaultOk'));
   assert.equal((await saved()).holdMs,priorHold+50);
 }
-async function themeSelectionFeedback(page,input,expected){
+async function themeSelectionFeedback(page,input,expected,checkCovered=false){
   const blue=page.getByRole('button',{name:'蓝黑',exact:true});
   const red=page.getByRole('button',{name:'红黑',exact:true});
   const yellow=page.getByRole('button',{name:'黄黑',exact:true});
@@ -1883,8 +1883,32 @@ async function themeSelectionFeedback(page,input,expected){
     assert.equal(await theme(),mode==='match'?'cyberpunk':'red-black');
     assert.deepEqual(await sounds(),mode==='match'?expected('DefaultOk'):[]);
   }
-  assert.deepEqual(await page.evaluate(()=>window.__settingsFeedback.themeWrites),['red-black','cyberpunk','cyberpunk','cyberpunk']);
-  await blue.tap();await page.waitForFunction(()=>document.documentElement.dataset.theme==='blue-black');
+  if(!checkCovered){
+    assert.deepEqual(await page.evaluate(()=>window.__settingsFeedback.themeWrites),['red-black','cyberpunk','cyberpunk','cyberpunk']);
+    await blue.tap();await page.waitForFunction(()=>document.documentElement.dataset.theme==='blue-black');
+    await page.evaluate(()=>{window.__settingsFeedback.themeWrites=undefined;});
+    return;
+  }
+  const clear=()=>page.evaluate(()=>{window.__sectionFeedback.sounds.length=0;});
+  await blue.focus();await arm('match');
+  assert.deepEqual(await input('confirm'),[]);await held();
+  await page.evaluate(()=>{
+    const cover=document.createElement('section');cover.id='fixture-theme-cover';cover.dataset.gpModal='';
+    cover.style.cssText='position:fixed;inset:0;z-index:99999';cover.append(document.createElement('button'));
+    document.body.append(cover);
+  });
+  await release();await page.waitForFunction(()=>document.documentElement.dataset.theme==='blue-black');
+  await page.locator('#fixture-theme-cover').evaluate(el=>el.remove());
+  assert.deepEqual(await sounds(),[],'The covered action is saved but cannot confirm from behind the new modal');
+
+  await arm('match');await clear();await red.tap();await held();
+  await page.evaluate(()=>{window.__sectionFeedback.setSound(false);window.__sectionFeedback.setSound(true);});
+  await release();await page.waitForFunction(()=>document.documentElement.dataset.theme==='red-black');
+  assert.deepEqual(await sounds(),[],'Re-enabling sound does not revive the held confirmation');
+  await clear();await blue.tap();await page.waitForFunction(()=>document.documentElement.dataset.theme==='blue-black');
+  assert.deepEqual(await sounds(),expected('DefaultOk'),'A new uncovered action still confirms');
+  assert.deepEqual(await page.evaluate(()=>window.__settingsFeedback.themeWrites),
+    ['red-black','cyberpunk','cyberpunk','cyberpunk','blue-black','red-black','blue-black']);
   await page.evaluate(()=>{window.__settingsFeedback.themeWrites=undefined;});
 }
 async function monitorSelectionFeedback(page,input,expected){
@@ -2872,7 +2896,7 @@ async function wallpaperPositionFeedback(page,input,expected){
 }
 try{
   browser=await chromium.launch({headless:true,executablePath:process.env.YMCC_UI_BROWSER_EXE||'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'});
-  for(const height of [720,800])for(const [route,mode] of [['/fan'],['/sleep'],['/settings'],['/settings','wallpaper-position'],['/button-mapping'],['/button-mapping','shortcuts'],['/button-mapping','calibration'],['/touch-mouse'],['/gyro-motion'],['/schedule','dedicated'],['/schedule','top'],['/schedule','rules'],['/schedule','simulation'],['/schedule','choices'],['/schedule','choices-conflicts'],['/schedule','choices-ccd'],['/rtss'],['/radial'],['/steam'],['/steam','wallpaper'],['/quick','scanner'],['/quick','opti'],['/quick','music'],['/quick','music-volume'],['/quick','launch-menu'],['/quick','display-topology']]){
+  for(const height of [720,800])for(const [route,mode] of [['/fan'],['/sleep'],['/settings'],['/settings','wallpaper-position'],['/settings','theme-covered'],['/button-mapping'],['/button-mapping','shortcuts'],['/button-mapping','calibration'],['/touch-mouse'],['/gyro-motion'],['/schedule','dedicated'],['/schedule','top'],['/schedule','rules'],['/schedule','simulation'],['/schedule','choices'],['/schedule','choices-conflicts'],['/schedule','choices-ccd'],['/rtss'],['/radial'],['/steam'],['/steam','wallpaper'],['/quick','scanner'],['/quick','opti'],['/quick','music'],['/quick','music-volume'],['/quick','launch-menu'],['/quick','display-topology']]){
     if(routeFilter&&route!==routeFilter)continue;
     if(modeFilter&&mode!==modeFilter)continue;
     const name=`${route}${mode?' '+mode:''} 1280x${height}`;
@@ -2927,6 +2951,7 @@ try{
         else if(route==='/steam')await (mode==='wallpaper'?steamWallpaperManualFeedback:steamRepairFeedback)(page,input,expected);
         else if(mode==='calibration')await calibrationFeedback(page,input,expected);
         else if(mode==='wallpaper-position')await wallpaperPositionFeedback(page,input,expected);
+        else if(mode==='theme-covered')await themeSelectionFeedback(page,input,expected,true);
         else await (mode==='shortcuts'?shortcutEditorFeedback:route==='/rtss'?monitorEditorFeedback:route==='/settings'?settingsControlsFeedback:radialEditorFeedback)(page,input,expected);
         if(route==='/radial'){
           fs.mkdirSync(path.join(out,'evidence'),{recursive:true});
