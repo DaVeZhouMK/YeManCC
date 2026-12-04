@@ -938,8 +938,9 @@ async function restoreDefaultLaunchApps(event: MouseEvent) {
 }
 
 function confirmLaunchAction(epoch: number, origin: KeyFeedbackScope | null, target = launchSection.value) {
-  if (quickPageActive && epoch === quickPageEpoch && target?.isConnected && target.getClientRects().length)
-    sendKeyFeedback('DefaultOk', target, origin);
+  if (!origin || !quickPageActive || epoch !== quickPageEpoch || !target?.isConnected || !isControlAvailable(target)) return;
+  const modal = topGamepadModal(document);
+  if (!modal || modal.contains(target)) sendKeyFeedback('DefaultOk', target, origin);
 }
 
 async function addLaunchApp(event: MouseEvent) {
@@ -974,21 +975,29 @@ async function addLaunchApp(event: MouseEvent) {
 }
 
 const launchMenuEl = ref<HTMLElement | null>(null);
+const launchMenuMaskEl = ref<HTMLElement | null>(null);
 const launchMenuFeedback = createPopupKeyFeedback('menu');
-let launchMenuGeneration = 0;
+const launchMenuGeneration = ref(0);
+
+function ownsLaunchMenu(target?: EventTarget | null): boolean {
+  const panel = launchMenuEl.value;
+  return !!(quickPageActive && menuOpen.value && panel?.isConnected && panel === topGamepadModal(document) &&
+    (target === undefined || (target instanceof HTMLElement && panel.contains(target) && isControlAvailable(target))));
+}
 
 function openMenu(index: number, event: MouseEvent) {
   if (!quickPageActive || menuOpen.value || launchBusy.value || !launchAppsReady.value || !launchApps.value[index]) return;
-  menuAppIndex.value = index;
   const target = event.currentTarget instanceof HTMLElement ? event.currentTarget : null;
+  if (!target || !isControlAvailable(target) || topGamepadModal(document)) return;
+  menuAppIndex.value = index;
   menuTriggerEl.value = target;
-  const rect = target?.getBoundingClientRect();
+  const rect = target.getBoundingClientRect();
   // 手柄 A 键/键盘触发 HTMLElement.click() 时，合成 MouseEvent 的 clientX/clientY 为 0。
   // 此时用启动卡片中心定位；真实鼠标/触摸点击仍优先使用事件坐标。
   const hasPointerPosition = Number.isFinite(event.clientX) && Number.isFinite(event.clientY)
     && (event.clientX !== 0 || event.clientY !== 0);
-  const rawX = hasPointerPosition ? event.clientX : (rect ? rect.left + rect.width / 2 : window.innerWidth / 2);
-  const rawY = hasPointerPosition ? event.clientY : (rect ? rect.top + rect.height / 2 : window.innerHeight / 2);
+  const rawX = hasPointerPosition ? event.clientX : rect.left + rect.width / 2;
+  const rawY = hasPointerPosition ? event.clientY : rect.top + rect.height / 2;
   // Treat the pointer as a tiny anchor. Shared placement keeps the full menu
   // above the bottom safe area when the card is near the taskbar.
   const anchor = new DOMRect(
@@ -1004,23 +1013,45 @@ function openMenu(index: number, event: MouseEvent) {
     8,
   ).style;
   menuOpen.value = true;
-  const generation = ++launchMenuGeneration;
+  const generation = ++launchMenuGeneration.value;
   const power = captureKeyFeedbackPopupActivation(event);
   void nextTick(() => {
-    if (!quickPageActive || !menuOpen.value || generation !== launchMenuGeneration) return;
+    if (generation !== launchMenuGeneration.value || !ownsLaunchMenu()) return;
     if (!hasPointerPosition) focusGamepadElement(launchMenuEl.value?.querySelector<HTMLElement>('.launch-menu-item') ?? null);
     launchMenuFeedback.show(launchMenuEl.value, power);
   });
 }
 function closeMenu(restoreFocus = false, origin: KeyFeedbackScope | null = null, userDismissed = true) {
   launchMenuFeedback.close(userDismissed && quickPageActive, origin);
-  ++launchMenuGeneration;
+  const generation = ++launchMenuGeneration.value;
+  const panel = launchMenuEl.value;
+  // Vue retains the leaving node. It must stop owning input before that animation.
+  if (panel) {
+    panel.inert = true;
+    panel.removeAttribute('data-gp-modal');
+  }
   menuOpen.value = false;
   menuAppIndex.value = -1;
   if (restoreFocus) {
     const trigger = menuTriggerEl.value;
-    nextTick(() => { if (quickPageActive && !menuOpen.value) focusGamepadElement(trigger); });
+    void nextTick(() => {
+      const focused = document.activeElement;
+      if (quickPageActive && generation === launchMenuGeneration.value && !topGamepadModal(document) &&
+          (focused === document.body || focused === trigger || panel?.contains(focused))) focusGamepadElement(trigger);
+    });
   }
+}
+
+function dismissLaunchMenu(event: MouseEvent | KeyboardEvent) {
+  const target = event.currentTarget;
+  const mask = launchMenuMaskEl.value;
+  // Only the current mask sits outside its own panel.
+  const owner = target === mask && mask?.isConnected ? undefined : target;
+  if (!ownsLaunchMenu(owner)) return;
+  const power = event instanceof MouseEvent ? captureKeyFeedbackPopupActivation(event) : captureKeyFeedbackActivationPower(event);
+  closeMenu(true, power);
+  event.preventDefault();
+  if (event.type === 'keydown') event.stopPropagation();
 }
 
 function onGamepadBack(e: Event) {
@@ -1035,14 +1066,14 @@ function onGamepadBack(e: Event) {
     e.preventDefault();
     return;
   }
-  if (!menuOpen.value) return;
+  if (!ownsLaunchMenu()) return;
   closeMenu(true, captureKeyFeedbackGamepadPower());
   // 菜单打开时，B 只做取消，不继续执行全局失焦/返回。
   e.preventDefault();
 }
 
 async function launchApp(index: number, event: MouseEvent) {
-  if (launchBusy.value || !launchAppsReady.value || !menuOpen.value) return;
+  if (launchBusy.value || !launchAppsReady.value || !ownsLaunchMenu(event.currentTarget)) return;
   const epoch = quickPageEpoch, origin = captureKeyFeedbackPopupActivation(event);
   closeMenu(false, null, false);
   const app = launchApps.value[index];
@@ -1062,7 +1093,7 @@ async function launchApp(index: number, event: MouseEvent) {
 }
 
 async function renameApp(index: number, event: MouseEvent) {
-  if (launchBusy.value || !launchAppsReady.value || !menuOpen.value) return;
+  if (launchBusy.value || !launchAppsReady.value || !ownsLaunchMenu(event.currentTarget)) return;
   const epoch = quickPageEpoch, origin = captureKeyFeedbackPopupActivation(event);
   closeMenu(false, null, false);
   const app = launchApps.value[index];
@@ -1086,7 +1117,7 @@ async function renameApp(index: number, event: MouseEvent) {
 }
 
 async function deleteApp(index: number, event: MouseEvent) {
-  if (launchBusy.value || !launchAppsReady.value || !menuOpen.value) return;
+  if (launchBusy.value || !launchAppsReady.value || !ownsLaunchMenu(event.currentTarget)) return;
   const epoch = quickPageEpoch, origin = captureKeyFeedbackPopupActivation(event);
   closeMenu(false, null, false);
   const app = launchApps.value[index];
@@ -1246,13 +1277,13 @@ onUnmounted(() => {
       </div>
       <!-- 点击/右键弹出菜单 -->
       <Teleport to="body">
-        <div v-if="menuOpen" class="launch-menu-mask" @click="closeMenu(true, captureKeyFeedbackPopupActivation($event))" @contextmenu.prevent="closeMenu(true, captureKeyFeedbackPopupActivation($event))"></div>
+        <div v-if="menuOpen" :key="launchMenuGeneration" ref="launchMenuMaskEl" class="launch-menu-mask" @click="dismissLaunchMenu" @contextmenu="dismissLaunchMenu"></div>
         <Transition name="pop">
-          <div v-if="menuOpen" ref="launchMenuEl" class="launch-menu" :style="menuStyle" data-gp-modal data-key-feedback-own-cue @keydown.esc.prevent.stop="closeMenu(true, captureKeyFeedbackActivationPower($event))">
+          <div v-if="menuOpen" :key="launchMenuGeneration" ref="launchMenuEl" class="launch-menu" :style="menuStyle" data-gp-modal data-key-feedback-own-cue @keydown.esc="dismissLaunchMenu">
             <button class="launch-menu-item" @click="launchApp(menuAppIndex, $event)"><InlineIcon name="play" /> 启动</button>
             <button class="launch-menu-item" @click="renameApp(menuAppIndex, $event)"><InlineIcon name="edit" /> 重命名</button>
             <button class="launch-menu-item launch-menu-danger" @click="deleteApp(menuAppIndex, $event)"><InlineIcon name="close" /> 删除</button>
-            <button class="launch-menu-item launch-menu-cancel" @click="closeMenu(true, captureKeyFeedbackPopupActivation($event))"><InlineIcon name="close" /> 取消</button>
+            <button class="launch-menu-item launch-menu-cancel" @click="dismissLaunchMenu"><InlineIcon name="close" /> 取消</button>
           </div>
         </Transition>
       </Teleport>

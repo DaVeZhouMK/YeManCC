@@ -326,11 +326,11 @@ export async function invoke(cmd:string,args:any={}){
  if(cmd==='radial.testing.configure'){if(typeof args.enabled!=='boolean'||Object.keys(args).length!==1)throw Error('Invalid testing contract');fixture().radialTestingEnabled=args.enabled;return {ok:true,enabled:args.enabled,available:args.enabled};}
  if(cmd==='radial.configure')return {ok:!!fixture().radialTestingEnabled,enabled:!!fixture().radialTestingEnabled&&args.enabled};
  if(cmd==='radial.status')return fixture()?.radialSourceStatus||{fullScreenInstalled:true,rawRegistered:true,rawObservedDevices:0,rawState:'registered-awaiting-touch-report'};
+ if(cmd==='radial.request')return fixture().radialRequestRefused?{ok:false,reason:'轮盘呼出被拒绝'}:{ok:true};
  if(cmd==='window.gestureSummonStatus')return {enabled:true,available:true};
  if(cmd==='logs.domainGetEnabled')return {gyro:!!fixture().loggingEnabled,virtual:!!fixture().loggingEnabled};
  if(cmd==='logs.domainSetEnabled'){
   await holdSettingsFeedback();
- if(cmd==='radial.request')return fixture().radialRequestRefused?{ok:false,reason:'轮盘呼出被拒绝'}:{ok:true};
   if(settingsFeedback?.logGateReply==='fail')return {ok:false,reason:'fixture-log-gate-denied'};
   if(settingsFeedback?.logGateReply!=='mismatch')fixture().loggingEnabled=args.enabled;
   const enabled=!!fixture().loggingEnabled;
@@ -586,6 +586,15 @@ export async function invoke(cmd:string,args:any={}){
  if(cmd==='fs.getFileIcon')return null;
  if(cmd==='fs.stat')return {exists:true,size:1024,isFile:true,isDirectory:false};
  if(cmd==='http.get'||cmd==='http.request')return {status:200,body:'{}'};
+ if(cmd==='shell.execute'&&fixture().launchMenuFeedback){
+  const feedback=fixture().launchMenuFeedback;
+  feedback.calls.push(args.program);
+  return new Promise<boolean>(resolve=>{feedback.release=(accepted:boolean)=>{feedback.release=null;resolve(accepted);};});
+ }
+ if(cmd==='settings.quickApps.write'&&fixture().launchMenuFeedback){
+  fixture().launchMenuFeedback.conflicts++;
+  return {ok:false,reason:'quick-app-list-conflict',content:''};
+ }
  if(cmd==='shell.exec'||cmd==='shell.execute'||cmd.startsWith('proc.'))return {exitCode:0,stdout:'',stderr:''};
  // Known in-memory mouse readback; unknown/Steam ownership remains explicitly overridable.
  // The production control requires both stateKnown and controlAllowed before it is focusable.

@@ -2638,6 +2638,93 @@ async function musicVolumeFeedback(page,input,expected){
   assert.deepEqual(await input('nav-left'),[]);
   assert.equal(await mute.evaluate(el=>el===document.activeElement),true);
 }
+async function launchMenuFeedback(page,input,expected){
+  await page.evaluate(()=>{window.__fixture.launchMenuFeedback={calls:[],conflicts:0};});
+  const card=page.locator('.launch-card').first();
+  const menu=page.locator('.launch-menu[data-gp-modal]');
+  const launch=menu.getByRole('button',{name:'启动',exact:true});
+  const calls=()=>page.evaluate(()=>window.__fixture.launchMenuFeedback.calls.slice());
+  const sounds=()=>page.evaluate(()=>window.__sectionFeedback.sounds.slice());
+  const cover=()=>page.evaluate(()=>{
+    const modal=document.createElement('section');modal.id='fixture-launch-menu-cover';modal.dataset.gpModal='';
+    modal.style.cssText='position:fixed;inset:0;z-index:99999;background:black';
+    modal.append(document.createElement('button'));document.body.append(modal);
+  });
+  const uncover=()=>page.locator('#fixture-launch-menu-cover').evaluate(el=>el.remove());
+  const active=el=>el.evaluate(node=>node===document.activeElement);
+  const open=async()=>{
+    await card.focus();assert.deepEqual(await input('confirm'),expected('OpenSideMenu'));
+    assert.equal(await active(launch),true);
+  };
+  await open();
+  for(const name of ['重命名','删除','取消']){
+    assert.deepEqual(await input('nav-down'),expected('BasicNav'));
+    assert.equal(await active(menu.getByRole('button',{name,exact:true})),true);
+  }
+  for(const name of ['删除','重命名','启动']){
+    assert.deepEqual(await input('nav-up'),expected('BasicNav'));
+    assert.equal(await active(menu.getByRole('button',{name,exact:true})),true);
+  }
+  await cover();
+  await launch.evaluate(el=>el.click());
+  assert.deepEqual(await calls(),[],'A covered option cannot dispatch a stale click');
+  assert.deepEqual(await input('back'),[],'Covered launcher must not claim B or emit CloseSideMenu');
+  assert.equal(await menu.count(),1);
+  await uncover();
+  const leaveStyle=await page.addStyleTag({content:'.launch-menu.pop-leave-active{transition-duration:30s!important}'});
+  const oldCancel=await menu.getByRole('button',{name:'取消',exact:true}).elementHandle();
+  const oldMask=await page.locator('.launch-menu-mask').elementHandle();
+  assert.deepEqual(await input('back'),expected('CloseSideMenu'));
+  assert.equal(await active(card),true);
+  assert.equal(await menu.count(),0,'Leaving menu already lost gamepad modal ownership');
+  await oldCancel.evaluate(el=>el.click());
+  assert.deepEqual(await sounds(),expected('CloseSideMenu'),'A stale retained node may not close twice');
+  assert.deepEqual(await input('nav-right'),expected('BasicNav'));
+  assert.equal(await active(page.locator('.launch-card').nth(1)),true);
+  assert.equal(await oldCancel.evaluate(el=>el.isConnected),true,'The old menu has a real leave transition');
+  await open();
+  await oldCancel.evaluate(el=>el.click());
+  await oldCancel.evaluate(el=>el.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true})));
+  await oldMask.evaluate(el=>el.click());
+  assert.equal(await menu.count(),1,'Only current menu nodes can dismiss the replacement');
+  assert.equal(await active(launch),true);
+  assert.deepEqual(await sounds(),expected('OpenSideMenu'),'Retired nodes must not emit another cue');
+  await leaveStyle.evaluate(el=>el.remove());
+  await page.evaluate(()=>{window.__sectionFeedback.sounds.length=0;});
+  await page.locator('.launch-menu-mask').click({position:{x:3,y:3}});
+  assert.equal(await menu.count(),0);
+  assert.deepEqual(await sounds(),expected('CloseSideMenu'),'The current mask can still dismiss the menu');
+  await open();
+  await page.evaluate(()=>{window.__sectionFeedback.sounds.length=0;});
+  await launch.press('Escape');
+  assert.equal(await menu.count(),0);
+  assert.equal(await active(card),true);
+  assert.deepEqual(await sounds(),expected('CloseSideMenu'),'Escape can still dismiss the current menu');
+
+  const held=()=>page.waitForFunction(()=>window.__fixture.launchMenuFeedback.release);
+  const release=accepted=>page.evaluate(accepted=>window.__fixture.launchMenuFeedback.release(accepted),accepted);
+  for(const [accepted,covered] of [[false,false],[true,true],[true,false]]){
+    await open();assert.deepEqual(await input('confirm'),[],'Launch waits for the existing dispatch receipt');
+    await held();assert.equal(await menu.count(),0);
+    if(covered)await cover();
+    await release(accepted);
+    await page.getByText(accepted?'已发送启动请求：此电脑':'启动失败：原生组件未确认启动请求',{exact:true}).waitFor();
+    assert.deepEqual(await sounds(),accepted&&!covered?expected('DefaultOk'):[]);
+    if(covered)await uncover();
+  }
+  assert.deepEqual(await calls(),Array(3).fill('C:\\Windows\\explorer.exe'));
+
+  const before=await page.locator('.launch-card').allTextContents();
+  await open();
+  assert.deepEqual(await input('nav-down'),expected('BasicNav'));
+  assert.deepEqual(await input('nav-down'),expected('BasicNav'));
+  assert.equal(await active(menu.getByRole('button',{name:'删除',exact:true})),true);
+  assert.deepEqual(await input('confirm'),[]);
+  await page.getByText(/保存自定义应用失败.*应用列表已在别处更新/).waitFor();
+  assert.deepEqual(await sounds(),[],'A conflicting list write is not a confirmation');
+  assert.deepEqual(await page.locator('.launch-card').allTextContents(),before);
+  assert.equal(await page.evaluate(()=>window.__fixture.launchMenuFeedback.conflicts),1);
+}
 async function wallpaperPositionFeedback(page,input,expected){
   await page.evaluate(()=>{
     const url='data:image/svg+xml,'+encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="120" height="40"><rect width="120" height="40" fill="#993600"/></svg>');
@@ -2723,7 +2810,7 @@ async function wallpaperPositionFeedback(page,input,expected){
 }
 try{
   browser=await chromium.launch({headless:true,executablePath:process.env.YMCC_UI_BROWSER_EXE||'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'});
-  for(const height of [720,800])for(const [route,mode] of [['/fan'],['/sleep'],['/settings'],['/settings','wallpaper-position'],['/button-mapping'],['/button-mapping','shortcuts'],['/button-mapping','calibration'],['/touch-mouse'],['/gyro-motion'],['/schedule','dedicated'],['/schedule','top'],['/schedule','rules'],['/schedule','simulation'],['/schedule','choices'],['/schedule','choices-conflicts'],['/schedule','choices-ccd'],['/rtss'],['/radial'],['/steam'],['/steam','wallpaper'],['/quick','scanner'],['/quick','opti'],['/quick','music'],['/quick','music-volume']]){
+  for(const height of [720,800])for(const [route,mode] of [['/fan'],['/sleep'],['/settings'],['/settings','wallpaper-position'],['/button-mapping'],['/button-mapping','shortcuts'],['/button-mapping','calibration'],['/touch-mouse'],['/gyro-motion'],['/schedule','dedicated'],['/schedule','top'],['/schedule','rules'],['/schedule','simulation'],['/schedule','choices'],['/schedule','choices-conflicts'],['/schedule','choices-ccd'],['/rtss'],['/radial'],['/steam'],['/steam','wallpaper'],['/quick','scanner'],['/quick','opti'],['/quick','music'],['/quick','music-volume'],['/quick','launch-menu']]){
     if(routeFilter&&route!==routeFilter)continue;
     if(modeFilter&&mode!==modeFilter)continue;
     const name=`${route}${mode?' '+mode:''} 1280x${height}`;
@@ -2738,7 +2825,7 @@ try{
       if(route==='/touch-mouse')params.set('steamMouseSeed','standard');
       if(mode==='shortcuts'){params.set('shortcutSeed','empty');params.set('shortcutFeedback','1');}
       if(mode==='scanner'){params.set('trainerMenu','scanner-close');params.set('controllerScope','global');}
-      if(mode==='opti')params.set('controllerScope','global');
+      if(mode==='opti'||mode==='launch-menu')params.set('controllerScope','global');
       if(mode?.startsWith('choices'))params.set('controllerScope','global');
       if(mode==='calibration')params.set('controllerScope','global');
       if(mode==='choices-ccd'){
@@ -2801,6 +2888,7 @@ try{
         else if(mode==='opti')await optiPickerFeedback(page,input,expected);
         else if(mode==='music')await musicControlsFeedback(page,input,expected);
         else if(mode==='music-volume')await musicVolumeFeedback(page,input,expected);
+        else if(mode==='launch-menu')await launchMenuFeedback(page,input,expected);
         else if(mode==='simulation')await performanceSimulationFeedback(page,input,expected);
         else if(mode==='choices')await performanceChoicesFeedback(page,input,expected);
         else if(mode==='choices-conflicts')await performanceChoiceConflicts(page,input,expected);
