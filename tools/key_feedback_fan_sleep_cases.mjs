@@ -4,6 +4,52 @@ const active = node => node.evaluate(el => el === document.activeElement);
 const output = page => page.evaluate(() => window.__sectionFeedback.sounds.slice());
 const clear = page => page.evaluate(() => { window.__sectionFeedback.sounds.length = 0; });
 
+export async function fanBootFeedback(page, input, expected) {
+  const boot = page.getByRole('switch',{name:'开机/休眠唤醒启动风扇',exact:true});
+  const preset = page.getByRole('button',{name:'转速预设',exact:true});
+  const settled = () => page.evaluate(()=>({requests:window.__fixture.fanBootPreference.requests,commits:window.__fixture.fanBootPreference.commits}));
+  const checked = () => boot.getAttribute('aria-checked');
+  const hold = () => page.evaluate(()=>{window.__fixture.fanBootPreference.hold=true;});
+  const held = () => page.waitForFunction(()=>typeof window.__fixture.fanBootPreference.release==='function');
+  const release = async value => {
+    await page.evaluate(value=>window.__fixture.fanBootPreference.release(value),value);
+    await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
+  };
+  await page.evaluate(()=>{window.__fixture.fanBootPreference={requests:[],commits:0};});
+  await preset.focus();
+  assert.deepEqual(await input('nav-down'), expected('BasicNav'));
+  assert.equal(await active(boot),true);
+  assert.deepEqual(await settled(),{requests:[],commits:0});
+  await hold();
+  assert.deepEqual(await input('confirm'),[]);
+  await held();await release('peer');
+  assert.equal(await checked(),'true');
+  assert.deepEqual(await output(page),[],'A cannot confirm a winning peer write');
+  await hold();await boot.tap();await held();await release('mismatch');
+  assert.equal(await checked(),'true');
+  assert.deepEqual(await output(page),[],'A mismatched Native receipt is not a commit');
+  await boot.tap();
+  await page.waitForFunction(()=>window.__sectionFeedback.sounds.length===1);
+  assert.equal(await checked(),'false');
+  assert.deepEqual(await output(page),expected('ToggleOff'));
+  assert.deepEqual(await settled(),{requests:[{expected:false,enabled:true},{expected:true,enabled:false},{expected:true,enabled:false}],commits:1});
+
+  await boot.focus();
+  assert.deepEqual(await input('confirm'),expected('ToggleOn'));
+  assert.equal(await checked(),'true');
+  await hold();
+  await boot.tap();await held();
+  const rail=page.locator('.navrail');
+  await rail.locator('.nav-item').filter({hasText:'睡眠优化'}).tap();
+  await boot.waitFor({state:'hidden'});
+  await rail.locator('.nav-item').filter({hasText:'风扇控制'}).tap();
+  await boot.waitFor();await clear(page);
+  await release('accept');
+  assert.equal(await checked(),'false');
+  assert.deepEqual(await output(page),[],'The old activation cannot acknowledge after a route round trip');
+  assert.deepEqual(await settled(),{requests:[{expected:false,enabled:true},{expected:true,enabled:false},{expected:true,enabled:false},{expected:false,enabled:true},{expected:true,enabled:false}],commits:3});
+}
+
 export async function fanCurveFeedback(page, input, expected) {
   const graph = page.locator('.chart-node-hit-layer');
   const nodes = graph.getByRole('button');

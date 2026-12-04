@@ -110,6 +110,8 @@ export const settingsStore = {
     invoke<{ ok: boolean; content: string; stamp?: string; reason?: string }>('settings.monitorUnderlay.write', { path, content, baseline }),
   writeMonitorEditor: (path: string, content: string, transaction: { baseline: Record<string, any>; expectedInputRevision?: number; guardBootMode?: boolean }) =>
     invoke<{ ok: boolean; content: string; stamp?: string; reason?: string; startProtection?: VirtualStartProtectionState }>('settings.monitorEditor.write', { path, content, ...transaction }),
+  writeFanBootPreference: (expected: boolean, enabled: boolean) =>
+    invoke<unknown>('settings.fanBoot.write', { expected, enabled }),
 };
 
 export interface WakePasswordState {

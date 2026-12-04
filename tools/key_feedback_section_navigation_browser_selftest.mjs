@@ -6,7 +6,7 @@ import { createRequire } from 'node:module';
 import fs from 'node:fs';
 import path from 'node:path';
 import { radialGestureCases } from './ymcc_sim/global/ui-navigation/templates/radialGestureCases.mjs';
-import { fanCurveFeedback, sleepControlFeedback } from './key_feedback_fan_sleep_cases.mjs';
+import { fanBootFeedback, fanCurveFeedback, sleepControlFeedback } from './key_feedback_fan_sleep_cases.mjs';
 import { topMusicNoticeFeedback } from './key_feedback_top_music_notice_cases.mjs';
 
 const root=path.resolve(import.meta.dirname,'..');
@@ -6311,7 +6311,10 @@ try{
         continue;
       }
       if(route==='/fan'||route==='/sleep'||route==='/rtss'||route==='/radial'||route==='/settings'||route==='/steam'||mode==='shortcuts'||mode==='calibration'||mode==='undervolt-actions'){
-        if(route==='/fan')await fanCurveFeedback(page,input,expected);
+        if(route==='/fan'){
+          await fanBootFeedback(page,input,expected);
+          await fanCurveFeedback(page,input,expected);
+        }
         else if(route==='/sleep')await sleepControlFeedback(page,input,expected);
         else if(route==='/steam'&&mode==='linked-config')await steamLinkedConfigFeedback(page,input,expected,power);
         else if(route==='/steam'&&mode==='library-handoff')await steamLibraryHandoffFeedback(page,input,expected);

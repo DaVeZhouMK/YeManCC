@@ -266,6 +266,19 @@ static BOOL WINAPI inputFixtureReplace(LPCWSTR to,LPCWSTR from,LPCWSTR backup,DW
 #undef ReplaceFileW
 #undef MoveFileExW
 #undef FlushFileBuffers
+static int runFanBootCas(int argc,char** argv) {
+ if(argc!=7)return 2;
+ try {
+  const auto owned=std::filesystem::absolute(argv[3]);
+  const auto id=std::string(argv[4]);
+  if(!std::filesystem::is_directory(owned)||id.size()!=32||id.find_first_not_of("0123456789abcdef")!=std::string::npos)return 2;
+  sharedTestMutexId=std::wstring(id.begin(),id.end());
+  YM_SETTINGS_FILE=(owned/L"fan-startup-test.json").wstring();YM_SETTINGS_BACKUP_FILE=YM_SETTINGS_FILE+L".bak";
+  const auto parse=[](const std::string& arg)->json {if(arg=="true")return true;if(arg=="false")return false;return arg;};
+  const auto receipt=ymSettingsWriteFanBootPreference({{"expected",parse(argv[5])},{"enabled",parse(argv[6])}});
+  std::cout<<receipt.dump()<<'\n';return 0;
+ }catch(const std::exception& error){std::cerr<<error.what()<<'\n';return 1;}
+}
 #if !defined(YMCC_SETTINGS_SECTION_CACHE_SCOPE)
 static std::map<std::string,std::function<json(const json&)>> chargeHandlers;
 static void ipc_on(const std::string& name,std::function<json(const json&)> handler){chargeHandlers[name]=std::move(handler);}
@@ -2404,6 +2417,7 @@ static int runInputRuntimePowerScope(int argc,char** argv){
 #endif
 
 int main(int argc,char** argv){
+ if(argc>=3&&std::string(argv[2])=="--fan-boot-cas")return settingsIoFixture::runFanBootCas(argc,argv);
 #if defined(YMCC_SETTINGS_VIRTUAL_START_WRITE_FAILURE_SCOPE)
  return memoryFixture::runVirtualStartWriteFailureScope(argc,argv);
 #endif

@@ -42,7 +42,7 @@ Assert-Absent $rowBody ':disabled="true"' 'the boot/wake fan row must not be har
 # FanView mirror: same preference, writes the setting only; never starts control.
 Assert-Contains $fanView ('label="' + $bootLabel + '"') 'the fan page must mirror the boot/wake fan switch'
 Assert-Contains $fanView ('description="' + $bootHint + '"') 'the fan page mirror must use the same hint'
-Assert-Contains $fanView "saveSettingsSection('startupDesired', { fanControl: v })" 'the fan page mirror must persist the shared preference'
+Assert-Contains $fanView 'saveFanBootPreference(prev, v)' 'the fan page mirror must compare and persist the shared preference'
 Assert-Contains $fanView "readSettingsSection<{ fanControl?: boolean }>('startupDesired')" 'the fan page mirror must read the shared preference'
 $mirrorStart = $fanView.IndexOf('async function onFanBootAutoStartToggle(')
 $mirrorEnd = $fanView.IndexOf('const enableStageText = computed(', $mirrorStart)

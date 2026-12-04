@@ -10,6 +10,8 @@ const virtualStartWriteFailure=process.argv.includes('--virtual-start-write-fail
 const quickAppList=process.argv.includes('--quick-app-list');
 if(quickAppList&&process.argv.length!==3)throw Error('quick-app-list requires its own exclusive scope');
 const fanPreset=process.argv.includes('--fan-preset');
+const fanBootCas=process.argv.includes('--fan-boot-cas');
+if(fanBootCas&&process.argv.length!==3)throw Error('fan-boot-cas requires its own exclusive scope');
 if(fanPreset&&process.argv.length!==3)throw Error('fan-preset requires its own exclusive scope');
 const controllerLighting=process.argv.includes('--controller-lighting');
 if(controllerLighting&&process.argv.length!==3)throw Error('controller-lighting requires its own exclusive scope');
@@ -71,6 +73,52 @@ if(built.status!==0)throw Error('NATIVE_BASELINE_COMPILE_FAILED '+(built.error?.
 const nativeArgs=[path.join(root,'PowerControl/settings-defaults-v1.json')];
 if(quickAppList)nativeArgs.push('--quick-app-list',path.join(out,'quick-app-list-owned'));
 if(fanPreset)nativeArgs.push('--fan-preset',path.join(out,'fan-preset-owned'));
+if(fanBootCas){
+ const owned=path.join(out,'fan-boot-owned'),file=path.join(owned,'fan-startup-test.json'),backup=file+'.bak';
+ fs.mkdirSync(owned);
+ const mutex=crypto.randomBytes(16).toString('hex');
+ const seed={schemaVersion:1,startupDesired:{fanControl:false,steamOverlayOnBoot:true},extensions:{unrelated:{keep:true}}};
+ const raw=value=>typeof value==='string'?value:JSON.stringify(value);
+ const snapshot=()=>[file,backup].map(p=>fs.existsSync(p)?fs.readFileSync(p,'utf8'):null);
+ const set=value=>{fs.writeFileSync(file,raw(value));fs.writeFileSync(backup,raw(seed));};
+ const assert=(value,message)=>{if(!value)throw Error(message);};
+ const run=(expected,enabled)=>new Promise((resolve,reject)=>{
+  execFile(path.join(out,'settings-baseline-native.exe'),[...nativeArgs,'--fan-boot-cas',owned,mutex,expected,enabled],{windowsHide:true,timeout:10000},(error,stdout,stderr)=>{
+   if(error)return reject(new Error(stderr||error.message));
+   try{resolve(JSON.parse(stdout));}catch(error){reject(error);}
+  });
+ });
+ const cases=[];
+ async function rejectCase(name,doc,expected,enabled,status){
+  set(doc);const before=snapshot(),receipt=await run(expected,enabled);
+  assert(receipt.status===status&&JSON.stringify(snapshot())===JSON.stringify(before),name+' changed files or sent a wrong receipt');
+  cases.push({name,receipt});
+ }
+ await rejectCase('same value',seed,'false','false','invalid-request');
+ await rejectCase('invalid expected',seed,'0','true','invalid-request');
+ await rejectCase('malformed preference',{...seed,startupDesired:{fanControl:'true'}},'false','true','unavailable');
+ await rejectCase('malformed section',{...seed,startupDesired:null},'false','true','unavailable');
+ await rejectCase('future schema',{...seed,schemaVersion:2},'false','true','unavailable');
+ await rejectCase('damaged primary','{','false','true','unavailable');
+ set(seed);
+ const pair=await Promise.all([run('false','true'),run('false','true')]);
+ assert(pair.every(reply=>reply.enabled===true)&&pair.map(reply=>reply.status).sort().join() === 'changed,conflict','two competing writers did not have exactly one owner');
+ const saved=JSON.parse(snapshot()[0]);
+ assert(JSON.stringify(saved.startupDesired)===JSON.stringify({fanControl:true,steamOverlayOnBoot:true})&&saved.extensions.unrelated.keep===true,'lost unrelated settings');
+ assert(JSON.parse(snapshot()[1]).startupDesired.fanControl===false,'the conflict rotated the preimage backup');
+ cases.push({name:'two independent Win32 processes share the lock',receipts:pair});
+ const off=await run('true','false');
+ assert(off.status==='changed'&&off.enabled===false&&JSON.parse(snapshot()[0]).startupDesired.fanControl===false,'fresh reverse request failed');
+ cases.push({name:'current reverse transition',receipt:off});
+ set({schemaVersion:1,startupDesired:{steamOverlayOnBoot:true}});
+ const legacy=await run('false','true');
+ assert(legacy.status==='changed'&&legacy.enabled===true&&JSON.parse(snapshot()[0]).startupDesired.steamOverlayOnBoot===true,'legacy absence did not behave as OFF');
+ cases.push({name:'legacy missing field',receipt:legacy});
+ verifyInputs();
+ fs.writeFileSync(path.join(out,'fan-boot-cas-result.json'),JSON.stringify({status:'PASS',cases,installedSettingsWritten:false},null,2));
+ console.log(`PASS native fan boot CAS: ${cases.length} cases`);
+ process.exit(0);
+}
 if(controllerLighting)nativeArgs.push('--controller-lighting',path.join(out,'controller-lighting-owned'));
 if(monitorUnderlay)nativeArgs.push('--monitor-underlay',path.join(out,'monitor-underlay-owned'));
 if(monitorEditor)nativeArgs.push('--monitor-editor');

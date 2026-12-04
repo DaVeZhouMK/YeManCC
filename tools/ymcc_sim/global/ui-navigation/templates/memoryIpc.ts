@@ -689,6 +689,24 @@ export async function invoke(cmd:string,args:any={}){
   }
   return {stamp:String(stamp),unchanged:false,content:files.get(args.path)||JSON.stringify({input:{buttonMapping:{rules:{schemaVersion:2,shortcutRules:fixture().navigationShortcuts||[]}},outputTarget:{persona:'steamdeck',buttonMappingEnabled:true,gyroEnabled:true},gyroMotion:{enabled:true}},rtss:{monitorOutput:{enabled:true,output:'ymcc'}}})};
  }
+ if(cmd==='settings.fanBoot.write'){
+  const test=fixture()?.fanBootPreference;
+  if(!test)throw Error('Unexpected fan boot preference write');
+  test.requests.push({...args});
+  const outcome=test.hold ? await new Promise<string>(resolve=>{
+   test.hold=false;test.release=(value:string)=>{delete test.release;resolve(value);};
+  }) : 'accept';
+  const current=JSON.parse(files.get(shortcutSettingsPath)||'{}');
+  const section=current.startupDesired??={};
+  if(outcome==='mismatch')return {status:'changed',enabled:!args.enabled};
+  if(outcome==='peer'){
+   section.fanControl=args.enabled;files.set(shortcutSettingsPath,JSON.stringify(current));stamp++;
+  }
+  if((section.fanControl??false)!==args.expected)return {status:'conflict',enabled:section.fanControl};
+  section.fanControl=args.enabled;
+  files.set(shortcutSettingsPath,JSON.stringify(current));stamp++;test.commits++;
+  return {status:'changed',enabled:args.enabled};
+ }
  if(cmd==='settings.write'||cmd==='settings.controllerLighting.write'){
   const retry=fixture()?.launchMenuFeedback?.retry;
   if(retry&&args.path===retry.path)retry.generalWrites++;

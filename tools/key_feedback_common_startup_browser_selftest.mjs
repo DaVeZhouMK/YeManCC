@@ -34,10 +34,12 @@ try {
     await page.addInitScript(() => {
       window.__bootCommonFixture = {
         taskOn: false, applied: [], fail: false, hold: false, taskResult: null, release: null,
-        async save(section, value) {
+        async save(section, value, expected) {
           if (this.hold) await new Promise(resolve => this.release = resolve);
           if (this.fail) throw Error('fixture source conflict');
+          if (expected !== undefined && this.peerWon) return false;
           this.applied.push({ section, value: structuredClone(value) });
+          return true;
         },
         async applyTask(enabled) {
           if (this.taskResult === 'reject') throw Error('fixture scheduler rejection');
@@ -107,12 +109,12 @@ try {
       await afterRender();
       expectCue((await sounds()).slice(before + 1), 'ToggleOff');
       assert.deepEqual((await writes()).map(x => x.value), [
-        { section: 'startupDesired', value: { fanControl: true } },
-        { section: 'startupDesired', value: { fanControl: false } },
+        { expected: false, enabled: true },
+        { expected: true, enabled: false },
       ]);
     });
-    for (const kind of ['conflict', 'route-roundtrip', 'covered', 'muted']) await verify(`delayed fan save: ${kind}`, async () => {
-      await configure({ hold: true, fail: kind === 'conflict' });
+    for (const kind of ['rejected', 'peer-won', 'route-roundtrip', 'covered', 'muted']) await verify(`delayed fan save: ${kind}`, async () => {
+      await configure({ hold: true, fail: kind === 'rejected', peerWon: kind === 'peer-won' });
       await focus(fan);
       await input('confirm');
       await page.waitForFunction(() => typeof window.__bootCommonFixture.release === 'function');
@@ -136,8 +138,8 @@ try {
       await release();
       await page.waitForFunction(() => document.querySelector('[aria-label="风扇控制"]:enabled'));
       await afterRender();
-      assert.equal(await checked(fan), String(kind !== 'conflict'));
-      assert.equal(await page.evaluate(() => window.__bootCommonFixture.applied.length), kind === 'conflict' ? 0 : 1);
+      assert.equal(await checked(fan), String(kind !== 'rejected'));
+      assert.equal(await page.evaluate(() => window.__bootCommonFixture.applied.length), ['rejected', 'peer-won'].includes(kind) ? 0 : 1);
       assert.equal((await writes()).length, 1, 'no replay, rollback write, or second operation');
       expectCue(await sounds(), null);
     });

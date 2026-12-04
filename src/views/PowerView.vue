@@ -10,7 +10,7 @@ import {shell} from '@/bridge/api';
 import {isUiVisible,onUiVisibilityChange} from '@/bridge/uiLifecycle';
 import {DESKTOP_MODE_BOOT_TASK,DESKTOP_MODE_BOOT_CHANGED_EVENT,setDesktopModeStartup} from '@/bridge/desktopModeStartup';
 import {NETWORK_ACCELERATION_BOOT_CHANGED_EVENT,readNetworkAccelerationStartup,setNetworkAccelerationStartup} from '@/bridge/networkAccelerationStartup';
-import {readSettingsSection,saveSettingsSection} from '@/bridge/settingsRepository';
+import {readSettingsSection,saveSettingsSection,saveFanBootPreference} from '@/bridge/settingsRepository';
 import {readGameBarControllerEnabled,setGameBarControllerEnabled,GAME_BAR_CONTROLLER_CHANGED_EVENT} from '@/bridge/gameBarControllerStartup';
 import {captureKeyFeedbackPopupActivation,sendKeyFeedback,type KeyFeedbackSwitchCommit} from '@/bridge/keyFeedback';
 const desktopBootOn=ref(false),bootOn=ref(false),fanControlOnBoot=ref(false),rtssBootOn=ref(false),steamCommunityBoot=ref(false);
@@ -142,8 +142,9 @@ async function onFanControlBootToggle(v: boolean, accepted: () => void): Promise
   fanControlOnBoot.value = v;
   busy.value = true;
   try {
-    await saveSettingsSection('startupDesired', { fanControl: v });
-    accepted();
+    const receipt = await saveFanBootPreference(prev, v);
+    fanControlOnBoot.value = receipt.enabled;
+    if (receipt.changed) accepted();
   } catch (e) {
     fanControlOnBoot.value = prev;
     errMsg.value = '风扇控制开机启动设置失败：' + (e as Error).message;

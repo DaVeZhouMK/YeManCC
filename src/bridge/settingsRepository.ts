@@ -1342,6 +1342,28 @@ export async function saveSettingsSection(section: SettingsSection, value: JsonO
   await run;
 }
 
+/** Both fan boot switches submit their displayed preimage, not the latest queue value. */
+export async function saveFanBootPreference(expected: boolean, enabled: boolean): Promise<{ changed: boolean; enabled: boolean }> {
+  if (expected === enabled) return { changed: false, enabled };
+  const generation = settingsGeneration;
+  const run = writeQueue.then(async () => {
+    assertSettingsGeneration(generation);
+    try {
+      const result = await boundedSettingsIO(settingsStore.writeFanBootPreference(expected, enabled), '风扇开机偏好写入');
+      assertSettingsGeneration(generation);
+      if (!isObject(result) || result.enabled !== enabled || (result.status !== 'changed' && result.status !== 'conflict'))
+        throw Error('风扇开机偏好保存未确认');
+      // Publish the narrow locked receipt to readers without an extra IPC or a stale stamp.
+      if (cache && recoveryState.persisted) cache = { ...cache, startupDesired: { ...cache.startupDesired, fanControl: enabled } };
+      return { changed: result.status === 'changed', enabled };
+    } finally {
+      if (generation === settingsGeneration) verifiedVersion = null;
+    }
+  });
+  writeQueue = run.then(() => {}, () => {});
+  return run;
+}
+
 export async function saveControllerLightingTuning(field: 'brightness' | 'speed', value: number,
   baseline: { value: number; mode: string }, isCurrent: () => boolean): Promise<{ confirmed: boolean; lighting: JsonObject } | undefined> {
   const generation = settingsGeneration;

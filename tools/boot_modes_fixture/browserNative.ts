@@ -83,6 +83,13 @@ export async function saveSettingsSection(section:string,value:any){
  if(fixture)await fixture.save(section,value);
  settings[section]={...settings[section],...copy(value)};
 }
+export async function saveFanBootPreference(expected:boolean,enabled:boolean){
+ record('common.write.fanBoot',{expected,enabled});
+ const fixture=(window as any).__bootCommonFixture;
+ const changed=fixture ? await fixture.save('startupDesired',{fanControl:enabled},expected) : true;
+ settings.startupDesired={...settings.startupDesired,fanControl:enabled};
+ return {changed,enabled};
+}
 export async function toggleTask(name:string,enabled:boolean){record('common.write.task',{name,enabled});if(name==='桌面模式-开机设置为桌面模式')state.legacyDesktop=enabled;return enabled;}
 export async function toggleBootMirror(enabled:boolean){
  record('common.write.bootMirror',enabled);

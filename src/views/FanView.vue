@@ -47,7 +47,7 @@ import type { FanNode } from '@/bridge/fanApi';
 import { normalizeFanNodes } from '@/bridge/fanCurve';
 import { compactFanStatus } from './fanStatusText';
 import { fanDiagnosticLog } from '@/bridge/fanDiagnostics';
-import { readSettingsSection, saveSettingsSection } from '@/bridge/settingsRepository';
+import { readSettingsSection, saveFanBootPreference } from '@/bridge/settingsRepository';
 import { emitNativeEvent } from '@/bridge/ipc';
 import { isSharedFanSuspendSuperseded, onSharedPowerLifecycle } from '@/bridge/powerLifecycleState';
 let stopSharedFanPower: (() => void) | null = null;
@@ -176,6 +176,7 @@ function syncRecoveryFlag(): void {
 const fanBootAutoStart = ref(false);
 let fanBootSettingBusy = false;
 let fanBootSettingRevision = 0;
+let fanBootFeedbackEpoch = 0;
 
 async function refreshFanBootAutoStart(): Promise<void> {
   const revision = ++fanBootSettingRevision;
@@ -193,10 +194,12 @@ async function onFanBootAutoStartToggle(v: boolean, accepted: () => void): Promi
   fanBootSettingRevision += 1;
   fanBootSettingBusy = true;
   const prev = fanBootAutoStart.value;
+  const epoch = fanBootFeedbackEpoch;
   fanBootAutoStart.value = v;
   try {
-    await saveSettingsSection('startupDesired', { fanControl: v });
-    accepted();
+    const receipt = await saveFanBootPreference(prev, v);
+    fanBootAutoStart.value = receipt.enabled;
+    if (receipt.changed && viewActive && viewVisible && epoch === fanBootFeedbackEpoch) accepted();
   } catch {
     fanBootAutoStart.value = prev;
     statusMessage.value = '开机/休眠唤醒启动风扇设置保存失败';
@@ -783,6 +786,7 @@ function stopTelemetry(): void {
 /** FAN-931 P1.4：document 隐藏同样停止展示轮询（切走靠 onDeactivated 拦截）。 */
 function onDocumentVisibilityChange(): void {
   viewVisible = !document.hidden;
+  if (!viewVisible) ++fanBootFeedbackEpoch;
   if (viewActive && viewVisible) syncControlSwitchLock();
   if (!viewActive || !viewVisible) {
     discardCurveDrag();
@@ -1554,6 +1558,7 @@ onActivated(() => {
 
 onDeactivated(() => {
   viewActive = false;
+  ++fanBootFeedbackEpoch;
   ++curveFeedbackEpoch;
   discardCurveDrag();
   stopGraphNodeEditing();
