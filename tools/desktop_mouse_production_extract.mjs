@@ -10,7 +10,7 @@ const functions=['inputHostBeginBuildPersona','inputHostEndBuildPersona','inputH
   'desktopMouseSetCursorDemand','desktopMouseRecordRouteFact',
   'U2W','ascii_lower','hex_value','url_decode_path','sgBaseName','sgNamePatternMatches','sgNameExcludedBy','nativeIsConfiguredGameExe',
   'desktopMouseFocusBoundary','desktopMouseBoundary','nativeValveStoreObservation','desktopMousePhysicalFrame',
-  'desktopMouseRetireExcludedXbox','desktopMouseObserveXboxIdentity','desktopMouseOfferInput','desktopMouseDisarm',
+  'desktopMouseRetireExcludedXbox','desktopMouseObserveXboxIdentity','desktopMouseXboxSampleBinding','desktopMouseOfferInput','desktopMouseDisarm',
   'desktopMouseDeckPower','desktopMousePauseForFocus','desktopMouseFocusCanResume','desktopMouseResumePointer',
   'desktopMouseGameClear','desktopMouseSteamAppId','desktopMouseSteamGameLaunch','desktopMouseShellOpenLaunchPath','desktopMouseBeforeExecutableLaunch',
   'desktopMouseFinishExecutableLaunch','desktopMouseWithExecutableLaunch','desktopMouseSteamCliGameLaunch','desktopMouseWithSteamGameLaunch',
@@ -27,6 +27,9 @@ const openHandler=text.match(/ipc_on\("shell\.open",[\s\S]+?\n    \}\);/)?.[0];
 assert.match(openHandler??'',/is_allowed_shell_target\(target\)[\s\S]*?dispatchGenericSteamShell\([\s\S]*?desktopMouseWithExecutableLaunch\(desktopMouseShellOpenLaunchPath\(target\),\[&\]\{\s*return [^;]*shellExecute\([^;]*wideTarget\.c_str\(\)/);
 assert.match(extract(text,'dispatchGenericSteamShell').code,/if\(!dispatch\|\|!current\(\)\)throw[^;]*;\s*const auto result=desktopMouseWithSteamGameLaunch\(file\?file:L"",\[&\]\{\s*return [^;]*shellExecute\(window,verb,file,parameters,directory,show\)\);\s*\},parameters\);/);
 assert.match(text,/g_desktopMouseActiveProfile=g_desktopMouseProfile;\s*g_desktopMouseStickInterest\.store\(ymcc::desktopMouse::stickInterest\(g_desktopMouseActiveProfile\),std::memory_order_relaxed\);[\s\S]*?g_desktopMouseFeedSession\.fetch_add\(1,std::memory_order_release\);\s*g_desktopMouseFeeding\.store\(true,std::memory_order_release\);/);
+const sampler=extract(text,'gamepadReadStateUnlocked').code;
+assert.match(sampler,/DWORD canonicalRc = ymccXInputGetState14\(i, &s\);[\s\S]*?g_xinputPads\[i\] = s\.Gamepad;[\s\S]*?const auto desktopBindingBefore=desktopSession\?\s*desktopMouseXboxSampleBinding\(i,diagnosticReadIdentity,diagnosticReadPower\):0;[\s\S]*?feedbackIdentityRetry=xinputFeedbackIdentityProbe\(i,true,[\s\S]*?if\(desktopSession&&desktopBindingBefore!=desktopMouseXboxSampleBinding\(i,diagnosticReadIdentity,diagnosticReadPower\)\)\s*desktopUnboundXboxSamples\|=slotBit;/);
+assert.match(sampler,/desktopMouseOfferInput\(admittedMask,live&&inputSource=="msi-dinput",pad,msiCanonicalReadProof,\s*probeNow,diagnosticReadPowerKnown,diagnosticReadPower,diagnosticReadTopology,diagnosticReadIdentity,desktopSession,desktopUnboundXboxSamples\);/);
 const inventory=fs.readFileSync(path.join(path.dirname(source),'game_process_inventory.h'),'utf8');
 const revoke=extract(inventory,'invalidateIfCurrent');
 definitions.unshift({...revoke,code:`namespace ymcc::gameInventory {\n${revoke.code}\n}`});

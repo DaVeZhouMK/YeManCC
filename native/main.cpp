@@ -61184,19 +61184,27 @@ static bool win5MenuDiagnosticEnabled() noexcept {
     return domainLogEnabled("virtual") && win5MenuBoard();
 }
 
+// Borrow the exact slot binding only under the existing gamepad-read lock.
+static std::uint64_t desktopMouseXboxSampleBinding(DWORD slot,unsigned identity,std::uint64_t power) noexcept {
+    if(g_xinputSlotIdentityResolvedEpoch[slot]!=identity)return 0;
+    const auto proof=g_xinputFeedbackIdentity[slot].capture(identity,power);
+    return proof.valid&&!proof.legacyFallback?proof.episode:0;
+}
+
 static void desktopMouseOfferInput(DWORD admittedMask,bool msi,const XINPUT_GAMEPAD& pad,
                                    const MsiCanonicalReadProof& msiProof,ULONGLONG tick,
                                    bool powerKnown,std::uint64_t power,unsigned topology,unsigned identity,
-                                   std::uint64_t session) {
+                                   std::uint64_t session,DWORD unboundXboxSamples=0) {
     using namespace ymcc::desktopMouse;
     if(powerKnown&&power==currentPowerGeneration()&&topology==g_xinputTopologyEpoch.load(std::memory_order_acquire)&&
        identity==g_xinputSlotIdentityEpoch.load(std::memory_order_acquire)){
         const auto pending=g_xinputSlotReprobeMask.load(std::memory_order_acquire);
         for(auto usable=admittedMask&~pending&0xFu;usable;usable&=usable-1){
             const auto slot=static_cast<DWORD>(std::countr_zero(usable));
-            const auto proof=g_xinputFeedbackIdentity[slot].capture(identity,power);
-            if(proof.valid&&!proof.legacyFallback&&g_xinputSlotIdentityResolvedEpoch[slot]==identity){
-                desktopMousePhysicalFrame(g_xinputPads[slot],{topology,slot,Xbox,identity,power,proof.episode},true,tick,session);
+            if(const auto binding=desktopMouseXboxSampleBinding(slot,identity,power)){
+                // Wait for a bound sample from the winning slot, not a lower-priority pad.
+                if(unboundXboxSamples&(1u<<slot))break;
+                desktopMousePhysicalFrame(g_xinputPads[slot],{topology,slot,Xbox,identity,power,binding},true,tick,session);
                 return;
             }
         }
@@ -61220,6 +61228,7 @@ static void gamepadReadStateUnlocked(bool publishUi, bool* discoveryObserved = n
     const int probeSrc = t_gpReadSource;
     const auto desktopSession = g_desktopMouseFeeding.load(std::memory_order_acquire)
         ? g_desktopMouseFeedSession.load(std::memory_order_acquire) : 0;
+    DWORD desktopUnboundXboxSamples=0;
     const ULONGLONG probeNow = GetTickCount64();
     ymcc::sleeppower::SharedPowerV1 diagnosticReadSharedPower;
     const bool diagnosticReadPowerKnown=ymcc::sleeppower::capturePowerObservation(&readSharedSystemPower,diagnosticReadSharedPower);
@@ -61325,6 +61334,8 @@ static void gamepadReadStateUnlocked(bool publishUi, bool* discoveryObserved = n
             // R103: a connected slot can change occupant without an edge.
             // Revalidate its identity on the existing discovery/boundary pass.
             if (edgeProbe || reprobeRequested || unknownBefore || dirtyDiscovery || boundaryFullScan) {
+                const auto desktopBindingBefore=desktopSession?
+                    desktopMouseXboxSampleBinding(i,diagnosticReadIdentity,diagnosticReadPower):0;
                 const auto feedbackProbeEpoch=g_xinputSlotIdentityEpoch.load(std::memory_order_acquire);
                 const auto feedbackProbePower=currentPowerGeneration();
                 const bool backoffActive = !edgeProbe && !reprobeRequested &&
@@ -61414,6 +61425,10 @@ static void gamepadReadStateUnlocked(bool publishUi, bool* discoveryObserved = n
                         g_xinputSlotReprobeMask.fetch_and(~slotBit, std::memory_order_relaxed);
                     }
                 }
+                // GetState ran before the path probe. A new binding cannot
+                // authorize those bytes, including an apparently neutral pad.
+                if(desktopSession&&desktopBindingBefore!=desktopMouseXboxSampleBinding(i,diagnosticReadIdentity,diagnosticReadPower))
+                    desktopUnboundXboxSamples|=slotBit;
             }
             if(feedbackIdentityRetry)g_xinputSlotReprobeMask.fetch_or(slotBit,std::memory_order_release);
             YmccXInputStateSecret secret{};
@@ -62099,7 +62114,7 @@ static void gamepadReadStateUnlocked(bool publishUi, bool* discoveryObserved = n
     // aggregate or the virtual output back into the desktop mapper.
     if(desktopSession&&g_desktopMouseFeeding.load(std::memory_order_relaxed))
         desktopMouseOfferInput(admittedMask,live&&inputSource=="msi-dinput",pad,msiCanonicalReadProof,
-            probeNow,diagnosticReadPowerKnown,diagnosticReadPower,diagnosticReadTopology,diagnosticReadIdentity,desktopSession);
+            probeNow,diagnosticReadPowerKnown,diagnosticReadPower,diagnosticReadTopology,diagnosticReadIdentity,desktopSession,desktopUnboundXboxSamples);
     msiForceGamepadObserveShoulders(live&&!externalPriority,pad.wButtons);
     ymcc::VirtualOutputSourceWindow statusSourceWindow;
     OemVirtualControllerSample shortcutControllerSample;

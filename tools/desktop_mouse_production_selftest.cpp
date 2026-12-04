@@ -1258,6 +1258,38 @@ int main(){
         g_desktopMouseActiveProfile=normal;
         g_desktopMouseStickInterest.store(stickInterest(g_desktopMouseActiveProfile));
     }
+    {
+        armFocusCase(false);cursor={-300,30};
+        slot(0,Kind::Virtual,true);slot(1,Kind::Physical,true);
+        g_xinputPads[0]={};g_xinputPads[1]={};
+        const auto session=g_desktopMouseFeedSession.load();
+        const auto offer=[&](DWORD unbound){
+            desktopMouseOfferInput(3,false,{}, {},modeledTick,true,21,71,81,session,unbound);
+            desktopMousePump();
+        };
+        const auto prior=desktopMouseXboxSampleBinding(0,81,21);
+        verify(prior==0,"pre-probe virtual slot has no physical sample binding");
+        desktopMouseObserveXboxIdentity(0,{true,false,false,false,L"physical-replacement",Kind::Physical,81,81,21,21},modeledTick,session);
+        const auto replacement=desktopMouseXboxSampleBinding(0,81,21);
+        verify(replacement&&replacement!=prior,"the probe resolves a new physical binding after the input read");
+        const auto before=injected.size();
+        const auto beforeMove=moves;
+        offer(prior!=replacement?1u:0u); // Old virtual neutral + new physical path.
+        g_xinputPads[0].wButtons=XINPUT_GAMEPAD_A;g_xinputPads[0].sThumbLX=32767;
+        g_xinputPads[1].wButtons=XINPUT_GAMEPAD_X;
+        modeledTick+=16;offer(0);
+        verify(injected.size()==before&&moves==beforeMove,"virtual neutral cannot arm the replacement physical Xbox or promote a lower-priority pad");
+        g_xinputPads[0]={};modeledTick+=16;offer(0);
+        g_xinputPads[0].wButtons=XINPUT_GAMEPAD_A;g_xinputPads[0].sThumbLX=32767;
+        modeledTick+=16;offer(0);
+        verify(injected.size()==before+1&&moves==beforeMove+1&&injected.back().action==LeftClick,
+            "verified physical neutral restores movement and the next A, not the other slot's X");
+        desktopMouseObserveXboxIdentity(0,{true,false,false,false,L"PHYSICAL-REPLACEMENT",Kind::Physical,81,81,21,21},modeledTick,session);
+        verify(desktopMouseXboxSampleBinding(0,81,21)==replacement,"an unchanged path keeps the same binding on re-observation");
+        const auto clear=g_desktopMouseMapper.pointerContinuation();
+        verify(clear&&clear->source.slot==0&&clear->source.binding==replacement,"delivered motion names the same verified physical slot and binding");
+        desktopMouseDisarm();g_xinputPads[0]={};g_xinputPads[1]={};slot(0,Kind::Virtual,true);
+    }
     for(const unsigned reason:{0u,1u,2u,3u}){
         // Unknown, a different physical path, virtual reclassification, or an
         // excluded slot. Keep the global epochs unchanged for these transitions.
