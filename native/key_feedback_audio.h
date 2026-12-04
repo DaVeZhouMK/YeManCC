@@ -433,9 +433,9 @@ class Owner {
     sleeppower::RevocationMirrors* const revocations_;
     void (*const outputFault_)(OutputFault);
     OutputFailureBudget outputFailures_;
-    std::optional<CueRequest> pending_;
+    std::optional<CueRequest> pendingEdge_, pending_;
     sleeppower::SharedPowerV1 throttlePower_;
-    Time due_{}, blocked_{}, retry_{}, presentationRetry_{};
+    Time edgeDue_{}, due_{}, edgeLeadUntil_{}, blocked_{}, retry_{}, presentationRetry_{};
     std::atomic<unsigned> epoch_{1};
     std::array<Time, cues.size()> assetRetryAfter_{}; // Under mutex_; max() means no further reads.
     bool permitted_{}, retired_{};
@@ -485,6 +485,12 @@ class Owner {
         return asset.pcm;
     }
 
+    void clearPending() { // Under mutex_.
+        pendingEdge_.reset();
+        pending_.reset();
+        edgeLeadUntil_ = blocked_ = {};
+    }
+
     void worker() {
 #ifdef YMCC_KEY_FEEDBACK_TEST
         auto& receipt = testReceipt;
@@ -495,8 +501,8 @@ class Owner {
         drain(output);
     }
 
-    template<class Output>
-    void drain(Output& output) {
+    template<class Output, class Wait = decltype(&WaitForMultipleObjects)>
+    void drain(Output& output, Wait wait = &WaitForMultipleObjects) {
         unsigned activeEpoch = 0;
         sleeppower::SharedPowerV1 activePower;
         bool activePresentation = false;
@@ -512,8 +518,12 @@ class Owner {
                 output.close();
                 {
                     std::lock_guard lock(mutex_);
-                    if (pending_ && (sleeppower::samePowerRevocation(observedPower,pending_->power) ||
-                        !sleeppower::powerCurrent(readPower_,pending_->power))) pending_.reset();
+                    const auto retire = [&](auto& pending) {
+                        if (pending && (sleeppower::samePowerRevocation(observedPower,pending->power) ||
+                            !sleeppower::powerCurrent(readPower_,pending->power))) pending.reset();
+                    };
+                    retire(pendingEdge_);
+                    retire(pending_);
                 }
                 observed.reset();
             }
@@ -531,11 +541,18 @@ class Owner {
                     continue;
                 }
                 dequeuedAt = now();
-                if (pending_ && due_ <= dequeuedAt) {
-                    cue = std::exchange(pending_, std::nullopt);
-                    volume = volume_;
-                } else if (pending_) next = due_;
-                else if (!output.event()) {
+                if (pendingEdge_) {
+                    if (edgeDue_ <= dequeuedAt) cue = std::exchange(pendingEdge_, std::nullopt);
+                    else next = edgeDue_;
+                } else {
+                    if (pending_ && dequeuedAt < retry_) pending_.reset();
+                    if (pending_) {
+                        next = (std::max)(due_, edgeLeadUntil_);
+                        if (next <= dequeuedAt) cue = std::exchange(pending_, std::nullopt);
+                    }
+                }
+                if (cue) volume = volume_;
+                else if (next == Time::max() && !output.event()) {
 #ifdef YMCC_KEY_FEEDBACK_TEST
                     testWatch_.Reset();
 #endif
@@ -552,20 +569,17 @@ class Owner {
                 }
                 if (!current(cue->power, generation)) continue;
                 auto clip = &pcm(cue->index);
-                // Window edges keep only post-edge actions as alternatives. If the
-                // edge clip is missing, the fallback is an ordinary action.
-                if (clip->empty()) cue->presentation = false;
                 while (clip->empty() && nextAlternative(*cue) &&
                        current(cue->power, generation)) clip = &pcm(cue->index);
                 if (!clip->empty() && current(cue->power, generation)) {
-                    {
+                    if (!cue->presentation) {
                         std::lock_guard lock(mutex_);
                         if (epoch_.load(std::memory_order_relaxed) != generation ||
                             !sleeppower::samePowerRevocation(throttlePower_, cue->power)) continue;
                         // Only a playable clip consumes the debounce; ordinary work admitted
                         // during this cold read still belongs to the same burst.
                         blocked_ = dequeuedAt + 50ms;
-                        if (pending_ && !pending_->presentation && due_ - 1ms < blocked_) pending_.reset();
+                        if (pending_ && due_ - 1ms < blocked_) pending_.reset();
                     }
                     if (output.event() && !sleeppower::samePowerRevocation(activePower, cue->power)) output.close();
                     activeEpoch = generation;
@@ -595,7 +609,12 @@ class Owner {
                     else if (activePresentation && playbackBegan) {
                         std::lock_guard lock(mutex_);
                         // Both cue classes share this endpoint; a started presentation proves it recovered.
-                        if (epoch_.load(std::memory_order_relaxed) == activeEpoch) retry_ = presentationRetry_ = {};
+                        if (epoch_.load(std::memory_order_relaxed) == activeEpoch) {
+                            retry_ = presentationRetry_ = {};
+                            // Keep the window cue's attack ahead of the next ordinary batch.
+                            // The same event-driven endpoint can already mix later current cues.
+                            edgeLeadUntil_ = now() + 50ms;
+                        }
                     }
 #ifdef YMCC_KEY_FEEDBACK_TEST
                     { std::lock_guard lock(mutex_); testWatch_ = output.testWatcher(); }
@@ -604,7 +623,7 @@ class Owner {
                 continue;
             }
             next = (std::min)(next, output.deadline());
-            const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(next - Clock::now()).count();
+            const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(next - now()).count();
             const auto routeChange=output.routeEvent();
             const auto render=output.event();
             HANDLE events[4]{wake_};
@@ -612,7 +631,7 @@ class Owner {
             if(observed){powerIndex=count;events[count++]=observed.event();}
             if(routeChange){routeIndex=count;events[count++]=routeChange;}
             if(render){renderIndex=count;events[count++]=render;}
-            const DWORD ready = WaitForMultipleObjects(count, events, FALSE,
+            const DWORD ready = wait(count, events, FALSE,
                 static_cast<DWORD>((std::max)(int64_t{0},remaining)));
             if (observed && ready == WAIT_OBJECT_0 + powerIndex) continue; // Retire only the revoked burst above.
             // Retire only this endpoint. The worker rechecks each pending cue against current power.
@@ -637,10 +656,10 @@ class Owner {
         std::lock_guard lock(mutex_);
         const bool sameEpoch = epoch_.load(std::memory_order_relaxed) == generation;
         // A newer window edge already admitted during this open is still eligible.
-        if ((!sameEpoch && !(presentation && pending_ && pending_->presentation &&
-                sleeppower::samePowerRevocation(pending_->power, power))) ||
+        if ((!sameEpoch && !(presentation && pendingEdge_ &&
+                sleeppower::samePowerRevocation(pendingEdge_->power, power))) ||
             !sleeppower::powerCurrent(readPower_, power)) return;
-        if (sameEpoch) pending_.reset();
+        if (sameEpoch) clearPending();
         retry_ = Clock::now() + 2s;
         if (presentation) presentationRetry_ = retry_;
     }
@@ -650,7 +669,7 @@ class Owner {
         try { owner.worker(); }
         catch (...) {
             std::lock_guard lock(owner.mutex_);
-            owner.pending_.reset();
+            owner.clearPending();
             owner.presentationRetry_ = owner.retry_ = Clock::now() + 2s;
             if (owner.wake_) CloseHandle(std::exchange(owner.wake_, nullptr));
         }
@@ -682,7 +701,7 @@ public:
         if (retired_ || (permitted_ == enabled && volume_ == volume)) return;
         permitted_ = enabled;
         volume_ = volume;
-        pending_.reset();
+        clearPending();
         epoch_.fetch_add(1, std::memory_order_release);
         if (wake_) SetEvent(wake_);
     }
@@ -690,9 +709,8 @@ public:
     void cancel(bool retire = false) {
         std::lock_guard lock(mutex_);
         retired_ |= retire;
-        blocked_ = {};
+        clearPending();
         if (!wake_) return;
-        pending_.reset();
         epoch_.fetch_add(1, std::memory_order_release);
         SetEvent(wake_);
     }
@@ -718,17 +736,16 @@ private:
         if (!sleeppower::powerCurrent(readPower_, power)) return;
         if (!sleeppower::samePowerRevocation(throttlePower_, power)) {
             throttlePower_ = power;
-            pending_.reset();
-            blocked_ = retry_ = presentationRetry_ = {};
+            clearPending();
+            retry_ = presentationRetry_ = {};
         }
         unsigned alternatives = 0;
         if (presentation) {
-            const bool duringBackoff = tick < presentationRetry_ && !(pending_ && pending_->presentation);
+            const bool duringBackoff = tick < presentationRetry_ && !pendingEdge_;
             // The window changed even if there is no clip to play. Retire the
             // previous burst and its debounce without starting an idle worker.
             epoch_.fetch_add(1, std::memory_order_release);
-            pending_.reset();
-            blocked_ = {};
+            clearPending();
             if (unavailable || duringBackoff) {
                 if (wake_) SetEvent(wake_);
                 return;
@@ -737,7 +754,7 @@ private:
             if (tick < retry_ || tick < blocked_) return;
             if (pending_) {
                 if (pending_->index == index) return;
-                if (pending_->presentation || cues[pending_->index].priority <= cue->priority) {
+                if (cues[pending_->index].priority <= cue->priority) {
                     pending_->alternatives |= 1u << index;
                     return;
                 }
@@ -755,9 +772,14 @@ private:
             ++testWorkStarts;
 #endif
         } else if (presentation || !pending_) SetEvent(wake_);
-        // A higher priority only moves the deadline later; the worker is already armed.
-        pending_ = CueRequest{index, power, presentation, alternatives};
-        due_ = tick + 1ms;
+        if (presentation) {
+            pendingEdge_ = CueRequest{index, power, true};
+            edgeDue_ = tick + 1ms;
+        } else {
+            // A higher priority only moves the deadline later; the worker is already armed.
+            pending_ = CueRequest{index, power, false, alternatives};
+            due_ = tick + 1ms;
+        }
     }
 };
 }

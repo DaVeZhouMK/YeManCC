@@ -13,8 +13,10 @@ struct QueueFixture {
     Owner owner;
     std::vector<std::wstring_view> misses;
     std::vector<PcmReadFailure> missReasons;
+    std::vector<Time> submittedAt;
     void (*onMiss)(QueueFixture&){};
     void (*onSubmit)(QueueFixture&){};
+    void (*onWait)(QueueFixture&){};
 
     static int __cdecl readPower(sleeppower::SharedPowerV1* snapshot, uint32_t bytes) {
         if (bytes != sizeof(*snapshot)) return 0;
@@ -47,6 +49,7 @@ struct QueueFixture {
             if (began) {
                 clips.push_back(clip.at(0));
                 auto& f = *running;
+                f.submittedAt.push_back(f.owner.queueTestNow_);
                 if (f.onSubmit) f.onSubmit(f);
             }
             return true;
@@ -77,13 +80,24 @@ struct QueueFixture {
         const bool temporary = !owner.wake_;
         if (temporary) arm();
         request();
-        if (temporary && !owner.pending_) CloseHandle(std::exchange(owner.wake_, nullptr));
+        if (temporary && !owner.pendingEdge_ && !owner.pending_) CloseHandle(std::exchange(owner.wake_, nullptr));
     }
     void cue(std::wstring_view name) { admit([&] { owner.request(name, power); }); }
     void present(bool visible, const sleeppower::SharedPowerV1& scope) {
         admit([&] { owner.presentation(visible, scope); });
     }
-    void drain() { if (!owner.wake_) arm(); advance(); owner.drain(output); }
+    void drain() {
+        if (!owner.wake_) arm();
+        advance();
+        owner.drain(output, [this](DWORD count, HANDLE* events, BOOL, DWORD delay) -> DWORD {
+            if (!delay || delay > 50) throw std::runtime_error("unexpected queue wait");
+            if (onWait) onWait(*this);
+            const DWORD signalled = WaitForMultipleObjects(count, events, FALSE, 0);
+            if (signalled != WAIT_TIMEOUT) return signalled;
+            advance(std::chrono::milliseconds(delay));
+            return WAIT_TIMEOUT;
+        });
+    }
     bool busy() const { return owner.wake_ != nullptr; }
     void seedDeviceBackoff() {
         owner.throttlePower_ = power;
@@ -226,17 +240,57 @@ int wmain(int argc, wchar_t** argv) {
             return f.played({10, 21}) && f.misses.size() == 1;
         });
     }
-    test("a valid edge coalesces post-edge actions without reading them", [](auto& f) {
+    test("a valid edge preserves an independent post-edge action batch", [](auto& f) {
         f.cue(L"DefaultOk");
         f.present(false, f.power);
-        f.cue(L"ShowModal"); f.cue(L"BasicNav"); f.drain();
+        f.cue(L"BasicNav"); f.cue(L"SliderUp"); f.cue(L"DefaultOk"); f.drain();
+        return f.played({14, 18}) && f.misses.empty() && f.submittedAt[1] - f.submittedAt[0] == 50ms;
+    });
+    test("an independent first action during edge submission is retained", [](auto& f) {
+        f.onSubmit = [](QueueFixture& g) {
+            g.onSubmit = nullptr;
+            g.cue(L"DefaultOk"); g.advance();
+        };
+        f.present(false, f.power); f.drain();
+        return f.played({14, 21}) && f.misses.empty();
+    });
+    test("an edge without an action never waits just to clear its lead", [](auto& f) {
+        f.onWait = [](QueueFixture&) { throw std::runtime_error("idle edge wait"); };
+        f.present(false, f.power); f.drain();
         return f.played({14}) && f.misses.empty();
+    });
+    test("sleep during edge submission retires the separate action batch", [](auto& f) {
+        f.onSubmit = [](QueueFixture& g) { ++g.power.generation; ++g.power.suspendSerial; };
+        f.present(false, f.power); f.cue(L"SliderUp"); f.drain();
+        return f.played({14}) && f.misses.empty();
+    });
+    test("muting during edge submission retires the separate action batch", [](auto& f) {
+        f.onSubmit = [](QueueFixture& g) { g.owner.configure(false, 100); g.owner.configure(true, 100); };
+        f.present(false, f.power); f.cue(L"SliderUp"); f.drain();
+        return f.played({14}) && f.misses.empty();
+    });
+    test("sleep during the edge lead retires old work without delaying a fresh action", [](auto& f) {
+        f.onWait = [](QueueFixture& g) {
+            g.onWait = nullptr;
+            ++g.power.generation; ++g.power.suspendSerial;
+            g.cue(L"BasicNav");
+        };
+        f.present(false, f.power); f.cue(L"SliderUp"); f.drain();
+        return f.played({14, 10}) && f.misses.empty() && !f.onWait && f.submittedAt[1] - f.submittedAt[0] == 1ms;
+    });
+    test("a new edge during submission replaces the previous window's action batch", [](auto& f) {
+        f.onSubmit = [](QueueFixture& g) {
+            g.onSubmit = nullptr;
+            g.present(true, g.power); g.cue(L"BasicNav"); g.advance();
+        };
+        f.present(false, f.power); f.cue(L"SliderUp"); f.drain();
+        return f.played({14, 10}) && f.misses.size() == 1;
     });
     test("a missing edge selects only post-edge actions from its pending batch", [](auto& f) {
         f.cue(L"SliderUp");
         f.present(true, f.power);
         f.cue(L"BasicNav"); f.cue(L"DefaultOk"); f.drain();
-        return f.played({21}) && f.misses.size() == 1;
+        return f.played({21}) && f.misses.size() == 1 && f.submittedAt[0] == Time{} + 1001ms;
     });
     test("a second edge does not inherit actions from the first window", [](auto& f) {
         f.present(false, f.power);
