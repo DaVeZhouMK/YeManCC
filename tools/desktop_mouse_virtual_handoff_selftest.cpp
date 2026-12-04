@@ -40,11 +40,13 @@ static json mouseModeStateLocked(){return {{"on",ymccHeld.load()||joyRunning.loa
 struct NativeDesktopMouseRequest {
     std::wstring reader;
     mutable std::atomic<int> input{0};
+    mutable std::atomic<bool> topologyDirty{false};
     mutable std::atomic<std::uint64_t> refreshedAt{0};
 };
 static struct {
     std::shared_ptr<const NativeDesktopMouseRequest> desktopMouse;
     std::vector<std::string> desktopHiddenTargets;
+    std::string gameSourceCandidate;
 } g_msiNativeForegroundLease;
 static std::atomic<std::shared_ptr<const NativeDesktopMouseRequest>> g_nativeDesktopMouseRefreshed;
 struct HidHideVisibilitySnapshot {
@@ -55,7 +57,8 @@ struct HidHideVisibilitySnapshot {
 static HidHideVisibilitySnapshot observedConfig;
 static bool snapshotOk=true,ownerCurrent=true,retireDuringSnapshot=false;
 static unsigned configReads=0,restoreCalls=0;
-static std::string restoreReason;
+static std::string restoreReason,newLeaf;
+static std::string nativeDesktopMouseNewLeafLocked(){return newLeaf;}
 static bool nativeDesktopMouseRequestCurrent(const NativeDesktopMouseRequest&){return ownerCurrent;}
 static bool nativeDesktopMouseRequestMatches(const NativeDesktopMouseRequest&){return true;}
 static bool msiNativeForegroundLeaseCurrent(){return ownerCurrent;}
@@ -225,10 +228,10 @@ static void testRefreshReadback(){
     const auto reset=[](bool joy=true){
         auto request=std::make_shared<NativeDesktopMouseRequest>();
         if(joy)request->reader=L"JoyXoff.exe";
-        g_msiNativeForegroundLease={request,{"HID","XUSB"}};
+        g_msiNativeForegroundLease={request,{"HID","XUSB"},{}};
         g_nativeDesktopMouseRefreshed.store({});
         observedConfig={};snapshotOk=ownerCurrent=true;retireDuringSnapshot=false;
-        restoreCalls=configReads=0;restoreReason.clear();
+        restoreCalls=configReads=0;restoreReason.clear();newLeaf.clear();
         return request;
     };
     const auto reject=[&](const char* reason,unsigned reads){
@@ -251,6 +254,9 @@ static void testRefreshReadback(){
     reset();observedConfig.valid=false;reject("desktop-refresh-visibility-unverified",1);
     reset();ownerCurrent=false;reject("desktop-refresh-owner-retired",0);
     reset();retireDuringSnapshot=true;reject("desktop-refresh-owner-retired",1);
+    request=reset();request->topologyDirty=true;newLeaf="HID-new";reject("desktop-refresh-new-game-interface",1);
+    need(!request->topologyDirty&&g_msiNativeForegroundLease.gameSourceCandidate==newLeaf,
+        "refresh consumes the device notice and records the uncovered interface");
 }
 static void testRelease(bool joy,bool steam){
     const auto originalReturns=observedReturns.load();attempts=0;

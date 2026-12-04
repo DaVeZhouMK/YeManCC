@@ -16,6 +16,10 @@ enum class Mode { Off, Auto, On };
 enum class ModeChange { Direct, Cycle, Toggle };
 inline constexpr int ForegroundTransientGraceMs=250;
 inline constexpr int ExclusiveInputStopping=-2;
+inline constexpr int ExclusiveInputYielding=-3;
+constexpr bool exclusiveProviderStopping(int state) noexcept {
+ return state==ExclusiveInputStopping||state==ExclusiveInputYielding;
+}
 // A stop receipt covers one uninterrupted period of virtual ownership.
 class VirtualTakeover {
  std::atomic<std::uint64_t> state{0};
@@ -306,7 +310,7 @@ class Runtime {
    const auto d=decide(m,context);
    const auto expired=[&](Json result=Json::object()){
     guard->expired.store(true);clearRelease();clearMigration();confirmedState=Json::object();
-    if(context.exclusiveDesktop&&(context.exclusiveInput>0||context.exclusiveInput==ExclusiveInputStopping)){
+    if(context.exclusiveDesktop&&(context.exclusiveInput>0||exclusiveProviderStopping(context.exclusiveInput))){
      try{if(deps.release)result=deps.release();}catch(...){}
     }
     const bool observed=result.contains("verification");

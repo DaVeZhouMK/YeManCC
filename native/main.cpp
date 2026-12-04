@@ -69946,7 +69946,7 @@ static int nativeDesktopMouseState() noexcept {
     const auto request=g_nativeDesktopMouseRequest.load(std::memory_order_acquire);
     if(!request)return 1;
     const int input=request->input.load(std::memory_order_acquire);
-    if(input==ymcc::mousePolicy::ExclusiveInputStopping)return input;
+    if(ymcc::mousePolicy::exclusiveProviderStopping(input))return input;
     if(!nativeDesktopMouseRequestMatches(*request))return 1;
     if(!nativeDesktopMouseRequestCurrent(*request))return -1;
     return (input==NativeDesktopMouseRequest::kFresh || input==NativeDesktopMouseRequest::kOutputClaimed) &&
@@ -72522,7 +72522,7 @@ static ymcc::mousePolicy::Context mouseModeObserveForeground() {
     if(exclusiveDesktop){
         const auto request=g_nativeDesktopMouseRequest.load(std::memory_order_acquire);
         context.exclusiveInput=nativeDesktopMouseState();
-        if(context.exclusiveInput!=ExclusiveInputStopping&&
+        if(!exclusiveProviderStopping(context.exclusiveInput)&&
            (inputHostConfiguredPersona()!="disabled"||(request&&!nativeDesktopMouseRequestMatches(*request))))
             context.exclusiveInput=-1;
         if(context.exclusiveInput==1&&!request){
@@ -111140,7 +111140,10 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         // 手柄插拔：native 刷新连接态并按需发布 gamepad.state。
         // 批次B：设备增删含重枚举（hDevice 会被复用），共享解析缓存整体失效。
         hidHideInvalidateRawInputIdentityCache("raw-input-device-change");
-        if(w==GIDC_ARRIVAL)msiNativeForegroundSourceArrival(reinterpret_cast<HANDLE>(l));
+        if(w==GIDC_ARRIVAL){
+            nativeDesktopMouseNoteTopologyChange();
+            msiNativeForegroundSourceArrival(reinterpret_cast<HANDLE>(l));
+        }
         // C（裁决14 §4.2）：设备事件标脏 ⇒ 下一次采样机会做一次完整槽发现。
         xinputSlotsMarkDiscoveryDirty();
         // §4.4 释放清理：设备增删（句柄会被复用）⇒ 背键 Raw Input 路的受理缓存与
@@ -111150,7 +111153,10 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         gamepadEval();
         return 0;
     case WM_DEVICECHANGE:
-        if(w==DBT_DEVNODES_CHANGED){(void)ymcc::powerSource::refresh(true);publishPowerSourceReceipt(h,"native.acdc.device-change");}
+        if(w==DBT_DEVNODES_CHANGED){
+            nativeDesktopMouseNoteTopologyChange();
+            (void)ymcc::powerSource::refresh(true);publishPowerSourceReceipt(h,"native.acdc.device-change");
+        }
         {
             if (w == DBT_DEVNODES_CHANGED || w == DBT_DEVICEARRIVAL || w == DBT_DEVICEREMOVECOMPLETE)
                 g_cpuPolicyTopologyEpoch.fetch_add(1, std::memory_order_acq_rel);
