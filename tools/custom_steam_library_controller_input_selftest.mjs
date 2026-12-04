@@ -18,8 +18,9 @@ fs.mkdirSync(path.join(root,'case-observations'),{recursive:false});
 const selectedSidebarCases=process.env.YMCC_LIBRARY_CONTROLLER_CASES?JSON.parse(process.env.YMCC_LIBRARY_CONTROLLER_CASES):null;
 const editorSaveCases=[720,800].map(height=>'editor-save-feedback-'+height);
 const interactionCases=[720,800].map(height=>'vbs-and-management-feedback-'+height);
+const scanRootCases=[720,800].map(height=>'scan-root-removal-feedback-'+height);
 const sidebarCaseNames=[[1280,720],[1280,800],[1920,1080]].map(([w,h])=>'single-card-action-row-and-controller-navigation-'+w+'x'+h).concat([...fs.readFileSync(fileURLToPath(import.meta.url),'utf8').matchAll(/await test\('([^']+)'\s*,/g)].map(match=>match[1]).filter(name=>!name.endsWith('-')));
-sidebarCaseNames.push(...editorSaveCases,...interactionCases);
+sidebarCaseNames.push(...editorSaveCases,...interactionCases,...scanRootCases);
 if(selectedSidebarCases)assert(Array.isArray(selectedSidebarCases)&&selectedSidebarCases.length>0&&new Set(selectedSidebarCases).size===selectedSidebarCases.length&&selectedSidebarCases.every(name=>sidebarCaseNames.includes(name)),'Unknown/empty/duplicate controller sidebar selection');
 const ui = process.env.YEMAN_LIBRARY_UI_DIRECTORY ? path.resolve(process.env.YEMAN_LIBRARY_UI_DIRECTORY) : path.join(repo, 'CustomSteamLibrary/workspace-ui');
 assert(ui === path.join(repo, 'CustomSteamLibrary/workspace-ui') || ui.startsWith(build + path.sep), 'UI override must be an isolated Build package');
@@ -49,10 +50,15 @@ const mock = `
       window.fixtureCalls.push(structuredClone(request));
       if(request.id===0)return;
       let result = structuredClone(window.fixtureSnapshot);
-      if(request.command==='removeRoot') {
-        window.fixtureSnapshot.config.roots = window.fixtureSnapshot.config.roots.filter(root=>root!==request.arguments.path);
-        result = structuredClone(window.fixtureSnapshot);
+      if(request.command==='removeRoot'&&!window.fixtureFailures.removeRoot) {
+        const {path}=request.arguments, config=window.fixtureSnapshot.config;
+        const roots=config.roots.filter(root=>root!==path), changed=roots.length!==config.roots.length;
+        if(changed){config.roots=roots;config.scanRootsExplicitlyCleared=!roots.length;}
+        result={dataRoot:window.fixtureSnapshot.dataRoot||'G:/Fixture/Data',
+          scanRootChange:{operation:'remove',path,changed,roots,explicitlyCleared:config.scanRootsExplicitlyCleared===true}};
+        if(window.fixtureScanRootReply)Object.assign(result,structuredClone(window.fixtureScanRootReply));
       }
+      if(request.command==='rescanChangedRoots')result.dataRoot ||= 'G:/Fixture/Data';
       if(request.command==='steamAccounts')result=structuredClone(window.fixtureSteamAccounts);
       if(request.command==='searchArtwork')result={candidates:[]};
       if(window.fixtureLaunchReplies?.[request.command])result=structuredClone(window.fixtureLaunchReplies[request.command]);
@@ -72,6 +78,7 @@ const mock = `
         if(window.fixtureHoldSave){window.fixtureReleaseSave=complete;return;}
       }
       if(request.command==='updateLaunchFile'&&window.fixtureHoldLaunchUpdate){window.fixtureReleaseLaunchUpdate=complete;return;}
+      if(['removeRoot','rescanChangedRoots'].includes(request.command)&&window.fixtureHoldScanRoot===request.command){window.fixtureReleaseScanRoot=complete;return;}
       if(request.command==='plan'&&window.fixtureHoldPlan){(window.fixturePlanReleases||=[]).push(complete);return;}
       if(request.command==='commit'&&window.fixtureHoldCommit){(window.fixtureCommitReleases||=[]).push(complete);return;}
       if(request.command==='refreshSteamArtwork'&&window.fixtureHoldArtworkRepair){window.fixtureReleaseArtworkRepair=complete;return;}
@@ -110,9 +117,9 @@ async function evaluate(expression) {
   if(result.exceptionDetails)throw new Error(result.exceptionDetails.exception?.description || result.exceptionDetails.text);
   return result.result?.value;
 }
-async function test(name, body) {
+async function test(name, body, after) {
   if(selectedSidebarCases&&!selectedSidebarCases.includes(name))return;
-  try { await evaluate(`(async()=>{${body};return true;})()`);cases.push({name,passed:true}); }
+  try { await evaluate(`(async()=>{${body};return true;})()`);if(after)await after();cases.push({name,passed:true}); }
   catch(error){cases.push({name,passed:false,error:error.message});}
   fs.writeFileSync(path.join(root,'case-observations',String(cases.length)+'.json'),JSON.stringify(cases.at(-1),null,2),{flag:'wx'});
   if(!cases.at(-1).passed)throw Error('Original controller case failed: '+name+' '+cases.at(-1).error);
@@ -1038,17 +1045,97 @@ try {
     closeEdit();await resetCommitFixture();closeEdit();
   `);
   await test('cancel-removing-last-scan-root-keeps-current-scope', `
-    closeEdit();renderEntry();const button=document.querySelector('.root-row button');check(button && !button.disabled,'Last root disabled');
+    closeEdit();renderEntry();librarySidebarPage('sources');const button=document.querySelector('.root-row button');check(button && !button.disabled,'Last root disabled');
     const before=fixtureCalls.filter(call=>call.command==='removeRoot').length;
     button.click();$('#confirm-cancel').click();await frames();
     check(snapshot.config.roots.length===1 && fixtureCalls.filter(call=>call.command==='removeRoot').length===before,'Cancel removed root');`);
   await test('last-scan-root-remove-button-is-enabled-and-confirmation-submits', `
-    closeEdit();renderEntry();const button=document.querySelector('#roots-list .root-row button') || document.querySelector('.root-row button');
+    closeEdit();renderEntry();librarySidebarPage('sources');const button=document.querySelector('#root-list .root-row button');
     check(button && !button.disabled,'Last scan root cannot be removed');button.click();
     check(!$('#confirm-modal').classList.contains('hidden'),'Root removal skipped confirmation');
     $('#confirm-confirm').click();await new Promise(resolve=>setTimeout(resolve,60));
     check(fixtureCalls.some(call=>call.command==='removeRoot' && call.arguments.path==='G:/Fixture/Games'),'Wrong root removal request');
     check(snapshot.config.roots.length===0 && document.querySelectorAll('.root-row').length===0,'Removed root stayed in UI');`);
+  if(!selectedSidebarCases||scanRootCases.some(name=>selectedSidebarCases.includes(name))){
+    await command('Emulation.setFocusEmulationEnabled',{enabled:true});
+    await command('Emulation.setTouchEmulationEnabled',{enabled:true,maxTouchPoints:1});
+    await evaluate(`
+      window.scanRootTarget='G:/Fixture/Games';
+      window.scanRootCalls=command=>fixtureCalls.filter(call=>call.command===command);
+      window.scanRootCues=()=>scanRootCalls('libraryScanRootRemovalFeedback').map(call=>call.arguments);
+      window.scanRootAction=action=>{lastDirectionalActionAt=0;controllerBackLastAt=0;const e=new CustomEvent('workspace-action',{detail:action});e.ymccFeedback=0;window.dispatchEvent(e);return e.ymccFeedback;};
+      window.stageScanRoot=async()=>{
+        if(editorOpen())closeEdit();
+        fixtureSnapshot.dataRoot='G:/Fixture/Data';fixtureSnapshot.config.roots=[scanRootTarget];fixtureSnapshot.config.scanRootsExplicitlyCleared=false;
+        window.fixtureHoldScanRoot=null;window.fixtureReleaseScanRoot=null;window.fixtureScanRootReply=null;fixtureFailures={};
+        applyLibrarySnapshot(structuredClone(fixtureSnapshot));librarySidebarPage('sources');await frames();
+        fixtureEmit({kind:'event',event:'library-interaction-feedback'});fixtureCalls.length=0;
+      };
+      window.openScanRootConfirm=()=>{
+        const button=$('#root-list button');
+        check(document.activeElement===$('#pick-root-button'),'Wrong source-page entry focus: '+document.activeElement.id);
+        check(scanRootAction('navigate-up')===1&&document.activeElement===$('#scan-library-button'),'Direction did not reach scan button first');
+        check(scanRootAction('navigate-up')===1&&document.activeElement===button,'Direction did not reach remove button: '+document.activeElement.outerHTML);
+        check(scanRootAction('accept')===3&&activeWorkspaceModal()?.id==='confirm-modal','A did not open the removal modal once');
+        check(document.activeElement===$('#confirm-close'),'Dialog did not default to its close control');
+        check(scanRootAction('navigate-down')===1,'Direction did not reach the dialog actions');
+        if(document.activeElement===$('#confirm-cancel'))check(scanRootAction('navigate-right')===1,'Direction did not leave cancel');
+        check(document.activeElement===$('#confirm-confirm'),'Direction did not reach confirmation: '+document.activeElement.id);
+      };
+      window.finishScanRoot=async()=>{await waitFor(()=>busy.classList.contains('hidden'));await frames();};
+      window.expectRootCues=(starts,completions)=>{
+        const cues=scanRootCues();
+        check(cues.filter(cue=>!cue.committed).length===starts&&cues.filter(cue=>cue.committed).length===completions,
+          'Wrong root receipt count: '+JSON.stringify(cues));
+        if(completions)check(cues[0].sequence===cues[1].sequence,'Confirmed a different input');
+      };
+    `);
+    for(const [index,height] of [720,800].entries()){
+      const name=scanRootCases[index];
+      if(selectedSidebarCases&&!selectedSidebarCases.includes(name))continue;
+      await command('Emulation.setDeviceMetricsOverride',{width:1280,height,deviceScaleFactor:1,mobile:false});
+      await test(name,`
+        await stageScanRoot();openScanRootConfirm();window.fixtureHoldScanRoot='rescanChangedRoots';
+        check(scanRootAction('accept')===0,'A played a generic confirmation');
+        await waitFor(()=>fixtureReleaseScanRoot);expectRootCues(1,1);
+        check(scanRootCalls('removeRoot').length===1&&scanRootCalls('rescanChangedRoots').length===1&&snapshot.config.roots.length===0,'Did not apply the root before the scan');
+        fixtureReleaseScanRoot();await finishScanRoot();expectRootCues(1,1);
+        check(document.activeElement===$('#pick-root-button'),'Focus did not return to the sources page after removing the focused row');
+
+        await stageScanRoot();openScanRootConfirm();check(scanRootAction('back')===4,'Cancel did not close the modal');
+        await frames();expectRootCues(0,0);check(!scanRootCalls('removeRoot').length,'Cancel wrote config');
+
+        await stageScanRoot();openScanRootConfirm();fixtureSnapshot.config.roots=[];fixtureSnapshot.config.scanRootsExplicitlyCleared=true;
+        scanRootAction('accept');await waitFor(()=>scanRootCalls('removeRoot').length===1);await finishScanRoot();
+        expectRootCues(1,0);check(!scanRootCalls('rescanChangedRoots').length&&snapshot.config.roots.length===0,'Already-absent target started a scan or retained old view');
+
+        await stageScanRoot();openScanRootConfirm();fixtureScanRootReply={dataRoot:'G:/Fixture/Other'};
+        scanRootAction('accept');await waitFor(()=>scanRootCalls('removeRoot').length===1);await finishScanRoot();
+        expectRootCues(1,0);check(!scanRootCalls('rescanChangedRoots').length&&snapshot.config.roots.length===1,'Foreign root applied');
+
+        await stageScanRoot();openScanRootConfirm();fixtureFailures.removeRoot='fixture config write refused';
+        scanRootAction('accept');await waitFor(()=>scanRootCalls('removeRoot').length===1);await finishScanRoot();
+        expectRootCues(1,0);check(!scanRootCalls('rescanChangedRoots').length&&snapshot.config.roots.length===1,'Failed config write applied');
+
+        for(const revoke of [()=>{window.dispatchEvent(new Event('blur'));},()=>{librarySidebarPage('manual');librarySidebarPage('sources');},()=>{void cancelActiveTask();}]){
+          await stageScanRoot();openScanRootConfirm();window.fixtureHoldScanRoot='removeRoot';scanRootAction('accept');
+          await waitFor(()=>fixtureReleaseScanRoot);revoke();fixtureReleaseScanRoot();await finishScanRoot();expectRootCues(1,0);
+        }
+
+        await stageScanRoot();openScanRootConfirm();fixtureFailures.rescanChangedRoots='fixture scan failed';
+        scanRootAction('accept');await waitFor(()=>scanRootCalls('rescanChangedRoots').length===1);await finishScanRoot();expectRootCues(1,1);
+        check(snapshot.config.roots.length===0&&toastNotice.textContent.includes('扫描目录已移除')&&toastNotice.textContent.includes('重扫未完成'),'Failed rescan hid the durable root edit');
+      `,async()=>{
+        await evaluate(`stageScanRoot().then(()=>openScanRootConfirm())`);
+        const point=await evaluate(`(()=>{const r=$('#confirm-confirm').getBoundingClientRect();return{x:r.x+r.width/2,y:r.y+r.height/2};})()`);
+        await command('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[point]});
+        await command('Input.dispatchTouchEvent',{type:'touchEnd',touchPoints:[]});
+        await evaluate(`(async()=>{await waitFor(()=>scanRootCalls('rescanChangedRoots').length===1);await finishScanRoot();expectRootCues(1,1);})()`);
+      });
+    }
+    await command('Emulation.setTouchEmulationEnabled',{enabled:false});
+    await command('Emulation.setFocusEmulationEnabled',{enabled:false});
+  }
   for(const [width,height] of [[1280,720],[1280,800],[1920,1080]]){
     await command('Emulation.setDeviceMetricsOverride',{width,height,deviceScaleFactor:1,mobile:false});
     await evaluate('prepareSidebarLayout()');

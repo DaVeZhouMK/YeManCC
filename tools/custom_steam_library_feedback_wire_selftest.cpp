@@ -50,7 +50,7 @@ void execute(std::wstring script) {
     check(SUCCEEDED(result),"script failed or missed capability event");
 }
 void post(uint64_t sequence,bool committed,Action action=Action::Playback) {
-    const std::wstring command=action==Action::LaunchFile?L"libraryLaunchFileFeedback":
+    const std::wstring command=action==Action::ScanRootRemoval?L"libraryScanRootRemovalFeedback":action==Action::LaunchFile?L"libraryLaunchFileFeedback":
         action==Action::EditorSave?L"libraryEditorSaveFeedback":L"libraryPlaybackFeedback";
     execute(L"window.fixtureReady === true && (chrome.webview.postMessage({id:0,command:'"+command+L"',arguments:{sequence:"+
         std::to_wstring(sequence)+L",committed:"+(committed?L"true":L"false")+L"}}),true)");
@@ -130,6 +130,58 @@ void checkLaunchFileWrites(const fs::path& root) {
     }
     std::cout<<"LAUNCH_FILE_NATIVE_WRITES_OK\n";
 }
+void checkScanRootWrites(const fs::path& root) {
+    namespace policy=custom_steam_library::config;
+    const auto file=g_dataRoot/L"config"/L"library-config.json";
+    const auto a=toUtf8((root/L"source-a").wstring()),b=toUtf8((root/L"source-b").wstring()),c=toUtf8((root/L"source-c").wstring());
+    fs::create_directory(root/L"source-a");fs::create_directory(root/L"source-b");fs::create_directory(root/L"source-c");
+    const auto request=[](bool adding,const std::string& path){return executeWorkspaceCommand(adding?"addRoot":"removeRoot",{{"path",path}}).at("scanRootChange");};
+    auto document=policy::defaults(true);
+    document["roots"]={a,b};
+    document["trainerRoots"]={"%APPDATA%\\GCM Trainers","H:\\custom-trainers"};
+    document["extension"]={{"opaque",42}};
+    writeJsonWithLocalBackup(file,document,false);
+    const auto older=policy::read(file);
+    // Simulate a writer editing unrelated roots after the older UI rendered.
+    document["roots"].push_back(c);
+    writeJsonWithLocalBackup(file,document,false);
+    const auto removed=request(false,a);
+    check(removed.at("changed")==true&&removed.at("operation")=="remove"&&removed.at("path")==a&&
+        removed.at("roots")==json::array({b,c})&&removed.at("explicitlyCleared")==false,"wrong single-root removal receipt");
+    const auto after=policy::read(file);
+    document["roots"]={b,c};
+    check(after.document&&*after.document==document,"exterior root, trainer roots, or unknown fields were changed");
+    const auto repeated=request(false,a);
+    check(repeated.at("changed")==false&&request(true,b).at("changed")==false,"no-op reported a write");
+    const auto noOp=policy::read(file);
+    check(policy::same(after,noOp)&&CompareFileTime(&after.info.ftLastWriteTime,&noOp.info.ftLastWriteTime)==0&&
+        after.info.nFileIndexHigh==noOp.info.nFileIndexHigh&&after.info.nFileIndexLow==noOp.info.nFileIndexLow,"no-op replaced the config");
+    bool conflict=false;
+    try{writeJsonWithLocalBackup(file,*older.document,false,nullptr,&older);}catch(const std::runtime_error&){conflict=true;}
+    check(conflict&&policy::same(after,policy::read(file)),"stale active file authorized a write");
+    check(request(false,b).at("roots")==json::array({c}),"second removal restored an older root");
+    check(request(false,c).at("explicitlyCleared")==true,"last root did not stay explicitly cleared");
+    const auto cleared=policy::read(file);
+    bool scanFailed=false;
+    try{(void)executeWorkspaceCommand("rescanChangedRoots",json::object());}
+    catch(const std::runtime_error& error){scanFailed=std::string_view(error.what()).find("worker is missing")!=std::string_view::npos;}
+    check(scanFailed&&policy::same(cleared,policy::read(file))&&cleared.document->at("scanRootsExplicitlyCleared")==true,
+        "post-write rescan failure rolled back the cleared roots");
+    check(request(true,b).at("roots")==json::array({b})&&policy::read(file).document->at("scanRootsExplicitlyCleared")==false,
+        "first valid re-add restored another root or kept the clear flag");
+    const auto initial=policy::read(file);
+    g_cancelRequested=true;
+    bool cancelled=false;
+    try{(void)request(false,b);}catch(const std::runtime_error& error){cancelled=std::string_view(error.what())=="TASK_CANCELLED";}
+    g_cancelRequested=false;
+    check(cancelled&&policy::same(initial,policy::read(file)),"cancelled root edit touched config");
+    for(const std::string invalid:{"{bad",R"({"schemaVersion":2,"roots":[]})",R"({"schemaVersion":1,"trainerRoots":[5]})"}){
+        writeHostBytesAtomic(file,invalid);
+        bool rejected=false;try{(void)request(true,c);}catch(const std::runtime_error&){rejected=true;}
+        check(rejected&&policy::read(file).bytes==invalid,"fallback config was written over the incompatible source");
+    }
+    std::cout<<"SCAN_ROOT_NATIVE_WRITES_OK\n";
+}
 int child(const fs::path& root,DWORD parent) {
     check(SUCCEEDED(CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED)),"CoInitializeEx");
     g_launchOptions.inputOwner=L"parent";g_launchOptions.integration=L"YeManCC";
@@ -187,8 +239,16 @@ int child(const fs::path& root,DWORD parent) {
     begin(13,Action::LaunchFile);finish(13,Action::LaunchFile); // power retired in the parent
     fixtureForeground=nullptr;execute(local);post(14,false,Action::LaunchFile);
     check(!g_libraryPlaybackFeedbackTicket.sequence,"background began a launch receipt");
+    fixtureForeground=window;
+    begin(15,Action::ScanRootRemoval);post(15,true,Action::LaunchFile);finish(15,Action::ScanRootRemoval);post(15,true,Action::ScanRootRemoval);
+    begin(16,Action::ScanRootRemoval);finish(16,Action::ScanRootRemoval); // sound policy retired in the parent
+    begin(17,Action::ScanRootRemoval);
+    fixtureForeground=nullptr;windowProcedure(window,WM_ACTIVATE,WA_INACTIVE,0);
+    windowProcedure(window,WM_ACTIVATE,WA_ACTIVE,0);fixtureForeground=window;
+    finish(17,Action::ScanRootRemoval);
     checkEditorWrites(root);
     checkLaunchFileWrites(root);
+    checkScanRootWrites(root);
     fixtureForeground=nullptr;
     check(!IsWindowVisible(window),"fixture stole focus or showed a window");
     g_controller->Close();g_webview.Reset();g_controller.Reset();g_webviewEnvironment.Reset();
@@ -200,13 +260,16 @@ int child(const fs::path& root,DWORD parent) {
 Pending grants(true);
 Pending editorGrants(Action::EditorSave);
 Pending launchGrants(Action::LaunchFile);
+Pending scanRootGrants(Action::ScanRootRemoval);
 std::vector<uint64_t> reached,accepted;
 std::vector<uint64_t> editorReached,editorAccepted;
 std::vector<uint64_t> launchReached,launchAccepted;
+std::vector<uint64_t> scanRootReached,scanRootAccepted;
 DWORD childPid{};
 uint64_t starts{};
 uint64_t editorStarts{};
 uint64_t launchStarts{}, managementResults{};
+uint64_t scanRootStarts{};
 Scope parentScope{};
 
 LRESULT CALLBACK receive(HWND window,UINT msg,WPARAM w,LPARAM l) {
@@ -217,30 +280,32 @@ LRESULT CALLBACK receive(HWND window,UINT msg,WPARAM w,LPARAM l) {
     if(pid!=childPid||!data||!data->lpData)return FALSE;
     const bool editor=data->dwData==editorSaveBeginTag||data->dwData==editorSaveResultTag;
     const bool launch=data->dwData==launchFileBeginTag||data->dwData==launchFileResultTag;
+    const bool scanRoot=data->dwData==scanRootRemovalBeginTag||data->dwData==scanRootRemovalResultTag;
     if(data->dwData==localActionTag&&data->cbData==sizeof(Request)){
         Request request{};
         std::memcpy(&request,data->lpData,sizeof(request));
         if(request.id||request.reserved||request.action!=Action::ManagementPage||cue(request.action,Result::Section)!=L"InnerTabs")return FALSE;
         ++managementResults;return TRUE;
     }
-    if((data->dwData==playbackBeginTag||data->dwData==editorSaveBeginTag||data->dwData==launchFileBeginTag)&&data->cbData==sizeof(Request)) {
+    if((data->dwData==playbackBeginTag||data->dwData==editorSaveBeginTag||data->dwData==launchFileBeginTag||data->dwData==scanRootRemovalBeginTag)&&data->cbData==sizeof(Request)) {
         Request request{};
         std::memcpy(&request,data->lpData,sizeof(request));
-        if(request.id||request.reserved||request.action!=(launch?Action::LaunchFile:editor?Action::EditorSave:Action::Playback))return FALSE;
+        if(request.id||request.reserved||request.action!=(scanRoot?Action::ScanRootRemoval:launch?Action::LaunchFile:editor?Action::EditorSave:Action::Playback))return FALSE;
         parentScope.child=reinterpret_cast<uintptr_t>(source);parentScope.pid=pid;
-        const auto grant=(launch?launchGrants:editor?editorGrants:grants).issue(request.action,parentScope,GetTickCount64());
+        const auto grant=(scanRoot?scanRootGrants:launch?launchGrants:editor?editorGrants:grants).issue(request.action,parentScope,GetTickCount64());
+        if(scanRoot){if(++scanRootStarts==2)++parentScope.policy;return static_cast<LRESULT>(grant.id);}
         if(launch){if(++launchStarts==2)++parentScope.power.suspendSerial;return static_cast<LRESULT>(grant.id);}
         if(editor){if(++editorStarts==4)++parentScope.policy;return static_cast<LRESULT>(grant.id);}
         if(++starts==3)++parentScope.power.suspendSerial;
         if(starts==4)++parentScope.policy;
         return static_cast<LRESULT>(grant.id);
     }
-    if((data->dwData==playbackResultTag||data->dwData==editorSaveResultTag||data->dwData==launchFileResultTag)&&data->cbData==sizeof(Receipt)&&reinterpret_cast<uintptr_t>(source)==parentScope.child) {
+    if((data->dwData==playbackResultTag||data->dwData==editorSaveResultTag||data->dwData==launchFileResultTag||data->dwData==scanRootRemovalResultTag)&&data->cbData==sizeof(Receipt)&&reinterpret_cast<uintptr_t>(source)==parentScope.child) {
         Receipt receipt{};
         std::memcpy(&receipt,data->lpData,sizeof(receipt));
-        (launch?launchReached:editor?editorReached:reached).push_back(receipt.id);
-        if((launch?launchGrants:editor?editorGrants:grants).take(receipt,parentScope,GetTickCount64()).cue==L"DefaultOk"){
-            (launch?launchAccepted:editor?editorAccepted:accepted).push_back(receipt.id);return TRUE;
+        (scanRoot?scanRootReached:launch?launchReached:editor?editorReached:reached).push_back(receipt.id);
+        if((scanRoot?scanRootGrants:launch?launchGrants:editor?editorGrants:grants).take(receipt,parentScope,GetTickCount64()).cue==L"DefaultOk"){
+            (scanRoot?scanRootAccepted:launch?launchAccepted:editor?editorAccepted:accepted).push_back(receipt.id);return TRUE;
         }
     }
     return FALSE;
@@ -284,12 +349,14 @@ int parent(const fs::path& root) {
     DWORD exit=1;GetExitCodeProcess(childProcess.value,&exit);
     std::cout<<json{{"childExit",exit},{"starts",starts},{"reached",reached},{"accepted",accepted},
         {"editorStarts",editorStarts},{"editorReached",editorReached},{"editorAccepted",editorAccepted},
-        {"launchStarts",launchStarts},{"launchReached",launchReached},{"launchAccepted",launchAccepted},{"managementResults",managementResults}}.dump()<<'\n';
+        {"launchStarts",launchStarts},{"launchReached",launchReached},{"launchAccepted",launchAccepted},{"managementResults",managementResults},
+        {"scanRootStarts",scanRootStarts},{"scanRootReached",scanRootReached},{"scanRootAccepted",scanRootAccepted}}.dump()<<'\n';
     check(exit==0,"child failed; see child-failure.txt");
     check(starts==6&&reached==std::vector<uint64_t>{1,3,4,6}&&accepted==std::vector<uint64_t>{1,6},"unexpected wire receipt sequence");
     check(editorStarts==4&&editorReached==std::vector<uint64_t>{1,3,4}&&editorAccepted==std::vector<uint64_t>{1,3},"invalid editor receipt sequence");
     check(launchStarts==2&&launchReached==std::vector<uint64_t>{1,2}&&launchAccepted==std::vector<uint64_t>{1}&&managementResults==1,
         "invalid launch or local feedback sequence");
+    check(scanRootStarts==3&&scanRootReached==std::vector<uint64_t>{1,2}&&scanRootAccepted==std::vector<uint64_t>{1},"invalid scan-root feedback sequence");
     DestroyWindow(window);
     until([&]{JOBOBJECT_BASIC_ACCOUNTING_INFORMATION stats{};return QueryInformationJobObject(job.value,JobObjectBasicAccountingInformation,&stats,sizeof(stats),nullptr)&&!stats.ActiveProcesses;},"fixture left a WebView process",10000);
     std::cout<<"PLAYBACK_FEEDBACK_NATIVE_WIRE_OK\n";

@@ -1510,7 +1510,8 @@ static void writeHostBytesAtomic(const fs::path& target, std::string_view bytes)
 }
 
 static void writeJsonWithLocalBackup(
-    const fs::path& path, const json& document, bool writeCentralBackup = true, bool* activated = nullptr) {
+    const fs::path& path, const json& document, bool writeCentralBackup = true, bool* activated = nullptr,
+    const custom_steam_library::config::Read* expected = nullptr) {
     if (activated) *activated = false;
     requireHostDataRootWrite(path);
     auto text = document.dump(2) + '\n';
@@ -1524,8 +1525,12 @@ static void writeJsonWithLocalBackup(
     if (hostUserConfigPath(path) && (path.filename()==L"library-config.json" || path.filename()==L"manual-overrides.json")) {
         namespace policy=custom_steam_library::config;
         auto source=policy::read(path);
-        const auto committed=policy::prepare(path,source,document);
+        if(expected&&!policy::same(source,*expected))throw std::runtime_error("配置已变化，请刷新后重试。");
+        // This caller supplies a normalized edit of the exact active file,
+        // not an edit of a potentially recovered UI projection.
+        const auto committed=expected?document:policy::prepare(path,source,document);
         text=committed.dump(2)+'\n';
+        if(text.size()>policy::limit(path))throw std::runtime_error("Configuration exceeds its read size limit");
         HostStagedFile temporary{hostTemporaryPath(path)};
         writeHostBytes(temporary.path,text);
         if(source.exists) {
@@ -5082,6 +5087,46 @@ static std::vector<std::wstring> libraryScanWorkerArguments(bool allowFirstRunDe
     return arguments;
 }
 
+static json changeWorkspaceScanRoot(const json& arguments, bool adding) {
+    namespace policy=custom_steam_library::config;
+    const auto text=jsonStringOr(arguments,"path");
+    const fs::path target(toWide(text));
+    if(!custom_steam_library::launch_file::absolutePath(target))
+        throw std::runtime_error("扫描目录必须是有效的绝对路径。");
+    if(adding&&!fs::is_directory(custom_steam_library::ioPath(target)))
+        throw std::runtime_error("扫描根目录不存在");
+    HostDataTransaction transaction;
+    const auto path=g_dataRoot/L"config"/L"library-config.json";
+    requireHostDataRootWrite(path);
+    const auto source=policy::read(path);
+    if((source.exists&&(!source.document||!policy::structurallyValid(*source.document,true)))||
+        (!source.exists&&!jsonRecoveryCandidates(path).empty()))
+        throw std::runtime_error("当前扫描配置不可写，已保留原文件。请检查配置后重试。");
+    bool repaired=false;
+    auto config=source.document?policy::normalize(*source.document,true,&repaired):policy::defaults(true);
+    if(repaired)throw std::runtime_error("当前扫描配置不完整，已保留原文件。请检查配置后重试。");
+    auto& roots=config["roots"];
+    const auto key=normalizedPathKey(target);
+    const auto matches=[&](const json& root){return normalizedPathKey(fs::path(toWide(root.get_ref<const std::string&>())))==key;};
+    const bool present=std::any_of(roots.begin(),roots.end(),matches);
+    const bool changed=adding!=present;
+    if(changed){
+        if(g_cancelRequested.load()||g_shuttingDown.load())throw std::runtime_error("TASK_CANCELLED");
+        if(adding)roots.push_back(text);
+        else for(auto it=roots.begin();it!=roots.end();) {
+            if(matches(*it))it=roots.erase(it);
+            else ++it;
+        }
+        config["scanRootsExplicitlyCleared"]=roots.empty();
+        bool activated=false;
+        try{writeJsonWithLocalBackup(path,config,true,&activated,&source);}
+        catch(...){if(!activated)throw;}
+    }
+    return {{"dataRoot",toUtf8(g_dataRoot.wstring())},{"scanRootChange",{
+        {"operation",adding?"add":"remove"},{"path",text},{"changed",changed},
+        {"roots",roots},{"explicitlyCleared",config["scanRootsExplicitlyCleared"]}}}};
+}
+
 // Automatic identity search is a background lane in its own right.  Keep the
 // request boundary cheap: it does not walk historical cache/output trees or
 // wait for a provider.  Candidates are read from this request's worker output
@@ -5994,33 +6039,11 @@ static json executeWorkspaceCommand(
         }
         return jsonBoolOr(arguments,"deferSnapshot",false)?json{{"saved",true}}:workspaceSnapshot(false);
     }
-    if (command == "addRoot" || command == "removeRoot") {
-        const auto requested = fs::path(toWide(jsonStringOr(arguments, "path")));
-        if (requested.empty()) throw std::runtime_error("扫描根目录不能为空");
-        if (command == "addRoot" && !fs::is_directory(requested)) {
-            throw std::runtime_error("扫描根目录不存在");
-        }
-        const auto config = readJson(g_dataRoot / L"config" / L"library-config.json", json::object());
-        std::vector<fs::path> roots;
-        for (const auto& value : jsonArrayOr(config, "roots")) {
-            if (value.is_string()) roots.emplace_back(toWide(value.get<std::string>()));
-        }
-        if (command == "addRoot") {
-            if (std::none_of(roots.begin(), roots.end(), [&](const auto& root) { return samePath(root, requested); })) {
-                roots.push_back(requested);
-            }
-        } else {
-            roots.erase(std::remove_if(roots.begin(), roots.end(),
-                [&](const auto& root) { return samePath(root, requested); }), roots.end());
-        }
-        std::vector<std::wstring> workerArguments = {L"--scan-library"};
-        if (roots.empty()) workerArguments.push_back(L"--clear-roots");
-        for (const auto& root : roots) {
-            workerArguments.push_back(L"--root");
-            workerArguments.push_back(root.wstring());
-        }
-        workerArguments.push_back(L"--save-roots");
-        requireSuccess(runWorker(workerArguments));
+    if(command=="addRoot"||command=="removeRoot")return changeWorkspaceScanRoot(arguments,command=="addRoot");
+    if(command=="rescanChangedRoots") {
+        // The root transaction has already committed. Do not pass a stale list
+        // back to the Worker or use the config-writing --save-roots route.
+        requireSuccess(runWorker({L"--scan-library"}));
         return workspaceSnapshot(true);
     }
     if (command == "addGame") {
@@ -10271,7 +10294,9 @@ static void beginCommand(uint64_t id, std::string command, json arguments = json
                 try{
                     result->message={{"kind","response"},{"id",item.id},{"ok",true},{"result",executeWorkspaceCommand(item.command,item.arguments,nullptr,
                         item.steamPreflightDeadline ? &result->steamReadWitness : nullptr)}};
-                    result->refreshWatchers=item.command=="startup"||item.command=="setEnabled"||item.command=="addRoot"||item.command=="removeRoot";
+                    result->refreshWatchers=item.command=="startup"||item.command=="setEnabled"||
+                        ((item.command=="addRoot"||item.command=="removeRoot")&&
+                         jsonBoolOr(result->message["result"].at("scanRootChange"),"changed",false));
                     const auto writeWarning = item.command == "commit"
                         ? jsonStringOr(result->message["result"],"steamAccountWriteWarning") : std::string{};
                     steamCommitProgress(item,writeWarning.empty()?"completed":"partial",writeWarning);
@@ -10452,7 +10477,8 @@ static void handleLibrarySaveFeedback(const json& arguments,uint64_t binding,ymc
     const auto focus=g_libraryFeedbackFocusEpoch;
     const auto now=GetTickCount64();
     const bool editorSave=action==Action::EditorSave,launchFile=action==Action::LaunchFile;
-    const auto capabilityName=launchFile?interactionCapability:editorSave?editorSaveCapability:playbackCapability;
+    const bool scanRootRemoval=action==Action::ScanRootRemoval;
+    const auto capabilityName=(launchFile||scanRootRemoval)?interactionCapability:editorSave?editorSaveCapability:playbackCapability;
     const bool current=libraryFeedbackDocumentCurrent(window,binding);
     if(!arguments["committed"].get<bool>()){
         g_libraryPlaybackFeedbackTicket={};
@@ -10460,7 +10486,7 @@ static void handleLibrarySaveFeedback(const json& arguments,uint64_t binding,ymc
         const auto parent=librarySaveFeedbackParent(capabilityName);
         if(!parent)return;
         Request request{0,action};
-        COPYDATASTRUCT data{launchFile?launchFileBeginTag:editorSave?editorSaveBeginTag:playbackBeginTag,sizeof(request),&request};
+        COPYDATASTRUCT data{scanRootRemoval?scanRootRemovalBeginTag:launchFile?launchFileBeginTag:editorSave?editorSaveBeginTag:playbackBeginTag,sizeof(request),&request};
         DWORD_PTR ticket=0;
         if(SendMessageTimeoutW(parent,WM_COPYDATA,reinterpret_cast<WPARAM>(window),reinterpret_cast<LPARAM>(&data),
             SMTO_ABORTIFHUNG|SMTO_BLOCK,25,&ticket)&&ticket)
@@ -10473,7 +10499,7 @@ static void handleLibrarySaveFeedback(const json& arguments,uint64_t binding,ymc
     DWORD pid=0;GetWindowThreadProcessId(saved.parent,&pid);
     if(!pid||pid!=g_launchOptions.parentPid||!GetPropW(saved.parent,capabilityName))return;
     Receipt receipt{saved.ticket,Result::Confirm};
-    COPYDATASTRUCT data{launchFile?launchFileResultTag:editorSave?editorSaveResultTag:playbackResultTag,sizeof(receipt),&receipt};
+    COPYDATASTRUCT data{scanRootRemoval?scanRootRemovalResultTag:launchFile?launchFileResultTag:editorSave?editorSaveResultTag:playbackResultTag,sizeof(receipt),&receipt};
     DWORD_PTR ignored=0;
     (void)SendMessageTimeoutW(saved.parent,WM_COPYDATA,reinterpret_cast<WPARAM>(window),reinterpret_cast<LPARAM>(&data),
         SMTO_ABORTIFHUNG|SMTO_BLOCK,25,&ignored);
@@ -11268,9 +11294,9 @@ static bool bindWorkspaceWebView(ICoreWebView2Controller* controller) {
                         handleLibraryManagementFeedback(binding);
                         return S_OK;
                     }
-                    if(!browserId&&(command=="libraryPlaybackFeedback"||command=="libraryEditorSaveFeedback"||command=="libraryLaunchFileFeedback")){
+                    if(!browserId&&(command=="libraryPlaybackFeedback"||command=="libraryEditorSaveFeedback"||command=="libraryLaunchFileFeedback"||command=="libraryScanRootRemovalFeedback")){
                         using ymcc::libraryfeedback::Action;
-                        handleLibrarySaveFeedback(arguments,binding,command=="libraryLaunchFileFeedback"?Action::LaunchFile:
+                        handleLibrarySaveFeedback(arguments,binding,command=="libraryScanRootRemovalFeedback"?Action::ScanRootRemoval:command=="libraryLaunchFileFeedback"?Action::LaunchFile:
                             command=="libraryEditorSaveFeedback"?Action::EditorSave:Action::Playback);
                         return S_OK;
                     }
