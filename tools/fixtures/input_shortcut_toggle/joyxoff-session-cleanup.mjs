@@ -51,7 +51,7 @@ export async function runJoyXoffSessionCleanup({root,out,mainPath}) {
   const toolPaths=fs.readFileSync(path.join(out,'compiler-paths.log'),'utf8').split(/\r?\n/).filter(p=>fs.existsSync(p));
   write('COMPILER-INPUTS.json',{method:'actual MSVC /showIncludes',includes:includes.filter(p=>fs.existsSync(p)).map(pin),missingIncludes:includes.filter(p=>!fs.existsSync(p)),tools:[process.execPath,...toolPaths].map(pin),executable:pin(exe),sourceClosureCacheable:false,identityClosureComplete:false});
   write('INPUT-PINS-AFTER.json',{after,drift});
-  const passed=!run.error&&run.status===0&&body?.status==='PASS'&&body?.candidateCases===19&&body?.baseline?.status==='FAIL_EXPECTED'&&!parseError&&!drift.length;
+  const passed=!run.error&&run.status===0&&body?.status==='PASS'&&body?.candidateCases===24&&body?.baseline?.status==='FAIL_EXPECTED'&&!parseError&&!drift.length;
   write('RESULT.json',{status:passed?'PASS_SELECTED_ORIGINAL_CONSUMER':'FAIL_OR_SOURCE_DRIFT',selection:'joyxoff-session-cleanup',actualCurrentFunction:current,body,parseError,before,after,drift,stages,
     testsExecuted:true,fullOriginalSuiteExecuted:false,permanentIdAdded:false,realProcessOperations:false,realDevices:false,identityClosureComplete:false,ownedTreeCleanup:'requires original owner receipt',unmeasured:['real Win32 APIs/threads','installed behavior and sleep','full original shortcut suite','full compiler/linker/runtime closure']});
   if(!passed)process.exitCode=1;

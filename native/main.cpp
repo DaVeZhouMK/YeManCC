@@ -1064,6 +1064,7 @@ static std::atomic<bool> g_exitRequested{false};
 static std::atomic<bool> g_poolCancel{false};
 static std::atomic<bool> g_exitReadyPosted{false};
 static std::atomic<bool> g_joyXoffCloseInFlight{false};
+static std::atomic<std::uint64_t> g_joyXoffSleepCloseInFlight{0};
 static std::mutex g_gamepadSettingsMx;
 static std::atomic<WPARAM> g_exitCode{0};
 static HANDLE g_exitCleanupThread = nullptr;
@@ -99474,24 +99475,46 @@ static std::string downloadWinHttpError(const char* operation, DWORD error) {
     return std::string(operation) + " failed (WinHTTP/Win32 " + std::to_string(error) + ")";
 }
 
-// JoyXoff is an input source that can keep a handheld awake.  Sleep cleanup
-// takes a PID/path snapshot and terminates only that exact executable on a
-// detached worker.  It never toggles or restarts the program and never blocks
-// the Windows power callback.
+// JoyXoff can keep a handheld awake. Use the shared suspend watermark and the
+// same provider lock as start/stop, without waiting in the power callback.
 static void closeJoyXoffAsync(const char* reason) {
-    if (g_joyXoffCloseInFlight.exchange(true, std::memory_order_acq_rel)) return;
+    const std::string_view trigger=reason?reason:"unknown";
+    const bool sleep=trigger.starts_with("sleep-");
+    const bool steam=trigger=="shortcut-steamdeck";
+    const auto suspend=sleep?g_sharedPowerSuspendSerial.load(std::memory_order_acquire):0;
+    if(sleep){
+        auto pending=g_joyXoffSleepCloseInFlight.load(std::memory_order_acquire);
+        do{if(!suspend||pending>=suspend)return;}
+        while(!g_joyXoffSleepCloseInFlight.compare_exchange_weak(pending,suspend,std::memory_order_acq_rel));
+    }else if(g_joyXoffCloseInFlight.exchange(true,std::memory_order_acq_rel))return;
+    const auto retire=[suspend] {
+        if(suspend){
+            auto same=suspend;
+            (void)g_joyXoffSleepCloseInFlight.compare_exchange_strong(same,0,std::memory_order_acq_rel);
+        }else g_joyXoffCloseInFlight.store(false,std::memory_order_release);
+    };
     try {
-        std::thread([reasonText = std::string(reason ? reason : "unknown")] {
+        std::thread([reasonText=std::string(trigger),suspend,steam,retire] {
         json result = {
             {"reason", reasonText},
             {"blocking", false},
             {"status", "already_off"},
             {"closed", 0}
         };
+        std::unique_lock operationLock(g_mouseModeMx);
+        const auto current=[&] {
+            if(suspend)return !g_exitRequested.load(std::memory_order_acquire) &&
+                g_joyXoffSleepCloseInFlight.load(std::memory_order_acquire)==suspend &&
+                g_sharedPowerSuspendSerial.load(std::memory_order_acquire)==suspend &&
+                !g_hardwareWriteGate.load(std::memory_order_acquire) &&
+                g_powerLifecycle.load(std::memory_order_acquire)!=PowerLifecycle::Resuming;
+            return !steam||(!g_exitRequested.load(std::memory_order_acquire)&&mouseModeSteamDeckBlocked());
+        };
+        bool retired=!current();
         std::vector<DWORD> pids;
         DWORD currentSession = 0;
-        bool uncertain = !ProcessIdToSessionId(GetCurrentProcessId(), &currentSession);
-        HANDLE snap = uncertain ? INVALID_HANDLE_VALUE : CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        bool uncertain = !retired && !ProcessIdToSessionId(GetCurrentProcessId(), &currentSession);
+        HANDLE snap = (retired||uncertain) ? INVALID_HANDLE_VALUE : CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
         if (snap != INVALID_HANDLE_VALUE) {
             PROCESSENTRY32W pe{sizeof(pe)};
             if (Process32FirstW(snap, &pe)) {
@@ -99523,6 +99546,7 @@ static void closeJoyXoffAsync(const char* reason) {
             const bool pathOk = QueryFullProcessImageNameW(h, 0, path, &pathLen) != FALSE;
             const bool exactPath = pathOk && _wcsicmp(path, JOYXOFF_EXE.c_str()) == 0;
             if (exactPath) {
+                if(!current()){retired=true;CloseHandle(h);break;}
                 ++attempted;
                 if (TerminateProcess(h, 0) != FALSE) {
                     const DWORD wait = WaitForSingleObject(h, 1500);
@@ -99532,11 +99556,14 @@ static void closeJoyXoffAsync(const char* reason) {
             }
             CloseHandle(h);
         }
+        operationLock.unlock();
         if (attempted > 0) {
             result["status"] = result["closed"].get<int>() == attempted ? "closed" : "failed";
             result["attempted"] = attempted;
         }
         if (uncertain) result["status"] = attempted > 0 ? "failed" : "unknown";
+        if(retired&&!attempted)result["status"]="retired";
+        result["scopeRetired"]=retired;
         result["uncertain"] = uncertain;
         traceLog("joyxoff auto-close reason=%s status=%s attempted=%d closed=%d",
                  reasonText.c_str(), result["status"].get<std::string>().c_str(),
@@ -99547,10 +99574,10 @@ static void closeJoyXoffAsync(const char* reason) {
                               reinterpret_cast<LPARAM>(payload)))
                 delete payload;
         }
-            g_joyXoffCloseInFlight.store(false, std::memory_order_release);
+        retire();
         }).detach();
     } catch (...) {
-        g_joyXoffCloseInFlight.store(false, std::memory_order_release);
+        retire();
     }
 }
 
