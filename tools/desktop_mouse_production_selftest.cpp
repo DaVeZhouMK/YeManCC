@@ -537,6 +537,64 @@ int main(){
     hit=hwnd(30);revokeAtHit=true;verify(!dispatch(move),"active-window gap cannot hide a real foreground change");
     observedWindow=10;revokeAtHit=false;
     activeMissing=false;cursorFlags=CURSOR_SHOWING;++g_desktopMouseCursorEpoch;
+    const auto beforeOwnerPopupTick=modeledTick;
+    for(const bool startMenu:{false,true}){
+        g_desktopMouseContext.pointerOnly=startMenu;
+        g_desktopMouseContext.explorer=!startMenu;
+        auto profile=defaults();profile.buttons[X]=RightClick;
+        auto frame=xboxFrame;frame.pad={};frame.tick=modeledTick;
+        hit=hwnd(30);cursor={-100,30};
+        const auto wakeBefore=cursorWakeAttempts,readsBefore=cursorInfoReads;
+        const auto step=[&]{
+            const bool success=g_desktopMouseMapper.frame(frame,profile,startMenu,
+                [&](const Event& e){return desktopMouseDispatch(e,frame);});
+            frame.tick+=16;modeledTick+=16;
+            return success;
+        };
+        verify(step(),"neutral arms the mouse before opening an owner-root popup");
+        const auto actionsBefore=injected.size();
+        frame.pad.sThumbLX=32767;frame.pad.wButtons=XINPUT_GAMEPAD_X;
+        verify(step()&&injected.size()==actionsBefore+1&&injected.back().action==RightClick,
+            "intentional right-click opens the popup while the stick is moving");
+        auto before=moves;
+        activePopup=hit=hwnd(60);menuOwner=hwnd(10);hitAtStart=hwnd(30);
+        verify(step()&&moves==++before,"existing stick reaches its exact owner's popup before Windows sets menu flags");
+        hitAtStart=hwnd(60);capture=hwnd(60);
+        frame.pad.wButtons=0;
+        verify(step()&&moves==++before&&injected.size()==actionsBefore+2&&injected.back().kind==Event::Up,
+            "new popup capture does not interrupt movement or suppress right-button up");
+        verify(!desktopMouseDispatch(click,frame)&&!desktopMouseDispatch(scroll,frame)&&!desktopMouseDispatch(key,frame),
+            "early popup grants movement only");
+        hit=hwnd(30);
+        verify(step()&&moves==before,"early popup cannot carry a fast move back out across its boundary");
+        hit=hwnd(60);hitAtStart=hwnd(99);
+        verify(step()&&moves==before,"early popup cannot pull the pointer from a foreign window");
+        hitAtStart=hwnd(60);menuOwner=hwnd(65);
+        verify(step()&&moves==before,"same-process menu owner on another GUI thread cannot grant positioning");
+        menuOwner=hwnd(10);activePopup=hwnd(61);
+        verify(step()&&moves==before,"same-process active popup on another GUI thread cannot grant positioning");
+        activePopup=hwnd(60);onceAtHit=[]{capture=hwnd(99);};
+        verify(step()&&moves==before,"early popup revalidates capture after hit testing");
+        capture=hwnd(60);onceAtHit=[]{menuOwner=hwnd(99);};
+        verify(step()&&moves==before,"early popup revalidates owner after hit testing");
+        menuOwner=hwnd(10);onceAtHit=[]{hit=hwnd(99);};
+        verify(step()&&moves==before,"early popup revalidates the destination after hit testing");
+        hit=hwnd(60);revokeAtHit=true;
+        verify(step()&&moves==before,"early popup never outlives the foreground lease");
+        observedWindow=10;revokeAtHit=false;
+        frame.pad.sThumbLX=0;
+        verify(step(),"centering ends the existing pointer gesture");
+        frame.pad.sThumbLX=32767;
+        verify(step()&&moves==before,"early popup cannot start a fresh pointer gesture");
+        guiFlags=GUI_POPUPMENUMODE;
+        verify(step()&&moves==++before,"normal popup routing resumes when menu mode is reported");
+        verify(cursorWakeAttempts==wakeBefore&&cursorInfoReads==readsBefore&&injected.size()==actionsBefore+2,
+            "popup transition performs no synthetic wake, visibility polling or extra click");
+        g_desktopMouseMapper.reset(fakeSend);
+        guiFlags=0;activePopup=menuOwner=capture=nullptr;hitAtStart.reset();
+    }
+    modeledTick=beforeOwnerPopupTick;
+    g_desktopMouseContext.pointerOnly=false;g_desktopMouseContext.explorer=true;
     for(const auto button:{XINPUT_GAMEPAD_A,XINPUT_GAMEPAD_X}){
         const auto action=button==XINPUT_GAMEPAD_A?LeftClick:RightClick;
         auto profile=defaults();

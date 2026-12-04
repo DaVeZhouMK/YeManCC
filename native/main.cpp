@@ -70248,6 +70248,21 @@ static int desktopMouseDispatch(const ymcc::desktopMouse::Event& e,const ymcc::d
     }
     const auto isTaskbarPopup=[&](HWND window){return desktopMousePopup(window,menuThread,menuTaskbarPid);};
     const bool activeMatches=gui.hwndActive==foreground||isPopup(gui.hwndActive);
+    // A menu window can already be active before Windows publishes its menu
+    // flags. Continue an existing pointer gesture, not clicks or a new gesture.
+    const auto ownerPopupThread=[&](const GUITHREADINFO& state) -> DWORD {
+        const HWND popup=state.hwndActive;
+        if(!popup||popup==foreground||!state.hwndMenuOwner||(state.flags&GUI_INMOVESIZE)||
+           (state.hwndCapture&&state.hwndCapture!=popup))return 0;
+        HWND root=nullptr;
+        if(!desktopMouseWindowPermitted(state.hwndMenuOwner,c.pid,&root)||root!=foreground)return 0;
+        const auto thread=GetWindowThreadProcessId(state.hwndMenuOwner,nullptr);
+        return thread&&GetWindowThreadProcessId(foreground,nullptr)==thread&&
+            GetAncestor(popup,GA_ROOT)==popup&&desktopMousePopup(popup,thread,c.pid)?thread:0;
+    };
+    const auto earlyPopupThread=move&&(c.explorer||c.pointerOnly)&&!activeMatches&&!menuMode&&
+        g_desktopMouseMapper.pointerContinuation()?ownerPopupThread(gui):0;
+    const HWND earlyPopup=earlyPopupThread?gui.hwndActive:nullptr;
     const bool taskbarMenuActive=!activeMatches&&menuTaskbar&&
         (gui.hwndActive==menuTaskbar||isTaskbarPopup(gui.hwndActive));
     // The GUI observation can lack an active window even though our exact
@@ -70279,7 +70294,7 @@ static int desktopMouseDispatch(const ymcc::desktopMouse::Event& e,const ymcc::d
     const auto activeTaskbarThread=activeTaskbarHandoff?GetWindowThreadProcessId(gui.hwndActive,nullptr):0;
     const auto handoffThread=activeTaskbarThread&&taskbarMenuOwnerMatches(gui.hwndMenuOwner,activeTaskbarHandoff,activeTaskbarThread)?
         activeTaskbarThread:0;
-    if(!activeMatches&&!taskbarMenuActive&&!explorerGap&&!startMenuGap&&!activeTaskbarCapture&&!handoffThread)
+    if(!activeMatches&&!earlyPopup&&!taskbarMenuActive&&!explorerGap&&!startMenuGap&&!activeTaskbarCapture&&!handoffThread)
         return deny(RouteFact::ActiveWindow);
     // The active taskbar menu is not a general capture grant, even if
     // Explorer owns the capture or one of our mouse buttons is still down.
@@ -70311,6 +70326,15 @@ static int desktopMouseDispatch(const ymcc::desktopMouse::Event& e,const ymcc::d
         return desktopMouseWindowPermitted(window,c.pid,&root)&&root==foreground&&
             GetWindowThreadProcessId(window,nullptr)==menuThread;
     };
+    const auto earlyPopupRoute=[&](HWND from,HWND to){
+        const auto onOwner=[&](HWND window){
+            HWND root=nullptr;
+            return desktopMouseWindowPermitted(window,c.pid,&root)&&root==foreground&&
+                GetWindowThreadProcessId(window,nullptr)==earlyPopupThread;
+        };
+        if(from==earlyPopup)return to==earlyPopup;
+        return onOwner(from)&&(to==earlyPopup||onOwner(to));
+    };
     bool approachCapturedPopup=false;
     DesktopCursorObservation* cursorObservation=nullptr;
     bool shellDesktopWake=false;
@@ -70328,7 +70352,9 @@ static int desktopMouseDispatch(const ymcc::desktopMouse::Event& e,const ymcc::d
         pointerWindow=WindowFromPoint(target);
         HWND pointerRoot=nullptr;
         const bool ownedHit=desktopMouseWindowPermitted(pointerWindow,c.pid,&pointerRoot)||isPopup(pointerWindow);
-        if(foregroundPopupGap){
+        if(earlyPopup){
+            if(!earlyPopupRoute(atStart(),pointerWindow))return deny(RouteFact::Destination);
+        }else if(foregroundPopupGap){
             // A menu can open beside the click. Allow positioning within its
             // exact owner root toward the capture, but never back out of it.
             approachCapturedPopup=atStart()!=gui.hwndCapture;
@@ -70391,14 +70417,17 @@ static int desktopMouseDispatch(const ymcc::desktopMouse::Event& e,const ymcc::d
         POINT last{};
         if(!GetCursorPos(&last)||last.x!=start.x||last.y!=start.y)return deny(RouteFact::CursorPositionChanged);
     }
-    if(startMenuGap||returnToFolder||capturedExplorerGap||activeTaskbarCapture||handoffThread){
+    if(earlyPopup||startMenuGap||returnToFolder||capturedExplorerGap||activeTaskbarCapture||handoffThread){
         // Hit testing can overlap a fresh capture without a foreground event.
         if(approachCapturedPopup&&(!onMenuOwnerRoot(WindowFromPoint(start))||WindowFromPoint(target)!=pointerWindow||
            (pointerWindow!=gui.hwndCapture&&!onMenuOwnerRoot(pointerWindow))))return deny(RouteFact::GuiChangedAtHit);
+        if(earlyPopup&&(WindowFromPoint(target)!=pointerWindow||!earlyPopupRoute(WindowFromPoint(start),pointerWindow)))
+            return deny(RouteFact::GuiChangedAtHit);
         const bool trackedMenu=foregroundPopupGap||returnToFolder||(capturedExplorerGap&&shellCapture&&menuTaskbar==shellCapture);
         GUITHREADINFO current{};current.cbSize=sizeof(current);
         constexpr DWORD menuFlags=GUI_INMENUMODE|GUI_POPUPMENUMODE|GUI_SYSTEMMENUMODE;
         if(!GetGUIThreadInfo(0,&current)||current.hwndCapture!=gui.hwndCapture||current.hwndActive!=gui.hwndActive||
+           (earlyPopup&&(current.hwndMenuOwner!=gui.hwndMenuOwner||ownerPopupThread(current)!=earlyPopupThread))||
            (trackedMenu&&(current.hwndMenuOwner!=gui.hwndMenuOwner||
              !(current.flags&menuFlags)))||
            (activeTaskbarCapture&&((current.flags&menuFlags)||activeCapturedTaskbar(current)!=activeTaskbarCapture))||
@@ -70410,7 +70439,7 @@ static int desktopMouseDispatch(const ymcc::desktopMouse::Event& e,const ymcc::d
         if(foregroundPopupGap&&(!desktopMousePopup(current.hwndCapture,menuThread,c.pid)||
            GetWindowThreadProcessId(current.hwndMenuOwner,nullptr)!=menuThread||
            GetAncestor(current.hwndMenuOwner,GA_ROOT)!=foreground))return deny(RouteFact::GuiChangedAtHit);
-        if(approachCapturedPopup){
+        if(earlyPopup||approachCapturedPopup){
             POINT last{};
             if(!GetCursorPos(&last)||last.x!=start.x||last.y!=start.y)return deny(RouteFact::CursorPositionChanged);
         }
