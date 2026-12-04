@@ -157,7 +157,7 @@ export function previewBackgroundPosition(value: BackgroundPosition): Background
 export async function setBackgroundPosition(value: BackgroundPosition): Promise<BackgroundPosition> {
   const position = normalizeBackgroundPosition(value);
   await setUiSettings({ backgroundPositionX: position.x, backgroundPositionY: position.y });
-  return previewBackgroundPosition(position);
+  return getBackgroundPosition();
 }
 
 export function notifyBackgroundChanged(state: BackgroundState): void {

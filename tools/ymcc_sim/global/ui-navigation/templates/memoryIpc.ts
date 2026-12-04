@@ -395,6 +395,14 @@ export async function invoke(cmd:string,args:any={}){
    const submitted=JSON.parse(args.content);
    const placement=submitted.ui?.windowPlacement;
    const theme=submitted.ui?.theme;
+   const position=fixture().wallpaperPositionFeedback;
+   if(position&&['backgroundPositionX','backgroundPositionY'].some(key=>submitted.ui?.[key]!==args.baseline?.ui?.[key])){
+    const reply=position.reply;
+    position.writes.push([submitted.ui.backgroundPositionX,submitted.ui.backgroundPositionY]);
+    await holdSettingsFeedback();
+    if(reply==='fail')return {ok:false,content:''};
+    if(reply==='mismatch')return {ok:true,content:files.get(args.path)||JSON.stringify(args.baseline)};
+   }
    if(settingsFeedback.themeWrites&&theme!==args.baseline?.ui?.theme){
     settingsFeedback.themeWrites.push(theme);
     await holdSettingsFeedback();

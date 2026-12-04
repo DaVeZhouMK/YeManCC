@@ -1,15 +1,18 @@
 <script setup lang="ts">
 import { computed, inject, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from 'vue';
 import { focusGamepadElement } from '@/gamepad/focus';
-import { captureKeyFeedbackActivationPower, captureKeyFeedbackGamepadPower, sendKeyFeedback } from '@/bridge/keyFeedback';
+import { isGamepadFocusCandidate, topGamepadModal } from '@/gamepad/controlScope';
+import { captureKeyFeedbackActivationPower, captureKeyFeedbackGamepadPower, captureKeyFeedbackPopupActivation, sendKeyFeedback, type KeyFeedbackScope } from '@/bridge/keyFeedback';
 import { isUiVisible, onUiVisibilityChange } from '@/bridge/uiLifecycle';
 import { videoPreviewBackgroundHoldKey } from '@/bridge/backgroundPolicy';
 import { dragBackgroundPosition, normalizeBackgroundPosition, type BackgroundPosition } from '@/bridge/backgroundPosition';
 
 const props = defineProps<{ opacity: number; blur: number; theme: string; mediaUrl?: string; mediaKind?: string; position?: BackgroundPosition }>();
-const emit = defineEmits<{ 'update:position': [value: BackgroundPosition]; change: [value: BackgroundPosition] }>();
+const emit = defineEmits<{ 'update:position': [value: BackgroundPosition]; change: [value: BackgroundPosition, accepted?: () => void] }>();
 const entry = ref<HTMLButtonElement | null>(null), editing = ref(false), editDraft = ref<BackgroundPosition | null>(null);
+const centerButton = ref<HTMLButtonElement | null>(null);
 let editOrigin: BackgroundPosition | null = null;
+let editRevision = 0;
 const root = ref<HTMLElement | null>(null), video = ref<HTMLVideoElement | null>(null), image = ref<HTMLImageElement | null>(null);
 const onScreen = ref(false), active = ref(true), uiVisible = ref(isUiVisible()), mediaError = ref(false), dragging = ref(false);
 const reduced = window.matchMedia('(prefers-reduced-motion:reduce)'), reduceMotion = ref(reduced.matches);
@@ -102,25 +105,42 @@ function commitKeyboard(event?: KeyboardEvent) {
   if (!keyboardDraft || (event && !positionKeys.includes(event.key))) return;
   keyboardDraft = false; emit('change', { ...position.value });
 }
-function center() { finishEdit(false); cancelDrag(); update({ x: 50, y: 50 }); emit('change', { x: 50, y: 50 }); }
+function positionConfirmation(target: HTMLElement | null, power: KeyFeedbackScope | null) {
+  if (!target || !power) return;
+  const revision = editRevision;
+  return () => {
+    if (revision !== editRevision || !active.value || !uiVisible.value || !hasMedia.value ||
+        !target.isConnected || !target.getClientRects().length || getComputedStyle(target).visibility !== 'visible') return;
+    const modal = topGamepadModal(document);
+    if (!modal || modal.contains(target)) sendKeyFeedback('DefaultOk', target, power);
+  };
+}
+function center(event: MouseEvent) {
+  if (!hasMedia.value || centered.value) return;
+  const target = event.currentTarget as HTMLElement;
+  const accepted = positionConfirmation(target, captureKeyFeedbackPopupActivation(event));
+  finishEdit(false); cancelDrag();
+  const value = { x: 50, y: 50 };
+  update(value); emit('change', value, accepted);
+}
 function beginEdit() {
   if (!hasMedia.value || !running.value || !entry.value || entry.value.disabled) return false;
   cancelDrag(); commitKeyboard();
+  ++editRevision;
   editOrigin = { ...position.value }; editDraft.value = { ...position.value }; editing.value = true;
   focusGamepadElement(entry.value);
   return true;
 }
-function finishEdit(commit: boolean) {
+function finishEdit(commit: boolean, accepted?: () => void) {
   if (!editing.value) return;
   const value = commit ? { ...position.value } : editOrigin;
   editing.value = false; editDraft.value = null; editOrigin = null;
-  if (value) { update(value); if (commit) emit('change', value); }
+  if (value) { update(value); if (commit) emit('change', value, accepted); }
 }
 function toggleEdit(event?: MouseEvent) {
   const power = event ? captureKeyFeedbackActivationPower(event) : captureKeyFeedbackGamepadPower();
-  if (editing.value) finishEdit(true);
-  else if (!beginEdit()) return;
-  sendKeyFeedback('DefaultOk', entry.value, power);
+  if (editing.value) finishEdit(true, positionConfirmation(entry.value, power));
+  else if (beginEdit()) sendKeyFeedback('DefaultOk', entry.value, power);
 }
 function pageCommand(event: Event) {
   const command = event as CustomEvent<{ action: string }>, action = command.detail?.action;
@@ -131,7 +151,11 @@ function pageCommand(event: Event) {
   });
   if (foreignModal) { finishEdit(false); return; }
   if (!editing.value) {
-    if (action === 'confirm' && document.activeElement === entry.value) { command.preventDefault(); toggleEdit(); }
+    const focused = document.activeElement;
+    if (action === 'confirm' && focused === entry.value) { command.preventDefault(); toggleEdit(); return; }
+    const target = action === 'nav-down' && focused === entry.value ? centerButton.value :
+      action === 'nav-up' && focused === centerButton.value ? entry.value : null;
+    if (target && isGamepadFocusCandidate(target) && focusGamepadElement(target)) command.preventDefault();
     return;
   }
   if (!root.value.contains(document.activeElement)) { finishEdit(false); return; }
@@ -155,7 +179,7 @@ function focusout(event: FocusEvent) { if (!root.value?.contains(event.relatedTa
 function suspend() { finishEdit(false); cancelDrag(); commitKeyboard(); video.value?.pause(); releasePreviewHold(); }
 watch(hasMedia, value => { if (!value) suspend(); });
 watch(running, () => { if (!running.value) suspend(); playback(); });
-watch(() => [props.mediaUrl, props.mediaKind], async () => { releasePreviewHold(); finishEdit(false); cancelDrag(); mediaError.value = false; await nextTick(); playback(); });
+watch(() => [props.mediaUrl, props.mediaKind], async () => { ++editRevision; releasePreviewHold(); finishEdit(false); cancelDrag(); mediaError.value = false; await nextTick(); playback(); });
 onMounted(() => {
   intersection = new IntersectionObserver(entries => { onScreen.value = entries.some(entry => entry.isIntersecting); });
   if (root.value) intersection.observe(root.value);
@@ -182,7 +206,7 @@ onBeforeUnmount(() => { active.value = false; suspend(); intersection?.disconnec
       <button ref="entry" type="button" class="wallpaper-preview-label" :disabled="!hasMedia" :aria-pressed="editing" aria-label="动态预览，按 A 调整壁纸位置" data-key-feedback-own-cue @click="toggleEdit">动态预览</button>
       <span class="wallpaper-preview-hint">{{ editing ? '方向键 / 摇杆移动 · A 保存 · B 取消' : hasMedia ? '拖动调整位置 · A 手柄调整' : mediaError ? '壁纸暂不可用 · 动态效果' : '默认动态效果' }}</span>
     </div>
-    <div class="wallpaper-preview-position"><span>{{ hasMedia ? `位置 ${Math.round(position.x)}% · ${Math.round(position.y)}%` : '选择壁纸后可拖动调整位置' }}</span><button type="button" :disabled="!hasMedia || centered" @click="center">居中</button></div>
+    <div class="wallpaper-preview-position"><span>{{ hasMedia ? `位置 ${Math.round(position.x)}% · ${Math.round(position.y)}%` : '选择壁纸后可拖动调整位置' }}</span><button ref="centerButton" type="button" :disabled="!hasMedia || centered" data-key-feedback-own-cue @click="center">居中</button></div>
   </div>
 </template>
 

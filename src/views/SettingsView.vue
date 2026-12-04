@@ -152,10 +152,18 @@ function previewPosition(value: BackgroundPosition) {
   ++bgPositionRevision; bgPositionEditing = true;
   bgPosition.value = previewBackgroundPosition(value);
 }
-async function savePosition(value: BackgroundPosition) {
-  const revision = bgPositionRevision;
-  try { await setBackgroundPosition(value); }
-  catch (error) {
+async function savePosition(value: BackgroundPosition, accepted?: () => void) {
+  const revision = bgPositionRevision, epoch = settingsFeedbackEpoch;
+  try {
+    const saved = await setBackgroundPosition(value);
+    if (revision !== bgPositionRevision) return;
+    bgPosition.value = previewBackgroundPosition(saved);
+    if (saved.x !== value.x || saved.y !== value.y) {
+      errMsg.value = '壁纸位置未保存：配置已变化，请重试。';
+      return;
+    }
+    if (settingsActive.value && settingsSection.value === 'appearance' && epoch === settingsFeedbackEpoch) accepted?.();
+  } catch (error) {
     if (revision !== bgPositionRevision) return;
     bgPosition.value = previewBackgroundPosition(getBackgroundPosition());
     errMsg.value = `壁纸位置保存失败：${(error as Error).message}`;

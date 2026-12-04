@@ -2638,9 +2638,92 @@ async function musicVolumeFeedback(page,input,expected){
   assert.deepEqual(await input('nav-left'),[]);
   assert.equal(await mute.evaluate(el=>el===document.activeElement),true);
 }
+async function wallpaperPositionFeedback(page,input,expected){
+  await page.evaluate(()=>{
+    const url='data:image/svg+xml,'+encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="120" height="40"><rect width="120" height="40" fill="#993600"/></svg>');
+    Object.assign(window.__fixture,{selectedBackground:'/memory/wallpaper.svg',selectedBackgroundState:{enabled:true,kind:'image',url},wallpaperPositionFeedback:{reply:'accepted',writes:[]}});
+  });
+  await page.locator('[data-settings-section="appearance"]').tap();
+  await page.getByRole('button',{name:'选择背景',exact:true}).tap();
+  const trigger=page.getByRole('button',{name:'动态预览，按 A 调整壁纸位置',exact:true});
+  const center=page.getByRole('button',{name:'居中',exact:true});
+  const position=page.locator('.wallpaper-preview-media');
+  const current=()=>position.evaluate(el=>el.style.objectPosition);
+  const sounds=()=>page.evaluate(()=>window.__sectionFeedback.sounds.slice());
+  const clear=()=>page.evaluate(()=>{window.__sectionFeedback.sounds.length=0;});
+  const hold=reply=>page.evaluate(reply=>{window.__fixture.wallpaperPositionFeedback.reply=reply;window.__settingsFeedback.hold=true;},reply);
+  const held=()=>page.waitForFunction(()=>window.__settingsFeedback.release);
+  const release=()=>page.evaluate(()=>{window.__settingsFeedback.release();});
+  const writes=()=>page.evaluate(()=>window.__fixture.wallpaperPositionFeedback.writes);
+  const waitPosition=expectedPosition=>page.waitForFunction(expectedPosition=>document.querySelector('.wallpaper-preview-media')?.style.objectPosition===expectedPosition,expectedPosition);
+  const startDraft=async()=>{
+    await trigger.focus();
+    assert.deepEqual(await input('confirm'),expected('DefaultOk'));
+    assert.deepEqual(await input('nav-right'),expected('SliderUp'));
+  };
+  await trigger.scrollIntoViewIfNeeded();
+  await position.evaluate(el=>el.decode());
+  await startDraft();
+  assert.deepEqual(await input('nav-up'),expected('SliderDown'));
+  assert.equal(await current(),'52% 48%');
+  assert.deepEqual(await input('back'),[],'Cancel behaves like a slider and does not write');
+  assert.equal(await current(),'50% 50%');
+  assert.deepEqual(await writes(),[]);
+
+  for(const reply of ['mismatch','fail','accepted']){
+    await startDraft();
+    await hold(reply);
+    assert.deepEqual(await input('confirm'),[],'A must not acknowledge an unconfirmed save');
+    await held();
+    await release();
+    if(reply==='accepted'){
+      await page.waitForFunction(()=>window.__sectionFeedback.sounds.length>0);
+      assert.equal(await current(),'52% 50%');
+      assert.deepEqual(await sounds(),expected('DefaultOk'));
+    }else{
+      await waitPosition('50% 50%');
+      assert.deepEqual(await sounds(),[]);
+    }
+  }
+  await hold('accepted');await clear();
+  await center.tap();await held();assert.deepEqual(await sounds(),[]);
+  await release();
+  await page.waitForFunction(()=>window.__sectionFeedback.sounds.length>0);
+  assert.equal(await current(),'50% 50%');
+  assert.deepEqual(await sounds(),expected('DefaultOk'),'Touch recenter shares the save confirmation');
+
+  await startDraft();await hold('accepted');assert.deepEqual(await input('confirm'),[]);
+  await held();await release();
+  await page.waitForFunction(()=>window.__sectionFeedback.sounds.length>0);
+  assert.deepEqual(await input('nav-down'),expected('BasicNav'));
+  assert.equal(await center.evaluate(el=>el===document.activeElement),true);
+  assert.deepEqual(await input('nav-up'),expected('BasicNav'));
+  assert.equal(await trigger.evaluate(el=>el===document.activeElement),true);
+  assert.deepEqual(await input('nav-down'),expected('BasicNav'));
+  assert.equal(await center.evaluate(el=>el===document.activeElement),true);
+  await hold('accepted');assert.deepEqual(await input('confirm'),[]);
+  await held();await release();
+  await page.waitForFunction(()=>window.__sectionFeedback.sounds.length>0);
+  assert.deepEqual(await sounds(),expected('DefaultOk'));
+  assert.equal(await center.isEnabled(),false,'A cannot save centering twice');
+
+  await startDraft();await hold('accepted');assert.deepEqual(await input('confirm'),[]);
+  await held();
+  await page.locator('[data-settings-section="device"]').tap();
+  await trigger.waitFor({state:'detached'});
+  await clear();
+  await page.evaluate(()=>{
+    window.__fixture.wallpaperConfirmationObserved=false;
+    window.addEventListener('background:position-changed',()=>{window.__fixture.wallpaperConfirmationObserved=true;},{once:true});
+  });
+  await release();
+  await page.waitForFunction(()=>window.__fixture.wallpaperConfirmationObserved);
+  assert.deepEqual(await sounds(),[],'Returning a successful write after departing does not replay the cue');
+  assert.deepEqual(await writes(),[[52,50],[52,50],[52,50],[50,50],[52,50],[50,50],[52,50]]);
+}
 try{
   browser=await chromium.launch({headless:true,executablePath:process.env.YMCC_UI_BROWSER_EXE||'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'});
-  for(const height of [720,800])for(const [route,mode] of [['/fan'],['/sleep'],['/settings'],['/button-mapping'],['/button-mapping','shortcuts'],['/button-mapping','calibration'],['/touch-mouse'],['/gyro-motion'],['/schedule','dedicated'],['/schedule','top'],['/schedule','rules'],['/schedule','simulation'],['/schedule','choices'],['/schedule','choices-conflicts'],['/schedule','choices-ccd'],['/rtss'],['/radial'],['/steam'],['/steam','wallpaper'],['/quick','scanner'],['/quick','opti'],['/quick','music'],['/quick','music-volume']]){
+  for(const height of [720,800])for(const [route,mode] of [['/fan'],['/sleep'],['/settings'],['/settings','wallpaper-position'],['/button-mapping'],['/button-mapping','shortcuts'],['/button-mapping','calibration'],['/touch-mouse'],['/gyro-motion'],['/schedule','dedicated'],['/schedule','top'],['/schedule','rules'],['/schedule','simulation'],['/schedule','choices'],['/schedule','choices-conflicts'],['/schedule','choices-ccd'],['/rtss'],['/radial'],['/steam'],['/steam','wallpaper'],['/quick','scanner'],['/quick','opti'],['/quick','music'],['/quick','music-volume']]){
     if(routeFilter&&route!==routeFilter)continue;
     if(modeFilter&&mode!==modeFilter)continue;
     const name=`${route}${mode?' '+mode:''} 1280x${height}`;
@@ -2694,6 +2777,7 @@ try{
         else if(route==='/sleep')await sleepControlFeedback(page,input,expected);
         else if(route==='/steam')await (mode==='wallpaper'?steamWallpaperManualFeedback:steamRepairFeedback)(page,input,expected);
         else if(mode==='calibration')await calibrationFeedback(page,input,expected);
+        else if(mode==='wallpaper-position')await wallpaperPositionFeedback(page,input,expected);
         else await (mode==='shortcuts'?shortcutEditorFeedback:route==='/rtss'?monitorEditorFeedback:route==='/settings'?settingsControlsFeedback:radialEditorFeedback)(page,input,expected);
         if(route==='/radial'){
           fs.mkdirSync(path.join(out,'evidence'),{recursive:true});
