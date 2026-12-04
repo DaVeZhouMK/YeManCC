@@ -13,7 +13,7 @@ import SwitchControl from '@/components/SwitchControl.vue';
 import {losslessToggleValue,type LosslessProgramState} from '@/bridge/losslessProgramState';
 import {retainLosslessObservation,readLosslessProgram} from '@/bridge/losslessRuntimeState';
 import { focusGamepadElement } from '@/gamepad/focus';
-import { topGamepadModal } from '@/gamepad/controlScope';
+import { isControlAvailable, topGamepadModal } from '@/gamepad/controlScope';
 import {
   captureKeyFeedbackGamepadPower, captureKeyFeedbackPopupActivation, captureKeyFeedbackPower,
   createPopupKeyFeedback, feedbackOnChange, sendKeyFeedback, type KeyFeedbackScope,
@@ -237,23 +237,46 @@ async function ensureTarget(): Promise<LockedGameTarget> {
   return checked;
 }
 
-async function refreshGame(): Promise<void> {
-  if (disabledForAction.value) return;
-  const epoch = ++menuStateEpoch;
+const refreshButton = ref<HTMLButtonElement | null>(null);
+let refreshingGame = false;
+
+function ownsRefreshButton(button: HTMLButtonElement): boolean {
+  if (!props.open || disposed || button !== refreshButton.value || !button.isConnected || !isControlAvailable(button)) return false;
+  const modal = topGamepadModal(document);
+  return !modal || modal.contains(button);
+}
+
+async function refreshGame(power: KeyFeedbackScope | null): Promise<void> {
+  const button = refreshButton.value;
+  if (refreshingGame || disabledForAction.value || !button || !ownsRefreshButton(button)) return;
+  refreshingGame = true;
+  // Recognition can validly change the target without closing this menu.
+  const epoch = menuStateEpoch;
+  const menuStillOpen = () => epoch === menuStateEpoch && props.open && !disposed;
+  const receiptStillCurrent = (target: DetectedGame | null) => menuStillOpen() && isGameStatusCurrent() &&
+    (target ? isCurrentGameTarget(target) : getCurrentGame() === null);
   status();
   try {
-    await refreshGameStatusStrict();
-    if (epoch !== menuStateEpoch || disposed) return;
-    const current = getCurrentGame();
+    const current = await refreshGameStatusStrict();
+    if (!receiptStillCurrent(current)) return;
     locked.value = getLockedGameTarget();
     await refreshSpeedState(current);
     await refreshControlState(current);
-    if (epoch !== menuStateEpoch || !isTargetCurrent(current)) return;
+    if (!receiptStillCurrent(current)) return;
     status(current ? '已刷新游戏识别' : '刷新完成，当前未识别游戏');
+    if (power && ownsRefreshButton(button)) sendKeyFeedback('DefaultOk', button, power);
   } catch (error) {
-    if (epoch === menuStateEpoch && !disposed) status('', '刷新游戏识别失败：' + (error as Error).message);
+    if (menuStillOpen()) status('', '刷新游戏识别失败：' + (error as Error).message);
+  } finally {
+    refreshingGame = false;
   }
 }
+
+function onRefreshClick(event: MouseEvent): void {
+  void refreshGame(captureKeyFeedbackPopupActivation(event));
+}
+
+defineExpose({ refreshGame });
 
 async function refreshSpeedState(target: DetectedGame | null): Promise<void> {
   if (!isTargetCurrent(target)) return;
@@ -501,7 +524,6 @@ function syncCurrentTarget(next: DetectedGame | null): void {
   }
   if ((!previous && !next) || sameTarget(previous, next)) return;
   ++targetEpoch;
-  ++menuStateEpoch;
   speedMenu.value?.closeMenu();
   retireControlStateRead();
   ++losslessReadEpoch;
@@ -969,7 +991,6 @@ onMounted(() => {
     observeGameWakeRecovery: true, observeSuspendSerial: true, observeNotificationSequence: true,
   });
   window.addEventListener('game-quick-target-lost', onTargetLost);
-  window.addEventListener('game-quick-refresh', refreshGame);
   refreshMenuState();
 });
 onBeforeUnmount(() => {
@@ -993,7 +1014,6 @@ onBeforeUnmount(() => {
   window.removeEventListener(QUICKAPP_SUSPENDED_EVENT, onSuspendedStateSync as EventListener);
   stopWakeGameRecovery?.();
   window.removeEventListener('game-quick-target-lost', onTargetLost);
-  window.removeEventListener('game-quick-refresh', refreshGame);
   if (fsrResolve) closeDialog(false);
 });
 </script>
@@ -1057,7 +1077,7 @@ onBeforeUnmount(() => {
     </div>
 
     <div class="game-quick-footer" data-gp-group="game-quick-footer" data-gp-game-row="footer">
-      <button type="button" :disabled="disabledForAction" @click="refreshGame"><span class="controller-key quick-key-y" data-controller-key="Y">Y</span>刷新游戏获取</button>
+      <button ref="refreshButton" type="button" data-key-feedback-own-cue :disabled="disabledForAction" @click="onRefreshClick"><span class="controller-key quick-key-y" data-controller-key="Y">Y</span>刷新游戏获取</button>
       <button type="button" class="cancel" @click="$emit('close-request')"><span class="controller-key quick-key-b" data-controller-key="B">B</span>关闭页面</button>
     </div>
 

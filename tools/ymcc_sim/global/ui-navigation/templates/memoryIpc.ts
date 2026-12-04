@@ -743,7 +743,21 @@ export async function invoke(cmd:string,args:any={}){
   if(fixture()?.steamGameLinkHold)return new Promise(resolve=>{(window as any).__releaseSteamGameLink=()=>resolve(value);});
   return value;
  }
- if(cmd==='game.detect'||cmd==='gameproc.detect'||cmd==='game.status'||cmd==='gameproc.status')return fixture()?.game||null;
+ if(cmd==='game.detect'||cmd==='gameproc.detect'||cmd==='game.status'||cmd==='gameproc.status'){
+  const refresh=fixture()?.gameRefreshFeedback;
+  if(cmd==='game.detect'&&refresh){
+   if(args.automatic){refresh.background++;}
+   else {
+    refresh.calls++;
+    if(refresh.hold){
+     if(refresh.release)throw Error('Overlapping explicit game recognition reads');
+     const reply=await new Promise(resolve=>{refresh.release=(reply:string)=>{delete refresh.release;resolve(reply);};});
+     if(reply==='failed')throw Error('Fixture game recognition rejected');
+    }
+   }
+  }
+  return fixture()?.game||null;
+ }
  if(fixture()?.gameRulesFeedback){
   const rules=fixture().gameRulesFeedback;
   if(cmd==='game.rules.get')return structuredClone(rules.lists);

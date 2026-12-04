@@ -2643,6 +2643,112 @@ async function losslessFeedback(page,input,expected){
   assert.deepEqual(await snapshot(),beforeSwitch);
 }
 
+async function gameRefreshFeedback(page,input,expected){
+  await input('edit-game');
+  const quick=page.locator('[data-gp-game-quick-menu]');
+  const button=quick.getByRole('button',{name:/刷新游戏获取/});
+  const close=quick.getByRole('button',{name:/关闭页面/});
+  const speed=quick.getByRole('button',{name:'游戏变速倍率',exact:true});
+  const status=page.locator('.game-recognition-message');
+  const sounds=()=>page.evaluate(()=>window.__sectionFeedback.sounds.slice());
+  const clear=()=>page.evaluate(()=>{window.__sectionFeedback.sounds.length=0;});
+  const calls=()=>page.evaluate(()=>window.__fixture.gameRefreshFeedback.calls);
+  const held=()=>page.waitForFunction(()=>window.__fixture.gameRefreshFeedback.release);
+  const setup=()=>page.evaluate(()=>{window.__fixture.gameRefreshFeedback={hold:true,calls:0,background:0};});
+  const cover=()=>page.evaluate(()=>{
+    const panel=document.createElement('div');panel.dataset.gpModal='refresh-cover';panel.style.height='10px';document.body.append(panel);
+  });
+  async function release(reply='ok',text='已刷新游戏识别'){
+    await page.evaluate(reply=>window.__fixture.gameRefreshFeedback.release(reply),reply);
+    if(text)await status.filter({hasText:text}).waitFor();
+    await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
+  }
+
+  await close.focus();
+  await setup();
+  assert.deepEqual(await input('nav-left'),expected('BasicNav'));
+  assert.equal(await button.evaluate(el=>el===document.activeElement),true);
+  assert.deepEqual(await input('confirm'),[],'A cannot acknowledge recognition before the result');
+  await held();
+  assert.deepEqual(await input('edit-game'),[],'Busy Y cannot add a second refresh');
+  await button.tap();
+  assert.deepEqual(await sounds(),[]);
+  assert.equal(await calls(),1);
+  await release();
+  assert.deepEqual(await sounds(),expected('DefaultOk'));
+
+  await clear();
+  await button.tap();
+  await held();
+  assert.deepEqual(await sounds(),[]);
+  await release();
+  assert.deepEqual(await sounds(),expected('DefaultOk'),'Touch uses the same result cue');
+  assert.equal(await calls(),2);
+
+  await close.focus();
+  assert.deepEqual(await input('edit-game'),[]);
+  await held();await release();
+  assert.deepEqual(await sounds(),expected('DefaultOk'),'Y refreshes with one cue without moving focus');
+  assert.equal(await close.evaluate(el=>el===document.activeElement),true);
+  assert.equal(await calls(),3);
+
+  await speed.focus();
+  assert.deepEqual(await input('confirm'),expected('DefaultOk'));
+  assert.deepEqual(await input('edit-game'),[],'Y does not refresh behind an open dropdown');
+  assert.equal(await calls(),3);
+  assert.deepEqual(await input('back'),expected('DefaultOk'));
+
+  assert.deepEqual(await input('edit-game'),[]);
+  await held();await cover();await release();
+  assert.deepEqual(await sounds(),[],'A covered result cannot talk over the new modal');
+  await page.locator('[data-gp-modal="refresh-cover"]').evaluate(el=>el.remove());
+
+  assert.deepEqual(await input('edit-game'),[]);
+  await held();
+  await page.evaluate(()=>{const f=window.__sectionFeedback;f.setSound(false);f.setSound(true);});
+  await release();
+  assert.deepEqual(await sounds(),[],'Re-enabling sound does not reacquire an old Y request');
+
+  assert.deepEqual(await input('edit-game',[2,2,9]),[]);
+  await held();await release();
+  assert.deepEqual(await sounds(),[],'Stale feedback stamps do not cancel a permitted recognition read');
+
+  await clear();
+  await button.tap();
+  await held();await release('failed','Fixture game recognition rejected');
+  assert.deepEqual(await sounds(),[]);
+
+  await clear();
+  const before=await calls();
+  const background=await page.evaluate(()=>{
+    const f=window.__fixture;
+    const count=f.gameRefreshFeedback.background;
+    window.dispatchEvent(new CustomEvent('ipc:game.target.changed'));
+    return count;
+  });
+  await page.waitForFunction(before=>window.__fixture.gameRefreshFeedback.background>before,background);
+  assert.equal(await calls(),before);
+  assert.deepEqual(await sounds(),[],'Background detection has no button activation');
+
+  assert.deepEqual(await input('edit-game'),[]);
+  await held();
+  await input('back');
+  await quick.waitFor({state:'detached'});
+  await input('edit-game');
+  await button.waitFor();
+  await clear();
+  await release('ok',null);
+  assert.equal(await calls(),8);
+  assert.deepEqual(await sounds(),[],'Closing and reopening retires the original refresh');
+
+  assert.deepEqual(await input('edit-game'),[]);
+  await held();
+  await page.evaluate(()=>{window.__fixture.game=null;});
+  await release('ok','刷新完成，当前未识别游戏');
+  assert.equal(await calls(),9);
+  assert.deepEqual(await sounds(),expected('DefaultOk'),'An authoritative no-game result still completes the refresh');
+}
+
 async function gameSpeedFeedback(page,input,expected){
   await page.evaluate(()=>{window.__fixture.gameSpeedFeedback={calls:[]};});
   await input('edit-game');
@@ -3281,7 +3387,7 @@ async function wallpaperPositionFeedback(page,input,expected){
 }
 try{
   browser=await chromium.launch({headless:true,executablePath:process.env.YMCC_UI_BROWSER_EXE||'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'});
-  for(const height of [720,800])for(const [route,mode] of [['/fan'],['/sleep'],['/settings'],['/settings','wallpaper-position'],['/settings','theme-covered'],['/button-mapping'],['/button-mapping','shortcuts'],['/button-mapping','calibration'],['/touch-mouse'],['/gyro-motion'],['/schedule','dedicated'],['/schedule','top'],['/schedule','rules'],['/schedule','simulation'],['/schedule','choices'],['/schedule','choices-conflicts'],['/schedule','choices-ccd'],['/rtss'],['/radial'],['/steam'],['/steam','wallpaper'],['/quick','scanner'],['/quick','trainer-feedback'],['/quick','game-speed'],['/quick','opti'],['/quick','lossless'],['/quick','music'],['/quick','music-volume'],['/quick','launch-menu'],['/quick','display-topology']]){
+  for(const height of [720,800])for(const [route,mode] of [['/fan'],['/sleep'],['/settings'],['/settings','wallpaper-position'],['/settings','theme-covered'],['/button-mapping'],['/button-mapping','shortcuts'],['/button-mapping','calibration'],['/touch-mouse'],['/gyro-motion'],['/schedule','dedicated'],['/schedule','top'],['/schedule','rules'],['/schedule','simulation'],['/schedule','choices'],['/schedule','choices-conflicts'],['/schedule','choices-ccd'],['/rtss'],['/radial'],['/steam'],['/steam','wallpaper'],['/quick','scanner'],['/quick','trainer-feedback'],['/quick','game-speed'],['/quick','game-refresh'],['/quick','opti'],['/quick','lossless'],['/quick','music'],['/quick','music-volume'],['/quick','launch-menu'],['/quick','display-topology']]){
     if(routeFilter&&route!==routeFilter)continue;
     if(modeFilter&&mode!==modeFilter)continue;
     const name=`${route}${mode?' '+mode:''} 1280x${height}`;
@@ -3298,7 +3404,7 @@ try{
       if(mode==='scanner'){params.set('trainerMenu','scanner-close');params.set('controllerScope','global');}
       if(mode==='trainer-feedback'){params.set('trainerMenu','launch-uncertain');params.set('controllerScope','global');}
       if(mode==='lossless'){params.set('trainerMenu','lossless-xbox');params.set('controllerScope','global');}
-      if(mode==='opti'||mode==='launch-menu'||mode==='display-topology'||mode==='game-speed')params.set('controllerScope','global');
+      if(mode==='opti'||mode==='launch-menu'||mode==='display-topology'||mode==='game-speed'||mode==='game-refresh')params.set('controllerScope','global');
       if(mode?.startsWith('choices'))params.set('controllerScope','global');
       if(mode==='calibration')params.set('controllerScope','global');
       if(mode==='choices-ccd'){
@@ -3361,6 +3467,7 @@ try{
         else if(mode==='scanner')await valueScannerFeedback(page,input,expected);
         else if(mode==='trainer-feedback')await trainerMenuFeedback(page,input,expected);
         else if(mode==='game-speed')await gameSpeedFeedback(page,input,expected);
+        else if(mode==='game-refresh')await gameRefreshFeedback(page,input,expected);
         else if(mode==='opti')await optiPickerFeedback(page,input,expected);
         else if(mode==='lossless')await losslessFeedback(page,input,expected);
         else if(mode==='music')await musicControlsFeedback(page,input,expected);

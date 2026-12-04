@@ -11,6 +11,7 @@ import {
   type DetectedGame,
 } from '@/bridge/gamedetect';
 import { on as onIpc } from '@/bridge/ipc';
+import { captureKeyFeedbackGamepadPower, type KeyFeedbackScope } from '@/bridge/keyFeedback';
 import { focusGamepadElement, setGamepadFocused, getGamepadViewportSafeArea } from '@/gamepad/focus';
 import { getLockedGameTarget, isGameTargetSame, unlockGameTarget } from '@/bridge/gameQuickSession';
 
@@ -35,7 +36,9 @@ const game = ref<DetectedGame | null>(null);
 const summonCandidate = ref<SummonCandidate | null>(null);
 const gameIdentifying = ref(false);
 const gameRuleMenu = ref<'quick' | null>(null);
-const quickActions = shallowRef<typeof import('@/components/GameQuickActions.vue')['default'] | null>(null);
+type QuickActions = typeof import('@/components/GameQuickActions.vue')['default'];
+const quickActions = shallowRef<QuickActions | null>(null);
+const quickPanel = shallowRef<InstanceType<QuickActions> | null>(null);
 const quickLoadFailed = ref(false);
 const gameRuleTriggerEl = ref<HTMLElement | null>(null);
 const gameRulePanelEl = ref<HTMLElement | null>(null);
@@ -51,7 +54,7 @@ let activeSummonGeneration = 0;
 let blockedSummonPid = 0;
 let refreshAfterIdentification = false;
 let menuResizeObserver: ResizeObserver | null = null;
-let quickRefreshPending = false;
+let quickRefreshPending: { power: KeyFeedbackScope | null } | null = null;
 
 function updateGameMenuViewport(): void {
   const panel = gameRulePanelEl.value;
@@ -165,7 +168,7 @@ watch(gameRuleMenu, (menu, _previous, onCleanup) => {
   menuResizeObserver = null;
   if (!menu) return;
   let current = true;
-  onCleanup(() => { current = false; quickRefreshPending = false; });
+  onCleanup(() => { current = false; quickRefreshPending = null; });
   quickLoadFailed.value = false;
   nextTick(() => {
     if (!current || !gameRulePanelEl.value) return;
@@ -176,10 +179,12 @@ watch(gameRuleMenu, (menu, _previous, onCleanup) => {
   });
   const ready = () => {
     focusGameRulePanel();
-    if (quickRefreshPending) {
-      quickRefreshPending = false;
-      void nextTick(() => { if (current && gameRuleMenu.value) window.dispatchEvent(new CustomEvent('game-quick-refresh')); });
-    }
+    void nextTick(() => {
+      const pending = quickRefreshPending;
+      if (!current || !gameRuleMenu.value || !pending) return;
+      quickRefreshPending = null;
+      void quickPanel.value?.refreshGame(pending.power);
+    });
   };
   if (quickActions.value) ready();
   else void import('@/components/GameQuickActions.vue').then(({ default: panel }) => {
@@ -355,10 +360,10 @@ function onGamepadEdit(e: Event): void {
   e.preventDefault();
   if (!gameRuleMenu.value) {
     openGameRuleRoot();
-  } else if (quickActions.value) {
-    window.dispatchEvent(new CustomEvent('game-quick-refresh'));
+  } else if (quickPanel.value) {
+    void quickPanel.value.refreshGame(captureKeyFeedbackGamepadPower());
   } else if (!quickLoadFailed.value) {
-    quickRefreshPending = true;
+    quickRefreshPending ??= { power: captureKeyFeedbackGamepadPower() };
   }
 }
 
@@ -412,6 +417,7 @@ onUnmounted(() => {
         <component
           :is="quickActions"
           v-if="quickActions"
+          ref="quickPanel"
           :game="game"
           :open="gameRuleMenu === 'quick'"
           @status="({ message, error }) => { statusMsg = message || ''; errMsg = error || ''; }"
