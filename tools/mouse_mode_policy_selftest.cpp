@@ -41,10 +41,11 @@ static std::uint64_t GetTickCount64(){return 0;}
 static std::string mouseModeSelectedBackend(){return "joyxoff";}
 static bool desktopMousePhysicalDeck(){return applicationPhysicalDeck;}
 static bool captureSharedPowerLifecycle(ymcc::sleeppower::SharedPowerV1&){return applicationPowerReady;}
-static bool nativeDesktopMouseSupported(){return false;}
-static int nativeDesktopMouseState(){return 0;}
-struct NativeDesktopMouseRequest {};
+static bool applicationIsolationSupported=false;
+static bool nativeDesktopMouseSupported(){return applicationIsolationSupported;}
+struct NativeDesktopMouseRequest { std::atomic<int> input{0}; };
 static std::atomic<std::shared_ptr<const NativeDesktopMouseRequest>> g_nativeDesktopMouseRequest;
+static int nativeDesktopMouseState(){const auto r=g_nativeDesktopMouseRequest.load();return r?r->input.load():0;}
 static bool nativeDesktopMouseRequestMatches(const NativeDesktopMouseRequest&){return false;}
 static auto nativeDesktopMouseCandidate(std::uint64_t){struct Candidate{bool singlePad;std::uint64_t ticket;};return std::shared_ptr<const Candidate>{};}
 static std::string inputHostConfiguredPersona(){return "disabled";}
@@ -89,6 +90,49 @@ static bool ymSettingsPatchSection(const char* section,const json& patch,const s
 static unsigned cases=0;
 static void need(bool v,const char* reason){if(!v)throw std::runtime_error(reason);++cases;}
 static bool until(const std::function<bool()>& f){const auto end=std::chrono::steady_clock::now()+std::chrono::seconds(4);while(std::chrono::steady_clock::now()<end){if(f())return true;std::this_thread::sleep_for(std::chrono::milliseconds(5));}return false;}
+
+static void isolationStopCases(){
+ applicationIsolationSupported=true;
+ auto request=std::make_shared<NativeDesktopMouseRequest>();
+ g_nativeDesktopMouseRequest.store(request);
+ for(bool ymcc:{false,true})for(const auto mode:{Mode::Auto,Mode::On})for(const int state:{ExclusiveInputStopping,ExclusiveInputYielding}){
+  g_desktopMouseBackendSelected=ymcc;g_mousePolicyMode=mode==Mode::Auto?1:2;request->input=state;
+  applicationForeground={};applicationForeground.foregroundPending=true;
+  const auto backend=ymcc?"ymcc":"joyxoff";
+  const auto identityReads=applicationForegroundReads;
+  const auto first=mouseModeObserveForeground();
+  ++g_desktopMouseFocusEpoch;
+  need(first==mouseModeObserveForeground(),"isolation-stop-is-independent-of-foreground-epoch");
+  need(!awaitForeground(mode,first)&&std::string_view(decide(mode,first).reason)=="desktop_exclusive_input_lost",
+       "isolation-stop-uses-source-revocation-not-foreground-unknown");
+  Runtime worker;
+  std::atomic<bool> active{true},fail{true};
+  std::atomic<unsigned> attempts{0},observations{0};
+  std::atomic<std::uint64_t> tick{0};
+  Deps deps;
+  deps.observe=[&]{++g_desktopMouseFocusEpoch;++observations;return mouseModeObserveForeground();};
+  deps.apply=[&](bool on,const auto& valid){
+   const bool current=!on&&valid();
+   const bool ok=current&&!fail.load();
+   if(current)++attempts;
+   if(ok)active=false;
+   return Json{{"ok",ok},{"on",active.load()},{"stateKnown",true},{"controlAllowed",true},{"backend",backend}};
+  };
+  deps.now=[&]{return std::chrono::steady_clock::time_point{std::chrono::milliseconds(tick.load())};};
+  worker.start(std::move(deps),mode);
+  worker.desktopProviderAvailable();
+  need(until([&]{return worker.state().value("policyReason",std::string{})=="desktop_exclusive_input_lost";})&&attempts==1&&active,
+       "isolation-stop-dispatches-even-as-focus-changes-on-every-read");
+  tick=999;const auto before=observations.load();worker.desktopProviderAvailable();
+  need(until([&]{return observations>before;})&&attempts==1,"focus-change-does-not-accelerate-isolation-stop-retry");
+  tick=1000;fail=false;worker.desktopProviderAvailable();
+  need(until([&]{return !active.load()&&worker.state().value("ok",false);})&&attempts==2,
+       "isolation-stop-retry-confirms-provider-closed");
+  worker.stop();
+  need(applicationForegroundReads==identityReads,"isolation-stop-does-not-read-or-classify-foreground");
+ }
+ g_nativeDesktopMouseRequest.store({});g_desktopMouseBackendSelected=false;g_mousePolicyMode=1;applicationIsolationSupported=false;
+}
 
 static std::vector<std::string> releaseRetryScenarios;
 struct ReleaseRetryFixture {
@@ -507,6 +551,10 @@ int main(int argc,char** argv){try{
  if(argc!=1){
   if(argc!=3||std::string(argv[1])!="--selected")throw std::runtime_error("unknown-mouse-policy-selection");
   const std::string selection=argv[2],prefix="release-retry:";
+  if(selection=="isolation-stop"){
+   isolationStopCases();
+   std::cout<<Json{{"status","PASS"},{"cases",cases},{"selection",selection},{"hardware","NOT_TOUCHED"}}.dump();return 0;
+  }
   if(selection=="mode-save"){
    requestRegression::saveCases();
    std::cout<<Json{{"status","PASS"},{"cases",cases},{"selection",selection}}.dump();return 0;
@@ -526,6 +574,7 @@ int main(int argc,char** argv){try{
  windowed.game=full.game=true;windowed.identityKnown=full.identityKnown=true;windowed.foregroundImage=full.foregroundImage="c:/games/title.exe";
  need(decide(Mode::Auto,desktop).on,"confirmed-desktop-enable");need(!decide(Mode::Auto,windowed).on,"windowed-game-off");need(!decide(Mode::Auto,full).on,"fullscreen-game-off");need(!decide(Mode::Auto,ymcc).on,"ymcc-pauses-auto");need(!decide(Mode::Auto,unknown).on,"null-foreground-never-desktop");need(!decide(Mode::On,full).on,"manual-on-yields-in-game");need(!decide(Mode::Off,desktop).on,"manual-off-ignores-desktop");auto sd=desktop;sd.steam=true;need(!decide(Mode::On,sd).on,"sd-admission-before-manual-on");
  applicationScopeCases();
+ isolationStopCases();
  auto virtualDesktop=desktop;virtualDesktop.desktopOnly=true;virtualDesktop.virtualController=true;
  for(const auto mode:{Mode::On,Mode::Auto}){
   const auto decision=decide(mode,virtualDesktop);

@@ -123,6 +123,7 @@ inline Decision decide(Mode m,const Context& c){
  if(c.game||c.gameRunning)return {false,"game","game_foreground"};
  if(c.emulator)return {false,"emulator","emulator_foreground"};
  if(c.gameLibrary)return {false,"game-library","game_library_foreground"};
+ if(exclusiveProviderStopping(c.exclusiveInput))return {false,"unknown","desktop_exclusive_input_lost"};
  if(c.desktopOnly||c.exclusiveDesktop){
   if(!c.desktopDeckKnown)return {false,"unknown","desktop_input_owner_unconfirmed"};
   if(!c.identityKnown||!c.classificationKnown)return {false,"unknown","game_classification_unconfirmed"};

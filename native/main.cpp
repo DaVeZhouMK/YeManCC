@@ -71776,7 +71776,10 @@ static void CALLBACK mousePolicyForegroundEvent(HWINEVENTHOOK,DWORD,HWND,LONG,LO
     }
     steamControllerCursorForegroundChanged();
     steamWallpaperForegroundSignal();
-    g_mousePolicy.wake();
+    const auto request=g_nativeDesktopMouseRequest.load(std::memory_order_acquire);
+    if(request&&ymcc::mousePolicy::exclusiveProviderStopping(request->input.load(std::memory_order_acquire)))
+        g_mousePolicy.desktopProviderAvailable(); // notify without invalidating the source-owned stop
+    else g_mousePolicy.wake();
 }
 static json mousePolicyGet() {
     std::lock_guard lock(g_mouseModeMx);
@@ -72621,6 +72624,16 @@ static ymcc::mousePolicy::Context mouseModeObserveForeground() {
     if(desktopOnly&&enabled&&!physicalDeck&&powerReady)desktopMouseRefreshDeckProof(desktopPower);
     const bool summon=enabled&&GetTickCount64()<g_desktopMouseSummonUntil.load(std::memory_order_acquire);
     const bool steam=desktopOnly&&enabled?deck==DeckState::Owned:mouseModeSteamDeckBlocked();
+    const int exclusiveInput=exclusiveDesktop?nativeDesktopMouseState():0;
+    if(exclusiveProviderStopping(exclusiveInput)){
+        // The isolation owner already revoked output. Do not read or bind a
+        // window before stopping the provider and returning the physical pad.
+        Context stop;
+        stop.desktopOnly=desktopOnly;stop.exclusiveDesktop=true;stop.exclusiveInput=exclusiveInput;
+        stop.powerReady=powerReady;stop.steam=steam;stop.ymcc=summon;stop.physicalDeck=physicalDeck;
+        stop.desktopBoundary=epochAtStart;stop.desktopSafety=safetyAtStart;
+        return stop;
+    }
     const bool async=(desktopScoped||automatic)&&enabled&&!physicalDeck&&!summon&&powerReady&&!steam&&(!desktopOnly||deck==DeckState::Clear);
     auto context=async?desktopMouseObserveIdentity(focusAtStart,epochAtStart,desktopOnly,mode):
         observeForeground(steam,enabled&&!desktopScoped&&!automatic&&!physicalDeck&&!summon&&powerReady);
@@ -72649,7 +72662,7 @@ static ymcc::mousePolicy::Context mouseModeObserveForeground() {
     }
     if(exclusiveDesktop){
         const auto request=g_nativeDesktopMouseRequest.load(std::memory_order_acquire);
-        context.exclusiveInput=nativeDesktopMouseState();
+        context.exclusiveInput=exclusiveInput;
         if(!exclusiveProviderStopping(context.exclusiveInput)&&
            (inputHostConfiguredPersona()!="disabled"||(request&&!nativeDesktopMouseRequestMatches(*request))))
             context.exclusiveInput=-1;
