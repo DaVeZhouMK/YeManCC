@@ -922,13 +922,21 @@ function moveGameMenuFocus(menu: HTMLElement, base: HTMLElement, dy: number): HT
 function playDirectionalFocusChange(previous: Element | null): void {
   const target = document.activeElement;
   if (target === previous || !(target instanceof HTMLElement) || !target.matches(FOCUSABLE) ||
-      target.matches(':disabled') || target.closest('[hidden], [inert], [aria-hidden="true"], [aria-disabled="true"], [data-gp-ignore], [data-gp-disable-nav-sounds]')) return;
-  sendKeyFeedback('BasicNav', target);
+      target.closest('[data-gp-disable-nav-sounds]')) return;
+  const power = captureKeyFeedbackPower();
+  if (!power || !isGamepadFocusCandidate(target)) return;
+  // A synchronous focus handler can change the active layer. Check the one
+  // resulting target, not the full candidate list or pre-move measurements.
+  const modal = topGamepadModal(document);
+  const menu = target.closest(GAMEPAD_DROPDOWN_MENU);
+  if (menu ? menu !== openGamepadDropdown(modal)?.menu : modal && (target === modal || !modal.contains(target))) return;
+  sendKeyFeedback('BasicNav', target, power);
 }
 
-function moveFocus(dx: number, dy: number) {
+function moveFocus(dx: number, dy: number, modal = topGamepadModal(document)) {
   const before = document.activeElement;
-  if (offerPageCommand(dx < 0 ? 'nav-left' : dx > 0 ? 'nav-right' : dy < 0 ? 'nav-up' : 'nav-down')) {
+  if ((!modal || modal.contains(before)) &&
+      offerPageCommand(dx < 0 ? 'nav-left' : dx > 0 ? 'nav-right' : dy < 0 ? 'nav-up' : 'nav-down')) {
     playDirectionalFocusChange(before);
     return;
   }
@@ -1555,15 +1563,16 @@ function dispatchNativeUiAction(opts: GamepadEngineOptions, action: NativeUiActi
     else if (dy !== 0) { cancelPerformanceSliderEdit(); sliderEditMode = false; }
     return;
   }
-  const ddTrigger = openGamepadDropdown(topGamepadModal(document))?.trigger;
+  const modal = topGamepadModal(document);
+  const ddTrigger = openGamepadDropdown(modal)?.trigger;
   if (ddTrigger) {
     if (dy !== 0) {
       ddTrigger.dispatchEvent(new CustomEvent('gp:dropdown-nav', { bubbles: true, detail: { dir: dy } }));
     }
     return;
   }
-  if (dx !== 0) moveFocus(dx, 0);
-  else if (dy !== 0) moveFocus(0, dy);
+  if (dx !== 0) moveFocus(dx, 0, modal);
+  else if (dy !== 0) moveFocus(0, dy, modal);
 }
 
 // ── 主循环 ──

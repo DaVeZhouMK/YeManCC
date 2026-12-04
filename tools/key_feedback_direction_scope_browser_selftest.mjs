@@ -1,0 +1,144 @@
+// Real MonitorOutputSettings + Native UI input receiver, with memory-only IPC.
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { createServer } from 'node:http';
+import { createRequire } from 'node:module';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fingerprints, listenBootFixture, repo } from './boot_modes_fixture/harness.mjs';
+
+assert(process.argv[2], 'Specify a fresh evidence directory');
+const out = path.resolve(process.argv[2]), preview = path.join(out, 'preview');
+fs.mkdirSync(out);
+const template = 'tools/ymcc_sim/global/ui-navigation/templates';
+fs.cpSync(path.join(repo, template), preview, { recursive: true, errorOnExist: true, force: false });
+const built = spawnSync(process.execPath, [path.join(preview, 'build.mjs')], {
+  cwd: repo, env: { ...process.env, YMCC_UI_SOURCE_ROOT: repo, YMCC_UI_INCLUDE_LIBRARY_ENTRY: '0' }, stdio: 'inherit',
+});
+if (built.error) throw built.error;
+assert.equal(built.status, 0, 'Production preview build');
+const modules = process.env.YMCC_UI_BROWSER_MODULE_DIR || 'C:/Users/DaVe/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules';
+const { chromium } = createRequire(path.join(modules, '_direction-scope.cjs'))('playwright');
+const types = { '/product.html': 'text/html', '/product.js': 'text/javascript', '/product.css': 'text/css' };
+const server = createServer((req, res) => {
+  const name = new URL(req.url, 'http://127.0.0.1').pathname;
+  if (!Object.hasOwn(types, name)) { res.writeHead(404).end(); return; }
+  res.setHeader('Content-Type', types[name] + '; charset=utf-8');
+  res.end(fs.readFileSync(path.join(preview, 'site', name.slice(1))));
+});
+const cases = [], errors = [];
+const sourceHashes = fingerprints(['src/gamepad/engine.ts', 'src/gamepad/controlScope.ts', 'src/components/MonitorOutputSettings.vue',
+  'src/components/Dropdown.vue', `${template}/build.mjs`, `${template}/entry.ts`, 'tools/key_feedback_direction_scope_browser_selftest.mjs']);
+let browser;
+try {
+  await listenBootFixture(server);
+  const origin = `http://127.0.0.1:${server.address().port}`;
+  browser = await chromium.launch({ channel: 'msedge', headless: true });
+  for (const height of [720, 800]) {
+    const page = await browser.newPage({ viewport: { width: 1280, height }, hasTouch: true });
+    page.setDefaultTimeout(8000);
+    page.on('pageerror', err => errors.push(err.message));
+    await page.route('**/*', route => route.request().url().startsWith(origin + '/') || route.request().url().startsWith('data:') ? route.continue() : route.abort());
+    await page.goto(origin + '/product.html?route=%2Frtss&nativeWidth=1&sectionFeedback=1&controllerScope=global');
+    await page.waitForFunction(() => window.__previewReady);
+    await page.evaluate(() => {
+      const state = { phase: 'ready', known: true, generation: 3, suspendSerial: 2, observedNotificationSequence: 10,
+        publicationRevision: 10, notificationPending: false, hardwareWritesAllowed: true, inputReady: true, hibernateAvailable: true };
+      window.__uiPowerFixture.state = state;
+      window.__emitNativeEvent('power.lifecycleChanged', state);
+      window.__sectionFeedback.start(false);
+    });
+    const power = [3,2,10];
+    await page.waitForFunction(stamp => JSON.stringify(window.__sectionFeedback.scope()) === JSON.stringify(stamp), power);
+    let seq = 0;
+    const input = (action, stamp = power) => page.evaluate(async ({ action, stamp, uiSeq }) => {
+      const f = window.__sectionFeedback;
+      f.sounds.length = 0;
+      window.dispatchEvent(new CustomEvent('ipc:gamepad.ui-input', { detail: { action, uiSeq, repeat: false,
+        provenance: { session: 'direction-scope', keyFeedbackPower: stamp } } }));
+      while (f.pending()) await new Promise(requestAnimationFrame);
+      return f.sounds.slice();
+    }, { action, stamp, uiSeq: ++seq });
+    const cue = name => [{ cue: name, document: 'section-feedback', power }];
+    const active = control => control.evaluate(el => el === document.activeElement);
+    await page.locator('[data-monitor-edit]').focus();
+    assert.deepEqual(await input('confirm'), cue('ShowModal'));
+    const modal = page.getByRole('dialog', { name: '编辑自定义监控' });
+    const selected = modal.locator('[data-monitor-template][aria-pressed="true"]');
+    const picture = modal.locator('.monitor-image-underlay--top .dd-trigger');
+    await selected.focus();
+    await picture.waitFor();
+    const writes = () => page.evaluate(() => window.__monitorWriteFixture.writes.length);
+    const priorWrites = await writes();
+    assert.deepEqual(await input('nav-down'), cue('BasicNav'));
+    assert.equal(await active(picture), true);
+    assert.deepEqual(await input('nav-up'), cue('BasicNav'));
+    assert.equal(await active(selected), true);
+    assert.deepEqual(await input('nav-down', [2,2,10]), [], 'Stale power must not sound a real focus move');
+    assert.equal(await active(picture), true);
+    assert.deepEqual(await input('confirm'), cue('DefaultOk'));
+    const list = page.locator('[role="listbox"][data-gp-dropdown-menu]:not([inert])');
+    await list.waitFor();
+    assert.deepEqual(await input('nav-down'), cue('BasicNav'));
+    assert.equal(await list.evaluate(el => el.contains(document.activeElement)), true);
+    assert.deepEqual(await input('back'), cue('DefaultOk'));
+    assert.equal(await active(picture), true);
+    cases.push({ height, path: 'monitor template and picture navigation; stale stamp and owned dropdown' });
+
+    const cover = page.locator('#direction-cover button');
+    async function addCover(onFocusSelector) {
+      await page.evaluate(onFocusSelector => {
+        const add = () => {
+          const layer = document.createElement('div');
+          layer.id = 'direction-cover';
+          layer.dataset.gpModal = 'direction-cover';
+          layer.style.cssText = 'position:fixed;inset:0;z-index:99999';
+          const button = document.createElement('button');
+          button.textContent = 'Cover'; layer.append(button); document.body.append(layer);
+        };
+        if (onFocusSelector) document.querySelector(onFocusSelector).addEventListener('focus', add, { once: true, capture: true });
+        else add();
+      }, onFocusSelector);
+    }
+    const uncover = () => page.locator('#direction-cover').evaluate(el => el.remove());
+    await selected.focus();
+    await addCover(null);
+    const coveredInput = await input('nav-down');
+    assert.equal(await active(cover), true, 'A page command stole focus from the top modal');
+    assert.deepEqual(coveredInput, cue('BasicNav'), 'Only reaching the top modal control may make a cue');
+    await uncover();
+    cases.push({ height, path: 'page command cannot claim a covered source' });
+
+    await selected.focus();
+    await addCover('.monitor-image-underlay--top .dd-trigger');
+    assert.deepEqual(await input('nav-down'), [], 'A target covered synchronously during focus cannot make a cue');
+    await cover.waitFor();
+    await uncover();
+    cases.push({ height, path: 'new cover during page-command focus rejects the underlying navigation cue' });
+
+    await picture.focus();
+    assert.deepEqual(await input('confirm'), cue('DefaultOk'));
+    await list.waitFor();
+    await addCover('[role="listbox"][data-gp-dropdown-menu]:not([inert])');
+    assert.deepEqual(await input('nav-down'), [], 'A teleported option cannot sound once the trigger loses the top modal');
+    await cover.waitFor();
+    assert.deepEqual(await input('nav-down'), cue('BasicNav'));
+    assert.equal(await active(cover), true, 'The next direction stays in the new modal');
+    await uncover();
+    assert.deepEqual(await input('back'), cue('DefaultOk'));
+    await list.waitFor({ state: 'hidden' });
+    assert.equal(await writes(), priorWrites, 'Navigation and dropdown back must not write preferences');
+    assert.deepEqual(await page.evaluate(() => window.__previewErrors), []);
+    cases.push({ height, path: 'new cover during dropdown focus rejects the underlying navigation cue' });
+    await page.close();
+  }
+  assert.deepEqual(errors, []);
+  console.log(JSON.stringify({ passed: cases.length }));
+} catch (error) {
+  errors.push(String(error));
+  throw error;
+} finally {
+  await browser?.close();
+  if (server.listening) await new Promise(resolve => server.close(resolve));
+  fs.writeFileSync(path.join(out, 'result.json'), JSON.stringify({ cases, errors, sourceHashes }, null, 2));
+}

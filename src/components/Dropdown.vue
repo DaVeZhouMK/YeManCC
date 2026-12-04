@@ -284,7 +284,8 @@ function select(i: number, power: FeedbackPower, menu: HTMLElement | null | unde
 }
 
 function move(dir: 1 | -1, gamepad = false) {
-  if (!open.value || props.disabled || !menuEl.value || menuEl.value.inert) return;
+  const menu = menuEl.value;
+  if (!open.value || props.disabled || !menu || menu.inert) return;
   const n = props.options.length;
   if (n === 0) return; // 选项为空：不导航，避免除零/越界（2026-08-05 修复）
   // 选项列表在打开期间可能被父组件改短：先钳到合法范围再取模，避免指向陈旧下标
@@ -295,13 +296,13 @@ function move(dir: 1 | -1, gamepad = false) {
   }
   if (props.options[i].disabled) return;
   highlight.value = i;
-  const el = menuEl.value?.querySelectorAll<HTMLElement>('.dd-option')[i];
+  const el = menu.querySelectorAll<HTMLElement>('.dd-option')[i];
   if (el) {
     const before = document.activeElement;
     focusGamepadElement(el);
     if (gamepad && before !== el && document.activeElement === el) {
       const power = captureKeyFeedbackGamepadPower();
-      if (power) sendKeyFeedback('BasicNav', triggerEl.value, power);
+      if (power && ownsMenu(menu) && isControlAvailable(el)) sendKeyFeedback('BasicNav', triggerEl.value, power);
     }
   }
 }
