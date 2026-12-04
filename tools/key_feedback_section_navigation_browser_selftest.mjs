@@ -2643,6 +2643,119 @@ async function losslessFeedback(page,input,expected){
   assert.deepEqual(await snapshot(),beforeSwitch);
 }
 
+async function trainerMenuFeedback(page,input,expected){
+  await input('edit-game');
+  const entry=page.locator('[data-gp-game-control="trainer-menu"]');
+  const dialog=page.locator('[data-trainer-menu]');
+  const launch=dialog.locator('button[data-gp-row="0"]');
+  const manager=dialog.locator('button[data-gp-row="1"]');
+  const scan=dialog.locator('[data-trainer-value-scan]');
+  const ce=dialog.locator('[data-trainer-ce]');
+  const auto=dialog.locator('button[aria-pressed]');
+  const cancel=dialog.locator('.trainer-menu-cancel');
+  const active=control=>control.evaluate(el=>el===document.activeElement);
+  const sounds=()=>page.evaluate(()=>window.__sectionFeedback.sounds.slice());
+  const clear=()=>page.evaluate(()=>{window.__sectionFeedback.sounds.length=0;});
+  const cover=()=>page.evaluate(()=>{
+    const node=document.createElement('div');node.dataset.gpModal='trainer-cover';node.style.height='10px';document.body.append(node);
+  });
+  const uncover=()=>page.locator('[data-gp-modal="trainer-cover"]').evaluate(el=>el.remove());
+  const shut=()=>dialog.waitFor({state:'detached'});
+  const arm=(kind,reply)=>page.evaluate(({kind,reply})=>{
+    window.__fixture.trainerFeedback??={writes:[],dispatches:[]};
+    window.__fixture.trainerFeedback[kind]=reply;
+  },{kind,reply});
+  const pending=()=>page.waitForFunction(()=>!!window.__fixture.trainerFeedback?.release);
+  const release=()=>page.evaluate(()=>window.__fixture.trainerFeedback.release());
+  async function open(stamp){
+    await entry.focus();
+    assert.deepEqual(await input('confirm',stamp),stamp?[]:expected('ShowModal'));
+    await dialog.waitFor();await scan.waitFor();
+    assert.equal(await active(launch),true);
+  }
+
+  await page.locator('[data-gp-game-control="fsr-import"]').focus();
+  assert.deepEqual(await input('nav-down'),expected('BasicNav'));
+  assert.equal(await active(entry),true);
+  assert.deepEqual(await input('confirm'),expected('ShowModal'),'Trainer presentation owns A');
+  await dialog.waitFor();await scan.waitFor();
+  for(const control of [manager,scan,ce,auto,cancel]){
+    assert.deepEqual(await input('nav-down'),expected('BasicNav'));
+    assert.equal(await active(control),true);
+  }
+  await cover();
+  assert.deepEqual(await input('back'),[]);
+  await page.keyboard.press('Escape');
+  await manager.evaluate(el=>el.click());
+  await auto.evaluate(el=>el.click());
+  await scan.evaluate(el=>el.click());
+  assert.equal(await dialog.isVisible(),true,'The covered trainer cannot consume return or act');
+  assert.equal(await page.locator('[data-value-scan]').count(),0);
+  assert.deepEqual(await page.evaluate(()=>window.__trainerLaunchUi?.dispatches??[]),[]);
+  await uncover();
+  assert.deepEqual(await input('back'),expected('HideModal'));await shut();
+  assert.equal(await active(entry),true);
+
+  await open([2,2,9]);
+  assert.deepEqual(await input('back'),[]);await shut();
+  await open();await cancel.focus();
+  assert.deepEqual(await input('confirm'),expected('HideModal'));await shut();
+  await clear();await entry.tap();await dialog.waitFor();
+  assert.deepEqual(await sounds(),expected('ShowModal'));
+  await clear();await cancel.tap();await shut();
+  assert.deepEqual(await sounds(),expected('HideModal'));
+
+  await open();
+  assert.equal(await auto.getAttribute('aria-pressed'),'true');
+  await arm('writeReply','reject');await auto.focus();assert.deepEqual(await input('confirm'),[]);
+  await pending();await release();await page.waitForFunction(()=>document.querySelector('[data-trainer-menu] button[aria-pressed]:enabled'));
+  assert.equal(await auto.getAttribute('aria-pressed'),'true');assert.deepEqual(await sounds(),[]);
+  await arm('writeReply','accept');await clear();await auto.tap();await pending();await cover();await release();
+  await page.waitForFunction(()=>document.querySelector('[data-trainer-menu] button[aria-pressed="false"]:enabled'));
+  assert.deepEqual(await sounds(),[],'A saved setting behind another modal stays silent');
+  await uncover();
+  await arm('writeReply','accept');await auto.focus();assert.deepEqual(await input('confirm'),[]);
+  await pending();await release();await page.waitForFunction(()=>document.querySelector('[data-trainer-menu] button[aria-pressed="true"]:enabled'));
+  assert.deepEqual(await sounds(),expected('ToggleOn'));
+  await arm('writeReply','accept');await clear();await auto.tap();await pending();await release();
+  await page.waitForFunction(()=>document.querySelector('[data-trainer-menu] button[aria-pressed="false"]:enabled'));
+  assert.deepEqual(await sounds(),expected('ToggleOff'));
+  assert.deepEqual(await page.evaluate(()=>window.__fixture.trainerFeedback.writes),[false,false,true,false]);
+
+  for(const result of ['uncertain','unconfirmed-window','reject','confirm','covered','muted','cancelled']){
+    await arm('launchReply',['uncertain','unconfirmed-window','reject'].includes(result)?result:'confirm');
+    await launch.focus();assert.deepEqual(await input('confirm'),[],'Do not confirm a pending trainer launch');
+    await pending();
+    if(result==='covered')await cover();
+    if(result==='muted')await page.evaluate(()=>{const f=window.__sectionFeedback;f.setSound(false);f.setSound(true);});
+    if(result==='cancelled'){
+      assert.deepEqual(await input('confirm'),expected('DefaultOk'),'Explicit cancel acknowledges only the local cancellation decision');
+      assert.deepEqual(await input('confirm'),[],'Repeated cancel does not confirm again');
+    }
+    await release();
+    await page.waitForFunction(()=>document.querySelector('[data-trainer-menu] button[data-gp-row="0"]')?.textContent.includes('启动 Cyberpunk'));
+    assert.deepEqual(await sounds(),result==='confirm'?expected('DefaultOk'):[],result);
+    if(result==='covered')await uncover();
+  }
+  for(const control of [manager,ce]){
+    await arm('launchReply','reject');await clear();await control.tap();await pending();await release();
+    await page.waitForFunction(()=>document.querySelector('[data-trainer-menu] [data-trainer-ce]:enabled'));
+    assert.deepEqual(await sounds(),[]);assert.equal(await dialog.count(),1);
+    await arm('launchReply','confirm');await control.focus();assert.deepEqual(await input('confirm'),[]);
+    await pending();await release();await shut();
+    assert.deepEqual(await sounds(),expected('DefaultOk'),'Only the accepted external launch sounds, not the automatic dismissal');
+    assert.equal(await active(entry),true);await open();
+  }
+  await arm('launchReply','confirm');await launch.focus();assert.deepEqual(await input('confirm'),[]);await pending();
+  assert.deepEqual(await input('back'),expected('HideModal'));await shut();
+  await open();await clear();await release();
+  await page.waitForFunction(()=>document.querySelector('[data-trainer-menu] button[data-gp-row="0"]')?.textContent.includes('启动 Cyberpunk'));
+  assert.deepEqual(await sounds(),[],'A re-opened menu cannot inherit the old launch acknowledgement');
+  assert.deepEqual(await input('back'),expected('HideModal'));await shut();
+  assert.deepEqual(await page.evaluate(()=>window.__fixture.trainerFeedback.dispatches),
+    ['Trainer','Trainer','Trainer','Trainer','Trainer','Trainer','Trainer','Manager','Manager','CheatEngine','CheatEngine','Trainer']);
+}
+
 async function valueScannerFeedback(page,input,expected){
   const trainer=page.locator('[data-gp-game-control="trainer-menu"]');
   const menu=page.locator('[data-trainer-menu]'), entry=menu.locator('[data-trainer-value-scan]');
@@ -2650,7 +2763,7 @@ async function valueScannerFeedback(page,input,expected){
   const active=control=>control.evaluate(el=>el===document.activeElement);
   await input('edit-game');
   await trainer.focus();
-  await input('confirm');
+  assert.deepEqual(await input('confirm'),expected('ShowModal'),'Parent menu owns its presentation');
   await entry.waitFor();
   await entry.focus();
   assert.deepEqual(await input('nav-up'),expected('BasicNav'));
@@ -3031,7 +3144,7 @@ async function wallpaperPositionFeedback(page,input,expected){
 }
 try{
   browser=await chromium.launch({headless:true,executablePath:process.env.YMCC_UI_BROWSER_EXE||'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'});
-  for(const height of [720,800])for(const [route,mode] of [['/fan'],['/sleep'],['/settings'],['/settings','wallpaper-position'],['/settings','theme-covered'],['/button-mapping'],['/button-mapping','shortcuts'],['/button-mapping','calibration'],['/touch-mouse'],['/gyro-motion'],['/schedule','dedicated'],['/schedule','top'],['/schedule','rules'],['/schedule','simulation'],['/schedule','choices'],['/schedule','choices-conflicts'],['/schedule','choices-ccd'],['/rtss'],['/radial'],['/steam'],['/steam','wallpaper'],['/quick','scanner'],['/quick','opti'],['/quick','lossless'],['/quick','music'],['/quick','music-volume'],['/quick','launch-menu'],['/quick','display-topology']]){
+  for(const height of [720,800])for(const [route,mode] of [['/fan'],['/sleep'],['/settings'],['/settings','wallpaper-position'],['/settings','theme-covered'],['/button-mapping'],['/button-mapping','shortcuts'],['/button-mapping','calibration'],['/touch-mouse'],['/gyro-motion'],['/schedule','dedicated'],['/schedule','top'],['/schedule','rules'],['/schedule','simulation'],['/schedule','choices'],['/schedule','choices-conflicts'],['/schedule','choices-ccd'],['/rtss'],['/radial'],['/steam'],['/steam','wallpaper'],['/quick','scanner'],['/quick','trainer-feedback'],['/quick','opti'],['/quick','lossless'],['/quick','music'],['/quick','music-volume'],['/quick','launch-menu'],['/quick','display-topology']]){
     if(routeFilter&&route!==routeFilter)continue;
     if(modeFilter&&mode!==modeFilter)continue;
     const name=`${route}${mode?' '+mode:''} 1280x${height}`;
@@ -3046,6 +3159,7 @@ try{
       if(route==='/touch-mouse')params.set('steamMouseSeed','standard');
       if(mode==='shortcuts'){params.set('shortcutSeed','empty');params.set('shortcutFeedback','1');}
       if(mode==='scanner'){params.set('trainerMenu','scanner-close');params.set('controllerScope','global');}
+      if(mode==='trainer-feedback'){params.set('trainerMenu','launch-uncertain');params.set('controllerScope','global');}
       if(mode==='lossless'){params.set('trainerMenu','lossless-xbox');params.set('controllerScope','global');}
       if(mode==='opti'||mode==='launch-menu'||mode==='display-topology')params.set('controllerScope','global');
       if(mode?.startsWith('choices'))params.set('controllerScope','global');
@@ -3108,6 +3222,7 @@ try{
         const trigger=mode==='top'?page.getByRole('button',{name:'删除当前游戏专属配置'}):page.locator('[data-performance-remove]');
         if(mode==='rules')await gameRulesBackFeedback(page,input,expected);
         else if(mode==='scanner')await valueScannerFeedback(page,input,expected);
+        else if(mode==='trainer-feedback')await trainerMenuFeedback(page,input,expected);
         else if(mode==='opti')await optiPickerFeedback(page,input,expected);
         else if(mode==='lossless')await losslessFeedback(page,input,expected);
         else if(mode==='music')await musicControlsFeedback(page,input,expected);

@@ -66,6 +66,7 @@ const locked = ref<LockedGameTarget | null>(getLockedGameTarget());
 const busy = ref(false);
 const trainerBusy = ref(false);
 const trainerMenuOpen = ref(false);
+let trainerMenuOrigin: KeyFeedbackScope | null = null;
 const trainerCancelRequested = ref(false);
 const trainerStateRevision = ref(0);
 let stopTrainerState: (() => void) | null = null;
@@ -528,14 +529,25 @@ function onTargetLost(event: Event): void {
   syncCurrentTarget(getCurrentGame());
 }
 
+function openTrainerMenu(event: MouseEvent): void {
+  if (trainerMenuOpen.value || disabledForAction.value || !props.open || disposed) return;
+  const modal = topGamepadModal(document);
+  if (modal && !modal.contains(event.currentTarget as HTMLElement)) return;
+  trainerMenuOrigin = captureKeyFeedbackPopupActivation(event);
+  status('');
+  trainerMenuOpen.value = true;
+}
+
 function closeTrainerMenu(): void {
   trainerMenuOpen.value = false;
   if (trainerBusy.value) { trainerCancelRequested.value = true; status('已取消等待启动，已下载文件会保留'); }
 }
 
-async function runTrainer(): Promise<void> {
+async function runTrainer(accepted: () => void): Promise<void> {
   if (trainerBusy.value) {
+    if (trainerCancelRequested.value) return;
     trainerCancelRequested.value = true;
+    accepted();
     const target = trainerOperationTarget;
     if (target) await cancelGameTrainerPreparation(detectedGameName(target), target.path).catch(() => undefined);
     if (target && isActionTargetCurrent(target)) status('已取消修改器启动');
@@ -567,6 +579,7 @@ async function runTrainer(): Promise<void> {
       },
     });
     if (!trainerCancelRequested.value && isActionTargetCurrent(target)) {
+      if (result.action === 'opened' && result.launchConfirmed) accepted();
       status(result.notice || (result.action === 'opened' ? '已打开游戏修改器' : '修改器搜索已完成'));
     }
   } catch (error) {
@@ -1026,10 +1039,10 @@ onBeforeUnmount(() => {
         <img class="lossless-app-icon" :src="losslessAppIcon" alt="" aria-hidden="true" /><span class="quick-lossless-text"><strong>一键插帧-小黄鸭</strong><small role="status" title="仅表示程序运行状态"><span class="lossless-program-dot" :class="{ running:losslessProgram?.known && losslessProgram.running,unknown:!losslessProgram?.known }" aria-hidden="true"></span>{{ losslessHint }}</small></span>
       </button>
       <GameLosslessMenu v-if="losslessMenu" :origin="losslessMenu.origin" :game-name="targetName" :removable="!!losslessState?.profile" :disabled="disabledForAction || losslessReading || !!losslessState?.pending || !losslessState?.controlAvailable" @close="closeLosslessMenu" @action="onLosslessMenuAction" />
-      <button type="button" class="quick-action" data-gp-game-row="actions-2" data-gp-row="2" data-gp-col="0" data-gp-game-control="trainer-menu" :disabled="disabledForAction" :aria-expanded="trainerMenuOpen" aria-haspopup="dialog" @click="status(''); trainerMenuOpen = true">
+      <button type="button" class="quick-action" data-gp-game-row="actions-2" data-gp-row="2" data-gp-col="0" data-gp-game-control="trainer-menu" data-key-feedback-own-cue :disabled="disabledForAction" :aria-expanded="trainerMenuOpen" aria-haspopup="dialog" @click="openTrainerMenu">
         <AppIcon :name="trainerBusy ? 'close' : 'play'" /><span><strong>{{ trainerButtonLabel }}</strong><small>{{ trainerButtonHint }}</small></span>
       </button>
-      <GameTrainerMenu v-if="trainerMenuOpen" :game="targetGame" :game-name="targetName" :has-game="!!targetGame" :busy="trainerBusy" :hint="trainerButtonHint" :message="statusMsg" :error="errMsg" @close="closeTrainerMenu" @launch="runTrainer" @status="onCustomStatus" />
+      <GameTrainerMenu v-if="trainerMenuOpen" :origin="trainerMenuOrigin" :game="targetGame" :game-name="targetName" :has-game="!!targetGame" :busy="trainerBusy" :hint="trainerButtonHint" :message="statusMsg" :error="errMsg" @close="closeTrainerMenu" @launch="runTrainer" @status="onCustomStatus" />
       <div class="quick-speed" :class="{ 'is-disabled': disabledForAction || !targetGame }" data-gp-game-row="actions-2" data-gp-row="2" data-gp-col="1">
         <span class="quick-speed-title"><AppIcon name="speed" /> 游戏变速</span>
         <Dropdown :model-value="speedFactor" :options="speedOptions" placeholder="待确认" :disabled="disabledForAction || !targetGame" aria-label="游戏变速倍率" gp-row="2" gp-col="1" @change="(v) => runSpeed(Number(v))" />

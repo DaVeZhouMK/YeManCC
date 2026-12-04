@@ -413,6 +413,15 @@ export async function invoke(cmd:string,args:any={}){
  if(cmd==='settings.location')return {directory:'G:\\YMCC-H5-Memory',file:'G:\\YMCC-H5-Memory\\yeman-settings.json',backup:'G:\\YMCC-H5-Memory\\yeman-settings.json.bak'};
  if(cmd==='settings.read')return {stamp:String(stamp),unchanged:false,content:files.get(args.path)||JSON.stringify({input:{buttonMapping:{rules:{schemaVersion:2,shortcutRules:fixture().navigationShortcuts||[]}},outputTarget:{persona:'steamdeck',buttonMappingEnabled:true,gyroEnabled:true},gyroMotion:{enabled:true}},rtss:{monitorOutput:{enabled:true,output:'ymcc'}}})};
  if(cmd==='settings.write'){
+  const trainer=fixture()?.trainerFeedback;
+  if(trainer?.writeReply){
+   const value=JSON.parse(args.content).ui?.trainerAutoPrepare;
+   if(typeof value==='boolean'&&value!==args.baseline?.ui?.trainerAutoPrepare){
+    const reply=trainer.writeReply;trainer.writeReply=null;trainer.writes.push(value);
+    await new Promise<void>(resolve=>{trainer.release=()=>{trainer.release=null;resolve();};});
+    if(reply==='reject')return {ok:false,content:files.get(args.path)||JSON.stringify(args.baseline)};
+   }
+  }
   if(settingsFeedback){
    const submitted=JSON.parse(args.content);
    const placement=submitted.ui?.windowPlacement;
@@ -569,6 +578,17 @@ export async function invoke(cmd:string,args:any={}){
    const sent=args.args as string[],at=(key:string)=>sent[sent.indexOf(key)+1],resultPath=at('-ResultPath');
    const pending=JSON.parse(files.get(resultPath)||'{}');if(!pending.requestToken)throw Error('Trainer UI requires durable pending binding');
    ((window as any).__trainerLaunchUi??={dispatches:[]}).dispatches.push([...sent]);
+   const feedback=fixture()?.trainerFeedback;
+   if(feedback?.launchReply){
+    const reply=feedback.launchReply;feedback.launchReply=null;feedback.dispatches.push(at('-Mode'));
+    await new Promise<void>(resolve=>{feedback.release=()=>{feedback.release=null;resolve();};});
+    const base={...pending,pending:false,requestClaimed:true};
+    const windowReceipt=at('-Mode')==='Trainer'?{launchBackend:'desktop-shell',window:reply==='unconfirmed-window'?'unconfirmed':'foreground'}:{};
+    const outcome=reply==='confirm'||reply==='unconfirmed-window'
+     ? {ok:true,pid:2468,...windowReceipt,notice:reply==='confirm'?'修改器窗口已打开':'前台窗口尚未确认'}
+     : reply==='reject'?{ok:false,error:'系统拒绝启动',code:'launch-denied'}:{ok:true,notice:'启动请求已发送，请确认修改器窗口'};
+    files.set(resultPath,JSON.stringify({...base,...outcome}));return {ok:true,pid:9876};
+   }
    files.set(resultPath,JSON.stringify({...pending,pending:false,requestClaimed:true,ok:trainerMenuSeed!=='launch-denied',...(trainerMenuSeed==='launch-denied'?{error:'系统拒绝启动，请确认权限窗口',code:'launch-denied'}:{notice:'启动请求已发送，请确认修改器窗口'})}));
    return {ok:true,pid:9876};
   }
