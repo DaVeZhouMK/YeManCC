@@ -484,6 +484,7 @@ export const app = {
 
 export const paths = {
   desktop: () => invoke<string>('path.desktop'),
+  localAppDataEnvironment: () => invoke<string | null>('env.get', { name: 'LOCALAPPDATA' }),
 };
 
 // ── 日志域（2026-09-09）：陀螺仪 / 虚拟手柄 独立域日志的清理/导出（设置页新增）──

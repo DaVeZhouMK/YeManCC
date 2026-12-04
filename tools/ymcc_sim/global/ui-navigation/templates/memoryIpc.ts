@@ -192,7 +192,7 @@ const uiPowerFixture={state:{phase:'ready',generation:1,hardwareWritesAllowed:tr
 const losslessSeed=new URLSearchParams(location.search).get('trainerMenu')==='lossless-xbox';
 const losslessFile='Q:\\LsMemory\\Lossless Scaling\\Settings.xml';
 const losslessExe='C:\\SOFT\\Lossless.Scaling\\LosslessScaling.exe';
-const losslessMemory={running:false,stamp:'731',writes:[] as string[],launches:0,closes:0,focus:[] as any[],
+const losslessMemory={running:false,stamp:'731',writes:[] as string[],launches:0,closes:0,focus:[] as any[],pathReads:0,legacyPathQueries:0,
  read:()=>files.get(losslessFile)||''};
 if(losslessSeed){
  files.set(losslessFile,'<Settings><Unknown>retained</Unknown>\n  <GameProfiles>\n    <Profile><Title>Other</Title><Path>C:/Games/Other.exe</Path><AutoScale>true</AutoScale></Profile>\n  </GameProfiles>\n</Settings>');
@@ -257,7 +257,11 @@ export async function invoke(cmd:string,args:any={}){
   if(cmd==='process.identity'&&args.pid===731)return {valid:losslessMemory.running,pid:731,processCreated:losslessMemory.stamp,path:losslessExe};
   if(cmd==='shell.execute'&&args.program==='cmd'&&args.args?.includes(losslessExe)){losslessMemory.running=true;losslessMemory.launches++;return true;}
   if(cmd==='game.losslessReturnTarget'){losslessMemory.focus.push(structuredClone(args));return {ok:true};}
-  if(cmd==='shell.run'&&args.args?.includes('Write-Output $env:LOCALAPPDATA'))return {exitCode:0,stdout:'Q:\\LsMemory',stderr:''};
+  if(cmd==='env.get'&&args.name==='LOCALAPPDATA'){losslessMemory.pathReads++;return 'Q:\\LsMemory';}
+  if(cmd==='shell.run'&&args.args?.includes('Write-Output $env:LOCALAPPDATA')){
+   losslessMemory.legacyPathQueries++;
+   throw Error('UNEXPECTED_LOSSLESS_PATH_POWERSHELL');
+  }
   if(cmd==='shell.run'&&args.args?.includes('-EncodedCommand')){
    const script=new TextDecoder('utf-16le').decode(Uint8Array.from(atob(args.args.at(-1)),c=>c.charCodeAt(0)));
    if(script.includes('UIAutomationClient'))return {exitCode:1,stdout:'',stderr:'Xbox fullscreen UIAutomation unavailable'};

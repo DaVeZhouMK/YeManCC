@@ -477,13 +477,12 @@ function fixture(options={}){
  ensureScaling:async request=>{assert.equal(request.exe,hooks.runtimePath??exe);assert.equal(request.pid,71);assert.equal(request.processCreated,stamp);events.push('native-ensure-scaling');assert.ok(request.retryAttempt===0||request.retryAttempt===1);if(hooks.injectedErrorOnce){const error=hooks.injectedErrorOnce;hooks.injectedErrorOnce=null;throw error;}if(hooks.timeoutOnce){hooks.timeoutOnce=false;throw Object.assign(new Error('IPC command timed out: lossless.ensureScaling'),{code:'IPC_TIMEOUT',command:'lossless.ensureScaling'});}if(hooks.timeoutEvery)throw Object.assign(new Error('IPC command timed out: lossless.ensureScaling'),{code:'IPC_TIMEOUT',command:'lossless.ensureScaling'});assert.equal(request.reapply,true);assert.equal(request.refreshWindow,true);assert.equal(request.resetOnFailure,false);if(hooks.activationGate)await hooks.activationGate;events.push('game-target:'+JSON.stringify({pid:request.gamePid,processCreated:request.gameProcessCreated,path:request.gamePath}));if(hooks.observeUnknown)return {ok:false,enabled:null,invoked:false,pending:false,cancelled:false,reason:'no-focus-automation-unavailable'};if(hooks.activationReason)return {ok:false,enabled:null,invoked:true,pending:true,cancelled:hooks.activationReason==='target-not-foreground',reason:hooks.activationReason,...(hooks.legacyResetReceipt?{failureResetRequested:true,failureResetClosed:true}:{})};const already=button==='取消缩放';if(already&&title!==request.profileTitle)return {ok:false,enabled:false,invoked:false,pending:false,cancelled:false,reason:'another-profile-active'};if(already&&request.reapply)events.push('native-reapply');title=request.profileTitle;button='取消缩放';events.push('native-window-refresh');return {windowRefreshed:!hooks.omitRefreshReceipt,refreshAttempted:true,ok:true,enabled:true,invoked:!already||request.reapply,pending:false,cancelled:false,restarted:already&&request.reapply,stopInvoked:already&&request.reapply,reason:''};}},
  registry:{read:async()=>null},proc:{findExact:async p=>({found:p===(hooks.runtimePath??exe)?running:/[ab]\.exe$/i.test(p),pid:p===(hooks.runtimePath??exe)?(running?71:0):110}),identity:async pid=>pid===71?({valid:running,pid,processCreated:hooks.replaceProcess?stamp+'new':stamp,path:hooks.runtimePath??exe}):({valid:!hooks.gameMissing,pid,processCreated:'4567',path:options.gamePath??'D:\\Games\\a.exe'})},
  shell:{execute:async(p,args)=>{events.push('launch:'+JSON.stringify(args));if(hooks.startDenied)return false;running=true;title=args.includes('-auto')?'A':title;button=args.includes('-auto')?'取消缩放':button;return true;},run:async(p,args)=>{if(args.includes('Write-Output $env:LOCALAPPDATA'))return {exitCode:0,stdout:'Q:\\LocalData',stderr:''};const script=args.includes('-EncodedCommand')?Buffer.from(args.at(-1),'base64').toString('utf16le'):args.join(' ');if(args.includes('-EncodedCommand'))observedScripts.add(script);if(script.includes('YMCC_LOSSLESS_CLOSE')){events.push('normal-close');assert.match(script,/GetProcessTimes/);assert.match(script,/QueryFullProcessImageName/);assert.match(script,/PostMessage/);assert.ok(!script.includes('CloseMainWindow'));assert.ok(!script.includes('ShowWindow'));if(hooks.closeDenied)return {exitCode:1,stdout:'',stderr:'close to tray'};running=false;if(liveXml)files.set(file,liveXml);return {exitCode:0,stdout:'',stderr:''};}if(script.includes('原开启动作不重发')){events.push('bounded-start-observation');return {exitCode:0,stdout:'',stderr:''};}if(script.includes('UIAutomationClient')){events.push('status-readonly');assert.ok(!script.includes('.Invoke('));if(hooks.observeUnknown)return {exitCode:1,stdout:'',stderr:'UIA denied'};return {exitCode:0,stdout:JSON.stringify({title:options.selectedTitle??title,button,status:hooks.statusMissing?'':'Scaling: "window"\nResolution: fixture\nProfile: "'+title+'"'}),stderr:''};}throw Error('Unexpected actual shell operation');}}};
- if(options.localAppDataReply){
-  const run=api.shell.run;
-  api.shell.run=async (program,args)=>{
-   const reply=await run(program,args);
-   return args.includes('Write-Output $env:LOCALAPPDATA')?options.localAppDataReply(reply):reply;
-  };
- }
+ api.paths={localAppDataEnvironment:async()=>options.localAppDataReply?options.localAppDataReply('Q:\\LocalData'):'Q:\\LocalData'};
+ const run=api.shell.run;
+ api.shell.run=async (program,args)=>{
+  assert.ok(!args.includes('Write-Output $env:LOCALAPPDATA'),'settings path must not spawn PowerShell');
+  return run(program,args);
+ };
  const io=[];
  if(configStorm){
   const originalFs=api.fs;let mainWrites=0,backupWrites=0;
@@ -760,7 +759,7 @@ await check('action power: a merged wake retires an old read before a new click'
 });
 await check('action power: a new scope bypasses an unreturned settings path read',async()=>{
  let release,reads=0;
- const f=fixture({localAppDataReply:reply=>++reads===1?new Promise(resolve=>release=()=>resolve({...reply,stdout:'Q:\\Retired'})):reply});
+ const f=fixture({localAppDataReply:reply=>++reads===1?new Promise(resolve=>release=()=>resolve('Q:\\Retired')):reply});
  const on=()=>f.owner.setLosslessScalingEnabled(actionTarget,true);
  const old=on(),before=observeAction(old);await flushActions();assert.equal(typeof release,'function');
  f.authority.publish({suspendSerial:2});

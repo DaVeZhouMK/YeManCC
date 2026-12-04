@@ -5,7 +5,7 @@
 //  - 游戏识别统一走 `bridge/gamedetect`（原 quickapp 内的逻辑已迁出，RTSS 等共用）。
 //  - 启动 LS：优先 C:\SOFT\Lossless.Scaling\LosslessScaling.exe；缺失时自动回退 Steam 库。
 
-import { app, fs, shell, steamInformation, proc, optiClient, losslessRuntime, type LosslessActivation } from './api';
+import { app, fs, shell, paths, steamInformation, proc, optiClient, losslessRuntime, type LosslessActivation } from './api';
 import { syncOptiClientGame, flushOptiClientGames } from './optiscalerClientSync';
 import { parseLsProfiles, matchLsProfile, normalizeLsPath, lsExeKey, type LsProfile } from './losslessProfiles';
 import {readLosslessRuntime, invalidateLosslessRuntime, losslessRuntimeRevision, subscribeLosslessRuntime} from './losslessRuntimeState';
@@ -119,13 +119,10 @@ async function getLocalAppData(): Promise<string> {
   if (localAppDataRead?.scope === scope && localAppDataRead) return localAppDataRead.task;
   // Only a confirmed path can outlive the power scope that started the read.
   const task = (async () => {
-    const r = await shell.run('powershell', [
-      '-NoProfile',
-      '-Command',
-      'Write-Output $env:LOCALAPPDATA',
-    ]);
-    const p = (r.stdout || '').trim();
-    if (!p || r.exitCode !== 0) throw new Error('无法获取 LOCALAPPDATA 路径');
+    // Match the environment inherited by shell.run, including path overrides.
+    const reply = await paths.localAppDataEnvironment();
+    const p = typeof reply === 'string' ? reply.trim() : '';
+    if (!p) throw new Error('无法获取 LOCALAPPDATA 路径');
     return p;
   })();
   const read = { scope, task };

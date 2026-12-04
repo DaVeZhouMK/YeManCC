@@ -20,6 +20,8 @@ export async function trainerMenuCases({height,open,command,press,actionCase,sta
     const button=f.locator('[data-gp-game-control="lossless-scaling"]');
     await f.waitForFunction(()=>!document.querySelector('[data-gp-game-control="lossless-scaling"]')?.disabled);
     await actionCase('Lossless one-click toggle preserves parameters and unbinds only the current EXE; lamp is process-only',height,async()=>{
+      const pathReads=await f.evaluate(()=>({ipc:window.__losslessMemory.pathReads,shell:window.__losslessMemory.legacyPathQueries}));
+      assert.deepEqual(pathReads,{ipc:1,shell:0},'Read-only panel refresh uses the cached environment IPC path without PowerShell');
       assert.equal(await button.getAttribute('role'),null);assert.equal(await button.getAttribute('aria-checked'),null);
       assert.match(await button.innerText(),/一键插帧-小黄鸭/);assert.match(await button.innerText(),/LosslessScaling未运行/);
       assert.equal(await f.locator('[data-gp-game-control="lossless-remove"]').count(),0,'Remove belongs to the enabled-state popup only');
