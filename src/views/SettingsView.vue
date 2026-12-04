@@ -153,7 +153,8 @@ async function onFloatingSummonChange(enabled: boolean, accepted: () => void): P
 }
 const bgOpacityMax = Math.round(BACKGROUND_OPACITY_MAX * 100);
 const bgOpacityMin = Math.round(BACKGROUND_OPACITY_MIN * 100);
-const bgPosition = ref(getBackgroundPosition());
+const bgPositionSaved = ref(getBackgroundPosition());
+const bgPosition = ref(bgPositionSaved.value), bgPositionSaving = ref(false);
 let bgPositionRevision = 0, bgPositionEditing = false;
 function previewPosition(value: BackgroundPosition) {
   ++bgPositionRevision; bgPositionEditing = true;
@@ -162,10 +163,12 @@ function previewPosition(value: BackgroundPosition) {
 function cancelPositionEdit() {
   ++bgPositionRevision;
   bgPositionEditing = false;
-  bgPosition.value = previewBackgroundPosition(getBackgroundPosition());
+  bgPosition.value = previewBackgroundPosition(bgPositionSaved.value);
 }
 async function savePosition(value: BackgroundPosition, accepted?: () => void) {
+  if (bgPositionSaving.value) return;
   const revision = bgPositionRevision, epoch = settingsFeedbackEpoch;
+  bgPositionSaving.value = true;
   try {
     const saved = await setBackgroundPosition(value);
     if (revision !== bgPositionRevision) return;
@@ -179,7 +182,10 @@ async function savePosition(value: BackgroundPosition, accepted?: () => void) {
     if (revision !== bgPositionRevision) return;
     bgPosition.value = previewBackgroundPosition(getBackgroundPosition());
     errMsg.value = `壁纸位置保存失败：${(error as Error).message}`;
-  } finally { if (revision === bgPositionRevision) bgPositionEditing = false; }
+  } finally {
+    bgPositionSaving.value = false;
+    if (revision === bgPositionRevision) bgPositionEditing = false;
+  }
 }
 const bgBlurMin = BACKGROUND_BLUR_MIN;
 const bgBlurMax = BACKGROUND_BLUR_MAX;
@@ -1092,7 +1098,9 @@ function syncAppearanceSettings(): void {
   fxSoundAutoRepair.value = getUiSetting('fxSoundAutoRepair');
   theme.value=getTheme();windowPlacement.value=getUiSetting('windowPlacement');
   opacityTuning.sync();blurTuning.sync();
-  if (!bgPositionEditing) bgPosition.value=getBackgroundPosition();
+  const saved = getBackgroundPosition();
+  if (saved.x !== bgPositionSaved.value.x || saved.y !== bgPositionSaved.value.y) bgPositionSaved.value = saved;
+  if (!bgPositionEditing) bgPosition.value = saved;
   videoBatteryPause.value=getUiSetting('videoBatteryPause');dynamicEnabled.value=getDynamicBackgroundConfig().enabled;
 }
 const maintenanceAvailable = ref(false);
@@ -1128,7 +1136,8 @@ onMounted(async () => {
   windowPlacement.value = getUiSetting('windowPlacement');
   opacityTuning.sync();
   blurTuning.sync();
-  bgPosition.value = getBackgroundPosition();
+  bgPositionSaved.value = getBackgroundPosition();
+  if (!bgPositionEditing) bgPosition.value = bgPositionSaved.value;
   dynamicEnabled.value = getDynamicBackgroundConfig().enabled;
   load();
   void refreshSleepFacts();
@@ -1181,7 +1190,7 @@ const bugReportSettings = BUG_REPORTING_AVAILABLE ? defineAsyncComponent(() => i
  <div class="setting-wallpaper"><section class="card background-settings-card" aria-label="动态壁纸">
  <h3 class="card-title"><InlineIcon name="monitor" />动态壁纸</h3>
  <div class="wallpaper-editor-layout">
-  <div class="wallpaper-preview-column"><BackgroundEffectPreview v-if="active" :opacity="bgOpacity / 100" :blur="bgBlur" :theme="theme" :media-url="backgroundPreviewUrl" :media-kind="bgKind" :position="bgPosition" @update:position="previewPosition" @change="savePosition" @cancel-edit="cancelPositionEdit" /></div>
+  <div class="wallpaper-preview-column"><BackgroundEffectPreview v-if="active" :opacity="bgOpacity / 100" :blur="bgBlur" :theme="theme" :media-url="backgroundPreviewUrl" :media-kind="bgKind" :position="bgPosition" :saved-position="bgPositionSaved" :saving="bgPositionSaving" @update:position="previewPosition" @change="savePosition" @cancel-edit="cancelPositionEdit" /></div>
   <div class="wallpaper-controls-column">
    <div class="background-choice-summary"><div class="background-source-line"><div><strong>{{bgEnabled?(bgKind==='video'?'视频背景':'图片背景'):'动态效果'}}</strong><span :title="backgroundFileLabel">{{bgEnabled?backgroundFileLabel:'未选择壁纸'}}</span></div></div></div>
    <div class="background-actions" :aria-busy="bgBusy"><button type="button" class="bg-icon-btn" data-key-feedback-own-cue @click="changeBackground($event)"><InlineIcon name="edit"/>{{bgBusy?'处理中…':bgEnabled?'更换背景':'选择背景'}}</button><button type="button" class="bg-icon-btn danger" data-key-feedback-own-cue :disabled="!bgEnabled" @click="changeBackground($event,true)"><InlineIcon name="trash"/>清除背景</button></div>

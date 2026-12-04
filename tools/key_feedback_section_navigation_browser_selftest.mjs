@@ -6238,6 +6238,85 @@ async function wallpaperPositionFeedback(page,input,expected){
   assert.equal(await current(),saved);
   assert.deepEqual(await input('back',ready),[]);
   assert.equal(await settingsWrites(),preSleepWrites,'Retiring the old and new drafts never writes settings');
+
+  const frame=page.locator('.wallpaper-preview-frame');
+  await trigger.focus();
+  await page.keyboard.down('ArrowRight');
+  assert.notEqual(await current(),saved);
+  await page.evaluate(()=>{
+    const state={...window.__uiPowerFixture.state,generation:5,observedNotificationSequence:13,publicationRevision:13};
+    window.__uiPowerFixture.state=state;
+    window.__emitNativeEvent('power.lifecycleChanged',state);
+  });
+  const awake=[5,3,13];
+  await page.waitForFunction(stamp=>JSON.stringify(window.__sectionFeedback.scope())===JSON.stringify(stamp),awake);
+  await page.keyboard.up('ArrowRight');
+  await settle();
+  assert.deepEqual({value:await current(),writes:await settingsWrites(),sounds:await sounds()},
+    {value:saved,writes:preSleepWrites,sounds:[]},'An old physical keyup cannot commit the pre-wake draft');
+
+  await page.keyboard.down('ArrowLeft');
+  await page.keyboard.press('Escape');
+  await page.keyboard.down('ArrowRight');
+  await page.keyboard.up('ArrowLeft');
+  assert.notEqual(await current(),saved);
+  await settle();
+  assert.equal(await settingsWrites(),preSleepWrites,'Releasing a key from the retired draft cannot submit its successor');
+  await page.locator('[data-settings-section="appearance"]').focus();
+  await page.keyboard.up('ArrowRight');await settle();
+  assert.deepEqual({value:await current(),writes:await settingsWrites(),sounds:await sounds()},
+    {value:saved,writes:preSleepWrites,sounds:[]},'Focus loss cancels rather than saving a held keyboard draft');
+
+  const latestCue=cue=>[{...expected(cue)[0],power:awake}];
+  await hold('accepted');
+  await trigger.press('ArrowRight');await held();assert.deepEqual(await sounds(),[]);
+  await trigger.press('ArrowRight');
+  assert.deepEqual(await input('confirm',awake),[]);
+  assert.equal(await settingsWrites(),preSleepWrites+1,'One write in flight, with no repeat by keyboard or A');
+  await release();await page.waitForFunction(()=>window.__sectionFeedback.sounds.length>0);
+  assert.deepEqual(await sounds(),latestCue('SliderUp'),'Physical arrow confirms only the effective saved change');
+  await clear();
+  const beforePointer=await current(),pointerWrites=await settingsWrites();
+  await frame.scrollIntoViewIfNeeded();
+  const rect=await frame.boundingBox(),x=rect.x+rect.width*.5,y=rect.y+rect.height*.5;
+  const touch=await page.context().newCDPSession(page);
+  try{
+    const point=(type,x)=>touch.send('Input.dispatchTouchEvent',{type,touchPoints:x===undefined?[]:[{x,y}]});
+    const drag=async original=>{await point('touchStart',x);await point('touchMove',x+32);assert.notEqual(await current(),original);};
+    await point('touchStart',x);await point('touchEnd');await settle();
+    assert.equal(await settingsWrites(),pointerWrites,'Tap without displacement must not save');
+    await drag(beforePointer);await point('touchCancel');await settle();
+    assert.deepEqual({value:await current(),writes:await settingsWrites(),sounds:await sounds()},
+      {value:beforePointer,writes:pointerWrites,sounds:[]});
+
+    await drag(beforePointer);
+    await page.evaluate(()=>window.__setAppearanceUiPreference({backgroundPositionX:72,backgroundPositionY:45}));
+    await point('touchEnd');await settle();
+    assert.deepEqual({value:await current(),writes:await settingsWrites(),sounds:await sounds()},
+      {value:'72% 45%',writes:pointerWrites+1,sounds:[]},'A same-field update retires the drag without replaying it');
+
+    await hold('accepted');await drag('72% 45%');await point('touchEnd');await held();
+    assert.deepEqual(await sounds(),[],'No slider cue until the pointer save is confirmed');
+    await release();await page.waitForFunction(()=>window.__sectionFeedback.sounds.length>0);
+    assert.deepEqual(await sounds(),latestCue('SliderDown'));
+    await clear();
+    const pointerSaved=await current(),beforeSuspend=await settingsWrites();
+    await drag(pointerSaved);
+    await page.evaluate(()=>{
+      const prior=window.__uiPowerFixture.state;
+      for(const state of [
+        {...prior,phase:'suspended',generation:6,suspendSerial:4,observedNotificationSequence:14,publicationRevision:14,hardwareWritesAllowed:false,inputReady:false},
+        {...prior,generation:6,suspendSerial:4,observedNotificationSequence:15,publicationRevision:15},
+      ]){
+        window.__uiPowerFixture.state=state;
+        window.__emitNativeEvent('power.lifecycleChanged',state);
+      }
+    });
+    await page.waitForFunction(()=>JSON.stringify(window.__sectionFeedback.scope())===JSON.stringify([6,4,15]));
+    await point('touchEnd');await settle();
+    assert.deepEqual({value:await current(),writes:await settingsWrites(),sounds:await sounds()},
+      {value:pointerSaved,writes:beforeSuspend,sounds:[]},'A pre-suspend drag cannot commit after wake');
+  }finally{await touch.detach();}
 }
 try{
   browser=await chromium.launch({headless:true,executablePath:process.env.YMCC_UI_BROWSER_EXE||'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'});
@@ -6273,7 +6352,7 @@ try{
       if(route==='/settings')params.set('settingsFeedback','1');
       if(mode?.startsWith('top-music-notice'))params.set('topMusicNotice','1');
       if(mode==='device-actions')params.set('deviceActions','1');
-      if(mode==='appearance-tuning')params.set('appearanceTuning','1');
+      if(mode==='appearance-tuning'||mode==='wallpaper-position')params.set('appearanceTuning','1');
       if(mode==='switch-receipts'){
         params.set('settingsSwitchReceipts','1');
         params.set('deviceActions','1');
