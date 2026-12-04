@@ -185,6 +185,7 @@ export const shell = {
   open: (url: string) => invoke<boolean>('shell.open', { url }),
   execute: (program: string, args: string[] = [], bootContext?: MouseBootContext) =>
     invoke<boolean>('shell.execute', { program, args, ...(bootContext === undefined ? {} : { bootContext }) }),
+  executeGame: (program: string) => invoke<boolean>('shell.execute', { program, args: [], gameLaunch: true }),
   // 复用原生返回桌面动作，回执只表示 Win+D 输入已被接受。
   returnDesktop: () => invoke<boolean>('shell.returnDesktop', {}, { timeoutMs: 6000 }),
   // Windows 程序切换：native 在受超时监管的独立进程中调用系统 Shell API。

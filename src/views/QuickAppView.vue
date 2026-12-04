@@ -739,7 +739,7 @@ async function onOptiScalerCurrent() {
       );
       if (restart) {
         try {
-          await shell.execute(gamePath, []);
+          await shell.executeGame(gamePath);
           statusMsg.value = `已启动：${gameName}`;
         } catch (e) {
           errMsg.value = '重启游戏失败：' + (e as Error).message;

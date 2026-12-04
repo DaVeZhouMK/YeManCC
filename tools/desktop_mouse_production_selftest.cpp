@@ -2070,6 +2070,36 @@ int main(){
         verify(!g_desktopMouseGameLaunches&&desktopMouseCurrent(),"throwing dispatch leaves neither an in-flight gate nor a new cutoff");
     }
     {
+        constexpr auto explicitGame=DesktopMouseLaunchIntent::GameExecutable;
+        const auto before=g_desktopMouseBoundary.load();
+        const auto cutoff=g_desktopMouseGameProofAfterLaunch.load();
+        const auto picked=L"C:\\Games\\Unlisted-Game.Exe";
+        verify(desktopMouseWithExecutableLaunch(picked,launchResult)==33&&g_desktopMouseBoundary==before,
+            "the generic launch of an unlisted exe is not treated as confirmed game intent");
+        verify(desktopMouseWithExecutableLaunch(L"unlisted-game.zip",launchResult,explicitGame)==33&&g_desktopMouseBoundary==before,
+            "an explicit game hint on a non-exe does not acquire executable launch authority");
+        for(const auto provider:{"joyxoff","steamdeck"}){
+            backend=provider;
+            verify(desktopMouseWithExecutableLaunch(picked,launchResult,explicitGame)==33&&g_desktopMouseBoundary==before,
+                "an explicit game launch does not retire another provider");
+        }
+        backend="ymcc";
+        verify(desktopMouseWithExecutableLaunch(picked,[&]()->INT_PTR{
+            verify(g_desktopMouseGameLaunches==1&&!desktopMouseCurrent(),"a user-selected unlisted game fences desktop input before shell dispatch");
+            return 32;
+        },explicitGame)==32&&!g_desktopMouseGameLaunches&&g_desktopMouseGameProofAfterLaunch==cutoff,
+            "a refused explicit game launch releases the gate without changing the proof cutoff");
+        armFocusCase(true);
+        verify(desktopMouseCurrent(),"refused game launch can recover on the prior empty proof");
+        verify(desktopMouseWithExecutableLaunch(picked,launchResult,explicitGame)==33&&!g_desktopMouseGameLaunches&&
+            g_desktopMouseGameProofAfterLaunch==modeledTick,"accepted explicit game launch requires a new shared empty proof");
+        armFocusCase(true);
+        verify(!desktopMouseCurrent(),"the pre-dispatch observation cannot re-arm after an explicit game launch");
+        ++modeledTick;
+        directProof.qualificationObservedAt=modeledTick;publish(directProof);
+        verify(desktopMouseCurrent(),"a fresh empty proof can re-arm after the explicit game launch");
+    }
+    {
         const auto before=g_desktopMouseBoundary.load();
         for(const auto target:{L"steam://open/library",L"steam://store/440",L"steam://run/",L"steam://run/0",L"steam://run/test",
                 L"https://example.invalid/steam://rungameid/440",L"steam://rungameid/440extra"})

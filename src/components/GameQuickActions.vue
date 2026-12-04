@@ -812,7 +812,7 @@ async function runFsr(): Promise<void> {
     if (canReportFsr() && !uninstall && optiMayOfferLaunch(antiCheatAcknowledged, result.antiCheat === true) && await openDialog('是否启动游戏', `「${completedName}」已安装完成，是否现在启动游戏？`, '启动游戏')) {
       assertFsrContext();
       if (!canReportFsr()) return;
-      await shell.execute(gamePath, []);
+      await shell.executeGame(gamePath);
       if (canReportFsr()) status(`已启动：${completedName}，请按 Y 刷新`);
     }
   } catch (error) {

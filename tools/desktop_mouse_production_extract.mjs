@@ -20,9 +20,17 @@ const functions=['inputHostBeginBuildPersona','inputHostEndBuildPersona','inputH
 const definitions=functions.map(name=>extract(text,name));
 const cursor=text.match(/^enum class DesktopCursor \{[^\r\n]+\};/m);
 assert.ok(cursor,'Missing production cursor visibility type');
+const launchIntent=text.match(/^enum class DesktopMouseLaunchIntent \{[^\r\n]+\};/m);
+assert.ok(launchIntent,'Missing production launch intent type');
 const observation=extract(text,'DesktopCursorObservation','struct');
 const launchHandler=text.match(/ipc_on\("shell\.execute",[\s\S]+?\n    \}\);/)?.[0];
 assert.match(launchHandler??'',/desktopMouseWithExecutableLaunch\(executable,\[&\]\(\) -> INT_PTR \{\s*return isDirectSteamShellTarget\(program\)[\s\S]+?shellExecute\(/);
+assert.match(launchHandler??'',/const auto hint=a\.find\("gameLaunch"\);\s*const auto intent=hint!=a\.end\(\)&&hint->is_boolean\(\)&&hint->get<bool>\(\)\?\s*DesktopMouseLaunchIntent::GameExecutable:DesktopMouseLaunchIntent::Unspecified;[\s\S]*?\},intent\);/);
+const src=path.join(path.dirname(source),'../src');
+assert.match(fs.readFileSync(path.join(src,'bridge/api.ts'),'utf8'),/executeGame:\s*\(program: string\)\s*=>\s*invoke<boolean>\('shell\.execute',\s*\{ program, args: \[\], gameLaunch: true \}\)/);
+for(const file of ['views/QuickAppView.vue','components/GameQuickActions.vue']){
+  assert.match(fs.readFileSync(path.join(src,file),'utf8'),/await shell\.executeGame\(gamePath\);/);
+}
 const openHandler=text.match(/ipc_on\("shell\.open",[\s\S]+?\n    \}\);/)?.[0];
 assert.match(openHandler??'',/is_allowed_shell_target\(target\)[\s\S]*?dispatchGenericSteamShell\([\s\S]*?desktopMouseWithExecutableLaunch\(desktopMouseShellOpenLaunchPath\(target\),\[&\]\{\s*return [^;]*shellExecute\([^;]*wideTarget\.c_str\(\)/);
 assert.match(extract(text,'dispatchGenericSteamShell').code,/if\(!dispatch\|\|!current\(\)\)throw[^;]*;\s*const auto result=desktopMouseWithSteamGameLaunch\(file\?file:L"",\[&\]\{\s*return [^;]*shellExecute\(window,verb,file,parameters,directory,show\)\);\s*\},parameters\);/);
@@ -35,5 +43,5 @@ assert.match(foreground,/std::uint64_t deckToken=0;[\s\S]*?g_desktopMouseDeckPro
 const inventory=fs.readFileSync(path.join(path.dirname(source),'game_process_inventory.h'),'utf8');
 const revoke=extract(inventory,'invalidateIfCurrent');
 definitions.unshift({...revoke,code:`namespace ymcc::gameInventory {\n${revoke.code}\n}`});
-fs.writeFileSync(out,[cursor[0],observation.code,...definitions.map(fn=>fn.code)].join('\n'),{flag:'wx'});
+fs.writeFileSync(out,[cursor[0],launchIntent[0],observation.code,...definitions.map(fn=>fn.code)].join('\n'),{flag:'wx'});
 console.log(JSON.stringify([observation,...definitions].map(({symbol,sha256})=>({symbol,sha256}))));

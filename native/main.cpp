@@ -69799,10 +69799,12 @@ static std::wstring desktopMouseShellOpenLaunchPath(const std::string& target) {
     return colon==std::string::npos||colon==1?U2W(target):std::wstring{};
 }
 
-static bool desktopMouseBeforeExecutableLaunch(const std::wstring& path,bool steamGame) {
-    if(!steamGame&&_wcsicmp(fspath::path(path).extension().c_str(),L".exe")!=0)return false;
+enum class DesktopMouseLaunchIntent { Unspecified, GameExecutable, SteamGame };
+
+static bool desktopMouseBeforeExecutableLaunch(const std::wstring& path,DesktopMouseLaunchIntent intent) {
+    if(intent!=DesktopMouseLaunchIntent::SteamGame&&_wcsicmp(fspath::path(path).extension().c_str(),L".exe")!=0)return false;
     if(mouseModeSelectedBackend()!="ymcc")return false;
-    if(!steamGame){
+    if(intent==DesktopMouseLaunchIntent::Unspecified){
         const auto name=sgBaseName(path);
         if(name.empty())return false;
         std::unique_lock lock(g_gameRulesMx,std::try_to_lock);
@@ -69833,11 +69835,12 @@ static void desktopMouseFinishExecutableLaunch(bool submitted) noexcept {
     g_mousePolicy.wake();
 }
 
-static INT_PTR desktopMouseWithExecutableLaunch(const std::wstring& path,const std::function<INT_PTR()>& dispatch,bool steamGame=false) {
+static INT_PTR desktopMouseWithExecutableLaunch(const std::wstring& path,const std::function<INT_PTR()>& dispatch,
+                                               DesktopMouseLaunchIntent intent=DesktopMouseLaunchIntent::Unspecified) {
     struct LaunchExit {
         bool active,submitted=false;
         ~LaunchExit(){if(active)desktopMouseFinishExecutableLaunch(submitted);}
-    } launch{desktopMouseBeforeExecutableLaunch(path,steamGame)};
+    } launch{desktopMouseBeforeExecutableLaunch(path,intent)};
     const auto result=dispatch();
     launch.submitted=result>32;
     return result;
@@ -69866,7 +69869,7 @@ static bool desktopMouseSteamCliGameLaunch(std::wstring_view target,LPCWSTR para
 
 static INT_PTR desktopMouseWithSteamGameLaunch(std::wstring_view target,const std::function<INT_PTR()>& dispatch,LPCWSTR parameters=nullptr) {
     return (desktopMouseSteamGameLaunch(target)||desktopMouseSteamCliGameLaunch(target,parameters))
-        ?desktopMouseWithExecutableLaunch({},dispatch,true):dispatch();
+        ?desktopMouseWithExecutableLaunch({},dispatch,DesktopMouseLaunchIntent::SteamGame):dispatch();
 }
 
 static void desktopMouseGameStartupHint(std::uint64_t rules,bool recognized,
@@ -87691,12 +87694,16 @@ static void reg_shell_app() {
         }
         if(owner&&!owner())throw std::runtime_error("BOOT_STARTUP_REQUEST_EXPIRED");
         const auto executable=U2W(program);
+        // This request bit only revokes desktop mouse output; it grants no launch permission.
+        const auto hint=a.find("gameLaunch");
+        const auto intent=hint!=a.end()&&hint->is_boolean()&&hint->get<bool>()?
+            DesktopMouseLaunchIntent::GameExecutable:DesktopMouseLaunchIntent::Unspecified;
         const auto ret=desktopMouseWithExecutableLaunch(executable,[&]() -> INT_PTR {
             return isDirectSteamShellTarget(program)
                 ? dispatchGenericSteamShell(nullptr,nullptr,executable.c_str(),args.empty()?nullptr:args.c_str(),nullptr,SW_SHOWNORMAL,owner)
                 : (INT_PTR)ymcc::processEfficiency::shellExecute(nullptr,nullptr,executable.c_str(),
                                               args.empty()?nullptr:args.c_str(),nullptr,SW_SHOWNORMAL);
-        });
+        },intent);
         if (ret <= 32) throw std::runtime_error("failed to execute program");
         return true;
     });
