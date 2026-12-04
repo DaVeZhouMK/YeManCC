@@ -18,6 +18,7 @@ static BOOL WINAPI feedbackFixtureVisible(HWND window) { return window==fixtureF
 
 namespace {
 using namespace ymcc::libraryfeedback;
+constexpr ULONG_PTR testReenteredTag=0x594D46F0;
 
 void check(bool ok,const char* text) { if(!ok)throw std::runtime_error(text); }
 void pump() {
@@ -246,6 +247,16 @@ int child(const fs::path& root,DWORD parent) {
     fixtureForeground=nullptr;windowProcedure(window,WM_ACTIVATE,WA_INACTIVE,0);
     windowProcedure(window,WM_ACTIVATE,WA_ACTIVE,0);fixtureForeground=window;
     finish(2);                                 // reactivated same HWND
+    {
+        // Probe the parent check even though the real child correctly suppressed this receipt.
+        const auto target=librarySaveFeedbackParent(playbackCapability);
+        Receipt old{2,Result::Confirm};
+        COPYDATASTRUCT probe{testReenteredTag,sizeof(old),&old};
+        DWORD_PTR result{};
+        check(target&&SendMessageTimeoutW(target,WM_COPYDATA,reinterpret_cast<WPARAM>(window),
+            reinterpret_cast<LPARAM>(&probe),SMTO_ABORTIFHUNG|SMTO_BLOCK,1000,&result)&&result==TRUE,
+            "parent did not retire the same-HWND receipt across focus reentry");
+    }
     begin(3);finish(3);                         // parent retires power
     begin(4);finish(4);                         // parent retires sound policy
     begin(5);load();post(5,true);                // replaced document
@@ -303,6 +314,8 @@ uint64_t editorStarts{};
 uint64_t launchStarts{}, managementResults{};
 uint64_t scanRootStarts{};
 uint64_t steamCardStarts{};
+std::uintptr_t preReentryEpoch{};
+bool parentRetiredReenteredReceipt{};
 Scope parentScope{};
 
 LRESULT CALLBACK receive(HWND window,UINT msg,WPARAM w,LPARAM l) {
@@ -311,6 +324,14 @@ LRESULT CALLBACK receive(HWND window,UINT msg,WPARAM w,LPARAM l) {
     const auto source=reinterpret_cast<HWND>(w);
     DWORD pid=0;GetWindowThreadProcessId(source,&pid);
     if(pid!=childPid||!data||!data->lpData)return FALSE;
+    parentScope.focusEpoch=ymcc::keyfeedback::windowEpoch(source);
+    if(!parentScope.focusEpoch)return FALSE;
+    if(data->dwData==testReenteredTag&&data->cbData==sizeof(Receipt)){
+        Receipt receipt{};std::memcpy(&receipt,data->lpData,sizeof(receipt));
+        parentRetiredReenteredReceipt=preReentryEpoch&&parentScope.focusEpoch!=preReentryEpoch&&
+            parentScope.child==reinterpret_cast<uintptr_t>(source)&&grants.take(receipt,parentScope,GetTickCount64()).cue.empty();
+        return parentRetiredReenteredReceipt;
+    }
     const bool editor=data->dwData==editorSaveBeginTag||data->dwData==editorSaveResultTag;
     const bool launch=data->dwData==launchFileBeginTag||data->dwData==launchFileResultTag;
     const bool scanRoot=data->dwData==scanRootRemovalBeginTag||data->dwData==scanRootRemovalResultTag;
@@ -345,6 +366,7 @@ LRESULT CALLBACK receive(HWND window,UINT msg,WPARAM w,LPARAM l) {
         if(editor){if(++editorStarts==4)++parentScope.policy;return static_cast<LRESULT>(grant.id);}
         if(++starts==3)++parentScope.power.suspendSerial;
         if(starts==4)++parentScope.policy;
+        if(starts==2)preReentryEpoch=parentScope.focusEpoch;
         return static_cast<LRESULT>(grant.id);
     }
     if((data->dwData==playbackResultTag||data->dwData==editorSaveResultTag||data->dwData==launchFileResultTag||data->dwData==scanRootRemovalResultTag)&&data->cbData==sizeof(Receipt)&&reinterpret_cast<uintptr_t>(source)==parentScope.child) {
@@ -395,11 +417,13 @@ int parent(const fs::path& root) {
     until([&]{return WaitForSingleObject(childProcess.value,0)==WAIT_OBJECT_0;},"child did not exit",35000);
     DWORD exit=1;GetExitCodeProcess(childProcess.value,&exit);
     std::cout<<json{{"childExit",exit},{"starts",starts},{"reached",reached},{"accepted",accepted},
+        {"parentRetiredReenteredReceipt",parentRetiredReenteredReceipt},
         {"editorStarts",editorStarts},{"editorReached",editorReached},{"editorAccepted",editorAccepted},
         {"launchStarts",launchStarts},{"launchReached",launchReached},{"launchAccepted",launchAccepted},{"managementResults",managementResults},
         {"scanRootStarts",scanRootStarts},{"scanRootReached",scanRootReached},{"scanRootAccepted",scanRootAccepted},
         {"steamCardStarts",steamCardStarts},{"steamCardReached",steamCardReached},{"steamCardAccepted",steamCardAccepted}}.dump()<<'\n';
     check(exit==0,"child failed; see child-failure.txt");
+    check(parentRetiredReenteredReceipt,"parent missed same-HWND focus epoch change");
     check(starts==6&&reached==std::vector<uint64_t>{1,3,4,6}&&accepted==std::vector<uint64_t>{1,6},"unexpected wire receipt sequence");
     check(editorStarts==4&&editorReached==std::vector<uint64_t>{1,3,4}&&editorAccepted==std::vector<uint64_t>{1,3},"invalid editor receipt sequence");
     check(launchStarts==2&&launchReached==std::vector<uint64_t>{1,2}&&launchAccepted==std::vector<uint64_t>{1}&&managementResults==1,

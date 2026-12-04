@@ -10,6 +10,7 @@
 #include "../steam_offline_mutation_gate.h"
 #include "../steam_client_action_channel.h"
 #include "../library_key_feedback.h"
+#include "../key_feedback_window_scope.h"
 #include <commdlg.h>
 #include <dwmapi.h>
 #include <shellapi.h>
@@ -10427,6 +10428,11 @@ static void dispatchWorkspaceAction(const wchar_t* action) {
 }
 
 static std::uint64_t g_libraryFeedbackFocusEpoch=0, g_libraryFeedbackDocument=0;
+static void advanceLibraryFeedbackFocus(HWND window) {
+    ++g_libraryFeedbackFocusEpoch;
+    if (window && parentInputModeEnabled() && !g_updateHealthOnly)
+        ymcc::keyfeedback::publishWindowEpoch(window, g_libraryFeedbackFocusEpoch);
+}
 
 static bool libraryFeedbackCurrent(HWND window) {
     return window&&window==g_window.load()&&GetForegroundWindow()==window&&IsWindowVisible(window)&&
@@ -11323,6 +11329,7 @@ static bool bindWorkspaceWebView(ICoreWebView2Controller* controller) {
                 if (uriRaw) CoTaskMemFree(uriRaw);
                 if (!isWorkspaceUiSource(uri)) { args->put_Cancel(TRUE); return S_OK; }
                 g_libraryFeedbackDocument=0;
+                advanceLibraryFeedbackFocus(g_window.load());
                 retireWorkspaceRefreshProtocol();
                 g_webviewExpectedNavigationId = navigationId;
                 return S_OK;
@@ -11543,7 +11550,7 @@ static LRESULT CALLBACK windowProcedure(HWND window, UINT message, WPARAM wParam
             else if (wParam == TITLEBAR_ACTION_CLOSE) PostMessageW(window, WM_CLOSE, 0, 0);
             return 0;
         case WM_ACTIVATE:
-            ++g_libraryFeedbackFocusEpoch;
+            advanceLibraryFeedbackFocus(window);
             syncWorkspaceGamepadTimer(LOWORD(wParam)!=WA_INACTIVE);
             break;
         case WM_SETFOCUS:
@@ -11554,13 +11561,13 @@ static LRESULT CALLBACK windowProcedure(HWND window, UINT message, WPARAM wParam
             ymcc::media::downloads::notifyOwner(g_dataRoot);
             break;
         case WM_SIZE:
-            if(wParam==SIZE_MINIMIZED)++g_libraryFeedbackFocusEpoch;
+            if(wParam==SIZE_MINIMIZED)advanceLibraryFeedbackFocus(window);
             syncWorkspaceGamepadTimer();
             if(g_controller)g_controller->put_IsVisible(IsWindowVisible(window)&&!IsIconic(window));
             resizeWebView();
             return 0;
         case WM_SHOWWINDOW:
-            if(!wParam)++g_libraryFeedbackFocusEpoch;
+            if(!wParam)advanceLibraryFeedbackFocus(window);
             // Explicitly showing a hidden retained-write host resumes its session.
             if(wParam && lParam==0 && !g_shuttingDown.load()) g_closeAfterWrites=false;
             syncWorkspaceGamepadTimer(wParam!=FALSE);
@@ -11677,6 +11684,7 @@ static LRESULT CALLBACK windowProcedure(HWND window, UINT message, WPARAM wParam
             RemovePropW(window, kInputOwnerProperty);
             RemovePropW(window, kParentPidProperty);
             RemovePropW(window,ymcc::libraryfeedback::capability);
+            ymcc::keyfeedback::publishWindowEpoch(window,0);
             KillTimer(window, DIRECTORY_DEBOUNCE_TIMER);
             KillTimer(window, GAMEPAD_TIMER);
             g_gamepadTimerRunning=false;resetWorkspaceGamepadInput();
@@ -11867,6 +11875,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
             ? g_launchOptions.parentPid : 0)));
     if(parentInputModeEnabled()&&!g_updateHealthOnly)
         SetPropW(g_window,ymcc::libraryfeedback::capability,reinterpret_cast<HANDLE>(static_cast<ULONG_PTR>(1)));
+    advanceLibraryFeedbackFocus(g_window.load());
     registerTitlebarClasses(instance);
     createTitlebar(instance);
     applyWindowChrome();

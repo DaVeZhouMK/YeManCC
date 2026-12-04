@@ -63,6 +63,7 @@ struct Scope {
     std::uint32_t pid{};
     std::uint64_t policy{};
     sleeppower::SharedPowerV1 power;
+    std::uintptr_t focusEpoch{};
 };
 struct Accepted { std::wstring_view cue; sleeppower::SharedPowerV1 power; };
 
@@ -96,7 +97,7 @@ public:
         if(slot.request.id!=receipt.id||slot.scope.child!=live.child||slot.scope.pid!=live.pid)return {};
         const auto request=slot.request;
         slot.request={};
-        if(now<slot.issued||now-slot.issued>receiptLifetime(deferred_)||slot.scope.policy!=live.policy||
+        if(now<slot.issued||now-slot.issued>receiptLifetime(deferred_)||slot.scope.policy!=live.policy||slot.scope.focusEpoch!=live.focusEpoch||
             !sleeppower::samePowerRevocation(slot.scope.power,live.power))return {};
         const auto selected=cue(request.action,receipt.result);
         return selected.empty()?Accepted{}:Accepted{selected,slot.scope.power};

@@ -62665,6 +62665,7 @@ static const char* customSteamLibrarySemanticAction(const char* action) {
 }
 
 #include "library_key_feedback.h"
+#include "key_feedback_window_scope.h"
 static ymcc::libraryfeedback::Pending g_libraryKeyFeedback;
 static ymcc::libraryfeedback::Pending g_libraryPlaybackFeedback(true);
 static ymcc::libraryfeedback::Pending g_libraryEditorSaveFeedback(ymcc::libraryfeedback::Action::EditorSave);
@@ -62672,13 +62673,6 @@ static ymcc::libraryfeedback::Pending g_libraryLaunchFileFeedback(ymcc::libraryf
 static ymcc::libraryfeedback::Pending g_libraryScanRootRemovalFeedback(ymcc::libraryfeedback::Action::ScanRootRemoval);
 static ymcc::libraryfeedback::Pending g_librarySteamCardCommitFeedback(ymcc::libraryfeedback::Action::SteamCardCommit);
 static std::atomic<std::uint64_t> g_libraryFeedbackPolicy{1};
-
-static bool libraryKeyFeedbackWindowCurrent(std::uintptr_t owner,std::uint32_t pid) noexcept {
-    const auto window=reinterpret_cast<HWND>(owner);
-    if(GetForegroundWindow()!=window||!IsWindowVisible(window)||IsIconic(window))return false;
-    DWORD actual=0;GetWindowThreadProcessId(window,&actual);
-    return actual==pid;
-}
 
 static bool customSteamLibrarySendSemanticAction(const char* action, bool trackFeedback = false) {
     const char* semantic = customSteamLibrarySemanticAction(action);
@@ -62692,8 +62686,9 @@ static bool customSteamLibrarySendSemanticAction(const char* action, bool trackF
         ymcc::sleeppower::SharedPowerV1 power;
         DWORD pid=0;
         GetWindowThreadProcessId(child,&pid);
-        if(pid&&captureSharedPowerLifecycle(power))tracked=g_libraryKeyFeedback.issue(ymcc::libraryfeedback::action(payload),
-            {reinterpret_cast<std::uintptr_t>(child),pid,g_libraryFeedbackPolicy.load(std::memory_order_acquire),power},GetTickCount64());
+        const auto focusEpoch=ymcc::keyfeedback::windowEpoch(child);
+        if(pid&&focusEpoch&&captureSharedPowerLifecycle(power))tracked=g_libraryKeyFeedback.issue(ymcc::libraryfeedback::action(payload),
+            {reinterpret_cast<std::uintptr_t>(child),pid,g_libraryFeedbackPolicy.load(std::memory_order_acquire),power,focusEpoch},GetTickCount64());
     }
     if(tracked.id){
         data.dwData=ymcc::libraryfeedback::requestTag;data.cbData=sizeof(tracked);data.lpData=&tracked;
@@ -79159,6 +79154,20 @@ static bool keyFeedbackPresentationMatches(const json& data) {
         ymcc::keyfeedback::matchesPresentation(data,mainVisible,overlay->session) &&
         IsWindowVisible(overlay->carrier) && !IsIconic(overlay->carrier) && gameOverlayBindingCurrent(*overlay);
 }
+static bool keyFeedbackOverlayScopeCurrent(std::uintptr_t owner,std::uint32_t,std::uintptr_t revision) noexcept {
+    const auto window=reinterpret_cast<HWND>(owner);
+    return g_keyFeedbackPresentationRevision.load(std::memory_order_acquire)==revision&&IsWindowVisible(window)&&!IsIconic(window);
+}
+static void keyFeedbackPageRequest(std::wstring_view cue,const ymcc::sleeppower::SharedPowerV1& power) {
+    using namespace ymcc::keyfeedback;
+    if(g_exitRequested.load(std::memory_order_acquire))return;
+    if(g_gameOverlaySurfaceAttached){
+        keyFeedbackOwner().request(cue,power,{reinterpret_cast<std::uintptr_t>(g_gameOverlaySurface),0,keyFeedbackOverlayScopeCurrent,
+            g_keyFeedbackPresentationRevision.load(std::memory_order_acquire)});
+    } else {
+        keyFeedbackOwner().request(cue,power,{reinterpret_cast<std::uintptr_t>(g_hwnd),GetCurrentProcessId(),foregroundWindowEpochCurrent,g_keyFeedbackWindowEpoch});
+    }
+}
 static void keyFeedbackPresentation(bool visible, const ymcc::sleeppower::SharedPowerV1& power, bool userEdge) {
     const auto edge=g_keyFeedbackPresentationRevision.fetch_add(1,std::memory_order_acq_rel)+1;
     WindowKeyFeedbackScope::observe(visible,userEdge,edge,power);
@@ -79967,12 +79976,17 @@ static bool ipc_post_json(int childId, const json& message, const std::string& c
     }
 }
 
-static void keyFeedbackOrdinaryWindowChanged(bool visible, const ymcc::sleeppower::SharedPowerV1& power, bool userEdge) {
+static void advanceKeyFeedbackOrdinaryWindowEpoch(HWND window) {
     const auto epoch=++g_keyFeedbackWindowEpoch;
+    ymcc::keyfeedback::publishWindowEpoch(window,epoch);
     if(g_view && !g_exitRequested.load(std::memory_order_acquire)) {
         try { (void)ipc_post_json(0,{{"event","window.keyFeedbackEpoch"},{"data",{{"epoch",std::to_string(epoch)}}}}); }
         catch(...) {} // Renderer notice cannot prevent retiring the old playback.
     }
+}
+
+static void keyFeedbackOrdinaryWindowChanged(bool visible, const ymcc::sleeppower::SharedPowerV1& power, bool userEdge) {
+    advanceKeyFeedbackOrdinaryWindowEpoch(g_hwnd);
     keyFeedbackPresentation(visible,power,userEdge);
 }
 
@@ -80385,7 +80399,7 @@ static void ipc_dispatch(ICoreWebView2* sourceView, LPCWSTR raw) {
                 if(cue!=data->end() && cue->is_string()) {
                     const auto name=ymcc::keyfeedback::wireCue(cue->get_ref<const std::string&>());
                     if(!name.empty()&&captureSharedPowerLifecycle(power)&&ymcc::keyfeedback::matchesPower(*data,power))
-                        keyFeedbackRequest(name,power);
+                        keyFeedbackPageRequest(name,power);
                 }
             }
             return;
@@ -108342,11 +108356,12 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
                 customSteamLibraryWindowProperty(child,kCustomSteamLibraryParentPidProperty)!=GetCurrentProcessId())return FALSE;
             DWORD pid=0;GetWindowThreadProcessId(child,&pid);
             ymcc::sleeppower::SharedPowerV1 power;
-            if(!pid||!captureSharedPowerLifecycle(power))return FALSE;
-            const Scope scope{reinterpret_cast<std::uintptr_t>(child),pid,g_libraryFeedbackPolicy.load(std::memory_order_acquire),power};
+            const auto focusEpoch=ymcc::keyfeedback::windowEpoch(child);
+            if(!pid||!focusEpoch||!captureSharedPowerLifecycle(power))return FALSE;
+            const Scope scope{reinterpret_cast<std::uintptr_t>(child),pid,g_libraryFeedbackPolicy.load(std::memory_order_acquire),power,focusEpoch};
             const auto enqueue=[&](const Accepted& accepted)->LRESULT{
                 if(accepted.cue.empty()||GetForegroundWindow()!=child||g_exitRequested.load(std::memory_order_acquire))return FALSE;
-                keyFeedbackOwner().request(accepted.cue,accepted.power,{scope.child,pid,libraryKeyFeedbackWindowCurrent});
+                keyFeedbackOwner().request(accepted.cue,accepted.power,{scope.child,pid,ymcc::keyfeedback::foregroundWindowEpochCurrent,scope.focusEpoch});
                 return TRUE;
             };
             if(local){
@@ -108538,7 +108553,10 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
 
     case WM_ACTIVATE:
         PostMessageW(h, ymcc::gesturesummon::kRefreshMessage, 0, 0);
-        if (h==g_hwnd && LOWORD(w)==WA_INACTIVE) keyFeedbackRevokeConfirm();
+        if (h==g_hwnd) {
+            advanceKeyFeedbackOrdinaryWindowEpoch(h);
+            if(LOWORD(w)==WA_INACTIVE)keyFeedbackRevokeConfirm();
+        }
         if (LOWORD(w) != WA_INACTIVE && g_controllerEditorWidth.active() &&
             !g_gameOverlaySurfaceAttached && !IsIconic(h) && !IsZoomed(h) && !g_resizing)
             applyControllerEditorWidth(g_fullHeight ? focusCurrentTargetMonitor() : nullptr);
@@ -109455,6 +109473,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0;
     case WM_DESTROY: {
         const bool normalExit=g_exitRequested.load(std::memory_order_acquire);
+        if(h==g_hwnd)ymcc::keyfeedback::publishWindowEpoch(h,0);
         clearTemporaryNotification(h);
         g_wakeGameRecoveryStatusWindow.store(nullptr, std::memory_order_release);
         steamControllerCursorShutdown();
@@ -116908,6 +116927,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, LPWSTR, int ns) {
         CW_USEDEFAULT, CW_USEDEFAULT, windowWidth, windowHeight,
         nullptr, nullptr, hi, nullptr);
     g_wakeGameRecoveryStatusWindow.store(g_hwnd, std::memory_order_release);
+    if (g_hwnd) ymcc::keyfeedback::publishWindowEpoch(g_hwnd,g_keyFeedbackWindowEpoch);
     if (g_hwnd) (void)g_customSteamLibraryPropertyNames.attach(g_hwnd);
     if (g_hwnd) SetPropW(g_hwnd, ymcc::steaminfo::property, reinterpret_cast<HANDLE>(static_cast<ULONG_PTR>(ymcc::steaminfo::protocol)));
     if (g_hwnd) SetPropW(g_hwnd, ymcc::libraryfeedback::playbackCapability, reinterpret_cast<HANDLE>(static_cast<ULONG_PTR>(1)));

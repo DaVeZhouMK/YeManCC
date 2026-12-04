@@ -29,8 +29,9 @@ using Time = Clock::time_point;
 struct PlaybackScope {
     std::uintptr_t window{};
     std::uint32_t pid{};
-    bool (*check)(std::uintptr_t,std::uint32_t) noexcept = nullptr;
-    bool current() const noexcept { return !check||check(window,pid); }
+    bool (*check)(std::uintptr_t,std::uint32_t,std::uintptr_t) noexcept = nullptr;
+    std::uintptr_t epoch{};
+    bool current() const noexcept { return !check||check(window,pid,epoch); }
     bool operator==(const PlaybackScope&) const = default;
 };
 
@@ -454,6 +455,7 @@ class Owner {
     std::optional<CueRequest> pendingEdge_, pending_;
     sleeppower::SharedPowerV1 throttlePower_;
     Time edgeDue_{}, due_{}, edgeLeadUntil_{}, blocked_{}, retry_{}, presentationRetry_{};
+    PlaybackScope blockedScope_;
     std::atomic<unsigned> epoch_{1};
     std::array<Time, cues.size()> assetRetryAfter_{}; // Under mutex_; max() means no further reads.
     bool permitted_{}, retired_{};
@@ -507,6 +509,7 @@ class Owner {
         pendingEdge_.reset();
         pending_.reset();
         edgeLeadUntil_ = blocked_ = {};
+        blockedScope_ = {};
     }
 
     void worker() {
@@ -524,6 +527,7 @@ class Owner {
         unsigned activeEpoch = 0;
         sleeppower::SharedPowerV1 activePower;
         bool activePresentation = false;
+        PlaybackScope activeScope;
         sleeppower::RevocationMirrors::Registration observed;
         sleeppower::SharedPowerV1 observedPower;
         const auto current = [this, &observed](const auto& power, unsigned generation) {
@@ -531,6 +535,7 @@ class Owner {
                 (!observed || !observed.cancelled()) &&
                 sleeppower::powerCurrent(readPower_, power);
         };
+        const auto activeCurrent = [&] { return current(activePower, activeEpoch) && activeScope.current(); };
         for (;;) {
             if (observed && observed.cancelled()) {
                 output.close();
@@ -553,7 +558,7 @@ class Owner {
             {
                 std::unique_lock lock(mutex_);
                 generation = epoch_.load(std::memory_order_relaxed);
-                if (output.event() && !current(activePower, activeEpoch)) {
+                if (output.event() && !activeCurrent()) {
                     lock.unlock();
                     output.close();
                     continue;
@@ -593,22 +598,26 @@ class Owner {
                 if (!clip->empty() && cue->scope.current() && current(cue->power, generation)) {
                     if (!cue->presentation) {
                         std::lock_guard lock(mutex_);
-                        if (epoch_.load(std::memory_order_relaxed) != generation ||
+                        if (epoch_.load(std::memory_order_relaxed) != generation || !cue->scope.current() ||
                             !sleeppower::samePowerRevocation(throttlePower_, cue->power)) continue;
                         // Only a playable clip consumes the debounce; ordinary work admitted
                         // during this cold read still belongs to the same burst.
                         blocked_ = dequeuedAt + 50ms;
-                        if (pending_ && due_ - 1ms < blocked_) pending_.reset();
+                        blockedScope_ = cue->scope;
+                        if (pending_ && pending_->scope == cue->scope && due_ - 1ms < blocked_) pending_.reset();
                     }
-                    if (output.event() && !sleeppower::samePowerRevocation(activePower, cue->power)) output.close();
+                    // Let the presentation attack lead into the same visible page.
+                    // Otherwise, a new owner must not inherit voices from the old one.
+                    if (output.event() && (!sleeppower::samePowerRevocation(activePower, cue->power) || !activeScope.current() ||
+                        (!activePresentation && activeScope != cue->scope))) output.close();
                     activeEpoch = generation;
                     activePower = cue->power;
                     activePresentation = cue->presentation;
-                    const auto stillCurrent = [&]{ return cue->scope.current()&&current(activePower, activeEpoch); };
+                    activeScope = cue->scope;
                     std::optional<OutputFault> fault;
                     bool playbackBegan = false;
                     const auto submit = [&]{
-                        return output.submit(*clip, volume, cues[cue->index].protectAttack, stillCurrent, fault, playbackBegan);
+                        return output.submit(*clip, volume, cues[cue->index].protectAttack, activeCurrent, fault, playbackBegan);
                     };
                     bool submitted = submit();
                     bool routeChanged = output.routeChanged();
@@ -655,8 +664,9 @@ class Owner {
             if (observed && ready == WAIT_OBJECT_0 + powerIndex) continue; // Retire only the revoked burst above.
             // Retire only this endpoint. The worker rechecks each pending cue against current power.
             if (routeChange && ready == WAIT_OBJECT_0 + routeIndex) output.close();
-            else if (render && ready == WAIT_OBJECT_0 + renderIndex && current(activePower, activeEpoch)) {
-                const auto hr=output.service([&]{return current(activePower,activeEpoch);});
+            else if (render && ready == WAIT_OBJECT_0 + renderIndex) {
+                if (!activeCurrent()) { output.close(); continue; }
+                const auto hr=output.service(activeCurrent);
                 if (hr==AUDCLNT_E_DEVICE_INVALIDATED) { output.close(); reportOutputFault({OutputFailure::DeviceInvalidated, hr}); }
                 else if (FAILED(hr)) {
                     output.close(); backoff(activePower, activeEpoch, activePresentation);
@@ -770,7 +780,7 @@ private:
                 return;
             }
         } else {
-            if (tick < retry_ || tick < blocked_) return;
+            if (tick < retry_ || (tick < blocked_ && blockedScope_.current())) return;
             // A fallback clip must never inherit another window's admission.
             if (pending_ && pending_->scope == scope) {
                 if (pending_->index == index) return;

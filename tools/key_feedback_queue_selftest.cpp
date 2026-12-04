@@ -17,12 +17,17 @@ struct QueueFixture {
     std::vector<Time> submittedAt;
     void (*onMiss)(QueueFixture&){};
     void (*onSubmit)(QueueFixture&){};
+    void (*beforeSubmit)(QueueFixture&){};
+    void (*beforeService)(QueueFixture&){};
     void (*onWait)(QueueFixture&){};
     bool playbackWindowCurrent=true;
+    std::uintptr_t focusEpoch=1;
 
-    static bool windowCurrent(std::uintptr_t window,std::uint32_t pid) noexcept {
-        return window==1&&pid==235&&running->playbackWindowCurrent;
+    static bool windowCurrent(std::uintptr_t window,std::uint32_t pid,std::uintptr_t epoch) noexcept {
+        return window==1&&pid==235&&running->playbackWindowCurrent&&running->focusEpoch==epoch;
     }
+    PlaybackScope scope() const { return {1,235,windowCurrent,focusEpoch}; }
+    void reenter() { playbackWindowCurrent=false; ++focusEpoch; playbackWindowCurrent=true; ++focusEpoch; }
 
     static int __cdecl readPower(sleeppower::SharedPowerV1* snapshot, uint32_t bytes) {
         if (bytes != sizeof(*snapshot)) return 0;
@@ -39,23 +44,35 @@ struct QueueFixture {
 
     struct RecordingOutput {
         std::vector<int16_t> clips;
-        HANDLE event() const { return nullptr; }
+        HANDLE render{};
+        bool active{};
+        unsigned services{}, retiredServices{}, stopped{};
+        HANDLE event() const { return active ? render : nullptr; }
         HANDLE routeEvent() const { return nullptr; }
         bool routeChanged() const { return false; }
         Time deadline() const { return Time::max(); }
         template<class Current>
-        HRESULT service(const Current&) const { return E_UNEXPECTED; }
-        void close() {}
+        HRESULT service(const Current& current) {
+            auto& f=*running;
+            if (f.beforeService) f.beforeService(f);
+            if (!current()) { ++retiredServices; return S_FALSE; }
+            ++services;
+            close();
+            return S_OK;
+        }
+        void close() { if (std::exchange(active,false)) ++stopped; }
 
         template<class Current>
         bool submit(const std::vector<int16_t>& clip, int, bool, Current current,
                     std::optional<OutputFault>& fault, bool& began) {
             fault.reset();
+            auto& f = *running;
+            if (f.beforeSubmit) f.beforeSubmit(f);
             began = current();
             if (began) {
                 clips.push_back(clip.at(0));
-                auto& f = *running;
                 f.submittedAt.push_back(f.owner.queueTestNow_);
+                if (render) { active=true; SetEvent(render); }
                 if (f.onSubmit) f.onSubmit(f);
             }
             return true;
@@ -72,6 +89,7 @@ struct QueueFixture {
 
     ~QueueFixture() {
         if (owner.wake_) CloseHandle(owner.wake_);
+        if (output.render) CloseHandle(output.render);
         running = nullptr;
     }
 
@@ -89,6 +107,11 @@ struct QueueFixture {
         if (temporary && !owner.pendingEdge_ && !owner.pending_) CloseHandle(std::exchange(owner.wake_, nullptr));
     }
     void cue(std::wstring_view name) { admit([&] { owner.request(name, power); }); }
+    void scopedCue(std::wstring_view name) { admit([&] { owner.request(name, power, scope()); }); }
+    void enableRender() {
+        output.render=CreateEventW(nullptr,FALSE,FALSE,nullptr);
+        if (!output.render) throw std::runtime_error("fixture render event failed");
+    }
     void present(bool visible, const sleeppower::SharedPowerV1& scope) {
         admit([&] { owner.presentation(visible, scope); });
     }
@@ -96,10 +119,10 @@ struct QueueFixture {
         if (!owner.wake_) arm();
         advance();
         owner.drain(output, [this](DWORD count, HANDLE* events, BOOL, DWORD delay) -> DWORD {
-            if (!delay || delay > 50) throw std::runtime_error("unexpected queue wait");
             if (onWait) onWait(*this);
             const DWORD signalled = WaitForMultipleObjects(count, events, FALSE, 0);
             if (signalled != WAIT_TIMEOUT) return signalled;
+            if (!delay || delay > 50) throw std::runtime_error("unexpected queue wait");
             advance(std::chrono::milliseconds(delay));
             return WAIT_TIMEOUT;
         });
@@ -150,13 +173,13 @@ int wmain(int argc, wchar_t** argv) {
     test("a library navigation receipt uses the same queue exactly once", [](auto& f) {
         using namespace ymcc::libraryfeedback;
         Pending grants;
-        Scope scope{1,235,9,f.power};
+        Scope scope{1,235,9,f.power,f.focusEpoch};
         const auto grant=grants.issue(Action::Right,scope,10);
         if(!grant.id)return false;
         auto wrong=scope;++wrong.pid;
         if(!grants.take({grant.id,Result::Move},wrong,11).cue.empty())return false;
         const auto result=grants.take({grant.id,Result::Move},scope,12);
-        f.admit([&]{f.owner.request(result.cue,result.power,{1,235,QueueFixture::windowCurrent});});
+        f.admit([&]{f.owner.request(result.cue,result.power,f.scope());});
         if(!grants.take({grant.id,Result::Move},scope,13).cue.empty())return false;
         f.drain();
         return f.played({10})&&f.misses.empty();
@@ -164,11 +187,13 @@ int wmain(int argc, wchar_t** argv) {
     test("library refuses mismatched, retired or expired results without a playback request", [](auto& f) {
         using namespace ymcc::libraryfeedback;
         Pending grants;
-        const Scope origin{1,235,9,f.power};
+        const Scope origin{1,235,9,f.power,f.focusEpoch};
         const auto issue=[&](Action a=Action::Right){return grants.issue(a,origin,10).id;};
         auto stale=origin;++stale.power.suspendSerial;
         if(!grants.take({issue(),Result::Move},stale,11).cue.empty())return false;
         stale=origin;++stale.policy;
+        if(!grants.take({issue(),Result::Move},stale,11).cue.empty())return false;
+        stale=origin;++stale.focusEpoch;
         if(!grants.take({issue(),Result::Move},stale,11).cue.empty())return false;
         stale=origin;stale.power.flags|=ymcc::sleeppower::kNotificationPending;
         if(!grants.take({issue(),Result::Move},stale,11).cue.empty())return false;
@@ -197,7 +222,7 @@ int wmain(int argc, wchar_t** argv) {
         if(!ticket.id)return false;
         const auto accepted=saves.take({ticket.id,Result::Confirm},origin,1500);
         if(accepted.cue!=L"DefaultOk"||!saves.take({ticket.id,Result::Confirm},origin,1501).cue.empty())return false;
-        f.admit([&]{f.owner.request(accepted.cue,accepted.power,{1,235,QueueFixture::windowCurrent});});
+        f.admit([&]{f.owner.request(accepted.cue,accepted.power,f.scope());});
         f.drain();
         return f.played({21})&&f.misses.empty();
     });
@@ -216,7 +241,7 @@ int wmain(int argc, wchar_t** argv) {
             saves.take({issued(),Result::Open},origin,20).cue.empty()&&!f.busy();
     });
     test("a queued library cue does not submit after its window loses focus", [](auto& f) {
-        f.admit([&]{f.owner.request(L"BasicNav",f.power,{1,235,QueueFixture::windowCurrent});});
+        f.scopedCue(L"BasicNav");
         f.playbackWindowCurrent=false;
         f.drain();
         return f.played({})&&f.misses.empty();
@@ -224,7 +249,7 @@ int wmain(int argc, wchar_t** argv) {
     test("loss of library focus during a cold read does not revive a fallback", [](auto& f) {
         f.onMiss=[](QueueFixture& g){g.playbackWindowCurrent=false;};
         f.admit([&]{
-            const PlaybackScope scope{1,235,QueueFixture::windowCurrent};
+            const auto scope=f.scope();
             f.owner.request(L"ShowModal",f.power,scope);
             f.owner.request(L"BasicNav",f.power,scope);
         });
@@ -233,9 +258,42 @@ int wmain(int argc, wchar_t** argv) {
     });
     test("a scoped library request cannot inherit a fallback from the parent", [](auto& f) {
         f.cue(L"BasicNav");
-        f.admit([&]{f.owner.request(L"ShowModal",f.power,{1,235,QueueFixture::windowCurrent});});
+        f.scopedCue(L"ShowModal");
         f.drain();
         return f.played({})&&f.misses.size()==1;
+    });
+    test("same window reentry retires work before dequeue and accepts new input", [](auto& f) {
+        f.scopedCue(L"BasicNav"); f.reenter(); f.drain();
+        if (!f.played({}) || !f.misses.empty()) return false;
+        f.scopedCue(L"DefaultOk"); f.drain();
+        return f.played({21});
+    });
+    test("same window reentry during a cold miss keeps only fresh input", [](auto& f) {
+        f.onMiss=[](QueueFixture& g){g.reenter();g.scopedCue(L"DefaultOk");};
+        f.scopedCue(L"ShowModal"); f.scopedCue(L"BasicNav"); f.drain();
+        return f.played({21}) && f.misses.size()==1;
+    });
+    test("same window reentry at submit cannot consume fresh debounce", [](auto& f) {
+        f.beforeSubmit=[](QueueFixture& g){g.beforeSubmit=nullptr;g.reenter();g.scopedCue(L"DefaultOk");};
+        f.scopedCue(L"BasicNav"); f.drain();
+        return f.played({21});
+    });
+    test("render wake retires the previous epoch even after same window reentry", [](auto& f) {
+        f.enableRender();
+        f.onWait=[](QueueFixture& g){g.onWait=nullptr;g.reenter();g.scopedCue(L"DefaultOk");};
+        f.scopedCue(L"BasicNav"); f.drain();
+        return f.played({10,21}) && f.output.services==1 && f.output.stopped==2;
+    });
+    test("in-service reentry is checked by the active playback callback", [](auto& f) {
+        f.enableRender();
+        f.beforeService=[](QueueFixture& g){g.beforeService=nullptr;g.reenter();};
+        f.scopedCue(L"BasicNav"); f.drain();
+        return f.played({10}) && f.output.services==0 && f.output.retiredServices==1 && f.output.stopped==1;
+    });
+    test("presentation is independent of ordinary focus and invalidates old page work", [](auto& f) {
+        f.scopedCue(L"BasicNav"); f.reenter(); f.present(false,f.power); f.playbackWindowCurrent=false;
+        f.drain();
+        return f.played({14});
     });
     test("all thirteen page cues are admitted by their exact names", [](auto&) {
         constexpr std::array names{"ShowModal","HideModal","ToggleOn","ToggleOff","SliderUp","SliderDown",
