@@ -61267,9 +61267,18 @@ static void nativeDesktopMouseObserveXinput(const InputHostFallbackXinputRead& s
         if(!request->missingSince)request->missingSince=now;
         if(now-request->missingSince<250)return; // allow canonical identity to settle across a PnP edge
     }
-    int previous=found?0:1;
-    if(request->input.compare_exchange_strong(previous,found?1:ymcc::mousePolicy::ExclusiveInputStopping,std::memory_order_acq_rel))
-        nativeDesktopMouseInputChanged();
+    using Request=NativeDesktopMouseRequest;
+    if(found){
+        int previous=0;
+        if(request->input.compare_exchange_strong(previous,Request::kFresh,std::memory_order_acq_rel))nativeDesktopMouseInputChanged();
+    }else{
+        auto previous=request->input.load(std::memory_order_acquire);
+        while(previous==Request::kFresh || previous==Request::kOutputClaimed){
+            if(request->input.compare_exchange_weak(previous,ymcc::mousePolicy::ExclusiveInputStopping,std::memory_order_acq_rel)){
+                nativeDesktopMouseInputChanged();break;
+            }
+        }
+    }
 }
 
 static void desktopMouseOfferInput(DWORD admittedMask,bool msi,const XINPUT_GAMEPAD& pad,
@@ -69760,8 +69769,19 @@ static int nativeDesktopMouseState() noexcept {
     if(input==ymcc::mousePolicy::ExclusiveInputStopping)return input;
     if(!nativeDesktopMouseRequestMatches(*request))return 1;
     if(!nativeDesktopMouseRequestCurrent(*request))return -1;
-    return input==1 &&
+    return (input==NativeDesktopMouseRequest::kFresh || input==NativeDesktopMouseRequest::kOutputClaimed) &&
         g_nativeDesktopMouseRefreshed.load(std::memory_order_acquire)==request?2:1;
+}
+
+// Called at the provider output boundary, with the provider lock held.
+static bool nativeDesktopMouseClaimOutput() noexcept {
+    if(!nativeDesktopMouseSupported())return true;
+    const auto request=g_nativeDesktopMouseRequest.load(std::memory_order_acquire);
+    if(!request || g_nativeDesktopMouseRefreshed.load(std::memory_order_acquire)!=request ||
+       !nativeDesktopMouseRequestMatches(*request) || !nativeDesktopMouseRequestCurrent(*request))return false;
+    int fresh=NativeDesktopMouseRequest::kFresh;
+    return request->input.compare_exchange_strong(fresh,NativeDesktopMouseRequest::kOutputClaimed,std::memory_order_acq_rel) ||
+        fresh==NativeDesktopMouseRequest::kOutputClaimed;
 }
 
 // Called under the provider lock, after held YMCC inputs and JoyXoff are stopped.
@@ -69774,6 +69794,7 @@ static void nativeDesktopMouseReturn(bool keepFailure=false) noexcept {
         nativeDesktopMouseFail(); // expiration still needs to queue an active hide's return
         return;
     }
+    request->input.store(-1,std::memory_order_release);
     nativeDesktopMouseSetRequest({});
 }
 
@@ -70304,7 +70325,8 @@ static ymcc::mousePolicy::FocusRebind desktopMouseRebindFocus(const ymcc::mouseP
     g_desktopMousePower=power;
     g_desktopMousePowerCancellation=std::move(cancellation);
     const auto now=GetTickCount64();
-    if(!desktopMouseCurrent()||!desktopMouseFocusCanResume(g_desktopMouseFocusResume,c,desktopMouseDeckPower(power),now)||!current()){
+    if(!desktopMouseCurrent()||!desktopMouseFocusCanResume(g_desktopMouseFocusResume,c,desktopMouseDeckPower(power),now)||
+       !current()||!nativeDesktopMouseClaimOutput()){
         desktopMouseDisarm();return FocusRebind::Rejected;
     }
     g_desktopMouseMapper.resumePointer(*g_desktopMouseFocusResume.pointer,g_desktopMouseFocusResume.retiredAt);
@@ -71281,9 +71303,10 @@ static json mouseModeApplyState(bool enabled,const std::function<bool()>& stillV
         if (stillValid && !stillValid()) return failure("foreground_changed", "前台已变化，本次开启已取消。");
         if (mouseModeSteamDeckBlocked()) return mouseModeSteamDeckState(true);
         if (backend == "joyxoff") {
+            if(!nativeDesktopMouseClaimOutput())return requestRetired();
             const auto started = ymcc::mouseProcess::set(JOYXOFF_EXE, true, &ymcc::processEfficiency::createProcess);
             if (!started.ok) {
-                if(exclusive&&!started.running)nativeDesktopMouseFail();
+                if(exclusive&&started.known&&!started.running)nativeDesktopMouseFail();
                 return failure(started.reason, "JoyXoff 未能保持运行，启动未确认。");
             }
             joyEnableUnchanged=started.known&&started.running&&std::string_view(started.reason)=="already-running"&&
@@ -71303,7 +71326,7 @@ static json mouseModeApplyState(bool enabled,const std::function<bool()>& stillV
             g_desktopMouseStickInterest.store(ymcc::desktopMouse::stickInterest(g_desktopMouseActiveProfile),std::memory_order_relaxed);
             g_desktopMouseContext=std::move(context);
             g_desktopMousePower=power;g_desktopMousePowerCancellation=std::move(cancellation);
-            if(!desktopMouseCurrent()){desktopMouseDisarm();return requestRetired();}
+            if(!desktopMouseCurrent()||!nativeDesktopMouseClaimOutput()){desktopMouseDisarm();return requestRetired();}
             const auto armedAt=GetTickCount64();
             desktopMouseResumePointer(focusResume,armedAt);
             g_desktopMouseArmedAt.store(armedAt,std::memory_order_relaxed);

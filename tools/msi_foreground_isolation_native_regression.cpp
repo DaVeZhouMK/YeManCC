@@ -565,6 +565,7 @@ static std::pair<unsigned,unsigned> nativeDesktopMouseIsolationRegression() {
         nativeDesktopMouseObserveXinput({{1,start,GetTickCount64(),power,g_xinputTopologyEpoch.load(),true},mask,identity},mask);};
     auto poll=[&]{std::lock_guard hostLock(g_inputHostMx);std::lock_guard leaseLock(g_msiNativeForegroundMx);
         return msiNativeForegroundPollCycleLocked();};
+    auto observeAfterRefresh=[&](const auto& mouse,DWORD mask){observe(mask,mouse->refreshedAt.load()+1);};
     auto hasNoTransfer=[&]{return !lease.virtualHandoffHeld && !lease.virtualHandoffRequest &&
         !g_hidHideVisibilityJournal.active && !g_inputHostProcess;};
 
@@ -631,27 +632,27 @@ static std::pair<unsigned,unsigned> nativeDesktopMouseIsolationRegression() {
         mouse->input==0 && nativeDesktopMouseState()==1 && candidate && candidate->route==peerRoute && live==-1);
     pollResult=0;++g_gpdPreHostFixtureTick;const auto completed=poll();msiNativeForegroundHandleWork();
     check("only terminal same-owner refresh publishes the fence",completed==0 && lease.desktopMouse==mouse &&
-        g_nativeDesktopMouseRefreshed.load()==mouse && mouse->refreshedAt==GetTickCount64() && refreshes==forward);
-    observe(2,GetTickCount64());++g_gpdPreHostFixtureTick;observe(1,GetTickCount64());
-    g_xinputSlotReprobeMask=2;observe(2,GetTickCount64());g_xinputSlotReprobeMask=0;
+        g_nativeDesktopMouseRefreshed.load()==mouse && mouse->refreshedAt!=0 && refreshes==forward);
+    observe(2,mouse->refreshedAt.load());++g_gpdPreHostFixtureTick;observeAfterRefresh(mouse,1);
+    g_xinputSlotReprobeMask=2;observeAfterRefresh(mouse,2);g_xinputSlotReprobeMask=0;
     check("at-fence, wrong-route and reprobe samples do not admit input",mouse->input==0 && nativeDesktopMouseState()==1);
-    observe(3,GetTickCount64());
+    observeAfterRefresh(mouse,3);
     check("Joy remains pending when a second physical pad is present",mouse->input==0 && nativeDesktopMouseState()==1);
-    observe(2,GetTickCount64());observe(2,GetTickCount64());
+    observeAfterRefresh(mouse,2);
     check("fresh exact single-pad XInput route admits Joy",mouse->input==1 && nativeDesktopMouseState()==2);
     ++g_desktopMouseSafety;msiNativeForegroundHandleWork();
     check("admitted owner remains hidden until ordered provider return",!nativeDesktopMouseRequestMatches(*mouse) &&
         lease.active && lease.desktopMouse==mouse &&
         mouse->input==1 && hidden==isolated && writes==exactWrites && refreshes==forward);
     g_desktopMouseSafety=mouse->boundary;
-    ++g_gpdPreHostFixtureTick;observe(1,GetTickCount64());
-    g_gpdPreHostFixtureTick+=249;observe(1,GetTickCount64());
+    ++g_gpdPreHostFixtureTick;observeAfterRefresh(mouse,1);
+    g_gpdPreHostFixtureTick+=249;observeAfterRefresh(mouse,1);
     check("brief route loss retains the admitted request",mouse->input==1 && lease.active && hidden==isolated);
-    ++g_gpdPreHostFixtureTick;observe(1,GetTickCount64());msiNativeForegroundHandleWork();
+    ++g_gpdPreHostFixtureTick;observeAfterRefresh(mouse,1);msiNativeForegroundHandleWork();
     check("sustained route loss revokes output without returning before provider stop",
         mouse->input==ymcc::mousePolicy::ExclusiveInputStopping && nativeDesktopMouseState()<0 && lease.active &&
         hidden==isolated && writes==exactWrites && refreshes==forward);
-    observe(2,GetTickCount64());msiNativeForegroundHandleWork();
+    observeAfterRefresh(mouse,2);msiNativeForegroundHandleWork();
     check("a late sample cannot re-admit input during provider stop",nativeDesktopMouseState()<0 &&
         lease.active && hidden==isolated && writes==exactWrites && refreshes==forward);
     nativeDesktopMouseReturn(true);msiNativeForegroundHandleWork();
@@ -679,6 +680,41 @@ static std::pair<unsigned,unsigned> nativeDesktopMouseIsolationRegression() {
     check("only original virtual work resumes after the old helper retires",donorTerminal==0 && hasNoTransfer() && !lease.active &&
         !g_nativeDesktopMouseRefreshed.load() && hidden==baseline && writes==inverseWrites &&
         refreshes==forward && virtualJobs==std::vector<std::string>{wire});
+
+    reset();const auto liveDonor=request(route);msiNativeForegroundHandleWork();observeAfterRefresh(liveDonor,2);
+    check("only a refreshed route allows the provider to claim output",nativeDesktopMouseState()==2 &&
+        nativeDesktopMouseClaimOutput() && liveDonor->input==NativeDesktopMouseRequest::kOutputClaimed);
+    g_realStickTest.virtualTargetEnabled=true;g_realStickTest.virtualTargetPersona="steamdeck";
+    const auto liveIntent=g_virtualStartProtection.admit("steamdeck",inputHostStartProtectionNow());
+    const auto liveMayProceed=msiNativeForegroundBeforeVirtualWork(wire);
+    check("virtual handoff revokes live mouse output before writing return",liveIntent.accepted && !liveMayProceed &&
+        lease.active && !lease.configurationReturned && liveDonor->input==ymcc::mousePolicy::ExclusiveInputStopping &&
+        hidden==isolated && writes==exactWrites && refreshes==forward && virtualJobs.empty() && hasNoTransfer());
+    msiNativeForegroundHandleWork();(void)msiNativeForegroundBeforeVirtualWork(wire);
+    check("repeated virtual/native work cannot return or start while provider stop is unconfirmed",
+        lease.active && !lease.configurationReturned && hidden==isolated && writes==exactWrites &&
+        refreshes==forward && virtualJobs.empty() && lease.deferredVirtualWork==std::vector<std::string>{wire} &&
+        !nativeDesktopMouseClaimOutput());
+    nativeDesktopMouseReturn(true);msiNativeForegroundHandleWork();msiNativeForegroundHandleWork();
+    check("confirmed mouse stop returns physical configuration and replays only the original virtual work",
+        liveDonor->input==-1 && !lease.active && hidden==baseline && writes==inverseWrites &&
+        virtualJobs==std::vector<std::string>{wire} && hasNoTransfer());
+
+    reset();const auto idleDonor=request(route);msiNativeForegroundHandleWork();
+    check("unproved route cannot claim provider output",!nativeDesktopMouseClaimOutput());
+    observeAfterRefresh(idleDonor,2);
+    g_realStickTest.virtualTargetEnabled=true;g_realStickTest.virtualTargetPersona="steamdeck";
+    (void)g_virtualStartProtection.admit("steamdeck",inputHostStartProtectionNow());
+    (void)msiNativeForegroundBeforeVirtualWork(wire);
+    check("return that wins against provider start revokes fresh input without waiting for stop",
+        idleDonor->input==-1 && hidden==baseline && writes==inverseWrites && !nativeDesktopMouseClaimOutput());
+
+    reset();const auto sleepDonor=request(route);msiNativeForegroundHandleWork();observeAfterRefresh(sleepDonor,2);
+    const bool sleepClaim=nativeDesktopMouseClaimOutput();g_msiNativeForegroundPowerHold=true;
+    msiNativeForegroundHandleWork();
+    check("shared power hold can still force exact physical configuration return",
+        sleepClaim && sleepDonor->input==-1 && !lease.active && hidden==baseline && writes==inverseWrites &&
+        refreshes==forward && !nativeDesktopMouseClaimOutput());
     check("no root cycle, other-root operation or cloak write",unexpectedIo==0);
 
     reset();g_gpdPreHostFixtureTick=0;g_mousePolicyMode=0;io={};g_msiForegroundTestIo={};

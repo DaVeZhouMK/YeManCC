@@ -56,11 +56,13 @@ struct NativeForegroundRefreshTarget {HidHidePhysicalIdentity source;bool xusb=f
 // An explicit desktop request reuses the same visibility journal and helper.
 // It owns one exact XUSB route, not whichever device the UI would select.
 struct NativeDesktopMouseRequest {
+    static constexpr int kFresh=1,kOutputClaimed=2;
     std::wstring route,reader;
     uint64_t power=0,suspend=0,started=0,boundary=0;
     int mode=0;
     mutable std::atomic<uint64_t> refreshedAt{0};
-    // 0 waiting, 1 fresh same-route input, -1 retired, ExclusiveInputStopping waiting for provider stop.
+    // 0 waiting, kFresh proved, kOutputClaimed may emit, -1 retired,
+    // ExclusiveInputStopping revokes output but retains visibility until stop.
     mutable std::atomic<int> input{0};
     mutable uint64_t missingSince=0; // canonical sampler only
 };
@@ -581,7 +583,8 @@ static bool nativeDesktopMouseRequestCurrent(const NativeDesktopMouseRequest& re
     const auto input=request.input.load(std::memory_order_acquire);
     return request.power==currentPowerGeneration() &&
         request.suspend==g_sharedPowerSuspendSerial.load(std::memory_order_acquire) &&
-        (input==1 || input==ymcc::mousePolicy::ExclusiveInputStopping ||
+        (input==NativeDesktopMouseRequest::kFresh || input==NativeDesktopMouseRequest::kOutputClaimed ||
+         input==ymcc::mousePolicy::ExclusiveInputStopping ||
          (input==0 && now>=request.started && now-request.started<12000));
 }
 static void nativeDesktopMousePublishRefresh(const std::shared_ptr<const NativeDesktopMouseRequest>& request) {
@@ -855,10 +858,10 @@ static ymcc::msi::NativeForegroundFacts msiNativeForegroundFacts(
     if((lease.active && lease.desktopMouse) || (!lease.active && !f.uiOwned && mouse)) {
         const auto input=mouse?mouse->input.load(std::memory_order_acquire):-1;
         // Source loss revokes output immediately, but an ordinary return must
-        // wait for the provider to release it. Power and virtual ownership still preempt.
+        // wait for the provider to release it. Suspend/exit still force return.
         f.uiOwned=!f.uiOwned && mouse && nativeDesktopMouseSupported() &&
             (!lease.active || lease.desktopMouse==mouse) && nativeDesktopMouseRequestCurrent(*mouse) &&
-            ((lease.active && (input==1 || input==ymcc::mousePolicy::ExclusiveInputStopping)) ||
+            ((lease.active && (input>0 || input==ymcc::mousePolicy::ExclusiveInputStopping)) ||
              (input==0 && nativeDesktopMouseRequestMatches(*mouse)));
         if(f.uiOwned&&desktop)*desktop=mouse;
     }
@@ -1849,14 +1852,32 @@ static bool msiNativeForegroundRestoreLocked(const char* reason) {
     if(g_msiNativeForegroundLease.postHideCycle)return msiPostHideCleanupLocked(reason);
     auto& s=g_msiNativeForegroundLease;
     if(!s.active)return true;
+    s.restorePending=true;
     if(s.desktopMouse){
-        if(s.desktopMouse->input.exchange(-1,std::memory_order_acq_rel)!=-1)
-            nativeDesktopMouseInputChanged();
+        using namespace ymcc::mousePolicy;
+        auto& input=s.desktopMouse->input;
+        const bool forceReturn=inputHostExitFenceRaised() || g_exitRequested.load(std::memory_order_acquire) ||
+            s.power!=currentPowerGeneration() || s.suspendSerial!=g_sharedPowerSuspendSerial.load(std::memory_order_acquire) ||
+            g_msiNativeForegroundPowerHold.load(std::memory_order_acquire) || g_sleepPowerDispatch.pendingSuspend() ||
+            g_powerLifecycle.load(std::memory_order_acquire)!=PowerLifecycle::Ready;
+        // Claim and revoke the same atomic. If launch won, only the provider
+        // worker may confirm stop; never take its lock or wait for it here.
+        auto prior=input.load(std::memory_order_acquire);
+        for(;;){
+            const int next=!forceReturn && (prior==NativeDesktopMouseRequest::kOutputClaimed ||
+                prior==ExclusiveInputStopping)?ExclusiveInputStopping:-1;
+            if(!input.compare_exchange_weak(prior,next,std::memory_order_acq_rel))continue;
+            if(prior!=next)nativeDesktopMouseInputChanged();
+            if(next==ExclusiveInputStopping){
+                if(prior!=next)msiNativeForegroundReceipt("restore-wait","desktop-mouse-provider-stop-pending");
+                return false;
+            }
+            break;
+        }
         g_nativeDesktopMouseRefreshed.store({},std::memory_order_release);
     }
     g_msiNativeForegroundWatchGameSources=false;
     s.pendingGameSources.clear();
-    s.restorePending=true;
     if(!s.configurationReturned){
         try{msiNativeForegroundReceipt("before-return","native-input-before-visibility-return");}catch(...){}
         // Durable issued paths are authoritative even if allocation/exception
