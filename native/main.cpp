@@ -4941,6 +4941,7 @@ static const std::wstring LEGACY_TOPMON_PID = MONITOR_DIR + L"\\topmon.pid";
 static const std::wstring LEGACY_FPS_PID = MONITOR_DIR + L"\\fps-monitor.pid";
 
 static void mousePolicyGameContextChanged();
+static void mousePolicyWakeConfirmedGame();
 static void steamControllerCursorSignal() noexcept;
 static void steamControllerCursorForegroundChanged() noexcept;
 static void steamControllerCursorMouseHook(WPARAM kind,const POINT& point) noexcept;
@@ -6670,6 +6671,11 @@ static NativeGameValveSnapshot g_gameValveTarget;
 static std::atomic<std::shared_ptr<const NativeGameValveSnapshot>> g_gameValveObservation;
 static void nativeValveStoreObservation(const NativeGameValveSnapshot& next,const NativeGameValveSnapshot* previous) {
     g_gameValveObservation.store(std::make_shared<const NativeGameValveSnapshot>(next),std::memory_order_release);
+    if(next.game.pid&&next.game.processCreated&&next.qualificationObservedAt&&
+       next.discoveryState==NativeGameDiscoveryState::Complete&&
+       (!previous||previous->game.pid!=next.game.pid||previous->game.processCreated!=next.game.processCreated||
+        previous->discoveryState!=NativeGameDiscoveryState::Complete||!previous->qualificationObservedAt))
+        mousePolicyWakeConfirmedGame();
     if(!g_desktopMouseFeeding.load(std::memory_order_acquire)||!previous||previous->game.pid||
        previous->discoveryState!=NativeGameDiscoveryState::Complete||!previous->qualificationObservedAt)return;
     // Release held desktop input as soon as the shared proof is lost, not after its disk publication.
@@ -61262,7 +61268,7 @@ static void nativeDesktopMouseObserveXinput(const InputHostFallbackXinputRead& s
         if(now-request->missingSince<250)return; // allow canonical identity to settle across a PnP edge
     }
     int previous=found?0:1;
-    if(request->input.compare_exchange_strong(previous,found?1:-1,std::memory_order_acq_rel))
+    if(request->input.compare_exchange_strong(previous,found?1:ymcc::mousePolicy::ExclusiveInputStopping,std::memory_order_acq_rel))
         nativeDesktopMouseInputChanged();
 }
 
@@ -69749,9 +69755,12 @@ static bool nativeDesktopMouseRequestMatches(const NativeDesktopMouseRequest& re
 static int nativeDesktopMouseState() noexcept {
     if(!nativeDesktopMouseSupported())return 0;
     const auto request=g_nativeDesktopMouseRequest.load(std::memory_order_acquire);
-    if(!request||!nativeDesktopMouseRequestMatches(*request))return 1;
+    if(!request)return 1;
+    const int input=request->input.load(std::memory_order_acquire);
+    if(input==ymcc::mousePolicy::ExclusiveInputStopping)return input;
+    if(!nativeDesktopMouseRequestMatches(*request))return 1;
     if(!nativeDesktopMouseRequestCurrent(*request))return -1;
-    return request->input.load(std::memory_order_acquire)==1 &&
+    return input==1 &&
         g_nativeDesktopMouseRefreshed.load(std::memory_order_acquire)==request?2:1;
 }
 
@@ -69760,7 +69769,8 @@ static void nativeDesktopMouseFail() noexcept;
 static void nativeDesktopMouseReturn(bool keepFailure=false) noexcept {
     const auto request=g_nativeDesktopMouseRequest.load(std::memory_order_acquire);
     if(!request)return;
-    if(keepFailure&&nativeDesktopMouseRequestMatches(*request)&&!nativeDesktopMouseRequestCurrent(*request)){
+    if(keepFailure&&nativeDesktopMouseRequestMatches(*request)&&
+       (request->input.load(std::memory_order_acquire)==ymcc::mousePolicy::ExclusiveInputStopping||!nativeDesktopMouseRequestCurrent(*request))){
         nativeDesktopMouseFail(); // expiration still needs to queue an active hide's return
         return;
     }
@@ -70237,7 +70247,7 @@ static bool desktopMouseCanBridgeFocus(ULONGLONG now) {
        now-*g_desktopMousePendingFocusSince>=ymcc::mousePolicy::ForegroundTransientGraceMs)return false;
     const auto foreground=GetForegroundWindow();
     DWORD pid=0;
-    if(foreground&&(!GetWindowThreadProcessId(foreground,&pid)||pid==GetCurrentProcessId()))return false;
+    if(foreground&&GetWindowThreadProcessId(foreground,&pid)&&pid==GetCurrentProcessId())return false;
     return desktopMouseAuthorityCurrent();
 }
 
@@ -70675,7 +70685,15 @@ static int desktopMouseDispatch(const ymcc::desktopMouse::Event& e,const ymcc::d
         POINT last{};
         if(!GetCursorPos(&last)||last.x!=start.x||last.y!=start.y)return deny(RouteFact::CursorPositionChanged);
     }
-    if(!desktopMouseCurrent())return deny(RouteFact::ContextRevoked);
+    if(!desktopMouseCurrent()){
+        // A click can reach hit testing before the foreground hook is delivered.
+        // Recheck through the same bounded route, never against the stale window.
+        if(pointer&&!move&&!wheel&&c.desktopFocusEpoch&&!desktopMouseFocusCurrent(c)&&desktopMouseAuthorityCurrent()){
+            if(!g_desktopMousePendingFocusSince)g_desktopMousePendingFocusSince=GetTickCount64();
+            return desktopMouseDispatchPendingFocus(e,frame);
+        }
+        return deny(RouteFact::ContextRevoked);
+    }
     if(!frame.fresh(GetTickCount64()))return deny(RouteFact::StaleFrame);
     if(!desktopMouseSourceCurrent(frame))return deny(RouteFact::SourceChanged);
     if(move){
@@ -71358,6 +71376,10 @@ static void nativeDesktopMouseReleaseForExit() {
     if(!request||request->reader.empty())return;
     const auto release=mouseModeReleaseJoyxoff();
     appendNativeLifecycleLog("desktop-mouse-exclusive-exit-release",release);
+}
+static void mousePolicyWakeConfirmedGame(){
+    const auto mode=g_mousePolicyMode.load(std::memory_order_relaxed);
+    if(mode==1||(mode==2&&nativeDesktopMouseSupported()))g_mousePolicy.wake();
 }
 static void mousePolicyGameContextChanged(){desktopMouseBoundary();g_mousePolicy.wake();steamControllerCursorSignal();}
 static void CALLBACK desktopMouseCursorEvent(HWINEVENTHOOK hook,DWORD,HWND,LONG object,LONG child,DWORD,DWORD) {
@@ -72185,14 +72207,13 @@ static ymcc::mousePolicy::Context mouseModeObserveForeground() {
     }
     if(exclusiveDesktop){
         const auto request=g_nativeDesktopMouseRequest.load(std::memory_order_acquire);
-        if(inputHostConfiguredPersona()!="disabled"||(request&&!nativeDesktopMouseRequestMatches(*request)))
+        context.exclusiveInput=nativeDesktopMouseState();
+        if(context.exclusiveInput!=ExclusiveInputStopping&&
+           (inputHostConfiguredPersona()!="disabled"||(request&&!nativeDesktopMouseRequestMatches(*request))))
             context.exclusiveInput=-1;
-        else {
-            context.exclusiveInput=nativeDesktopMouseState();
-            if(!request){
-                const auto candidate=nativeDesktopMouseCandidate(desktopPower.generation);
-                if(candidate&&(desktopOnly||candidate->singlePad))context.exclusiveSource=candidate->ticket;
-            }
+        if(context.exclusiveInput==1&&!request){
+            const auto candidate=nativeDesktopMouseCandidate(desktopPower.generation);
+            if(candidate&&(desktopOnly||candidate->singlePad))context.exclusiveSource=candidate->ticket;
         }
     }
     if(context.steam||context.ymcc||!context.identityKnown||g_mousePolicy.current()==Mode::Off){

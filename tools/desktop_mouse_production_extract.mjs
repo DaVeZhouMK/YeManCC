@@ -9,7 +9,7 @@ const text=fs.readFileSync(source,'utf8');
 const functions=['inputHostBeginBuildPersona','inputHostEndBuildPersona','inputHostSetBoundPersona','inputHostClearBoundPersona',
   'desktopMouseSetCursorDemand','desktopMouseRecordRouteFact','desktopMouseNoteForeground',
   'U2W','ascii_lower','hex_value','url_decode_path','sgBaseName','sgNamePatternMatches','sgNameExcludedBy','nativeIsConfiguredGameExe',
-  'desktopMouseFocusBoundary','desktopMouseBoundary','nativeValveStoreObservation','desktopMousePhysicalFrame',
+  'desktopMouseFocusBoundary','desktopMouseBoundary','mousePolicyWakeConfirmedGame','nativeValveStoreObservation','desktopMousePhysicalFrame',
   'desktopMouseRetireExcludedXbox','desktopMouseObserveXboxIdentity','desktopMouseXboxSampleBinding','desktopMouseOfferInput','desktopMouseDisarm',
   'desktopMouseDeckPower','desktopMouseDeckCurrent','desktopMousePauseForFocus','desktopMouseFocusCanResume','desktopMouseResumePointer',
   'desktopMouseGameClear','desktopMouseSteamAppId','desktopMouseSteamGameLaunch','desktopMouseShellOpenLaunchPath','desktopMouseBeforeExecutableLaunch',

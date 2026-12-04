@@ -15,6 +15,7 @@ using Json=nlohmann::json;
 enum class Mode { Off, Auto, On };
 enum class ModeChange { Direct, Cycle, Toggle };
 inline constexpr int ForegroundTransientGraceMs=250;
+inline constexpr int ExclusiveInputStopping=-2;
 inline constexpr unsigned ReleaseRetryInitialMs=1000,ReleaseRetryMaxMs=30000;
 inline constexpr unsigned LegacyRetirementRetryInitialMs=1000,LegacyRetirementRetryLimit=3;
 inline constexpr std::uint64_t DesktopGameProofMaxAgeMs=30000;
@@ -43,7 +44,7 @@ struct Context {
  bool desktopDeckKnown=true;
  bool foregroundPending=false;
  std::uint64_t desktopFocusEpoch=0;
- int exclusiveInput=0; // 0 outside scope, 1 awaiting, 2 admitted, -1 retired
+ int exclusiveInput=0; // 0 outside scope, 1 awaiting, 2 admitted; negative means output must stop
  std::uint64_t exclusiveSource=0;
  bool operator==(const Context&)const=default;
 };
@@ -245,7 +246,7 @@ class Runtime {
    const auto d=decide(m,context);
    const auto expired=[&](Json result=Json::object()){
     guard->expired.store(true);clearRelease();clearMigration();confirmedState=Json::object();
-    if(context.exclusiveDesktop&&context.exclusiveInput>0){
+    if(context.exclusiveDesktop&&(context.exclusiveInput>0||context.exclusiveInput==ExclusiveInputStopping)){
      try{if(deps.release)result=deps.release();}catch(...){}
     }
     const bool observed=result.contains("verification");

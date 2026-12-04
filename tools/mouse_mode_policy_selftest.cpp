@@ -598,6 +598,17 @@ static void exclusivePendingCases(){
   runtime.wake();
   need(until([&]{return runtime.state().value("scene",std::string{})=="game";})&&!running&&stops==1,
        "confirmed game ends exclusive provider without waiting for pending focus");
+  {std::lock_guard lock(mx);c.foregroundPending=c.gameRunning=false;}
+  need(runtime.set(Mode::Auto).value("on",false)&&running&&starts==2,
+       "refreshed exclusive provider can resume after a game");
+  // Install the guarded intent while the observer is held, so the expired
+  // request and the source-loss observation are reconciled in one pass.
+  const auto expiredRevision=[&]{
+   std::lock_guard lock(mx);c.exclusiveInput=ExclusiveInputStopping;c.foregroundPending=true;
+   return runtime.request(Mode::Auto,[]{return false;});
+  }();
+  need(runtime.wait(Mode::Auto,expiredRevision).value("reason",std::string{})=="boot_request_expired"&&
+       !running&&releases==1,"expired boot claim stops the provider before source-loss return");
   runtime.stop();
  }
 }

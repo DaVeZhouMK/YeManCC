@@ -60,7 +60,8 @@ struct NativeDesktopMouseRequest {
     uint64_t power=0,suspend=0,started=0,boundary=0;
     int mode=0;
     mutable std::atomic<uint64_t> refreshedAt{0};
-    mutable std::atomic<int> input{0}; // 0 waiting, 1 fresh same-route input, -1 retired
+    // 0 waiting, 1 fresh same-route input, -1 retired, ExclusiveInputStopping waiting for provider stop.
+    mutable std::atomic<int> input{0};
     mutable uint64_t missingSince=0; // canonical sampler only
 };
 static std::atomic<std::shared_ptr<const NativeDesktopMouseRequest>> g_nativeDesktopMouseRequest;
@@ -580,7 +581,8 @@ static bool nativeDesktopMouseRequestCurrent(const NativeDesktopMouseRequest& re
     const auto input=request.input.load(std::memory_order_acquire);
     return request.power==currentPowerGeneration() &&
         request.suspend==g_sharedPowerSuspendSerial.load(std::memory_order_acquire) &&
-        input>=0 && (input==1 || (now>=request.started && now-request.started<12000));
+        (input==1 || input==ymcc::mousePolicy::ExclusiveInputStopping ||
+         (input==0 && now>=request.started && now-request.started<12000));
 }
 static void nativeDesktopMousePublishRefresh(const std::shared_ptr<const NativeDesktopMouseRequest>& request) {
     if(request && g_nativeDesktopMouseRequest.load(std::memory_order_acquire)==request &&
@@ -851,9 +853,13 @@ static ymcc::msi::NativeForegroundFacts msiNativeForegroundFacts(
     const auto& lease=g_msiNativeForegroundLease;
     const auto mouse=g_nativeDesktopMouseRequest.load(std::memory_order_acquire);
     if((lease.active && lease.desktopMouse) || (!lease.active && !f.uiOwned && mouse)) {
+        const auto input=mouse?mouse->input.load(std::memory_order_acquire):-1;
+        // Source loss revokes output immediately, but an ordinary return must
+        // wait for the provider to release it. Power and virtual ownership still preempt.
         f.uiOwned=!f.uiOwned && mouse && nativeDesktopMouseSupported() &&
             (!lease.active || lease.desktopMouse==mouse) && nativeDesktopMouseRequestCurrent(*mouse) &&
-            (mouse->input.load(std::memory_order_acquire)==1 || nativeDesktopMouseRequestMatches(*mouse));
+            ((lease.active && (input==1 || input==ymcc::mousePolicy::ExclusiveInputStopping)) ||
+             (input==0 && nativeDesktopMouseRequestMatches(*mouse)));
         if(f.uiOwned&&desktop)*desktop=mouse;
     }
     const bool externalOwnsNativeInput=f.nativeChoice && g_externalPriorityPolicyEnabled.load(std::memory_order_acquire) &&

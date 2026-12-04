@@ -624,7 +624,14 @@ static std::pair<unsigned,unsigned> nativeDesktopMouseIsolationRegression() {
     g_gpdPreHostFixtureTick+=249;observe(1,GetTickCount64());
     check("brief route loss retains the admitted request",mouse->input==1 && lease.active && hidden==isolated);
     ++g_gpdPreHostFixtureTick;observe(1,GetTickCount64());msiNativeForegroundHandleWork();
-    check("sustained route loss retires input and returns exact own visibility",mouse->input==-1 && nativeDesktopMouseState()==-1 &&
+    check("sustained route loss revokes output without returning before provider stop",
+        mouse->input==ymcc::mousePolicy::ExclusiveInputStopping && nativeDesktopMouseState()<0 && lease.active &&
+        hidden==isolated && writes==exactWrites && refreshes==forward);
+    observe(2,GetTickCount64());msiNativeForegroundHandleWork();
+    check("a late sample cannot re-admit input during provider stop",nativeDesktopMouseState()<0 &&
+        lease.active && hidden==isolated && writes==exactWrites && refreshes==forward);
+    nativeDesktopMouseReturn(true);msiNativeForegroundHandleWork();
+    check("confirmed provider stop returns exact own visibility after loss",mouse->input==-1 && nativeDesktopMouseState()==-1 &&
         !lease.active && !g_nativeDesktopMouseRefreshed.load() && hidden==baseline && writes==inverseWrites && refreshes==both);
 
     reset();xusbResult=1;const auto old=request(route);msiNativeForegroundHandleWork();const auto successor=request(route);

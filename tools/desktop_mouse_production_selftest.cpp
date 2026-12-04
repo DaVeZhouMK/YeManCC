@@ -33,7 +33,7 @@ struct NativeGameValveSnapshot {
     std::uint64_t generation=1,qualificationObservedAt=100,qualificationRulesEpoch=11;
     std::uint64_t qualificationPower=21,qualificationInventory=31,rulesEpoch=0;
     NativeGameDiscoveryState discoveryState=NativeGameDiscoveryState::Complete;
-    struct {DWORD pid=0;} game;
+    struct {DWORD pid=0;std::uint64_t processCreated=0;} game;
     double lastSeenEpoch=50;
 };
 namespace ymcc::gameInventory {
@@ -125,6 +125,7 @@ static std::uint64_t desktopMouseMotionTime(){++motionClockReads;return modeledT
 static double wall=50;
 static std::uintptr_t observedWindow=10;
 static DWORD observedPid=20;
+static bool foregroundOwnerUnavailable=false;
 static unsigned offers=0,scans=0;
 static std::function<void()> queued;
 static std::optional<SharedPowerV1> modeledCoordinatorPower;
@@ -182,6 +183,7 @@ static bool positionSucceeds=true;
 static constexpr DWORD unsafePid=42,shellPid=43;
 static HWND shellWindow=hwnd(50),shellChildRoot=hwnd(51);
 static DWORD modelWindowOwner(HWND window,DWORD* out){
+    if(foregroundOwnerUnavailable&&window==modelForeground())return 0;
     const auto pid=window==hwnd(99)||window==hwnd(56)?unsafePid:
          (window>=hwnd(50)&&window<=hwnd(55))||(window>=hwnd(62)&&window<=hwnd(64))?shellPid:observedPid;
     if(out)*out=pid;
@@ -1377,6 +1379,13 @@ int main(){
     verify(g_desktopMouseBoundary==boundary+3,"changed proof inventory retires the feed");
     desktopMousePump();publish(noGame);store(value);
     verify(g_desktopMouseBoundary==boundary+3,"closed feed ignores game publication");
+    g_mousePolicyMode=1;
+    const auto beforeConfirmedGame=g_mousePolicy.wakes;
+    value=noGame;value.game.pid=55;value.game.processCreated=77;store(value);
+    verify(g_mousePolicy.wakes==beforeConfirmedGame+1,"confirmed game wakes Auto even without a live native mouse feed");
+    store(value);
+    verify(g_mousePolicy.wakes==beforeConfirmedGame+1,"same confirmed game heartbeat does not wake Auto again");
+    g_mousePolicyMode=2;
 
     publish(noGame);
     const auto armFocusCase=[&](bool pointerOnly){
@@ -1586,10 +1595,12 @@ int main(){
         g_xinputPads[1].wButtons=XINPUT_GAMEPAD_X;
         auto before=moves;const auto outputs=injected.size(),info=static_cast<size_t>(cursorInfoReads);
         guiReady=false; // The provisional route never waits on the GUI thread.
+        foregroundOwnerUnavailable=true;
         step();
         verify(moves==++before&&injected.size()==outputs+1&&injected.back().action==RightClick&&
             g_desktopMouseFeeding&&g_desktopMouseFeedSession==feed&&g_desktopMouseBoundary==boundary,
-            "unclassified focus continues held stick and right-click without rearming or GUI observation");
+            "transient foreground owner loss continues held stick and right-click without rearming or GUI observation");
+        foregroundOwnerUnavailable=false;
         g_xinputPads[1].wButtons=0;step();
         verify(moves==++before&&injected.size()==outputs+2&&injected.back().kind==Event::Up&&cursorInfoReads==info,
             "pending focus preserves right-button up without waking a hidden cursor");
@@ -1620,6 +1631,29 @@ int main(){
         before=moves;step();
         verify(!g_desktopMouseFeeding&&moves==before,"the grace expires even while the stick remains held");
         desktopMouseDisarm();observedWindow=10;hitRoot=hwnd(10);g_xinputPads[1]={};modeledTick=savedTick;
+    }
+
+    for(const bool gameConfirmed:{false,true}){
+        const auto savedTick=modeledTick;
+        g_xinputPads[1]={};hit=hwnd(30);cursor={-200,30};
+        armFocusCase(false);g_desktopMouseContext.desktopFocusEpoch=g_desktopMouseFocusEpoch.load();
+        const auto step=[&]{modeledTick+=16;read(2);desktopMousePump();};
+        step();g_xinputPads[1].sThumbLX=32767;step();
+        const auto before=injected.size();
+        const auto changeAtClick=[&]{
+            observedWindow=11;hitRoot=hwnd(11);desktopMouseNoteForeground();
+            if(gameConfirmed){auto game=noGame;game.game.pid=observedPid;publish(game);}
+        };
+        onceAtHit=[&]{onceAtHit=changeAtClick;};
+        g_xinputPads[1].wButtons=gameConfirmed?XINPUT_GAMEPAD_A:XINPUT_GAMEPAD_X;step();
+        verify(!onceAtHit&&injected.size()==before+(gameConfirmed?0:1),
+            "click hit testing reroutes across ordinary focus but never into a confirmed game");
+        if(!gameConfirmed)verify(injected.back().kind==Event::Down&&injected.back().action==RightClick,
+            "focus transition submits one right-button down");
+        g_xinputPads[1].wButtons=0;step();
+        if(!gameConfirmed)verify(injected.size()==before+2&&injected.back().kind==Event::Up&&injected.back().action==RightClick,
+            "focus transition submits one corresponding right-button up");
+        publish(noGame);desktopMouseDisarm();observedWindow=10;hitRoot=hwnd(10);g_xinputPads[1]={};modeledTick=savedTick;
     }
 
     for(const WORD button:std::array<WORD,2>{XINPUT_GAMEPAD_A,XINPUT_GAMEPAD_X}){
