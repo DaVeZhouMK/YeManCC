@@ -71778,9 +71778,15 @@ static json mouseAutoRulesSet(const json& args){
  std::lock_guard<std::mutex> lock(g_gamepadSettingsMx);
  const auto before=g_mouseAutoRules.load(std::memory_order_acquire);
  if(!before->overrides.valid)return {{"ok",false},{"error",before->error}};
- if(!args.is_object()||args.size()!=1||(!args.contains("blacklist")&&!args.contains("whitelist")))return {{"ok",false},{"error","请一次编辑一份鼠标名单"}};
+ if(!args.is_object()||args.size()!=2||!args.contains("expected")||args.contains("blacklist")==args.contains("whitelist"))
+  return {{"ok",false},{"error","请一次编辑一份鼠标名单，并提供原值"}};
+ const auto& expectedRaw=args["expected"];
+ if(!expectedRaw.is_object()||expectedRaw.size()!=2||!expectedRaw.contains("blacklist")||!expectedRaw.contains("whitelist"))
+  return {{"ok",false},{"error","鼠标名单原值无效"}};
+ const auto expected=mouseAutoRulesParse(expectedRaw,0);
+ if(!expected->overrides.valid)return {{"ok",false},{"error",expected->error}};
  const std::string kind=args.contains("blacklist")?"blacklist":"whitelist";
- auto raw=before->data;raw[kind]=args[kind];
+ auto raw=expected->data;
  // Validate syntax before moving a program from the opposite list.
  auto single=mouseAutoRulesParse(json{{kind,args[kind]}},before->overrides.epoch+1);
  if(!single->overrides.valid)return {{"ok",false},{"error",single->error}};
@@ -71789,7 +71795,20 @@ static json mouseAutoRulesSet(const json& args){
  raw[other]=std::move(kept);
  auto next=mouseAutoRulesParse(raw,before->overrides.epoch+1);
  if(!next->overrides.valid)return {{"ok",false},{"error",next->error}};
- if(!ymSettingsPatchSection("gamepad",json{{"mouseAutoRules",next->data}}))return {{"ok",false},{"error","鼠标名单保存失败，原配置已保留"}};
+ json conflict;
+ if(!ymSettingsPatchSection("gamepad",json{{"mouseAutoRules",next->data}},[&](const json& gamepad){
+  const auto observed=mouseAutoRulesParse(gamepad.value("mouseAutoRules",json::object()),0);
+  if(!observed->overrides.valid)return false;
+  if(observed->data==expected->data)return next->data!=observed->data;
+  conflict=observed->data;
+  return false;
+ })){
+  if(conflict.is_object()){
+   conflict["ok"]=false;conflict["reason"]="mouse-rules-conflict";
+   return conflict;
+  }
+  return {{"ok",false},{"error","鼠标名单保存失败，原配置已保留"}};
+ }
  g_mouseAutoRules.store(std::move(next),std::memory_order_release);g_mousePolicy.wake();
  return mouseAutoRulesSnapshot();
 }

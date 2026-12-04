@@ -130,12 +130,24 @@ async function showKeyboard(event:MouseEvent){
   }catch{/* A failed launch does not confirm. */}
   finally{if(current(owner,revision)&&session===editorSession)launchingKeyboard.value=false;}
 }
-async function save(kind:MouseRuleKind,values:string[]){
+async function save(kind:MouseRuleKind,values:string[],retryTarget?:HTMLElement){
   const owner=scopeAbort,revision=readRevision;
+  const session=editorSession;
   if(blocked.value||!loaded.value||!current(owner,revision))return false;busy.value=true;error.value='';
   try{
-    const value=await setMouseAutoRuleList(kind,values,owner?.signal);
+    const result=await setMouseAutoRuleList(kind,values,rules.value,owner?.signal);
     if(!current(owner,revision))return false;
+    const value=result.rules;
+    if(!result.ok){
+      rules.value=value;error.value='鼠标名单已更新，本次未保存。';
+      if(retryTarget)void nextTick(()=>{
+        const focused=document.activeElement;
+        if(current(owner,revision)&&session===editorSession&&ownsRulesPanel()&&
+           (focused===document.body||focused===retryTarget)&&isControlAvailable(retryTarget))
+          focusGamepadElement(retryTarget,{scroll:'preserve'});
+      });
+      return false;
+    }
     const returned=value[kind],other=value[kind==='blacklist'?'whitelist':'blacklist'];
     const requested=new Set(values);
     // Native updates both lists in one write. Do not acknowledge a partial move.
@@ -149,18 +161,19 @@ async function save(kind:MouseRuleKind,values:string[]){
 function confirmRule(origin:KeyFeedbackScope|null){
   if(origin&&ownsRulesPanel())sendKeyFeedback('DefaultOk',root.value,origin);
 }
-async function add(path=draft.value,origin:KeyFeedbackScope|null=null){
+async function add(path=draft.value,origin:KeyFeedbackScope|null=null,retryTarget?:HTMLElement){
   const kind=editor.value,session=editorSession;if(!kind||blocked.value||!loaded.value)return;
   const file=path.trim().split(/[\\/]/).pop()?.toLowerCase()??'';
   if(!file.endsWith('.exe')||/[<>:"|?*\x00-\x1f]/.test(file)||file.length>200||file.length<=4){error.value='请输入完整进程名，例如 program.exe';return;}
   if(rules.value[kind].includes(file)){error.value='该程序已在当前名单中';return;}
-  if(await save(kind,[...rules.value[kind],file])&&alive&&session===editorSession){
+  if(await save(kind,[...rules.value[kind],file],retryTarget)&&alive&&session===editorSession){
     confirmRule(origin);
     closeEditor();
   }
 }
 function submitRule(event:MouseEvent){
-  void add(draft.value,captureKeyFeedbackPopupActivation(event));
+  const target=event.currentTarget;
+  void add(draft.value,captureKeyFeedbackPopupActivation(event),target instanceof HTMLElement&&target===document.activeElement?target:undefined);
 }
 async function remove(kind:MouseRuleKind,file:string,event:MouseEvent){
   const origin=captureKeyFeedbackPopupActivation(event),session=editorSession;

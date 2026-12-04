@@ -1052,7 +1052,10 @@ export async function invoke(cmd:string,args:any={}){
     if(reply==='mismatch')return {ok:true,...(f.mouseRules??{blacklist:[],whitelist:[]})};
     if(reply==='overlap')return {ok:true,[kind]:args[kind],[other]:args[kind]};
    }
-   const before=f.mouseRules??{blacklist:[],whitelist:[]};const values=[...new Set(args[kind])];
+   const before=f.mouseRules??{blacklist:[],whitelist:[]};
+   if(!['blacklist','whitelist'].every(key=>JSON.stringify(args.expected?.[key])===JSON.stringify(before[key])))
+    return {ok:false,reason:'mouse-rules-conflict',...before};
+   const values=[...new Set(args[kind])];
    f.mouseRules={...before,[kind]:values,[other]:before[other].filter((v:string)=>!values.includes(v))};
    return {ok:true,...f.mouseRules};
   }

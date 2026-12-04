@@ -80,7 +80,10 @@ static std::mutex g_gamepadSettingsMx;
 static bool mouseRuleWriteFails=false;
 static json persistedMouseRules=json::object();
 static std::string W2U(const std::wstring& s){return {s.begin(),s.end()};}
-static bool ymSettingsPatchSection(const char* section,const json& patch){if(mouseRuleWriteFails||std::string(section)!="gamepad")return false;persistedMouseRules=patch;return true;}
+static bool ymSettingsPatchSection(const char* section,const json& patch,const std::function<bool(const json&)>& admit){
+ if(std::string(section)!="gamepad"||!admit(persistedMouseRules)||mouseRuleWriteFails)return false;
+ persistedMouseRules.update(patch);return true;
+}
 #include "mouse_auto_rules_consumer.inc"
 static unsigned cases=0;
 static void need(bool v,const char* reason){if(!v)throw std::runtime_error(reason);++cases;}
@@ -481,19 +484,38 @@ int main(int argc,char** argv){try{
  need(applyAutoOverrides(custom,L"c:\\apps\\steam.exe",overrides).customRule==1,"custom-whitelist-exact-basename");
  need(applyAutoOverrides(custom,L"c:\\apps\\steam.exe.other.exe",overrides).customRule==0,"custom-list-no-substring-match");
  const auto initialRules=g_mouseAutoRules.load();
- auto saved=mouseAutoRulesSet({{"blacklist",{"CHROME.EXE","chrome.exe"}}});
+ const auto writeRules=[](const char* kind,const json& list,const json& expected){return mouseAutoRulesSet({{kind,list},{"expected",expected}});};
+ auto saved=writeRules("blacklist",{"CHROME.EXE","chrome.exe"},initialRules->data);
  need(saved.value("ok",false)&&saved["blacklist"].size()==1,"custom-list-save-normalizes-deduplicates");
  need(persistedMouseRules["mouseAutoRules"]==g_mouseAutoRules.load()->data,"custom-list-persistence-matches-published-snapshot");
- need(mouseAutoRulesSet({{"whitelist",{"chrome.exe"}}}).value("ok",false)&&g_mouseAutoRules.load()->overrides.blacklist.empty(),"custom-list-move-removes-opposite-entry");
+ need(writeRules("whitelist",{"chrome.exe"},g_mouseAutoRules.load()->data).value("ok",false)&&g_mouseAutoRules.load()->overrides.blacklist.empty(),"custom-list-move-removes-opposite-entry");
  auto beforeRules=g_mouseAutoRules.load();auto beforeWakes=mouseRuleWakes;
- mouseRuleWriteFails=true;need(!mouseAutoRulesSet({{"blacklist",{"steam.exe"}}}).value("ok",true),"custom-list-write-failure-rejected");
+ const auto diskBefore=persistedMouseRules;
+ mouseRuleWriteFails=true;need(!writeRules("blacklist",{"steam.exe"},beforeRules->data).value("ok",true),"custom-list-write-failure-rejected");
  need(g_mouseAutoRules.load()==beforeRules&&mouseRuleWakes==beforeWakes,"custom-list-write-failure-keeps-current-runtime");mouseRuleWriteFails=false;
- for(const auto* bad:{"*.exe","C:\\Apps\\a.exe","a",".exe","foo.exe ","foo?.exe"})need(!mouseAutoRulesSet({{"blacklist",{bad}}}).value("ok",true),"custom-list-invalid-exe-rejected");
- need(!mouseAutoRulesSet({{"blacklist",json::array()},{"whitelist",json::array()}}).value("ok",true),"custom-list-ambiguous-patch-rejected");
+ for(const auto* changed:{"blacklist","whitelist"}){
+  persistedMouseRules=diskBefore;
+  persistedMouseRules["mouseAutoRules"][changed].push_back("external.exe");
+  const auto newer=persistedMouseRules;
+  const auto conflict=writeRules("blacklist",{"steam.exe"},beforeRules->data);
+  need(!conflict.value("ok",true)&&conflict.value("reason","")==std::string("mouse-rules-conflict")&&
+       conflict[changed]==newer["mouseAutoRules"][changed],"custom-list-conflict-returns-newer-list");
+  need(persistedMouseRules==newer&&g_mouseAutoRules.load()==beforeRules&&mouseRuleWakes==beforeWakes,"custom-list-conflict-does-not-write-publish-or-wake");
+ }
+ const auto latest=persistedMouseRules["mouseAutoRules"];
+ persistedMouseRules["unrelated"]=true;
+ need(writeRules("blacklist",{"steam.exe"},latest).value("ok",false)&&
+      persistedMouseRules["unrelated"]==true&&g_mouseAutoRules.load()->data["whitelist"]==latest["whitelist"]&&
+      mouseRuleWakes==beforeWakes+1,"custom-list-explicit-retry-preserves-external-and-unrelated-settings");
+ const auto current=g_mouseAutoRules.load()->data;
+ need(!writeRules("blacklist",current["blacklist"],current).value("ok",true)&&mouseRuleWakes==beforeWakes+1,"custom-list-noop-does-not-wake");
+ for(const auto* bad:{"*.exe","C:\\Apps\\a.exe","a",".exe","foo.exe ","foo?.exe"})need(!writeRules("blacklist",{bad},current).value("ok",true),"custom-list-invalid-exe-rejected");
+ need(!mouseAutoRulesSet({{"blacklist",json::array()},{"whitelist",json::array()},{"expected",current}}).value("ok",true),"custom-list-ambiguous-patch-rejected");
+ need(!mouseAutoRulesSet({{"blacklist",json::array()}}).value("ok",true),"custom-list-unconditional-patch-rejected");
  need(!mouseAutoRulesParse(json{{"blacklist",{"same.exe"}},{"whitelist",{"same.exe"}}},3)->overrides.valid,"custom-list-persisted-overlap-not-silently-accepted");
  need(!mouseAutoRulesParse(json::array(),3)->overrides.valid,"custom-list-invalid-persisted-shape-rejected");
  auto tooMany=json::array();for(int i=0;i<65;++i)tooMany.push_back(std::to_string(i)+".exe");
- need(!mouseAutoRulesSet({{"blacklist",tooMany}}).value("ok",true),"custom-list-size-bound-enforced");
+ need(!writeRules("blacklist",tooMany,current).value("ok",true),"custom-list-size-bound-enforced");
  g_mouseAutoRules.store(initialRules);
  std::mutex io;Context observed=desktop;bool backend=false,failStop=false,moveOnEnable=false,manualMove=false,manualYmccMove=false;unsigned starts=0,stops=0;std::vector<Json> events;
  Runtime runtime;const auto observe=[&]{std::lock_guard lock(io);return observed;};
