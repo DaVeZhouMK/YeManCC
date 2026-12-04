@@ -8,12 +8,15 @@
 //   4 电池   : 充电 xxW / 放电 xxW（仅电池设备显示）
 // 台式机判断为无电池时，不渲染电池格，剩余三格自然等宽。
 import GameRecognitionControl from '@/components/GameRecognitionControl.vue';
-import { computed, onMounted, onUnmounted, ref } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onMounted, onUnmounted, ref } from 'vue';
 import { registerScheduledTask } from '@/scheduler';
 import { startTopMonitor, stopTopMonitor, readTopMonitor, setTopMonitorData, topMonitorData } from '@/bridge/topmon';
 import { monitorCpuTemperature } from '@/bridge/monitorSnapshotSignals';
 import InlineIcon from '@/components/InlineIcon.vue';
 import { chooseFolder, currentName, hasFolder, initMusic, playing, togglePlay } from '@/bridge/music';
+import { captureKeyFeedbackAction, captureKeyFeedbackActivationPower, captureKeyFeedbackGamepadPower, createPopupKeyFeedback, type KeyFeedbackScope } from '@/bridge/keyFeedback';
+import { isGamepadFocusCandidate, openGamepadDropdown, topGamepadModal } from '@/gamepad/controlScope';
+import { focusGamepadElement } from '@/gamepad/focus';
 
 const POLL_MS = 1000; // 前台每 1 秒读取一次；后台由 pauseWhenHidden 暂停
 let stopTask: (() => void) | null = null;
@@ -79,47 +82,102 @@ const discTitle = computed(() => {
 });
 
 const folderNoticeOpen = ref(false);
+const folderNoticePanel = ref<HTMLElement | null>(null);
+const dismissFolderButton = ref<HTMLElement | null>(null);
+const pickingFolder = ref(false);
+const folderNoticeFeedback = createPopupKeyFeedback();
+let previousFocus: HTMLElement | null = null;
+let mounted = false;
 
-function closeFolderNotice(): void {
+function ownsFolderNotice(): boolean {
+  return folderNoticeOpen.value && !!folderNoticePanel.value && topGamepadModal(document) === folderNoticePanel.value;
+}
+
+function closeFolderNotice(dismissed = false, power: KeyFeedbackScope | null = null): void {
+  const panel = folderNoticePanel.value;
+  const restore = previousFocus;
+  const active = document.activeElement;
+  previousFocus = null;
+  folderNoticeFeedback.close(dismissed, power);
+  if (panel) {
+    panel.inert = true;
+    panel.removeAttribute('data-gp-modal');
+  }
   folderNoticeOpen.value = false;
+  pickingFolder.value = false;
+  window.removeEventListener('ipc:gamepad-back', onFolderNoticeBack);
+  document.removeEventListener('keydown', onFolderNoticeKeydown);
+  if (!mounted || !restore || (active !== document.body && !panel?.contains(active))) return;
+  void nextTick(() => {
+    if (!mounted || folderNoticeOpen.value || topGamepadModal(document) || openGamepadDropdown(null) ||
+        (document.activeElement !== document.body && document.activeElement !== active)) return;
+    if (restore.isConnected && isGamepadFocusCandidate(restore)) focusGamepadElement(restore, { scroll: 'preserve' });
+  });
 }
 
-function openFolderNotice(): void {
+async function openFolderNotice(power: KeyFeedbackScope | null): Promise<void> {
+  previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
   folderNoticeOpen.value = true;
+  window.addEventListener('ipc:gamepad-back', onFolderNoticeBack);
+  document.addEventListener('keydown', onFolderNoticeKeydown);
+  await nextTick();
+  if (!ownsFolderNotice()) return;
+  focusGamepadElement(dismissFolderButton.value, { scroll: 'preserve' });
+  folderNoticeFeedback.show(folderNoticePanel.value, power);
 }
 
-async function chooseFolderFromNotice(): Promise<void> {
-  closeFolderNotice();
-  await chooseFolder();
+async function chooseFolderFromNotice(event: MouseEvent): Promise<void> {
+  if (!ownsFolderNotice() || pickingFolder.value) return;
+  const panel = folderNoticePanel.value;
+  const accepted = captureKeyFeedbackAction(event);
+  pickingFolder.value = true;
+  try {
+    await chooseFolder(() => {
+      if (folderNoticePanel.value === panel && ownsFolderNotice()) accepted?.();
+    });
+  } finally {
+    if (folderNoticePanel.value === panel && folderNoticeOpen.value) closeFolderNotice();
+  }
+}
+
+function dismissFolderNotice(event: MouseEvent): void {
+  if (ownsFolderNotice()) closeFolderNotice(true, captureKeyFeedbackActivationPower(event));
+}
+
+function onFolderNoticeBack(event: Event): void {
+  if (event.defaultPrevented || !ownsFolderNotice()) return;
+  event.preventDefault();
+  closeFolderNotice(true, captureKeyFeedbackGamepadPower());
 }
 
 function onFolderNoticeKeydown(event: KeyboardEvent): void {
-  if (event.key === 'Escape' && folderNoticeOpen.value) {
+  if (event.key === 'Escape' && !event.defaultPrevented && ownsFolderNotice()) {
     event.preventDefault();
-    closeFolderNotice();
+    closeFolderNotice(true, captureKeyFeedbackActivationPower(event));
   }
 }
 
 async function onDiscPointer(event: PointerEvent): Promise<void> {
   // 仅接受鼠标/触摸；手柄产生的 click 没有绑定业务处理函数，因此不会被触发。
   if (event.pointerType !== 'mouse' && event.pointerType !== 'touch') return;
+  if (!mounted || topGamepadModal(document) || openGamepadDropdown(null)) return;
+  const power = captureKeyFeedbackActivationPower(event);
   (event.currentTarget as HTMLElement | null)?.blur();
 
   // 等待 native 完成默认 QQ/网易云目录探测，避免程序刚启动时误弹提示。
   await initMusic();
+  if (!mounted || folderNoticeOpen.value || topGamepadModal(document) || openGamepadDropdown(null)) return;
   if (!hasFolder.value) {
-    openFolderNotice();
+    await openFolderNotice(power);
     return;
   }
   togglePlay();
 }
 
-onMounted(() => {
-  document.addEventListener('keydown', onFolderNoticeKeydown);
-});
-
-onUnmounted(() => {
-  document.removeEventListener('keydown', onFolderNoticeKeydown);
+onMounted(() => { mounted = true; });
+onBeforeUnmount(() => {
+  mounted = false;
+  if (folderNoticeOpen.value) closeFolderNotice();
 });
 </script>
 
@@ -168,22 +226,22 @@ onUnmounted(() => {
         <div
           v-if="folderNoticeOpen"
           class="music-notice-mask"
-          @pointerdown.self="closeFolderNotice"
+          @pointerdown.self="dismissFolderNotice"
         >
           <div
+            ref="folderNoticePanel"
             class="music-folder-notice"
             role="alertdialog"
             aria-modal="true"
             aria-label="音乐播放提示"
             data-gp-modal
             @pointerdown.stop
-            @keydown.esc.prevent="closeFolderNotice"
           >
             <div class="music-notice-title"><InlineIcon name="warning" />需要指定音乐地址</div>
             <p class="music-notice-desc">未检测到 QQ 音乐或网易云音乐的默认音乐目录，请先指定音乐文件夹地址后才能播放音乐。</p>
             <div class="music-notice-actions">
-              <button type="button" data-gp-group="music-notice" @click="chooseFolderFromNotice"><InlineIcon name="folder" />选择音乐文件夹</button>
-              <button type="button" data-gp-group="music-notice" @click="closeFolderNotice">知道了</button>
+              <button type="button" data-gp-row="0" data-gp-col="0" data-key-feedback-own-cue :disabled="pickingFolder" @click="chooseFolderFromNotice"><InlineIcon name="folder" />选择音乐文件夹</button>
+              <button ref="dismissFolderButton" type="button" data-gp-row="0" data-gp-col="1" data-key-feedback-own-cue @click="dismissFolderNotice">知道了</button>
             </div>
           </div>
         </div>

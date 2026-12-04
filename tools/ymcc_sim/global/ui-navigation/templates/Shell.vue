@@ -2,6 +2,7 @@
 import {computed,ref,nextTick,onMounted,onBeforeUnmount,watch} from 'vue';
 import NavRail from '@/components/NavRail.vue';import AppIcon from '@/components/AppIcon.vue';import Performance from '@/components/ContinuousPerformancePanel.vue';import GameRecognitionControl from '@/components/GameRecognitionControl.vue';
 import TouchMouse from '@/views/TouchMouseView.vue';
+import TopMonitorBar from '@/components/TopMonitorBar.vue';
 import Fan from '@/views/FanView.vue';import Controller from '@/views/ButtonMappingView.vue';import Gyro from '@/views/GyroMotionView.vue';import Steam from '@/views/SteamView.vue';import Power from '@/views/PowerView.vue';import Sleep from '@/views/SleepGuardView.vue';import Monitor from '@/views/MonitorOutputView.vue';import Settings from '@/views/SettingsView.vue';import Quick from '@/views/QuickAppView.vue';
 import Radial from '@/views/RadialMenuView.vue';
 import {startRadialTestingHost} from '@/radial/testing';
@@ -40,7 +41,8 @@ onBeforeUnmount(()=>{radialTestingHost?.stop();observer?.disconnect();menuObserv
 <div class="app-root console-preview" :data-proposal="proposalVariant" :class="['console-'+variant,{'quick-menu-open':dedicated}]">
  <div class="preview-background" :class="background" aria-hidden="true"><i v-for="n in 7" :key="n" :style="{'--i':n}"/></div><div class="app-backdrop"/>
  <div class="app-stage" :style="stage"><div class="app-body"><NavRail/><main class="app-main">
- <div class="topmon-bar"><GameRecognitionControl/><div class="tm-metrics"><div class="tm-cell"><div class="tm-label">TDP</div><div class="tm-value">24.0W</div></div><div class="tm-cell"><div class="tm-label">CPU</div><div class="tm-value">3.2G</div></div><div class="tm-cell"><div class="tm-label">温度</div><div class="tm-value">62°</div></div></div><button class="music-disc" aria-label="播放音乐" @click="tell('音乐控制已选择')"><span class="cd-shape"/></button></div>
+ <TopMonitorBar v-if="params.get('topMusicNotice')==='1'"/>
+ <div v-else class="topmon-bar"><GameRecognitionControl/><div class="tm-metrics"><div class="tm-cell"><div class="tm-label">TDP</div><div class="tm-value">24.0W</div></div><div class="tm-cell"><div class="tm-label">CPU</div><div class="tm-value">3.2G</div></div><div class="tm-cell"><div class="tm-label">温度</div><div class="tm-value">62°</div></div></div><button class="music-disc" aria-label="播放音乐" @click="tell('音乐控制已选择')"><span class="cd-shape"/></button></div>
  <div class="app-content"><Teleport :to="navTarget || '.app-content'" :disabled="!navTarget"><nav v-if="(variant==='d'||variant==='e')&&sectionTabs.length>1" class="console-section-nav" aria-label="页面分区"><button v-for="s in sectionTabs" :key="s.id" :class="{active:selectedSection===s.id}" @click="selectSection(s.id)">{{s.title}}</button></nav></Teleport>
  <div ref="root" class="route-view" :data-route="previewRoute.path"><Performance v-if="previewRoute.path==='/schedule'" scope="effective" show-simulation @simulation="openSimulation"/><KeepAlive v-else-if="params.get('keepAlive')==='1'" :max="2"><component :is="pages[previewRoute.path]||Settings"/></KeepAlive><component v-else :is="pages[previewRoute.path]||Settings"/></div>
  </div>
