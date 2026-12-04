@@ -4,6 +4,11 @@ import { createFanMirrorActions, type FanMirrorDeps, type MirrorMutationContext 
 import type { FanMirrorDisplay } from '@/bridge/deckyFanDisplay';
 import { emptyRadialFan, isRadialFanChoice, type RadialFanFrame, type RadialFanIntent } from './fan';
 type FanSource=Record<string,unknown>;
+type SelectionAttempt={source:FanSource;receipt?:{preset:FanPreset;nodes:FanNode[]}};
+function matchesCurve(nodes:readonly FanNode[],value:unknown) {
+  return Array.isArray(value)&&value.length===nodes.length&&nodes.every((node,index)=>
+    node.tempC===value[index]?.tempC&&node.dutyPercent===value[index]?.dutyPercent);
+}
 export interface RadialFanDeps extends Omit<FanMirrorDeps,'curve'|'save'|'select'|'display'> {
   read:()=>Promise<FanSource>;
   curves:(source:FanSource,preset:FanPreset)=>FanNode[];
@@ -15,11 +20,18 @@ export interface RadialFanDeps extends Omit<FanMirrorDeps,'curve'|'save'|'select
 /** A bounded adapter of the existing four-choice action, never a fan owner. */
 export function createRadialFanActions(deps:RadialFanDeps) {
   let commandSource:FanSource={},fingerprint='',frame=emptyRadialFan(),stopped=false,applying=false;
+  let selection:SelectionAttempt|null=null;
   const { save, ...mirror } = deps;
   const actions=createFanMirrorActions({...mirror,curve:preset=>deps.curves(commandSource,preset),
     select:async preset => {
-      const saved = await save(preset,commandSource);
-      return Array.isArray(saved) ? saved : deps.curves(commandSource,preset);
+      const attempt=selection;
+      if(!attempt)throw Error('风扇选择已结束');
+      const saved = await save(preset,attempt.source);
+      if(Array.isArray(saved)){
+        attempt.receipt={preset,nodes:saved.map(({tempC,dutyPercent})=>({tempC,dutyPercent}))};
+        return saved;
+      }
+      return deps.curves(attempt.source,preset);
     }});
   async function read(checkpoint:()=>void=()=>{}) {
     checkpoint();const source=await deps.read();checkpoint();if(stopped)throw Error('轮盘风扇控制已结束');
@@ -48,11 +60,19 @@ export function createRadialFanActions(deps:RadialFanDeps) {
         if(!current.frame.available||current.frame.busy)throw Error(current.frame.notice);
         if(!intent.sourceRevision||intent.sourceRevision!==current.frame.sourceRevision)throw Error('风扇状态已变化，请重新选择');
         commandSource=structuredClone(current.source);
+        const attempt:SelectionAttempt={source:commandSource};
+        selection=attempt;
+        const cancellation=deps.owner.controlCancellationRevision;
         const outcome=await actions.request('fan.setChoice',{choice:intent.choice},context);
         // Pending is the original owner's accepted intent, not a hardware receipt.
         const refreshed=await read(context.checkpoint);
-        return {...outcome,frame:refreshed.frame};
-      } finally {applying=false;}
+        const receipt=attempt.receipt;
+        const feedbackProof=outcome.saved&&receipt&&receipt.preset===intent.choice&&receipt.nodes.length>0&&
+          cancellation===deps.owner.controlCancellationRevision&&refreshed.frame.available&&!refreshed.frame.busy&&
+          (attempt.source.preset!==receipt.preset||!matchesCurve(receipt.nodes,attempt.source.nodes))&&
+          refreshed.source.preset===receipt.preset&&matchesCurve(receipt.nodes,refreshed.source.nodes)?'fan-preset-saved':undefined;
+        return {...outcome,frame:refreshed.frame,feedbackProof};
+      } finally {selection=null;applying=false;}
     },
     stop(){if(stopped)return;stopped=true;actions.stop();},
   };

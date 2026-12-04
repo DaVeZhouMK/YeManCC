@@ -200,14 +200,16 @@ export function startRadialHost(router:Router){
         if(!isRadialInputField(v.inputField)||typeof v.inputValue!=='string'||typeof v.inputRevision!=='string')throw Error('输入选项请求无效');
         refreshRetiredAction=()=>{if(signal.aborted)void refreshInput(s);};
         try{const outcome=await inputActions.apply(item.action,{field:v.inputField,value:v.inputValue,sourceRevision:v.inputRevision},{generation:s.powerGeneration,checkpoint:checkAdmission,readPower:actionPower,readSettings:load=>readPower(signal,load),settlementCheckpoint:()=>inputCheckpoint(s)});
-          if(session!==s)return;s.input=outcome.frame;await result(true,outcome.notice,{input:s.input,saved:outcome.saved,applied:outcome.applied,pending:outcome.pending===true});return;
+          if(session!==s)return;s.input=outcome.frame;await result(true,outcome.notice,{input:s.input,saved:outcome.saved,applied:outcome.applied,pending:outcome.pending===true,
+            ...(outcome.feedbackProof&&actionAdmitted()?{proof:'settings-commit',feedbackProof:outcome.feedbackProof}:{})});return;
         }catch(error){if(session===s&&!signal.aborted)s.input=await inputActions.read(()=>inputCheckpoint(s)).catch(()=>({...emptyRadialInput(),notice:(error as Error).message}));throw error;}
       }
       if(item.action==='fan'){
         if(!isRadialFanChoice(v.fanChoice)||typeof v.fanRevision!=='string')throw Error('风扇档位请求无效');
         try{const outcome=await fanActions.apply({choice:v.fanChoice,sourceRevision:v.fanRevision},{generation:s.powerGeneration,
           checkpoint:()=>{checkPowerRead(signal);fanCheckpoint(s,expiresAt);},readPower:actionPower});
-          if(session!==s)return;s.fan=outcome.frame;await result(outcome.applied||outcome.saved||outcome.pending===true,outcome.frame.pending?outcome.notice:outcome.frame.notice,{fan:s.fan,saved:outcome.saved,applied:outcome.applied,pending:outcome.pending===true});return;
+          if(session!==s)return;s.fan=outcome.frame;await result(outcome.applied||outcome.saved||outcome.pending===true,outcome.frame.pending?outcome.notice:outcome.frame.notice,{fan:s.fan,saved:outcome.saved,applied:outcome.applied,pending:outcome.pending===true,
+            ...(outcome.feedbackProof&&actionAdmitted()?{proof:'settings-commit',feedbackProof:outcome.feedbackProof}:{})});return;
         }catch(error){if(session===s)s.fan=await fanActions.read(()=>fanCheckpoint(s)).catch(()=>({...emptyRadialFan(),notice:(error as Error).message}));throw error;}
       }
       if(item.action==='performance'){

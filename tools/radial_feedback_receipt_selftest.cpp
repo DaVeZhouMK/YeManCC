@@ -111,6 +111,13 @@ int main(){
   verify("tdp","tdp-write-ack",true,true,"write-ack",L"DefaultOk");
   verify("notApplied","tdp-write-ack",true,false,"write-ack",L"");
   verify("wrongProof","tdp-write-ack",true,true,"settings-commit",L"");
+  verify("fanPreset","fan-preset-saved",true,false,"settings-commit",L"DefaultOk");
+  verify("fanPendingWithoutSave","fan-preset-saved",false,false,"settings-commit",L"");
+  verify("inputChoice","input-choice-saved",true,false,"settings-commit",L"DefaultOk");
+  verify("gyroOn","input-gyro-on-saved",true,false,"settings-commit",L"ToggleOn");
+  verify("gyroOff","input-gyro-off-saved",true,false,"settings-commit",L"ToggleOff");
+  verify("wrongInputProof","input-gyro-off-saved",true,false,"write-ack",L"");
+  check(ymcc::keyfeedback::radialActionCue({{"cue","ToggleOff"}}).empty(),"Renderer cannot send gyro confirmation");
   windowShowFixture::test(check);
   std::cout<<"RADIAL_FEEDBACK_RECEIPT_OK "<<checks<<'\n';
  }catch(const std::exception& error){std::cerr<<error.what()<<'\n';return 1;}

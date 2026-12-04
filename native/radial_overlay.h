@@ -191,8 +191,9 @@ public:
     if(*proof=="windows-accepted"||(*proof=="tdp-write-ack"&&fieldIs("applied",true)&&fieldIs("proof","write-ack")))config.keyFeedback(L"DefaultOk");
     else if(fieldIs("saved",true)&&fieldIs("proof","settings-commit")){
      if(*proof=="performance-mode-saved")config.keyFeedback(L"InnerTabs");
-     else if(*proof=="performance-switch-on-saved")config.keyFeedback(L"ToggleOn");
-     else if(*proof=="performance-switch-off-saved")config.keyFeedback(L"ToggleOff");
+     else if(*proof=="performance-switch-on-saved"||*proof=="input-gyro-on-saved")config.keyFeedback(L"ToggleOn");
+     else if(*proof=="performance-switch-off-saved"||*proof=="input-gyro-off-saved")config.keyFeedback(L"ToggleOff");
+     else if(*proof=="fan-preset-saved"||*proof=="input-choice-saved")config.keyFeedback(L"DefaultOk");
     }
    }
   }

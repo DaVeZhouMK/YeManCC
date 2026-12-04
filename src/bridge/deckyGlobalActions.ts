@@ -22,7 +22,7 @@ export function globalMirrorRead(schedule:PerformanceScheduleConfig,input:InputS
 }
 export function createGlobalMirrorActions(deps:{allowed:()=>boolean;game:()=>unknown;locked:()=>boolean;contextCurrent?:(context:RelayMutationContext)=>boolean;targetPolicy?:()=>VirtualTargetPolicy|null;side:()=> 'ac'|'dc'|null;read:()=>Promise<GlobalMirrorRead>;power:(context:RelayMutationContext)=>Promise<PowerLifecycleState>;acquire:(owner:string)=>(()=>void)|null;
 cas:(revision:number,patch:Record<string,unknown>,isCurrent?:()=>boolean)=>Promise<{ok:boolean;value:InputSettingsSnapshot}>;closeJoyxoff:()=>Promise<boolean>;finishInput?:(saved:boolean,context:RelayMutationContext)=>Promise<MirrorActionResult>;clearShortcut:()=>Promise<unknown>}) {
- return {async execute(args:Record<string,unknown>,context:RelayMutationContext&{readSettings?:ReadGlobalInputSettings}):Promise<MirrorActionResult>{
+ return {async execute(args:Record<string,unknown>,context:RelayMutationContext&{readSettings?:ReadGlobalInputSettings},onCommit?:(value:InputSettingsSnapshot,shortcutCleared:boolean)=>void):Promise<MirrorActionResult>{
   if(Object.keys(args).length!==2||!['padPersona','gyroEnabled','gyroPreset'].includes(String(args.field))||typeof args.value!=='string')throw Error('GLOBAL_MIRROR_INVALID_REQUEST');
   // Default remains the no-game contract. YMCC may explicitly admit the same
   // confirmed game in global scope, fenced by its original profile receipt.
@@ -31,14 +31,15 @@ cas:(revision:number,patch:Record<string,unknown>,isCurrent?:()=>boolean)=>Promi
   const release=deps.acquire('decky-global-mirror');if(!release)throw Error('GLOBAL_MIRROR_BUSY');
   const checkpoint=()=>{context.checkpoint();if(!deps.allowed()||!contextCurrent()||deps.locked())throw Error('GLOBAL_MIRROR_CONTEXT_CHANGED');};
   const gate=async()=>{checkpoint();const p=await deps.power(context);checkpoint();if(p.generation!==context.generation||p.phase!=='ready'||!p.hardwareWritesAllowed)throw Error('GLOBAL_MIRROR_POWER_NOT_READY');};
-  const committed=async()=>{
-   if(deps.finishInput)return deps.finishInput(true,context);
+  const committed=async(value:InputSettingsSnapshot)=>{
+   if(deps.finishInput){const outcome=await deps.finishInput(true,context);onCommit?.(value,false);return outcome;}
    // Standalone consumers retain their original native owner; never infer a
    // fresh runtime ACK from the saved input's previous applyStatus.
    let acknowledged=false;
    try{context.checkpoint();if(deps.allowed()&&contextCurrent()){
     const result=await deps.clearShortcut();acknowledged=result===true||!!result&&typeof result==='object'&&(result as {ok?:boolean}).ok===true;
    }}catch{/* The durable input remains saved; no automatic retry. */}
+   onCommit?.(value,acknowledged);
    return {saved:true,applied:false,pending:true,notice:acknowledged?'输入设置已保存；等待 YMCC 输入服务确认':'输入设置已保存；运行确认未完成，不自动重试'};
   };
   try{
@@ -55,14 +56,14 @@ cas:(revision:number,patch:Record<string,unknown>,isCurrent?:()=>boolean)=>Promi
       ? {outputTarget:{gyroEnabled:args.value==='on'},gyroMotion:{enabled:args.value==='on',...(args.value==='on'?gyroMotionForEnable(motion):{})}}
       : {outputTarget:{gyroEnabled:true},gyroMotion:{...gyroMotionParamsForPreset(args.value as any,motion.presets),enabled:true,preset:args.value,activePreset:args.value,outputMode:'virtual-stick'}};
     await gate();checkTarget();const result=await deps.cas(current.input.revision,{...patch,gameOverride:null},()=>{try{checkpoint();checkTarget();return true;}catch{return false;}});if(!result.ok)throw Error('GAME_MIRROR_SOURCE_CHANGED');
-    return await committed();
+    return await committed(result.value);
    }
    const target=current.input.outputTarget||{},motion=current.input.gyroMotion||{},persona=args.value;
    const patch:Record<string,any>={outputTarget:{persona,buttonMappingEnabled:persona!=='disabled'}};
    if(persona==='disabled'){patch.outputTarget.gyroEnabled=false;patch.gyroMotion={enabled:false};}
    else if(motion.virtualPadLink!==false&&!(target.buttonMappingEnabled===true&&target.persona!=='disabled')){patch.outputTarget.gyroEnabled=true;patch.gyroMotion=gyroMotionForEnable(motion);}
    if(persona==='steamdeck'){checkTarget();await deps.closeJoyxoff();checkpoint();}await gate();checkTarget();const result=await deps.cas(current.input.revision,{...patch,gameOverride:null},()=>{try{checkpoint();checkTarget();return true;}catch{return false;}});if(!result.ok)throw Error('GAME_MIRROR_SOURCE_CHANGED');
-   return await committed();
+   return await committed(result.value);
   }finally{release();}
  }};
 }
