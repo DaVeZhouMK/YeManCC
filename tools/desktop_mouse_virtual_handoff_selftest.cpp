@@ -55,7 +55,7 @@ struct HidHideVisibilitySnapshot {
     std::vector<std::wstring> applications{L"YMCC.exe",L"JoyXoff.exe"},hidden{L"HID",L"XUSB"};
 };
 static HidHideVisibilitySnapshot observedConfig;
-static bool snapshotOk=true,ownerCurrent=true,retireDuringSnapshot=false,topologyComplete=true;
+static bool snapshotOk=true,ownerCurrent=true,retireDuringSnapshot=false,topologyComplete=true,sourceFailed=false;
 static unsigned configReads=0,restoreCalls=0;
 static std::string restoreReason,newLeaf;
 static std::optional<std::string> nativeDesktopMouseNewLeafLocked(){
@@ -69,7 +69,9 @@ static bool msiNativeForegroundSnapshot(HidHideVisibilitySnapshot& out){
     ++configReads;out=observedConfig;if(retireDuringSnapshot)ownerCurrent=false;return snapshotOk;
 }
 static void msiNativeForegroundReceipt(const char*,const char*){}
-static bool msiNativeForegroundRestoreLocked(const char* reason){++restoreCalls;restoreReason=reason;return true;}
+static bool msiNativeForegroundRestoreLocked(const char* reason,bool=false,bool failed=false){
+    ++restoreCalls;restoreReason=reason;sourceFailed=failed;return true;
+}
 static std::wstring hidHideCurrentModulePath(){return L"YMCC.exe";}
 static std::string W2U(const std::wstring& path){return {path.begin(),path.end()};}
 static bool hidHideContainsPath(const std::vector<std::wstring>& list,const std::string& path){
@@ -299,6 +301,44 @@ static void testRefreshReadback(){
     need(!request->topologyDirty&&g_msiNativeForegroundLease.gameSourceCandidate==newLeaf,
         "refresh consumes the device notice and records the uncovered interface");
 }
+static void testLiveFilterReadback(){
+    const auto setup=[](bool joy=true){
+        auto request=std::make_shared<NativeDesktopMouseRequest>();
+        if(joy)request->reader=L"JoyXoff.exe";
+        request->input=2;
+        g_msiNativeForegroundLease={request,{"HID","XUSB"},{}};
+        observedConfig={};snapshotOk=ownerCurrent=true;retireDuringSnapshot=sourceFailed=false;
+        restoreCalls=configReads=0;restoreReason.clear();newLeaf.clear();topologyComplete=true;
+        return request;
+    };
+    auto request=setup();
+    nativeDesktopMouseRecheckTopologyLocked(false);
+    need(!configReads&&!restoreCalls,"ordinary lifecycle work does not read HidHide");
+    request->topologyDirty=true;
+    nativeDesktopMouseRecheckTopologyLocked(true);
+    need(request->topologyDirty&&!configReads&&!restoreCalls,"suspend does not spend or read the device notice");
+    nativeDesktopMouseRecheckTopologyLocked(false);
+    nativeDesktopMouseRecheckTopologyLocked(false);
+    need(!request->topologyDirty&&configReads==1&&!restoreCalls,"a valid notice is consumed once without stopping a provider");
+    const auto reject=[&](const char* reason){
+        g_msiNativeForegroundLease.desktopMouse->topologyDirty=true;
+        nativeDesktopMouseRecheckTopologyLocked(false);
+        need(configReads==1&&restoreCalls==1&&sourceFailed&&restoreReason==reason,reason);
+    };
+    setup();observedConfig.hidden={L"HID"};reject("desktop-live-path-not-hidden");
+    setup();observedConfig.inverseRaw="on";reject("desktop-live-filter-not-active");
+    setup();observedConfig.cloaking=false;reject("desktop-live-filter-not-active");
+    setup();observedConfig.applications={L"YMCC.exe"};reject("desktop-live-reader-not-exempt");
+    setup(false);observedConfig.applications={L"YMCC.exe"};
+    g_msiNativeForegroundLease.desktopMouse->topologyDirty=true;
+    nativeDesktopMouseRecheckTopologyLocked(false);
+    need(configReads==1&&!restoreCalls,"YMCC does not require a JoyXoff exemption on a live notice");
+    setup();snapshotOk=false;reject("desktop-live-visibility-unverified");
+    request=setup();request->topologyDirty=true;snapshotOk=false;retireDuringSnapshot=true;
+    // A snapshot callback can revoke the owner before returning the observed fault.
+    nativeDesktopMouseRecheckTopologyLocked(false);
+    need(configReads==1&&!restoreCalls,"a late readback cannot retire a changed owner");
+}
 static void testRelease(bool joy,bool steam){
     const auto originalReturns=observedReturns.load();attempts=0;
     Runtime worker;
@@ -344,6 +384,7 @@ static void testRelease(bool joy,bool steam){
 }
 int main(){try{
     testRelease(false,false);testRelease(true,true);testRefreshReadback();testLightChoice();
+    testLiveFilterReadback();
     testDesktopProofDeadline();testRenewalRouting(false);testRenewalRouting(true);
     testAutoForeground(false);testAutoForeground(true);
     std::cout<<json{{"status","PASS"},{"checks",checks},{"hardware","NOT_TOUCHED"}}.dump()<<'\n';return 0;

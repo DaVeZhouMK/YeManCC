@@ -11,7 +11,8 @@ const isolation=fs.readFileSync(path.join(root,'native/msi_native_foreground_iso
 const consumer=['inputHostLifecycleWorkIsCleanup','inputHostDeferForDesktopMouse',
   'inputHostDesktopMouseStopped','mousePolicyRelease','focusLightFallbackMatches',
   'desktopMouseGameProofRemaining','desktopMouseGameClear'].map(name=>extract(main,name).code)
-  .concat(['nativeDesktopMouseCompleteRefreshLocked','msiNativeForegroundLightOwnsFirstChoice',
+  .concat(['nativeDesktopMouseVisibilityFailureLocked','nativeDesktopMouseCompleteRefreshLocked',
+    'nativeDesktopMouseRecheckTopologyLocked','msiNativeForegroundLightOwnsFirstChoice',
     'msiNativeForegroundWaitForLightDecision','msiNativeForegroundResumeAfterLightDecision']
     .map(name=>extract(isolation,name).code)).join('\n');
 const refreshDispatch=extract(isolation,'msiNativeForegroundHandleWork').code;
