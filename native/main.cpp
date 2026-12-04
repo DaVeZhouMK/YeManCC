@@ -70119,16 +70119,21 @@ static void desktopMouseResumePointer(const DesktopMouseFocusResume& resume,ULON
         g_desktopMouseMapper.resumePointer(*resume.pointer,resume.retiredAt);
 }
 
-static bool desktopMouseGameClear(const NativeGameValveSnapshot* snapshot,ULONGLONG now,
-                                  std::uint64_t rules,std::uint64_t power,std::uint64_t inventory) noexcept {
-    if(!snapshot||g_desktopMouseGameLaunches.load(std::memory_order_acquire))return false;
+static std::uint64_t desktopMouseGameProofRemaining(const NativeGameValveSnapshot* snapshot,ULONGLONG now,
+                                  std::uint64_t rules,std::uint64_t power,std::uint64_t inventory,bool ageGrace) noexcept {
+    if(!snapshot||g_desktopMouseGameLaunches.load(std::memory_order_acquire))return 0;
     const auto after=g_desktopMouseGameProofAfterLaunch.load(std::memory_order_acquire);
-    if(after&&snapshot->qualificationObservedAt<=after)return false;
+    if(after&&snapshot->qualificationObservedAt<=after)return 0;
     using ymcc::mousePolicy::EmptyGameProof;
     const EmptyGameProof proof{snapshot->generation,snapshot->qualificationObservedAt,snapshot->qualificationRulesEpoch,
         snapshot->qualificationPower,snapshot->qualificationInventory,
         snapshot->discoveryState==NativeGameDiscoveryState::Complete,snapshot->game.pid!=0};
-    return proof.current(now,rules,power,inventory);
+    return proof.remaining(now,rules,power,inventory,ageGrace);
+}
+
+static bool desktopMouseGameClear(const NativeGameValveSnapshot* snapshot,ULONGLONG now,
+                                  std::uint64_t rules,std::uint64_t power,std::uint64_t inventory) noexcept {
+    return desktopMouseGameProofRemaining(snapshot,now,rules,power,inventory,false)!=0;
 }
 
 static bool desktopMouseSteamAppId(std::wstring_view id) {
@@ -70441,8 +70446,9 @@ static bool desktopMouseAuthorityCurrent() {
     if(now<g_desktopMouseSummonUntil.load(std::memory_order_acquire))return false;
     const auto game=g_gameValveObservation.load(std::memory_order_acquire);
     const auto inventory=ymcc::gameInventory::invalidation.load(std::memory_order_acquire);
+    const bool ageGrace=g_mousePolicyMode.load(std::memory_order_acquire)==1&&g_desktopMouseFeeding.load(std::memory_order_acquire);
     return c.rulesEpoch==g_gameRulesEpoch.load(std::memory_order_acquire)&&
-        c.desktopInventory==inventory&&desktopMouseGameClear(game.get(),now,c.rulesEpoch,g_desktopMousePower.generation,inventory)&&
+        c.desktopInventory==inventory&&desktopMouseGameProofRemaining(game.get(),now,c.rulesEpoch,g_desktopMousePower.generation,inventory,ageGrace)&&
         c.desktopBoundary==g_desktopMouseBoundary.load(std::memory_order_acquire)&&
         c.desktopSafety==g_desktopMouseSafety.load(std::memory_order_acquire)&&
         desktopMouseDeckCurrent(c.desktopDeckToken,desktopMouseDeckPower(g_desktopMousePower),now);
@@ -70467,6 +70473,8 @@ static void desktopMouseObserveFocusVerdict(const ymcc::mousePolicy::Context& c)
     const auto mode=g_mousePolicy.current();
     if(!c.desktopFocusEpoch||ymcc::mousePolicy::awaitForeground(mode,c)||!g_desktopMouseFeeding.load(std::memory_order_acquire)||
        !desktopMouseFocusCurrent(c)||c.desktopBoundary!=g_desktopMouseBoundary.load(std::memory_order_acquire))return;
+    if(ymcc::mousePolicy::canRetainDuringDesktopProofRenewal(mode,g_desktopMouseContext,c)&&
+       GetTickCount64()<c.desktopProofWaitUntil&&desktopMouseAuthorityCurrent())return;
     if(!ymcc::mousePolicy::decide(mode,c).on)desktopMouseDisarm();
 }
 
@@ -70971,11 +70979,12 @@ static std::uint64_t desktopMouseActiveRemainingMs(ymcc::desktopMouse::RouteFact
     const auto game=g_gameValveObservation.load(std::memory_order_acquire);
     const auto now=GetTickCount64();
     const auto& c=g_desktopMouseContext;
-    if(!desktopMouseGameClear(game.get(),now,c.rulesEpoch,g_desktopMousePower.generation,c.desktopInventory)){
+    const auto proofRemaining=desktopMouseGameProofRemaining(game.get(),now,c.rulesEpoch,g_desktopMousePower.generation,
+        c.desktopInventory,g_mousePolicyMode.load(std::memory_order_acquire)==1);
+    if(!proofRemaining){
         if(expired)*expired=ymcc::desktopMouse::RouteFact::FeedGameProof;
         return 0;
     }
-    const auto proofRemaining=ymcc::mousePolicy::DesktopGameProofMaxAgeMs-(now-game->qualificationObservedAt);
     return std::min(proofRemaining,desktopMouseSilenceRemainingMs());
 }
 
@@ -71812,7 +71821,8 @@ static void mousePolicyStart() {
         if(backend!="ymcc")return !mouseModeSteamDeckBlocked();
         const bool feeding=g_desktopMouseFeeding.load(std::memory_order_acquire);
         return receipt.value("on",false)?feeding&&desktopMouseCurrent():!feeding&&!g_desktopMouseReleaseOwed;
-      },{},&desktopMousePump,&desktopMouseDeadline,&desktopMouseRebindFocus,&desktopMouseFocusGap},g_mousePolicyMode.load()==1?ymcc::mousePolicy::Mode::Auto:g_mousePolicyMode.load()==2?ymcc::mousePolicy::Mode::On:ymcc::mousePolicy::Mode::Off);
+      },{},&desktopMousePump,&desktopMouseDeadline,&desktopMouseRebindFocus,&desktopMouseFocusGap,
+      []{return static_cast<std::uint64_t>(GetTickCount64());}},g_mousePolicyMode.load()==1?ymcc::mousePolicy::Mode::Auto:g_mousePolicyMode.load()==2?ymcc::mousePolicy::Mode::On:ymcc::mousePolicy::Mode::Off);
     g_mouseForegroundHook=SetWinEventHook(EVENT_SYSTEM_FOREGROUND,EVENT_SYSTEM_FOREGROUND,nullptr,mousePolicyForegroundEvent,0,0,WINEVENT_OUTOFCONTEXT);
     g_desktopMouseCursorHookWindow.store(g_hwnd,std::memory_order_release);
     desktopMouseReconcileCursorHook();
@@ -72601,8 +72611,14 @@ static ymcc::mousePolicy::Context mouseModeObserveForeground() {
             epochAtStart==g_desktopMouseBoundary.load(std::memory_order_acquire);
         return unknown;
     }
-    if(desktopOnly)desktopMouseObserveFocusVerdict(classified);
     if(rulesCurrent)desktopMouseRefreshGameProof(classified,target.get(),rules.observationKnown,desktopPower);
+    if(automatic&&desktopScoped&&rulesCurrent&&!classified.classificationKnown){
+        const auto now=GetTickCount64();
+        const auto remaining=desktopMouseGameProofRemaining(target.get(),now,rules.rulesEpoch,
+            desktopPower.generation,context.desktopInventory,true);
+        if(remaining&&remaining<=ForegroundTransientGraceMs)classified.desktopProofWaitUntil=now+remaining;
+    }
+    if(desktopOnly)desktopMouseObserveFocusVerdict(classified);
     return classified;
 }
 

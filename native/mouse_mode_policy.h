@@ -48,9 +48,16 @@ inline constexpr std::uint64_t DesktopGameProofMaxAgeMs=30000;
 struct EmptyGameProof {
  std::uint64_t generation=0,observedAt=0,rules=0,power=0,inventory=0;
  bool complete=false,hasGame=false;
+ std::uint64_t remaining(std::uint64_t now,std::uint64_t ruleEpoch,std::uint64_t powerEpoch,
+                         std::uint64_t inventoryEpoch,bool retiringAgeGrace=false)const noexcept{
+  if(!complete||hasGame||!generation||!observedAt||now<observedAt||
+     !rules||rules!=ruleEpoch||!power||power!=powerEpoch||!inventory||inventory!=inventoryEpoch)return 0;
+  const auto age=now-observedAt;
+  const auto limit=DesktopGameProofMaxAgeMs+(retiringAgeGrace?ForegroundTransientGraceMs:0);
+  return age<limit?limit-age:0;
+ }
  bool current(std::uint64_t now,std::uint64_t ruleEpoch,std::uint64_t powerEpoch,std::uint64_t inventoryEpoch)const noexcept{
-  return complete&&!hasGame&&generation&&observedAt&&now>=observedAt&&now-observedAt<DesktopGameProofMaxAgeMs&&
-   rules&&rules==ruleEpoch&&power&&power==powerEpoch&&inventory&&inventory==inventoryEpoch;
+  return remaining(now,ruleEpoch,powerEpoch,inventoryEpoch)!=0;
  }
 };
 inline const char* name(Mode m){return m==Mode::Auto?"auto":m==Mode::On?"on":"off";}
@@ -68,6 +75,7 @@ struct Context {
  std::uint64_t desktopBoundary=0,desktopInventory=0,desktopSafety=0,desktopDeckToken=0;
  bool desktopDeckKnown=true;
  bool foregroundPending=false;
+ std::uint64_t desktopProofWaitUntil=0; // retain an already running Auto provider only
  std::uint64_t desktopFocusEpoch=0;
  int exclusiveInput=0; // 0 outside scope, 1 awaiting, 2 admitted; negative means output must stop
  std::uint64_t exclusiveSource=0;
@@ -77,6 +85,17 @@ struct Decision {bool on=false;const char* scene="unknown";const char* reason="f
 inline bool awaitForeground(Mode m,const Context& c){
  return m!=Mode::Off&&c.foregroundPending&&c.exclusiveInput>=0&&!c.virtualController&&!c.steam&&!c.ymcc&&c.powerReady&&
   !c.physicalDeck&&c.desktopDeckKnown&&!c.game&&!c.gameRunning&&!c.emulator&&!c.gameLibrary;
+}
+inline bool canRetainDuringDesktopProofRenewal(Mode m,const Context& before,const Context& now){
+ return m==Mode::Auto&&now.desktopProofWaitUntil&&(now.desktopOnly||now.exclusiveDesktop)&&
+  before.desktopOnly==now.desktopOnly&&before.exclusiveDesktop==now.exclusiveDesktop&&
+  before.classificationKnown&&!now.classificationKnown&&!now.foregroundPending&&
+  before.desktopBoundary==now.desktopBoundary&&before.desktopSafety==now.desktopSafety&&
+  before.desktopInventory==now.desktopInventory&&before.desktopDeckToken==now.desktopDeckToken&&
+  before.rulesEpoch==now.rulesEpoch&&before.customRulesEpoch==now.customRulesEpoch&&
+  now.powerReady&&!now.steam&&!now.ymcc&&!now.physicalDeck&&now.desktopDeckKnown&&!now.virtualController&&
+  (!now.exclusiveDesktop||now.exclusiveInput==2)&&!now.gameRunning&&!now.game&&!now.emulator&&!now.gameLibrary&&
+  now.customRulesKnown&&now.customRule>=0;
 }
 inline Decision decide(Mode m,const Context& c){
  if(c.steam)return {false,"steam","steamdeck_managed"};
@@ -152,6 +171,7 @@ struct Deps {
  std::function<std::chrono::steady_clock::time_point()> desktopDeadline;
  std::function<FocusRebind(const Context&,const std::function<bool()>&)> desktopFocus{};
  std::function<bool(const Context&)> desktopFocusGap{};
+ std::function<std::uint64_t()> desktopProofClock{};
 };
 class Runtime {
  struct RequestGuard {
@@ -213,6 +233,17 @@ class Runtime {
     std::lock_guard lock(mx);settled=rev;cv.notify_all();continue;
    }
    if(context.virtualStopPending)guard.reset();
+    if(!guard&&!forced.load()&&m==priorMode&&backendEpoch.load()==confirmedStateEpoch&&
+       confirmedState.value("on",false)&&deps.desktopProofClock&&canRetainDuringDesktopProofRenewal(m,previous,context)){
+     const auto tick=deps.desktopProofClock();
+     const auto now=std::chrono::steady_clock::now();
+     if(tick<context.desktopProofWaitUntil){
+      // Do not renew this wait on repeated focus edges or late reads.
+      focusDue=std::min(focusDue,now+std::chrono::milliseconds(
+       std::min<std::uint64_t>(context.desktopProofWaitUntil-tick,ForegroundTransientGraceMs)));
+      if(now<focusDue){focusExpired=false;continue;}
+     }
+    }
     // Keep the current provider while focus is unresolved. Repeated focus
     // events cannot renew the grace, and a provider switch cannot inherit it.
     if(awaitForeground(m,context)){

@@ -71,9 +71,15 @@ static bool hidHideContainsPath(const std::vector<std::wstring>& list,const std:
 }
 static std::string hidHideInverseApplicationListState(const std::string& raw){return raw;}
 static std::uint64_t GetTickCount64(){return 900;}
+using ULONGLONG=std::uint64_t;
+enum class NativeGameDiscoveryState { Complete, Pending };
 struct NativeGameValveSnapshot {
     unsigned qualificationObservedAt=1,qualificationPower=2,qualificationRulesEpoch=3,qualificationInventory=4;
+    unsigned generation=1;
+    NativeGameDiscoveryState discoveryState=NativeGameDiscoveryState::Complete;
+    struct {unsigned pid=0;} game;
 };
+static std::atomic<std::uint64_t> g_desktopMouseGameLaunches{0},g_desktopMouseGameProofAfterLaunch{0};
 static std::atomic<std::shared_ptr<const NativeGameValveSnapshot>> g_gameValveObservation,g_focusLightFallbackObservation;
 static std::atomic<int> g_mousePolicyMode{0};
 static std::atomic<bool> g_focusIsolationPrepared{false},g_msiNativeForegroundWaitingForLight{false},g_msiNativeForegroundDesiredUi{false};
@@ -127,6 +133,85 @@ static bool until(auto test){
     const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(4);
     while(std::chrono::steady_clock::now()<deadline){if(test())return true;std::this_thread::sleep_for(std::chrono::milliseconds(2));}
     return false;
+}
+static void testDesktopProofDeadline(){
+    NativeGameValveSnapshot proof;
+    const auto end=proof.qualificationObservedAt+DesktopGameProofMaxAgeMs;
+    need(desktopMouseGameClear(&proof,end-1,3,2,4)&&!desktopMouseGameClear(&proof,end,3,2,4),"cold admission still uses original lifetime");
+    const auto remaining=[&](std::uint64_t now){return desktopMouseGameProofRemaining(&proof,now,3,2,4,true);};
+    need(remaining(end)==ForegroundTransientGraceMs&&remaining(end+249)==1&&remaining(end+250)==0,"grace is anchored to original observation");
+    ++proof.generation;
+    need(remaining(end+250)==0,"an unchanged heartbeat cannot renew the age grace");
+    proof.discoveryState=NativeGameDiscoveryState::Pending;
+    need(remaining(end)==0,"incomplete proof is not age grace");
+    proof.discoveryState=NativeGameDiscoveryState::Complete;proof.game.pid=1;
+    need(remaining(end)==0,"a known game invalidates age grace immediately");
+    proof.game.pid=0;++proof.qualificationInventory;
+    need(remaining(end)==0,"changed inventory cannot borrow age grace");
+    --proof.qualificationInventory;++proof.qualificationPower;
+    need(remaining(end)==0,"changed power cannot borrow age grace");
+    --proof.qualificationPower;++proof.qualificationRulesEpoch;
+    need(remaining(end)==0,"changed rules cannot borrow age grace");
+    --proof.qualificationRulesEpoch;g_desktopMouseGameLaunches=1;
+    need(remaining(end)==0,"game launch in flight cancels age grace");
+    g_desktopMouseGameLaunches=0;g_desktopMouseGameProofAfterLaunch=proof.qualificationObservedAt;
+    need(remaining(end)==0,"an old proof cannot bridge a submitted game launch");
+    g_desktopMouseGameProofAfterLaunch=0;
+}
+static void testRenewalRouting(bool joy){
+    using Clock=std::chrono::steady_clock;
+    Runtime worker;
+    Context base;base.desktopOnly=!joy;base.exclusiveDesktop=true;base.exclusiveInput=2;
+    base.window=1;base.pid=2;base.created=3;base.identityKnown=base.classificationKnown=base.desktop=true;
+    base.foregroundImage="explorer.exe";base.desktopBoundary=base.desktopSafety=base.desktopInventory=1;
+    base.rulesEpoch=base.customRulesEpoch=1;
+    const auto waiting=[&](Context value){value.classificationKnown=false;value.desktopProofWaitUntil=350;return value;};
+    Context shared=waiting(base);
+    std::mutex contextLock;std::atomic<std::uint64_t> tick{100};
+    std::atomic<unsigned> starts{0},stops{0},reads{0};
+    const auto set=[&](Context value){std::lock_guard lock(contextLock);shared=std::move(value);};
+    const auto send=[&](Context value){const auto before=reads.load();set(std::move(value));worker.wake();
+        need(until([&]{return reads.load()>before;}),"worker observed the new context");};
+    const auto receipt=[&](bool on){return json{{"provider","ymcc"},{"backend",joy?"joyxoff":"ymcc"},
+        {"ok",true},{"controlAllowed",true},{"stateKnown",true},{"on",on}};};
+    Deps deps;deps.observe=[&]{std::lock_guard lock(contextLock);++reads;return shared;};
+    deps.apply=[&](bool on,const auto&){if(on)++starts;else ++stops;return receipt(on);};
+    deps.release=[&]{++stops;return receipt(false);};
+    deps.retainConfirmedState=[](const json&){return true;};
+    deps.desktopProofClock=[&]{return tick.load();};
+    worker.start(std::move(deps),Mode::Auto);
+    need(until([&]{return worker.state().value("policyReason",std::string{})=="game_classification_unconfirmed";})&&
+        stops.load()==1&&starts.load()==0,"age grace cannot cold-start either backend");
+    send(base);
+    need(until([&]{return worker.state().value("on",false);})&&starts.load()==1,"fresh proof starts the selected backend");
+    auto next=base;next.window=2;
+    send(waiting(next));tick=125;send(waiting(next));
+    need(stops.load()==1&&starts.load()==1,"aged proof neither stops nor restarts on ordinary focus transitions");
+    send(next);
+    need(until([&]{return worker.state().value("foregroundWindow",std::string{})=="2";})&&starts.load()==1&&stops.load()==1,
+        "a fresh ordinary verdict retains the existing output");
+    tick=100;send(waiting(next));
+    auto game=waiting(next);game.game=true;
+    const auto edge=Clock::now();send(game);
+    need(until([&]{return worker.state().value("scene",std::string{})=="game";})&&stops.load()==2&&
+        Clock::now()-edge<std::chrono::milliseconds(ForegroundTransientGraceMs),
+        "confirmed game does not wait for the old proof deadline");
+    send(next);
+    need(until([&]{return worker.state().value("on",false);})&&starts.load()==2,"confirmed desktop can start again");
+    send(waiting(next));tick=350;send(waiting(next));
+    need(until([&]{return stops.load()==3;})&&starts.load()==2,"expired timestamp returns the backend without renewal");
+    worker.stop();
+    auto boundary=waiting(next);++boundary.desktopSafety;
+    need(!canRetainDuringDesktopProofRenewal(Mode::Auto,next,boundary),"new input ownership cannot inherit the age grace");
+    boundary=waiting(next);boundary.ymcc=true;
+    need(!canRetainDuringDesktopProofRenewal(Mode::Auto,next,boundary),"summon cancels age grace");
+    boundary=waiting(next);boundary.steam=true;
+    need(!canRetainDuringDesktopProofRenewal(Mode::Auto,next,boundary),"Steam takes priority over age grace");
+    boundary=waiting(next);boundary.virtualController=true;
+    need(!canRetainDuringDesktopProofRenewal(Mode::Auto,next,boundary),"virtual controller takes priority over age grace");
+    boundary=waiting(next);boundary.powerReady=false;
+    need(!canRetainDuringDesktopProofRenewal(Mode::Auto,next,boundary),"sleep cancels age grace");
+    need(!canRetainDuringDesktopProofRenewal(Mode::On,next,waiting(next)),"manual-on does not borrow Auto grace");
 }
 static Context observation(bool steam){
     Context value;
@@ -212,5 +297,6 @@ static void testRelease(bool joy,bool steam){
 }
 int main(){try{
     testRelease(false,false);testRelease(true,true);testRefreshReadback();testLightChoice();
+    testDesktopProofDeadline();testRenewalRouting(false);testRenewalRouting(true);
     std::cout<<json{{"status","PASS"},{"checks",checks},{"hardware","NOT_TOUCHED"}}.dump()<<'\n';return 0;
 }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}}
