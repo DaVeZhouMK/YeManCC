@@ -13,7 +13,7 @@ const req=createRequire(path.join(root,'package.json'));
 const {build}=req('esbuild'),{parse,compileScript,compileStyle}=req('vue/compiler-sfc');
 const rt=process.env.YMCC_UI_BROWSER_MODULE_DIR||'C:/Users/DaVe/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules';
 const {chromium}=createRequire(path.join(rt,'fixture.cjs'))('playwright');
-const styles=[],sources=new Map(),cases=[],screenshotHashes={};
+const styles=[],sources=new Map(),cases=[],retryCases=[],screenshotHashes={};
 const hash=value=>createHash('sha256').update(value).digest('hex');
 async function bound(file){const buf=await fs.readFile(file);const h=hash(buf);assert(!sources.has(file)||sources.get(file)===h,`changed: ${file}`);sources.set(file,h);return buf;}
 const presetTool=path.resolve(process.argv[3]);
@@ -41,9 +41,18 @@ const result=await build({stdin:{resolveDir:root,loader:'ts',contents:`
   const session='desktop-mouse-fixture';
   const state=()=>({ok:true,mode,backend,on:false,stateKnown:true,controlAllowed:true,ymccAvailable:true,provider:'ymcc',scene:'ymcc',sequence:++sequence});
   window.publishBackendFixture=()=>acceptMouseModeState(state());
-  window.sounds=[];window.writes=[];window.widths=[];window.backendCalls=[];window.mock=async(name,args)=>{
+  window.sounds=[];window.writes=[];window.widths=[];window.backendCalls=[];window.retryReads=[];window.mock=async(name,args)=>{
     if(name==='power.lifecycle')return {phase:'ready',known:true,generation:3,suspendSerial:2,observedNotificationSequence:10,publicationRevision:1,inputReady:true,hardwareWritesAllowed:true};
     if(name==='window.controllerEditorWidth'){window.widths.push(args);return {ok:true};}
+    if(window.retryProbe&&['mouseMode.get','mouseMode.profile.get','mouseMode.rules.get'].includes(name)){
+      window.retryReads.push(name);
+      if(name===window.retryProbe.method){
+        if(window.retryReads.filter(method=>method===name).length===1)return {ok:false,error:'Fixture initial read failed'};
+        const result=await new Promise(resolve=>{window.releaseRetry=value=>{window.releaseRetry=null;resolve(value);};});
+        if(result==='refused')return {ok:false,error:'Fixture retry failed'};
+        if(result==='timeout')throw Error('IPC command timed out: '+name);
+      }
+    }
     if(name==='mouseMode.profile.set'){
       const profile=structuredClone(args.profile),reply=window.profileReply;
       window.writes.push(profile);
@@ -70,7 +79,7 @@ const result=await build({stdin:{resolveDir:root,loader:'ts',contents:`
     return state();
   };
   const router={currentRoute:{value:{path:'/mouse'}},push:async()=>{window.navigated=true;}};
-  bindKeyFeedbackDocument(session,{sound:true,volume:100,vibration:false,intensity:1});
+  bindKeyFeedbackDocument(session,{sound:!window.retryProbe?.muted,volume:100,vibration:false,intensity:1});
   window.feedbackScope=()=>sharedPowerWriteScope(getSharedPowerLifecycle());
   startGamepad({router});createApp(Card,{mouseSettingsOnly:true}).mount('#app');
   window.pad=async(action,stamp)=>{
@@ -119,7 +128,7 @@ await fs.mkdir(out,{recursive:true});
 let browser;
 try{
   browser=await chromium.launch({headless:true,executablePath:process.env.YMCC_UI_BROWSER_EXE||'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'});
-  for(const height of [720,800]){
+  if(!process.argv.includes('--retry-only'))for(const height of [720,800]){
     const page=await browser.newPage({viewport:{width:1280,height},hasTouch:true});
     const errors=[];page.on('pageerror',e=>errors.push(e.message));
     await page.goto(`http://127.0.0.1:${server.address().port}`);
@@ -327,9 +336,64 @@ try{
     assert.deepEqual((await backendCalls()).slice(10),['ymcc','joyxoff','ymcc','joyxoff','ymcc']);
     assert.deepEqual(errors,[]);cases.push({width:1280,height,passed:true,editorOpenCue:openSound,editorBackCue:backSound});await page.close();
   }
+  const power=[3,2,10],sound=cue=>[{cue,document:'desktop-mouse-fixture',power}];
+  for(const height of [720,800])for(const [kind,method,label] of [
+    ['profile','mouseMode.profile.get','重试'],['rules','mouseMode.rules.get','重新读取'],
+  ])for(const scenario of ['A','touch','refused','timeout','stale','hidden','covered','programmatic','muted']){
+    const page=await browser.newPage({viewport:{width:1280,height},hasTouch:true});
+    const errors=[];page.on('pageerror',error=>errors.push(error.message));
+    await page.addInitScript(probe=>{window.retryProbe=probe;},{method,muted:scenario==='muted'});
+    await page.goto(`http://127.0.0.1:${server.address().port}`);
+    await page.waitForFunction(stamp=>JSON.stringify(window.feedbackScope())===JSON.stringify(stamp),power);
+    const retry=page.getByRole('button',{name:label,exact:true});await retry.waitFor();
+    const active=el=>el===document.activeElement;
+    const sounds=()=>page.evaluate(()=>window.sounds);
+    const pad=(action,stamp=power)=>page.evaluate(({action,stamp})=>window.pad(action,stamp),{action,stamp});
+    const navigation=[];
+    assert.deepEqual(await sounds(),[],'Automatic startup reads are silent');
+    const before=await page.evaluate(()=>window.retryReads);
+    assert.equal(before.filter(name=>name===method).length,1);
+    if(scenario!=='touch'&&scenario!=='programmatic'){
+      await page.getByRole('button',{name:'YMCC 鼠标',exact:true}).focus();
+      for(let step=0;step<8&&!await retry.evaluate(active);step++){
+        const heard=await pad('nav-down');
+        navigation.push({target:await page.evaluate(()=>document.activeElement.textContent.trim()),heard});
+        assert.deepEqual(heard,scenario==='muted'?[]:sound('BasicNav'),JSON.stringify(navigation));
+      }
+      assert.ok(await retry.evaluate(active),`D-pad could not reach ${label}: ${JSON.stringify(navigation)}`);
+      await pad('confirm',scenario==='stale'?[2,2,9]:power);
+    }else if(scenario==='touch')await retry.tap();
+    else await retry.evaluate(el=>el.click());
+    await page.waitForFunction(()=>typeof window.releaseRetry==='function');
+    const pending=await sounds();
+    await retry.evaluateAll(buttons=>buttons.forEach(button=>button.click()));
+    if(scenario==='hidden')await page.evaluate(()=>{
+      window.dispatchEvent(new Event('ipc:window.hidden'));
+      window.dispatchEvent(new Event('ipc:window.shown'));
+    });
+    if(scenario==='covered')await page.evaluate(()=>{
+      const modal=document.createElement('div');modal.setAttribute('data-gp-modal','');modal.textContent='Fixture covering modal';
+      document.body.append(modal);
+    });
+    const result=['refused','timeout'].includes(scenario)?scenario:'accepted';
+    await page.evaluate(result=>window.releaseRetry(result),result);
+    if(result==='accepted')await retry.waitFor({state:'detached'});
+    else await page.getByRole('alert').filter({hasText:result==='refused'?'Fixture retry failed':'IPC command timed out:'}).waitFor();
+    const settled=await sounds();
+    const delta=await page.evaluate(count=>window.retryReads.slice(count),before.length);
+    assert.deepEqual(delta,kind==='profile'?[method]:['mouseMode.get',method]);
+    assert.deepEqual(await page.evaluate(()=>({writes:window.writes,backend:window.backendCalls})),{writes:[],backend:[]});
+    assert.deepEqual(errors,[]);
+    retryCases.push({height,kind,scenario,navigation,pending,settled,readCommands:delta});
+    await page.close();
+  }
   for(const [file,digest] of [...sources])assert.equal(hash(await fs.readFile(file)),digest,`source changed: ${file}`);
-  await fs.writeFile(path.join(out,'browser-result.json'),JSON.stringify({cases,screenshotHashes,jsSha256:hash(js),sources:Object.fromEntries(sources)},null,2));
-  console.log(`DESKTOP_MOUSE_BROWSER=${cases.length} VIEWPORTS`);
+  await fs.writeFile(path.join(out,'browser-result.json'),JSON.stringify({cases,retryCases,screenshotHashes,jsSha256:hash(js),sources:Object.fromEntries(sources)},null,2));
+  for(const {kind,height,scenario,pending,settled} of retryCases){
+    assert.deepEqual(pending,[],`${kind} ${height} ${scenario}: a pending read cannot confirm`);
+    assert.deepEqual(settled,['A','touch'].includes(scenario)?sound('DefaultOk'):[],`${kind} ${height} ${scenario}: only an eligible explicit read may confirm`);
+  }
+  console.log(`DESKTOP_MOUSE_BROWSER=${cases.length} VIEWPORTS; RETRY_CASES=${retryCases.length}`);
 }finally{
   await browser?.close();
   await new Promise(resolve=>server.close(resolve));

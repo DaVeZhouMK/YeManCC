@@ -8,7 +8,7 @@ import {mouseModeText,type MousePolicyMode} from '@/bridge/mouseModePresentation
 import {getMouseAutoRules,setMouseAutoRuleList,type MouseAutoRules,type MouseRuleKind} from '@/bridge/mouseAutoRules';
 import {focusGamepadElement} from '@/gamepad/focus';
 import {isControlAvailable,topGamepadModal} from '@/gamepad/controlScope';
-import {captureKeyFeedbackGamepadPower,captureKeyFeedbackPopupActivation,feedbackOnGamepadReturn,sendKeyFeedback,type KeyFeedbackScope} from '@/bridge/keyFeedback';
+import {captureKeyFeedbackAction,captureKeyFeedbackGamepadPower,captureKeyFeedbackPopupActivation,feedbackOnGamepadReturn,sendKeyFeedback,type KeyFeedbackScope} from '@/bridge/keyFeedback';
 const props=defineProps<{steamDeckActive?:boolean;disabled?:boolean}>();
 const modes=[{value:'off',label:'关闭'},{value:'auto',label:'自动'},{value:'on',label:'开启'}] as const;
 const lists=[{kind:'blacklist',label:'鼠标黑名单',hint:'对焦这些程序时关闭鼠标'},{kind:'whitelist',label:'鼠标白名单',hint:'对焦这些程序时开启鼠标'}] as const;
@@ -20,12 +20,27 @@ let alive=true;
 let editorSession=0;
 const blocked=computed(()=>props.disabled||props.steamDeckActive||mouseModeState.value?.provider==='steam'||mouseModeState.value?.controlAllowed!==true||busy.value);
 const presentation=computed(()=>mouseModeText(mouseModeState.value));
-async function refresh(){
-  error.value='';
-  const state=await getMouseModeState().catch(e=>{if(alive)error.value=String(e.message||e);return null;});
-  if(!alive)return;if(state)acceptMouseModeState(state);
-  try{const value=await getMouseAutoRules();if(alive){rules.value=value;loaded.value=true;}}
+async function refresh(confirm?:()=>void){
+  if(!alive||busy.value)return;
+  busy.value=true;
+  let stateError='';
+  try{
+    const state=await getMouseModeState().catch(e=>{stateError=String(e.message||e);return null;});
+    if(!alive)return;
+    if(state)acceptMouseModeState(state);
+    const value=await getMouseAutoRules();
+    if(!alive)return;
+    rules.value=value;loaded.value=true;
+    // Claim the cue before the successful read retires the original control.
+    if(state?.ok===true)confirm?.();
+    error.value=stateError;
+  }
   catch(e){if(alive){loaded.value=false;error.value=(e as Error).message;}}
+  finally{if(alive)busy.value=false;}
+}
+function retry(event:MouseEvent){
+  if(busy.value||loaded.value)return;
+  void refresh(captureKeyFeedbackAction(event));
 }
 async function selectMode(mode:MousePolicyMode,event:MouseEvent){
   if(blocked.value)return;
@@ -122,7 +137,7 @@ onBeforeUnmount(()=>{alive=false;window.removeEventListener('ipc:gamepad-back',b
       </form>
     </section>
     <p class="mouse-settings-hint">同一程序只保留在一份名单中；添加到另一份时自动移出原名单。</p>
-    <p v-if="error" role="alert" class="mouse-settings-error">{{error}} <button v-if="!loaded" type="button" :disabled="busy" @click="refresh">重新读取</button></p>
+    <p v-if="error" role="alert" class="mouse-settings-error">{{error}} <button v-if="!loaded" type="button" :disabled="busy" data-key-feedback-own-cue @click="retry">重新读取</button></p>
   </div>
 </template>
 <style scoped>

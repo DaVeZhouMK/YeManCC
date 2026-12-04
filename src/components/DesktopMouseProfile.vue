@@ -4,7 +4,7 @@ import Dropdown from './Dropdown.vue';
 import Slider from './Slider.vue';
 import InlineIcon from './InlineIcon.vue';
 import { desktopMouseProfile, mouseActions, mouseButtons, mousePresetNames, mouseSticks, type DesktopMouseProfile } from '@/bridge/desktopMouseProfile';
-import { captureKeyFeedbackActivationPower, captureKeyFeedbackGamepadPower, captureKeyFeedbackPopupActivation, createPopupKeyFeedback, feedbackOnChange, sendKeyFeedback, type KeyFeedbackScope } from '@/bridge/keyFeedback';
+import { captureKeyFeedbackAction, captureKeyFeedbackActivationPower, captureKeyFeedbackGamepadPower, captureKeyFeedbackPopupActivation, createPopupKeyFeedback, feedbackOnChange, sendKeyFeedback, type KeyFeedbackScope } from '@/bridge/keyFeedback';
 import { focusGamepadElement } from '@/gamepad/focus';
 import { isControlAvailable, topGamepadModal } from '@/gamepad/controlScope';
 import { windowApi } from '@/bridge/api';
@@ -59,11 +59,23 @@ function reconcileWidth() {
     widthSession = receipt.ok;
   }).catch(() => undefined);
 }
-async function refresh(){
-  busy.value=true;error.value='';
-  try {const reply=await desktopMouseProfile();if(alive){current.value=reply.profile;presets.value=reply.presets;}}
+async function refresh(confirm?:()=>void){
+  if(!alive||busy.value)return;
+  busy.value=true;
+  try {
+    const reply=await desktopMouseProfile();
+    if(!alive)return;
+    current.value=reply.profile;presets.value=reply.presets;
+    // Complete in the same tick as the state update, before Vue removes the retry button.
+    if(!props.disabled)confirm?.();
+    error.value='';
+  }
   catch(e){if(alive)error.value=(e as Error).message;}
   finally{if(alive)busy.value=false;}
+}
+function retry(event:MouseEvent){
+  if(props.disabled||busy.value||current.value)return;
+  void refresh(captureKeyFeedbackAction(event));
 }
 async function save(profile:DesktopMouseProfile){
   if(props.disabled||busy.value||!alive)return false;
@@ -149,7 +161,7 @@ onBeforeUnmount(()=>{
     <span>配置</span>
     <Dropdown :model-value="current?.preset ?? -1" :options="options" aria-label="鼠标配置" :disabled="disabled || busy || !current" :commit="preset" />
     <button ref="editButton" class="profile-action control-button" type="button" :disabled="disabled || busy || !current" data-key-feedback-own-cue @click="open">编辑配置</button>
-    <p v-if="error && !draft" class="error" role="alert">{{error}} <button v-if="!current" class="profile-action control-button" type="button" :disabled="disabled || busy" @click="refresh">重试</button></p>
+    <p v-if="error && !draft" class="error" role="alert">{{error}} <button v-if="!current" class="profile-action control-button" type="button" :disabled="disabled || busy" data-key-feedback-own-cue @click="retry">重试</button></p>
   </div>
   <Teleport to="body">
     <div v-if="draft" class="editor-backdrop">
