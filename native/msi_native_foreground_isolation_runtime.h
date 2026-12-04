@@ -2637,14 +2637,15 @@ static void msiNativeForegroundMaintenance() {
             std::unique_lock leaseLock(g_msiNativeForegroundMx,std::try_to_lock);
             if(leaseLock.owns_lock()){
                 auto& retry=g_msiNativeForegroundRetry;
-                const auto facts=msiNativeForegroundFacts();
+                std::shared_ptr<const NativeDesktopMouseRequest> desktop;
+                const auto facts=msiNativeForegroundFacts(&desktop);
                 const auto view=g_virtualStartProtection.view(inputHostStartProtectionNow());
                 const bool retired=retry.virtualYieldProfile!=nativeForegroundProfile() ||
                     retry.virtualYieldPower!=facts.currentPower || retry.virtualYieldEdge!=facts.currentEdge ||
                     retry.virtualYieldSuspendSerial!=g_sharedPowerSuspendSerial.load(std::memory_order_acquire) ||
                     retry.virtualYieldRequest!=view.requestId || !facts.nativeChoice || facts.virtualEnabled ||
                     !facts.uiOwned || facts.exitFence ||
-                    !g_msiNativeForegroundDesiredUi.load(std::memory_order_acquire) ||
+                    (!desktop && !g_msiNativeForegroundDesiredUi.load(std::memory_order_acquire)) ||
                     g_exitRequested.load(std::memory_order_acquire);
                 const bool ready=!retired && ymcc::msi::nativeForegroundMayEnter(facts);
                 if(retired || ready){

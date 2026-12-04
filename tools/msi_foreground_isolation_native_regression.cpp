@@ -529,6 +529,7 @@ static std::pair<unsigned,unsigned> nativeDesktopMouseIsolationRegression() {
         g_nativeDesktopMouseRequest.store({});g_nativeDesktopMouseRefreshed.store({});
         g_msiNativeForegroundEdge=1;g_msiNativeForegroundRetry={};
         g_msiNativeForegroundPowerHold=false;g_msiNativeForegroundObserverActive=true;
+        g_msiNativeForegroundDesiredUi=false;g_inputHostVirtualIntentWriters=0;
         g_msiNativeForegroundWatchGameSources=false;g_msiNativeForegroundVirtualYieldPending=false;
         g_msiNativeForegroundSourceRetryNeeded=false;g_msiNativeForegroundWorkPowerDeferred=false;
         g_machineIdentity.family=YmccFamily::Gpd;g_machineIdentity.manufacturer="GPD";
@@ -566,6 +567,29 @@ static std::pair<unsigned,unsigned> nativeDesktopMouseIsolationRegression() {
         return msiNativeForegroundPollCycleLocked();};
     auto hasNoTransfer=[&]{return !lease.virtualHandoffHeld && !lease.virtualHandoffRequest &&
         !g_hidHideVisibilityJournal.active && !g_inputHostProcess;};
+
+    reset();const auto deferredMouse=request(route);
+    g_inputHostVirtualIntentWriters=1;msiNativeForegroundHandleWork();
+    check("desktop input waits for the existing virtual settings writer",g_msiNativeForegroundVirtualYieldPending &&
+        !lease.active && !discovered && writes.empty() && refreshes.empty());
+    const auto beforeRetry=nativeJobs;
+    g_inputHostVirtualIntentWriters=0;msiNativeForegroundMaintenance();msiNativeForegroundMaintenance();
+    check("unchanged desktop request gets one retry without YMCC foreground",
+        !g_msiNativeForegroundVirtualYieldPending && nativeJobs==beforeRetry+1 && writes.empty());
+    if(nativeJobs==beforeRetry+1)msiNativeForegroundHandleWork();
+    check("retried desktop request uses the shared owner and the exact route",
+        lease.active && lease.desktopMouse==deferredMouse && writes==exactWrites && refreshes==forward && hasNoTransfer());
+    nativeDesktopMouseReturn();msiNativeForegroundHandleWork();
+    check("retried desktop request returns only its own paths",
+        !lease.active && hidden==baseline && writes==inverseWrites && refreshes==both);
+
+    reset();request(route);
+    g_inputHostVirtualIntentWriters=1;msiNativeForegroundHandleWork();
+    nativeDesktopMouseReturn();
+    const auto afterCancel=nativeJobs;
+    g_inputHostVirtualIntentWriters=0;msiNativeForegroundMaintenance();
+    check("cancelled desktop request cannot retrigger the deferred hide",
+        !g_msiNativeForegroundVirtualYieldPending && nativeJobs==afterCancel && !lease.active && !discovered && writes.empty());
 
     reset();exactSource=false;request(route);msiNativeForegroundHandleWork();
     check("same VID/PID on a different route cannot hide or refresh",discovered==1 && !lease.active && writes.empty() && refreshes.empty());
