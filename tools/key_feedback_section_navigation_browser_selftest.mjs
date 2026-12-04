@@ -1373,6 +1373,53 @@ async function customTouchSwitches(page,input,expected,power){
     'A successful acknowledgement without a broadcast must still play');
   // Use the fresh generation for the caller's remaining navigation checks.
   power.splice(0,power.length,4,3,12);
+
+  const template=value=>page.locator(`[data-touch-template="${value}"]`);
+  const initialWrites=await writes();
+  await template('ps5').focus();
+  assert.deepEqual(await input('confirm'),[],'The current template is not another edit');
+  await ready();assert.equal(await writes(),initialWrites);
+  assert.deepEqual(await input('nav-right'),expected('BasicNav'));
+  assert.equal(await template('xbox').evaluate(el=>el===document.activeElement),true);
+  await holdReply();
+  assert.deepEqual(await input('confirm'),[],'A template confirmation waits for the direct receipt');
+  await page.waitForFunction(()=>typeof window.__releaseCustomTouchReply==='function');
+  assert.equal(await template('xbox').getAttribute('aria-pressed'),'true');
+  await release();await ready();
+  assert.deepEqual(await sounds(),expected('DefaultOk'));
+  assert.equal(await writes(),initialWrites+1);
+
+  await clear();
+  await page.evaluate(()=>{window.__customTouchMemory.failNext=true;});
+  await template('ps5').tap();await ready();
+  assert.deepEqual(await sounds(),[]);
+  assert.equal((await reads()).template,'xbox');
+  assert.equal(await writes(),initialWrites+1);
+  await clear();await template('ps5').tap();await ready();
+  assert.equal((await reads()).template,'ps5');
+  assert.equal(await writes(),initialWrites+2);
+  assert.deepEqual(await sounds(),expected('DefaultOk'));
+
+  await clear();await holdReply();await template('steamdeck').tap();
+  await page.waitForFunction(()=>typeof window.__releaseCustomTouchReply==='function');
+  await page.evaluate(()=>{
+    const memory=window.__customTouchMemory;
+    memory.config.template='xbox';
+    window.__emitNativeEvent('customTouch.updated',{ok:true,scope:'global',config:structuredClone(memory.config)});
+  });
+  await release();await ready();
+  assert.equal(await template('xbox').getAttribute('aria-pressed'),'true');
+  assert.deepEqual(await sounds(),[],'A newer published template must not be overwritten or confirmed by the retired reply');
+
+  await holdReply();await template('ps5').tap();
+  await page.waitForFunction(()=>typeof window.__releaseCustomTouchReply==='function');
+  await page.locator('[data-touch-mouse-section="touch"]').tap();
+  await page.locator('[data-touch-mouse-section="custom"]').tap();await ready();
+  await clear();await release();
+  await page.evaluate(()=>new Promise(requestAnimationFrame));
+  assert.equal(await template('ps5').getAttribute('aria-pressed'),'true');
+  assert.equal(await writes(),initialWrites+4);
+  assert.deepEqual(await sounds(),[],'A recreated panel cannot play the previous panel\'s template cue');
 }
 let browser;
 async function shortcutEditorFeedback(page,input,expected){

@@ -6,7 +6,8 @@ import {customTouchDefaults,customTouchGet,customTouchSet,customTouchEdit,type C
 import {keyboardOutputKeyLabel,type KeyboardOutputKey} from '@/bridge/controllerKeyboardSequence';
 import {focusGamepadElement} from '@/gamepad/focus';
 import {on} from '@/bridge/ipc';
-import {captureKeyFeedbackPopupActivation,type KeyFeedbackScope} from '@/bridge/keyFeedback';
+import {captureKeyFeedbackActivationPower,captureKeyFeedbackPopupActivation,sendKeyFeedback,type KeyFeedbackScope} from '@/bridge/keyFeedback';
+import {isControlAvailable,topGamepadModal} from '@/gamepad/controlScope';
 const root=ref<HTMLElement|null>(null),config=ref(customTouchDefaults()),stored=ref(customTouchDefaults());
 const loaded=ref(false),busy=ref(false),error=ref(''),editing=ref(false),picker=ref<CustomTouchKey|null>(null);
 const disabled=computed(()=>!loaded.value||busy.value||editing.value);
@@ -42,6 +43,17 @@ async function commitSwitch(field:'enabled'|'gamepad',value:boolean,accepted:()=
   const state=await update({[field]:value});
   if(alive&&state?.settingsSaved&&state.ok&&state.config?.[field]===value&&stored.value[field]===value&&!editing.value&&!error.value)accepted();
 }
+async function commitTemplate(template:CustomTouchConfig['template'],event:MouseEvent){
+  if(stored.value.template===template)return;
+  const target=event.currentTarget as HTMLButtonElement;
+  const origin=captureKeyFeedbackActivationPower(event);
+  const state=await update({template});
+  if(!origin||state?.scope!=='global'||state.settingsSaved!==true||state.ok!==true||state.config?.template!==template)return;
+  await nextTick();
+  if(!alive||disabled.value||error.value||stored.value.template!==template||!isControlAvailable(target))return;
+  const modal=topGamepadModal(document);
+  if(!modal||modal.contains(target))sendKeyFeedback('DefaultOk',target,origin);
+}
 function add(event:MouseEvent){if(disabled.value||!config.value.enabled)return;openFeedback=captureKeyFeedbackPopupActivation(event);picker.value={id:'key-'+crypto.randomUUID(),label:'Ins',keys:[{actionId:'keyboard.rightFunction',code:'Insert'}]};}
 function edit(key:CustomTouchKey,event:MouseEvent){openFeedback=captureKeyFeedbackPopupActivation(event);picker.value=clone(key);}
 async function chooseKeys(keys:KeyboardOutputKey[]){const pending=picker.value;if(!pending)return;const value:CustomTouchKey={id:pending.id,label:keys.map(key=>key.code==='Insert'?'Ins':keyboardOutputKeyLabel(key)).join(' + '),keys:clone(keys)};picker.value=null;const rows=clone(stored.value.keys),index=rows.findIndex(key=>key.id===value.id);if(index<0)rows.push(value);else rows[index]=value;await update({keys:rows});}
@@ -59,7 +71,7 @@ onBeforeUnmount(()=>{alive=false;++request;unsubscribe?.();if(editing.value)void
       <p class="muted custom-default-anchor">默认显示在【Y】呼出键近侧</p>
       <div class="custom-key-list"><div v-for="(key,index) in config.keys" :key="key.id" class="custom-key-row"><span>按键 {{index+1}}</span><button type="button" class="btn custom-key-pick" :data-touch-key="key.id" :disabled="disabled||!config.enabled" data-key-feedback-own-cue @click="edit(key,$event)"><span>{{key.label}}</span><AppIcon name="keyboard"/></button><button type="button" class="btn custom-key-remove" :disabled="disabled||!config.enabled" :aria-label="'删除按键 '+(index+1)" @click="remove(key.id)">×</button></div></div>
     </section>
-    <section class="card custom-gamepad-card"><Toggle :model-value="config.gamepad" :disabled="disabled" label="触摸手柄按键" :commit="(value,accepted)=>commitSwitch('gamepad',value,accepted)"/><div class="custom-template-row"><span id="custom-touch-template-label">按键模板</span><div class="custom-template-tabs" role="group" aria-labelledby="custom-touch-template-label"><button v-for="option in templates" :key="option.value" type="button" :disabled="disabled" :aria-label="option.name" :aria-pressed="config.template===option.value" :data-touch-template="option.value" @click="update({template:option.value})">{{option.label}}</button></div></div><div class="custom-size-sliders"><Slider v-model="config.buttonScale" label="按键大小" :min="50" :max="150" :step="5" :accelerate="false" unit="%" :disabled="disabled" @commit="value=>update({buttonScale:value})"/><Slider v-model="config.stickScale" label="左右摇杆大小" :min="50" :max="150" :step="5" :accelerate="false" unit="%" :disabled="disabled||!config.gamepad" @commit="value=>update({stickScale:value})"/></div></section>
+    <section class="card custom-gamepad-card"><Toggle :model-value="config.gamepad" :disabled="disabled" label="触摸手柄按键" :commit="(value,accepted)=>commitSwitch('gamepad',value,accepted)"/><div class="custom-template-row"><span id="custom-touch-template-label">按键模板</span><div class="custom-template-tabs" role="group" aria-labelledby="custom-touch-template-label"><button v-for="option in templates" :key="option.value" type="button" :disabled="disabled" :aria-label="option.name" :aria-pressed="config.template===option.value" :data-touch-template="option.value" data-key-feedback-own-cue @click="commitTemplate(option.value,$event)">{{option.label}}</button></div></div><div class="custom-size-sliders"><Slider v-model="config.buttonScale" label="按键大小" :min="50" :max="150" :step="5" :accelerate="false" unit="%" :disabled="disabled" @commit="value=>update({buttonScale:value})"/><Slider v-model="config.stickScale" label="左右摇杆大小" :min="50" :max="150" :step="5" :accelerate="false" unit="%" :disabled="disabled||!config.gamepad" @commit="value=>update({stickScale:value})"/></div></section>
     <section class="card custom-layout-card"><div class="custom-layout-actions"><button type="button" class="btn custom-layout-open" :disabled="disabled" @click="adjust">调整触控位置</button><button type="button" class="btn" data-reset-layout :disabled="disabled" @click="update({positions:{}})">重置默认位置</button></div></section>
     <p v-if="error" class="custom-touch-error" role="alert">{{error}}</p>
     <ControllerOutputKeyboard v-if="picker" :action-id="picker.keys[0].actionId" :code="picker.keys[0].code" :initial-keys="picker.keys" :open-feedback="openFeedback" @select="choose" @combo="chooseKeys" @close="picker=null"/>
