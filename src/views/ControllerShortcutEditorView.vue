@@ -24,7 +24,7 @@ import { windowApi } from '@/bridge/api';
 import { oemKeysGet, setShortcutRecording, getShortcutRecordingState, summonGet, syncSummonShortcutRules, type GamepadSettings } from '@/bridge/yeman';
 import { compareAndSwapInputSettings, loadSettings, type InputSettingsSnapshot } from '@/bridge/settingsRepository';
 import { focusGamepadElement } from '@/gamepad/focus';
-import { captureKeyFeedbackActivationPower, captureKeyFeedbackGamepadPower, captureKeyFeedbackPopupActivation, createPopupKeyFeedback, feedbackOnChange, sendKeyFeedback, type KeyFeedbackScope } from '@/bridge/keyFeedback';
+import { captureKeyFeedbackAction, captureKeyFeedbackActivationPower, captureKeyFeedbackGamepadPower, captureKeyFeedbackPopupActivation, createPopupKeyFeedback, feedbackOnChange, sendKeyFeedback, type KeyFeedbackScope } from '@/bridge/keyFeedback';
 import { formatControllerShortcutDisplayInputs } from '@/bridge/controllerOemPresentation';
 import {
   CONTROLLER_BUTTONS,
@@ -188,11 +188,22 @@ const rulePage = ref(0);
 const rulePageCount = computed(() => Math.max(1, Math.ceil(visibleRules.value.length / RULES_PER_PAGE)));
 const safeRulePage = computed(() => Math.min(rulePage.value, rulePageCount.value - 1));
 const pagedRules = computed(() => visibleRules.value.slice(safeRulePage.value * RULES_PER_PAGE, (safeRulePage.value + 1) * RULES_PER_PAGE));
-function turnRulePage(delta: number): void {
-  if (recording.value || recordingBusy.value || busy.value) return;
-  rulePage.value = Math.max(0, Math.min(rulePageCount.value - 1, safeRulePage.value + delta));
+function turnRulePage(delta: number, event: MouseEvent): void {
+  if (!canEditDraft()) return;
+  const next = Math.max(0, Math.min(rulePageCount.value - 1, safeRulePage.value + delta));
+  if (next === safeRulePage.value) return;
+  const origin = captureKeyFeedbackPopupActivation(event);
+  const panel = overlayEl.value;
+  const focused = document.activeElement;
+  rulePage.value = next;
   managementId.value = '';
   previewFocus.reset();
+  void nextTick(() => {
+    if (!canEditDraft() || overlayEl.value !== panel || safeRulePage.value !== next) return;
+    if (document.activeElement !== focused && document.activeElement !== document.body) return;
+    const first = dialogEl.value?.querySelector<HTMLElement>('.rule-list .rule-row:not(:disabled)');
+    if (first && first.dataset.ruleId === pagedRules.value[0]?.id && focusGamepadElement(first)) confirmFeedback(panel, origin);
+  });
 }
 const activeRule = computed(() => visibleRules.value.find((rule) => rule.id === activeId.value) || null);
 // Hover/focus previews a rule without changing the rule being edited.
@@ -518,33 +529,49 @@ function toggleParameter(event: MouseEvent, id: string, fallback: unknown): void
   const read = () => Boolean(activeRule.value?.params[id] ?? fallback);
   feedbackOnChange(event, 'switch', !read(), read, () => updateParameter(id, !read()));
 }
-function addRule(): void {
-  if(newDraft.value){selectRule(newDraft.value.id);return}
+function canEditDraft(): boolean {
+  return !closing.value && !busy.value && !recording.value && !recordingBusy.value && ownsFeedbackLayer(overlayEl.value);
+}
+function runDraftCommand(event: MouseEvent, apply: () => boolean): void {
+  if (!canEditDraft()) return;
+  const confirm = captureKeyFeedbackAction(event);
+  if (apply()) confirm?.();
+}
+function addRule(): boolean {
+  if(newDraft.value){selectRule(newDraft.value.id);return false}
   const next={...newControllerShortcutRule(`${Date.now()}-${rules.value.length}`,availableActionId()),inputs:[]};
   newDraft.value=next;newStep.value='input';newOutputChosen.value=false;creationProblem.value='';
   selectRule(next.id);
   void nextTick(()=>focusEditorControl());
+  return true;
 }
-function cancelNewAction(): void {
-  if(recording.value||recordingBusy.value||busy.value)return;
+function cancelNewAction(): boolean {
+  if(!creating.value)return false;
   newDraft.value=null;newOutputChosen.value=false;creationProblem.value='';
   selectRule(visibleRules.value[0]?.id||'');
+  return true;
 }
-function finishNewAction(): void {
-  if(!newDraft.value||!newOutputChosen.value||busy.value||recording.value)return;
+function finishNewAction(): boolean {
+  if(!creating.value||!newDraft.value||newStep.value!=='finish'||!newOutputChosen.value)return false;
   const problems=validateControllerShortcutRules([newDraft.value],oemKeys.value);
-  if(problems.length){creationProblem.value=problems[0];newStep.value='input';return}
+  if(problems.length){creationProblem.value=problems[0];newStep.value='input';return false}
   const draft=newDraft.value;rules.value=[...rules.value,draft];newDraft.value=null;
   selectRule(draft.id);touch();status.value='新动作已加入列表，点击顶部“应用保存”保存。';
+  return true;
 }
-function returnToInputStep(): void {if(creating.value&&!recording.value)newStep.value='input'}
-function continueToOutputStep(): void {
-  if (!creating.value || newStep.value !== 'trigger' || busy.value || recording.value) return;
+function returnToInputStep(): boolean {
+  if (!creating.value || newStep.value === 'input') return false;
+  newStep.value = 'input';
+  return true;
+}
+function continueToOutputStep(): boolean {
+  if (!creating.value || newStep.value !== 'trigger') return false;
   newStep.value = 'output';
   void nextTick(() => {
-    if (editorDisposed || !creating.value || newStep.value !== 'output') return;
+    if (!canEditDraft() || !creating.value || newStep.value !== 'output') return;
     focusGamepadElement(dialogEl.value?.querySelector<HTMLElement>('.output-summary:not(:disabled)') || null);
   });
+  return true;
 }
 
 function removeRule(): void {
@@ -1118,8 +1145,8 @@ onBeforeUnmount(() => {
                   </template>
                   <span v-else class="action-management-hint">选择卡片管理动作</span>
                 </div>
-                <button class="new-action small-action" type="button" :disabled="busy || recording || recordingBusy || Boolean(newDraft)" @click="addRule">{{newDraft?'正在新建…':'+ 新建动作'}}</button>
-                <nav class="rule-pagination" aria-label="快捷规则分页"><button type="button" :disabled="safeRulePage === 0 || recording || recordingBusy || busy" @click="turnRulePage(-1)">上一页</button><span aria-live="polite">{{ safeRulePage + 1 }} / {{ rulePageCount }}</span><button type="button" :disabled="safeRulePage + 1 >= rulePageCount || recording || recordingBusy || busy" @click="turnRulePage(1)">下一页</button></nav>
+                <button class="new-action small-action" type="button" :disabled="busy || recording || recordingBusy || Boolean(newDraft)" data-key-feedback-own-cue @click="runDraftCommand($event, addRule)">{{newDraft?'正在新建…':'+ 新建动作'}}</button>
+                <nav class="rule-pagination" aria-label="快捷规则分页"><button type="button" :disabled="safeRulePage === 0 || recording || recordingBusy || busy" data-key-feedback-own-cue @click="turnRulePage(-1, $event)">上一页</button><span aria-live="polite">{{ safeRulePage + 1 }} / {{ rulePageCount }}</span><button type="button" :disabled="safeRulePage + 1 >= rulePageCount || recording || recordingBusy || busy" data-key-feedback-own-cue @click="turnRulePage(1, $event)">下一页</button></nav>
               </div>
             </section>
           </section>
@@ -1137,7 +1164,12 @@ onBeforeUnmount(() => {
               <div v-if="activeAction?.parameters?.some(p => p.presentation !== 'key-grid')" class="editor-bubble"><span class="field-label">动作参数</span><details v-if="activeAction.description" class="output-help"><summary>功能说明</summary><p class="field-hint">{{ activeAction.description }}</p></details><div class="parameter-grid" :class="{ 'keyboard-key-grid': keyGridParameter }" :style="keyGridParameter ? { '--key-grid-columns': keyGridParameter.gridColumns || 6 } : undefined"><template v-for="parameter in (activeAction?.parameters || []).filter(p => p.presentation !== 'key-grid')" :key="parameter.id"><template v-if="parameter.presentation === 'key-grid'"><button v-for="option in parameter.options || []" :key="option.value" class="keyboard-key-action" :class="{ active: String(activeRule.params[parameter.id] ?? parameter.default) === option.value }" type="button" :disabled="busy || recording" @click="updateParameter(parameter.id, option.value)">{{ option.label }}</button></template><label v-else-if="parameter.type !== 'boolean'"><span>{{ parameter.label }}</span><Dropdown :teleport-to="teleportTo" v-if="parameter.type === 'select'" :model-value="String(activeRule.params[parameter.id] ?? parameter.default)" :options="parameter.options || []" color="accent" :disabled="busy || recording" @update:model-value="updateParameter(parameter.id, $event)" /><input v-else type="number" :min="parameter.min" :max="parameter.max" :step="parameter.step || 1" :value="Number(activeRule.params[parameter.id] ?? parameter.default)" :disabled="busy || recording" @change="updateParameter(parameter.id, Number(($event.target as HTMLInputElement).value))"></label><label v-else class="parameter-toggle-field"><span>{{ parameter.label }}</span><button class="parameter-toggle-action" :class="{ active: Boolean(activeRule.params[parameter.id] ?? parameter.default) }" type="button" :disabled="busy || recording" role="switch" :aria-checked="Boolean(activeRule.params[parameter.id] ?? parameter.default)" data-key-feedback-own-cue @click="toggleParameter($event, parameter.id, parameter.default)">{{ parameter.label }}{{ Boolean(activeRule.params[parameter.id] ?? parameter.default) ? '已开启' : '已关闭' }}</button></label></template></div></div>
               </ControllerOutputAction></div>
 
-              <div v-if="creating && !recording" class="creation-controls"><button v-if="newStep!=='input'" type="button" class="creation-back" :disabled="busy" @click="returnToInputStep">重新录制输入</button><button v-if="newStep==='trigger'" class="creation-next" type="button" @click="continueToOutputStep">下一步：选择动作</button><button v-if="newStep==='finish'" class="creation-finish" type="button" @click="finishNewAction">完成新建</button><button type="button" class="creation-cancel" @click="cancelNewAction">取消新建</button></div>
+              <div v-if="creating && !recording" class="creation-controls">
+                <button v-if="newStep!=='input'" type="button" class="creation-back" :disabled="busy || recordingBusy" data-key-feedback-own-cue @click="runDraftCommand($event, returnToInputStep)">重新录制输入</button>
+                <button v-if="newStep==='trigger'" class="creation-next" type="button" :disabled="busy || recordingBusy" data-key-feedback-own-cue @click="runDraftCommand($event, continueToOutputStep)">下一步：选择动作</button>
+                <button v-if="newStep==='finish'" class="creation-finish" type="button" :disabled="busy || recordingBusy" data-key-feedback-own-cue @click="runDraftCommand($event, finishNewAction)">完成新建</button>
+                <button type="button" class="creation-cancel" :disabled="busy || recordingBusy" data-key-feedback-own-cue @click="runDraftCommand($event, cancelNewAction)">取消新建</button>
+              </div>
 
             </section>
             <section v-else class="card empty-editor"><InlineIcon name="keyboard" /><h3>选择一个动作</h3><p>从左侧选择或新建动作，在这里编辑组合输入与参数。</p></section>

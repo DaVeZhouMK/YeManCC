@@ -84,9 +84,10 @@ if(shortcutFeedback){
  if(new URLSearchParams(location.search).has('shortcutCardSync')){
   settings.input.buttonMapping.rules.shortcutRules.unshift({id:'native-returnDesktop',origin:'native-default',defaultKey:'returnDesktop',enabled:true,actionId:'os.returnDesktop',inputs:[{source:'controller',code:'back'},{source:'controller',code:'a'}],trigger:'press',holdMs:500,doubleWindowMs:500,intervalMs:150,params:{}});
  }
- if(new URLSearchParams(location.search).has('shortcutPager')){
+ const editorPager=new URLSearchParams(location.search).has('shortcutEditorPager');
+ if(editorPager||new URLSearchParams(location.search).has('shortcutPager')){
   const rules=settings.input.buttonMapping.rules.shortcutRules;
-  for(let i=0;i<9;i++)rules.push({id:'pager-rule-'+i,origin:'custom',enabled:true,actionId:'keyboard.numeric',inputs:[{source:'controller',code:'a'}],trigger:'press',holdMs:500,doubleWindowMs:500,intervalMs:150,params:{key:'Digit'+i}});
+  for(let i=0;i<(editorPager?10:9);i++)rules.push({id:'pager-rule-'+i,origin:'custom',enabled:true,actionId:'keyboard.numeric',inputs:[{source:'controller',code:'a'}],trigger:'press',holdMs:500,doubleWindowMs:500,intervalMs:150,params:{key:'Digit'+i}});
  }
  files.set(shortcutSettingsPath,JSON.stringify(settings));
 }

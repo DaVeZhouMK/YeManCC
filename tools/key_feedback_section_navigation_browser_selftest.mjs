@@ -2811,6 +2811,113 @@ async function customTouchActions(page,input,expected,power){
   assert.equal((await read()).writes,before+5);
 }
 let browser;
+async function shortcutEditorDraftFeedback(page,input,expected){
+  const opener=page.getByRole('button',{name:'打开编辑器',exact:true});
+  const editor=page.getByRole('dialog',{name:'自定义快捷规则编辑器'});
+  const unsaved=page.getByRole('dialog',{name:'退出前保存修改'});
+  const rows=editor.locator('.rule-list .rule-row');
+  const pager=editor.locator('.rule-pagination');
+  const next=pager.getByRole('button',{name:'下一页'}),prev=pager.getByRole('button',{name:'上一页'});
+  const add=editor.locator('.new-action'),record=editor.locator('.creation-record-entry');
+  const redo=editor.locator('.creation-back'),advance=editor.locator('.creation-next');
+  const finish=editor.locator('.creation-finish'),cancel=editor.locator('.creation-cancel');
+  const output=editor.locator('.output-summary');
+  const clear=()=>page.evaluate(()=>{window.__sectionFeedback.sounds.length=0;});
+  const sounds=()=>page.evaluate(()=>window.__sectionFeedback.sounds.slice());
+  const snapshot=()=>page.evaluate(()=>window.__shortcutFixture.read().input);
+  const landed=async (number,id)=>{
+    assert.match(await pager.locator('span').innerText(),new RegExp(`^${number} / 2$`));
+    assert.equal(await rows.first().getAttribute('data-rule-id'),id);
+    assert.ok(await rows.first().evaluate(el=>el===document.activeElement),'New page must focus its first rule');
+  };
+  const tap=async (control,cue='DefaultOk')=>{
+    await clear();await control.tap();assert.deepEqual(await sounds(),cue?expected(cue):[]);
+  };
+  const recorded=async ()=>{
+    await clear();await record.tap();await editor.locator('.record-action.recording').waitFor();
+    await page.evaluate(()=>{
+      const inputs=[{source:'controller',code:'x'},{source:'controller',code:'lb'}];
+      window.__emitNativeEvent('shortcut.recording.gamepad',{inputs,released:false});
+      window.__emitNativeEvent('shortcut.recording.gamepad',{inputs,released:true});
+    });
+    await advance.waitFor();
+  };
+  const choose=async label=>{
+    await output.tap();
+    await editor.locator('.output-choice').filter({hasText:label}).tap();
+    await finish.waitFor();
+  };
+  await opener.focus();assert.deepEqual(await input('confirm'),expected('ShowModal'));
+  await rows.first().waitFor();
+  const before=await snapshot();
+  assert.ok(await prev.isDisabled());
+  await reachByDirection(page,input,expected,rows.last(),next,['down','down','right']);
+  assert.deepEqual(await input('confirm'),expected('DefaultOk'));
+  await landed(2,'pager-rule-9');
+  assert.ok(await next.isDisabled());
+  await clear();await next.evaluate(el=>el.click());assert.deepEqual(await sounds(),[]);
+  await tap(prev);await landed(1,'feedback-rule');
+  await tap(next);await landed(2,'pager-rule-9');
+  await reachByDirection(page,input,expected,rows.first(),prev,['down','down']);
+  assert.deepEqual(await input('confirm'),expected('DefaultOk'));
+  await landed(1,'feedback-rule');
+  await tap(next);await landed(2,'pager-rule-9');
+  await prev.focus();assert.deepEqual(await input('confirm',[2,2,9]),[]);
+  await landed(1,'feedback-rule');
+
+  await reachByDirection(page,input,expected,rows.last(),add,['down']);
+  assert.deepEqual(await input('confirm'),expected('DefaultOk'));
+  await record.waitFor();
+  await clear();await add.evaluate(el=>el.click());assert.deepEqual(await sounds(),[]);
+  assert.equal(await editor.locator('.rule-row.creating').count(),1);
+  await recorded();
+  await reachByDirection(page,input,expected,redo,advance,['right','down']);
+  await reachByDirection(page,input,expected,advance,redo,['left','up']);
+  assert.deepEqual(await input('confirm'),expected('DefaultOk'));
+  await record.waitFor();await recorded();
+  await reachByDirection(page,input,expected,redo,advance,['right','down']);
+  assert.deepEqual(await input('confirm'),expected('DefaultOk'));
+  assert.ok(await output.evaluate(el=>el===document.activeElement));
+  await tap(redo);
+  await record.waitFor();await recorded();
+  await tap(advance);
+  await choose('启动快捷应用');
+  await reachByDirection(page,input,expected,finish,cancel,['right','down']);
+  assert.deepEqual(await input('confirm'),expected('DefaultOk'));
+  assert.equal(await editor.locator('.rule-row.creating').count(),0);
+  await tap(add);await recorded();await tap(advance);await choose('启动快捷应用');
+  await tap(finish,null);
+  await record.waitFor();
+  assert.equal(await editor.locator('.rule-row.creating').count(),1,'Invalid completion keeps the draft');
+  await tap(cancel);
+  await add.waitFor();
+  await tap(add);await recorded();await tap(advance);await choose('调节 TDP');
+  await reachByDirection(page,input,expected,redo,finish,['right','down']);
+  assert.deepEqual(await input('confirm'),expected('DefaultOk'));
+  assert.equal(await editor.locator('.rule-row.creating').count(),0);
+  await tap(add);await recorded();await tap(advance);await choose('调节 TDP');
+  await tap(finish);
+  assert.equal(await editor.locator('.rule-row.creating').count(),0);
+  assert.deepEqual(await snapshot(),before,'Pagination and draft commands must not write settings or advance the revision');
+
+  await add.focus();
+  await page.evaluate(()=>{
+    const cover=document.createElement('div');cover.id='shortcut-draft-cover';cover.dataset.gpModal='';
+    cover.style.cssText='position:fixed;inset:0;z-index:99999';document.body.append(cover);
+  });
+  assert.deepEqual(await input('confirm'),[]);
+  await add.evaluate(el=>el.click());assert.equal(await editor.locator('.rule-row.creating').count(),0);
+  assert.deepEqual(await sounds(),[]);
+  await page.locator('#shortcut-draft-cover').evaluate(el=>el.remove());
+  await page.evaluate(()=>window.__sectionFeedback.setSound(false));
+  await tap(add,null);await tap(cancel,null);
+  await page.evaluate(()=>window.__sectionFeedback.setSound(true));
+  assert.deepEqual(await input('back'),expected('ShowModal'));
+  await unsaved.waitFor();
+  assert.deepEqual(await input('back'),expected('HideModal'));
+  await unsaved.waitFor({state:'detached'});
+  assert.deepEqual(await snapshot(),before);
+}
 async function shortcutEditorFeedback(page,input,expected){
   const opener=page.getByRole('button',{name:'打开编辑器'});
   const editor=page.getByRole('dialog',{name:'自定义快捷规则编辑器'});
@@ -5641,7 +5748,7 @@ async function wallpaperPositionFeedback(page,input,expected){
 try{
   browser=await chromium.launch({headless:true,executablePath:process.env.YMCC_UI_BROWSER_EXE||'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'});
   const settingsSwitchCases=[['/settings','diagnostic-preferences'],['/settings','switch-receipts'],['/settings','appearance-preferences'],['/settings','appearance-tuning']];
-  for(const height of [720,800])for(const [route,mode] of [['/fan'],['/sleep'],['/settings'],...settingsSwitchCases,['/settings','update-actions'],['/settings','device-actions'],['/settings','undervolt-actions'],['/settings','wallpaper-position'],['/settings','wallpaper-selection'],['/settings','theme-covered'],['/button-mapping'],['/button-mapping','shortcuts'],['/button-mapping','shortcut-pager'],['/button-mapping','shortcut-card-sync'],['/button-mapping','calibration'],['/button-mapping','manual-vibration'],['/button-mapping','lighting-tuning'],['/touch-mouse'],['/touch-mouse','custom-touch-ranges'],['/gyro-motion'],['/gyro-motion','ranges'],['/schedule','dedicated'],['/schedule','undervolt-actions'],['/schedule','top'],['/schedule','profile-create'],['/schedule','rules'],['/schedule','rules-edit'],['/schedule','simulation'],['/schedule','choices'],['/schedule','choices-conflicts'],['/schedule','choices-ccd'],['/rtss'],['/radial'],['/steam'],['/steam','wallpaper'],['/steam','session-actions'],['/steam','library-handoff'],['/steam','linked-launch'],['/steam','linked-config'],['/quick','scanner'],['/quick','trainer-feedback'],['/quick','game-speed'],['/quick','game-refresh'],['/quick','game-menu'],['/quick','game-controls'],['/quick','shell-handoff'],['/quick','opti'],['/quick','lossless'],['/quick','music'],['/quick','music-transport'],['/quick','explicit-reads'],['/quick','music-volume'],['/quick','launch-menu'],['/quick','display-topology']]){
+  for(const height of [720,800])for(const [route,mode] of [['/fan'],['/sleep'],['/settings'],...settingsSwitchCases,['/settings','update-actions'],['/settings','device-actions'],['/settings','undervolt-actions'],['/settings','wallpaper-position'],['/settings','wallpaper-selection'],['/settings','theme-covered'],['/button-mapping'],['/button-mapping','shortcuts'],['/button-mapping','shortcut-pager'],['/button-mapping','shortcut-editor-draft'],['/button-mapping','shortcut-card-sync'],['/button-mapping','calibration'],['/button-mapping','manual-vibration'],['/button-mapping','lighting-tuning'],['/touch-mouse'],['/touch-mouse','custom-touch-ranges'],['/gyro-motion'],['/gyro-motion','ranges'],['/schedule','dedicated'],['/schedule','undervolt-actions'],['/schedule','top'],['/schedule','profile-create'],['/schedule','rules'],['/schedule','rules-edit'],['/schedule','simulation'],['/schedule','choices'],['/schedule','choices-conflicts'],['/schedule','choices-ccd'],['/rtss'],['/radial'],['/steam'],['/steam','wallpaper'],['/steam','session-actions'],['/steam','library-handoff'],['/steam','linked-launch'],['/steam','linked-config'],['/quick','scanner'],['/quick','trainer-feedback'],['/quick','game-speed'],['/quick','game-refresh'],['/quick','game-menu'],['/quick','game-controls'],['/quick','shell-handoff'],['/quick','opti'],['/quick','lossless'],['/quick','music'],['/quick','music-transport'],['/quick','explicit-reads'],['/quick','music-volume'],['/quick','launch-menu'],['/quick','display-topology']]){
     if(routeFilter&&route!==routeFilter)continue;
     if(modeFilter&&mode!==modeFilter)continue;
     if(mode==='library-handoff'&&modeFilter!==mode)continue;
@@ -5715,7 +5822,8 @@ try{
         }});
       });
       if(route==='/touch-mouse')params.set('steamMouseSeed','standard');
-      if(mode==='shortcuts'||mode==='shortcut-pager'||mode==='shortcut-card-sync'){params.set('shortcutSeed','empty');params.set('shortcutFeedback','1');}
+      if(mode==='shortcuts'||mode==='shortcut-pager'||mode==='shortcut-card-sync'||mode==='shortcut-editor-draft'){params.set('shortcutSeed','empty');params.set('shortcutFeedback','1');}
+      if(mode==='shortcut-editor-draft')params.set('shortcutEditorPager','1');
       if(mode==='shortcut-pager')params.set('shortcutPager','1');
       if(mode==='shortcut-card-sync')params.set('shortcutCardSync','1');
       if(mode==='scanner'){params.set('trainerMenu','scanner-close');params.set('controllerScope','global');}
@@ -5763,6 +5871,14 @@ try{
         return f.sounds.slice();
       },{action,stamp,keyFeedbackConfirm,uiSeq:++seq});
       const expected=cue=>[{cue,document:'section-feedback',power}];
+      if(mode==='shortcut-editor-draft'){
+        await shortcutEditorDraftFeedback(page,input,expected);
+        assert.deepEqual(errors,[]);
+        assert.deepEqual(await page.evaluate(()=>window.__previewErrors),[]);
+        cases.push(name);
+        console.log('PASS '+name);
+        continue;
+      }
       if(mode==='explicit-reads'||mode==='shortcut-pager'||mode==='shortcut-card-sync'){
         await (mode==='explicit-reads'?explicitReadsFeedback:mode==='shortcut-pager'?shortcutPagerFeedback:shortcutCardSyncFeedback)(page,input,expected);
         assert.deepEqual(errors,[]);
