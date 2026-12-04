@@ -36,7 +36,19 @@ export const onPerformanceScheduleChanged=cb=>{fixture().listeners.add(cb);retur
 export const getGameCustomConfig=()=>({version:1,autoMemory:fixture().customAutoMemory===true,entries:profile()?{[key(fixture().game)]:profile()}:{},rtss:fixture().profileDeleted?{}:{[key(fixture().game)]:copy(fixture().customRtss||{})}});
 // Current profile-panel ports remain explicit in-memory settings operations.
 export async function setGameCustomAutoMemory(enabled:boolean,generation=1){if(typeof enabled!=='boolean'||generation!==1)throw Error('专属自动记忆状态或配置代次无效');fixture().customAutoMemory=enabled;fixture().writes.push({scope:'custom-auto-memory',enabled});await publish();}
-export async function createGameCustomProfile(expected,displayName,options={}){verify(expected);const f=fixture();if(!f.profileDeleted)return false;if(options.automatic&&f.customAutoMemory!==true||options.admit?.()===false)throw new SkipApplyError();f.profileDeleted=false;f.profileInput={displayName,enabled:true,padPersona:'follow',gyroOverride:'follow'};f.dedicatedControls=copy(f.controls);f.dedicatedFrames=copy(f.frames);f.writes.push({scope:'create-profile',exe:expected.exe});await publish();return true;}
+export async function createGameCustomProfile(expected,displayName,options={}){
+ verify(expected);const f=fixture(), test=f.profileCreateFeedback;
+ if(!f.profileDeleted)return false;
+ if(options.automatic&&f.customAutoMemory!==true||options.admit?.()===false)throw new SkipApplyError();
+ if(test){
+  test.calls++;
+  const result=await new Promise(resolve=>{test.release=(value:string)=>{delete test.release;resolve(value);};});
+  if(result==='reject')throw Error('配置拒绝写入');
+  if(result==='exists'){f.profileDeleted=false;return false;}
+  verify(expected);
+ }
+ f.profileDeleted=false;f.profileInput={displayName,enabled:true,padPersona:'follow',gyroOverride:'follow'};f.dedicatedControls=copy(f.controls);f.dedicatedFrames=copy(f.frames);f.writes.push({scope:'create-profile',exe:expected.exe});await publish();return true;
+}
 export const loadGameCustomConfig=async()=>getGameCustomConfig();
 // Full document reads/writes remain fixture-owned memory, matching the newer
 // radial consumer contract without touching product configuration files.
@@ -56,7 +68,15 @@ export async function savePerformanceSchedule(config) {
  f.writes.push(copy({scope:'global-schedule-document',config}));
  for(const cb of f.listeners)cb();
 }
-export const restorePerformanceScheduleIfConfigured=async()=>profile()?.enabled!==false&&!fixture().profileDeleted?'dedicated':'global';
+export async function restorePerformanceScheduleIfConfigured(){
+ const test=fixture().profileCreateFeedback;
+ if(test){
+  test.applyCalls++;
+  const ok=await new Promise(resolve=>{test.releaseApply=(value:boolean)=>{delete test.releaseApply;resolve(value);};});
+  if(!ok)throw Error('调度应用失败');
+ }
+ return profile()?.enabled!==false&&!fixture().profileDeleted?'dedicated':'global';
+}
 function verify(expected){const f=fixture();if(expected.exe!==key(f.game)||expected.pid!==f.game?.pid||expected.processCreated!==f.game?.processCreated)throw Error('当前游戏已变化');}
 export async function patchGameCustomProfile(expected,patch,seed,options={}){
  verify(expected);const f=fixture(),current=profile();if(!current&&!seed)throw Error('请先创建专属配置');

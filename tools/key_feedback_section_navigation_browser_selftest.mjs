@@ -1353,6 +1353,52 @@ async function performanceSimulationFeedback(page,input,expected){
   assert.equal(await workbench.count(),0);
   assert.deepEqual(await sounds(),expected('HideModal'));
 }
+async function profileCreateFeedback(page,input,expected){
+  const menu=page.locator('[data-gp-game-quick-menu]');
+  const btn=menu.locator('[data-gp-custom-entry]');
+  const status=text=>page.locator('.game-recognition-popover > .game-recognition-message').filter({hasText:text}).waitFor();
+  const sounds=()=>page.evaluate(()=>window.__sectionFeedback.sounds.slice());
+  const clear=()=>page.evaluate(()=>{window.__sectionFeedback.sounds.length=0;});
+  const held=(key='release')=>page.waitForFunction(key=>typeof window.__fixture.profileCreateFeedback[key]==='function',key);
+  const release=(value,key='release')=>page.evaluate(([key,value])=>window.__fixture.profileCreateFeedback[key](value),[key,value]);
+  const calls=()=>page.evaluate(()=>{
+    const f=window.__fixture;return [f.profileCreateFeedback.calls,f.profileCreateFeedback.applyCalls,f.writes.filter(w=>w.scope==='create-profile').length];
+  });
+  const absent=()=>page.evaluate(async()=>{window.__fixture.profileDeleted=true;await window.__profileChanged();});
+  const ready=()=>page.waitForFunction(()=>document.querySelector('[data-gp-custom-entry]:enabled'));
+  await page.evaluate(()=>{window.__fixture.profileCreateFeedback={calls:0,applyCalls:0};});
+  await absent();await input('edit-game');await menu.waitFor();
+  assert.deepEqual(await input('nav-down'),expected('BasicNav'));
+  assert.equal(await btn.evaluate(el=>el===document.activeElement),true,'Direction must reach Add Profile');
+  assert.deepEqual(await input('confirm'),[],'A must not confirm an uncommitted profile');
+  await held();await btn.evaluate(el=>el.click());assert.deepEqual(await calls(),[1,0,0]);
+  await release('reject');await status('添加专属失败');await ready();
+  assert.deepEqual(await sounds(),[]);
+  assert.equal(await btn.evaluate(el=>el===document.activeElement),true,'A write rejection keeps the origin reachable');
+
+  await clear();await btn.tap();await held();assert.deepEqual(await sounds(),[]);
+  await release('exists');await status('当前游戏已有专属配置');await ready();
+  assert.deepEqual(await calls(),[2,0,0],'An existing record is neither created nor reapplied');
+  assert.deepEqual(await sounds(),[]);
+
+  await absent();await clear();await btn.tap();await held();assert.deepEqual(await sounds(),[]);
+  await release('saved');await held('releaseApply');
+  assert.deepEqual(await sounds(),expected('DefaultOk'),'Confirmed persistence owns the cue even while apply is pending');
+  await release(false,'releaseApply');await status('已保存，应用尚未完成');await ready();
+  assert.deepEqual(await sounds(),expected('DefaultOk'),'Apply failure must not add a second sound');
+
+  await absent();await btn.focus();await btn.press('Enter');await held();await clear();
+  await page.evaluate(()=>{const modal=document.createElement('div');modal.id='profile-test-cover';modal.dataset.gpModal='';modal.style='position:fixed;inset:0';document.body.append(modal);});
+  await release('saved');await held('releaseApply');assert.deepEqual(await sounds(),[]);
+  await release(true,'releaseApply');await ready();
+  await page.evaluate(()=>document.getElementById('profile-test-cover').remove());
+
+  await absent();await btn.focus();assert.deepEqual(await input('confirm'),[]);await held();
+  await input('back');await menu.waitFor({state:'detached'});await clear();
+  await release('saved');await held('releaseApply');await release(true,'releaseApply');
+  assert.deepEqual(await sounds(),[],'The original menu cannot confirm after it closes');
+  assert.deepEqual(await calls(),[5,3,3]);
+}
 async function profileRemovalFeedback(page,input,expected,trigger){
   const dialog=page.getByRole('dialog',{name:'解除专属游戏模式'});
   const cancel=dialog.getByRole('button',{name:/取消/});
@@ -3763,7 +3809,7 @@ async function wallpaperPositionFeedback(page,input,expected){
 }
 try{
   browser=await chromium.launch({headless:true,executablePath:process.env.YMCC_UI_BROWSER_EXE||'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'});
-  for(const height of [720,800])for(const [route,mode] of [['/fan'],['/sleep'],['/settings'],['/settings','wallpaper-position'],['/settings','theme-covered'],['/button-mapping'],['/button-mapping','shortcuts'],['/button-mapping','calibration'],['/touch-mouse'],['/gyro-motion'],['/schedule','dedicated'],['/schedule','top'],['/schedule','rules'],['/schedule','rules-edit'],['/schedule','simulation'],['/schedule','choices'],['/schedule','choices-conflicts'],['/schedule','choices-ccd'],['/rtss'],['/radial'],['/steam'],['/steam','wallpaper'],['/quick','scanner'],['/quick','trainer-feedback'],['/quick','game-speed'],['/quick','game-refresh'],['/quick','game-menu'],['/quick','game-controls'],['/quick','shell-handoff'],['/quick','opti'],['/quick','lossless'],['/quick','music'],['/quick','music-volume'],['/quick','launch-menu'],['/quick','display-topology']]){
+  for(const height of [720,800])for(const [route,mode] of [['/fan'],['/sleep'],['/settings'],['/settings','wallpaper-position'],['/settings','theme-covered'],['/button-mapping'],['/button-mapping','shortcuts'],['/button-mapping','calibration'],['/touch-mouse'],['/gyro-motion'],['/schedule','dedicated'],['/schedule','top'],['/schedule','profile-create'],['/schedule','rules'],['/schedule','rules-edit'],['/schedule','simulation'],['/schedule','choices'],['/schedule','choices-conflicts'],['/schedule','choices-ccd'],['/rtss'],['/radial'],['/steam'],['/steam','wallpaper'],['/quick','scanner'],['/quick','trainer-feedback'],['/quick','game-speed'],['/quick','game-refresh'],['/quick','game-menu'],['/quick','game-controls'],['/quick','shell-handoff'],['/quick','opti'],['/quick','lossless'],['/quick','music'],['/quick','music-volume'],['/quick','launch-menu'],['/quick','display-topology']]){
     if(routeFilter&&route!==routeFilter)continue;
     if(modeFilter&&mode!==modeFilter)continue;
     const name=`${route}${mode?' '+mode:''} 1280x${height}`;
@@ -3849,6 +3895,7 @@ try{
         const trigger=mode==='top'?page.getByRole('button',{name:'删除当前游戏专属配置'}):page.locator('[data-performance-remove]');
         if(mode==='rules')await gameRulesBackFeedback(page,input,expected);
         else if(mode==='rules-edit')await gameRuleEditFeedback(page,input,expected);
+        else if(mode==='profile-create')await profileCreateFeedback(page,input,expected);
         else if(mode==='scanner')await valueScannerFeedback(page,input,expected);
         else if(mode==='trainer-feedback')await trainerMenuFeedback(page,input,expected);
         else if(mode==='game-speed')await gameSpeedFeedback(page,input,expected);

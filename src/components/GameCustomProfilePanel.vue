@@ -5,11 +5,12 @@ import AppIcon from './AppIcon.vue';
 import OverflowGameName from './OverflowGameName.vue';
 import GameProfileRemoveDialog from './GameProfileRemoveDialog.vue';
 import { focusGamepadElement } from '@/gamepad/focus';
+import { topGamepadModal } from '@/gamepad/controlScope';
 import { captureGameCustomProfileTarget } from '@/bridge/gameCustomProfileTarget';
 import { detectedGameName, type DetectedGame } from '@/bridge/gamedetect';
 import { gamePolicyKey } from '@/bridge/gamePolicyHysteresis';
 import { getSettingsGeneration } from '@/bridge/settingsRepository';
-import { captureKeyFeedbackPopupActivation, feedbackOnSwitch, type KeyFeedbackScope } from '@/bridge/keyFeedback';
+import { captureKeyFeedbackPopupActivation, feedbackOnSwitch, sendKeyFeedback, type KeyFeedbackScope } from '@/bridge/keyFeedback';
 import { tryAcquireQuickAction } from '@/bridge/quickActionLock';
 import {
   createGameCustomProfile, loadGameCustomConfig, onGameCustomConfigChanged,
@@ -31,7 +32,7 @@ const entry = computed(() => config.value.entries[key.value]);
 const gameAvailable = computed(() => !!props.game && !!key.value);
 const gameName = computed(() => detectedGameName(props.game) || key.value || '未识别游戏');
 const autoMemory = computed(() => config.value.autoMemory === true);
-let alive = false, loadRevision = 0, stopConfigListener: (() => void) | undefined;
+let alive = false, loadRevision = 0, presentationRevision = 0, stopConfigListener: (() => void) | undefined;
 
 function announce(message = '', error = '') { if (alive) emit('status', { message, error }); }
 function focusEntry() {
@@ -49,23 +50,47 @@ async function reload() {
     if (alive && props.open && revision === loadRevision) config.value = loaded;
   } catch (error) { if (revision === loadRevision) announce('', `读取专属配置失败：${(error as Error).message}`); }
 }
-async function addProfile() {
-  if (busy.value || !props.game || !key.value || entry.value) return;
+async function addProfile(event: MouseEvent) {
+  if (busy.value || !props.open || !props.game || !key.value || entry.value) return;
+  const button = event.currentTarget as HTMLElement;
+  const visible = () => {
+    const modal = topGamepadModal(document);
+    return button.isConnected && !button.closest('[hidden], [inert], [aria-hidden="true"]') &&
+      button.getClientRects().length > 0 && getComputedStyle(button).visibility === 'visible' && (!modal || modal.contains(button));
+  };
+  if (!visible()) return;
+  const power = captureKeyFeedbackPopupActivation(event), revision = presentationRevision;
+  const hadFocus = document.activeElement === button;
   const release = tryAcquireQuickAction('top-custom-profile-create');
   if (!release) { announce('', '已有其它快捷操作正在执行，请稍候'); return; }
   const target = captureGameCustomProfileTarget(props.game, getSettingsGeneration()), name = gameName.value;
+  const current = () => alive && props.open && revision === presentationRevision && getSettingsGeneration() === target.generation;
   busy.value = true;
   let saved = false;
   try {
     saved = await createGameCustomProfile(target, name);
-    config.value = await loadGameCustomConfig();
+    if (saved && power && current() && visible()) sendKeyFeedback('DefaultOk', button, power);
+    const loaded = await loadGameCustomConfig();
+    if (current()) config.value = loaded;
+    if (!saved) {
+      if (current()) announce('当前游戏已有专属配置');
+      return;
+    }
     const owner = await restorePerformanceScheduleIfConfigured();
-    announce(`已添加 ${name} 专属配置${owner === 'none' ? '，等待性能调度应用' : ''}`);
-    if (alive) emit('changed');
+    if (current()) {
+      announce(`已添加 ${name} 专属配置${owner === 'none' ? '，等待性能调度应用' : ''}`);
+      emit('changed');
+    }
   } catch (error) {
-    await reload();
-    announce('', `${saved ? '专属配置已保存，应用尚未完成' : '添加专属失败'}：${(error as Error).message}`);
-  } finally { busy.value = false; release(); focusEntry(); }
+    if (current()) await reload();
+    if (current()) announce('', `${saved ? '专属配置已保存，应用尚未完成' : '添加专属失败'}：${(error as Error).message}`);
+  } finally {
+    busy.value = false;
+    release();
+    if (hadFocus) void nextTick(() => {
+      if (current() && visible() && document.activeElement === document.body) focusGamepadElement(button);
+    });
+  }
 }
 function toggleAutoMemory(event: MouseEvent) {
   return feedbackOnSwitch(event, !autoMemory.value, () => autoMemory.value, setAutoMemory);
@@ -114,6 +139,7 @@ async function confirmRemoval(accepted: () => void) {
   } finally { busy.value = false; release(); if (deleted) focusEntry(); }
 }
 watch(() => [props.open, props.game?.pid, props.game?.processCreated, props.game?.identityGeneration, props.game?.path], () => {
+  ++presentationRevision;
   if (!busy.value) removal.value = null;
   if (props.open) void reload();
 });
@@ -136,8 +162,8 @@ onUnmounted(() => { alive = false; ++loadRevision; stopConfigListener?.(); });
       <button type="button" class="custom-profile-action" :class="{ danger: !!entry }"
         :disabled="busy || !gameAvailable" data-gp-custom-entry data-gp-custom-remove data-gp-game-row="custom-entry"
         :aria-label="entry ? '删除当前游戏专属配置' : '添加当前游戏专属配置'"
-        :data-key-feedback-own-cue="entry ? '' : undefined"
-        @click.stop="entry ? requestRemoval($event) : addProfile()">{{ entry ? '删除专属' : '添加专属' }}</button>
+        data-key-feedback-own-cue
+        @click.stop="entry ? requestRemoval($event) : addProfile($event)">{{ entry ? '删除专属' : '添加专属' }}</button>
       <button type="button" class="custom-auto-memory" :class="{ active: autoMemory }"
         :disabled="busy" :aria-pressed="autoMemory" data-gp-custom-auto-memory data-gp-game-row="custom-entry" data-key-feedback-own-cue
         @click.stop="toggleAutoMemory">{{ autoMemory ? '自动加入' : '手动添加' }}</button>
