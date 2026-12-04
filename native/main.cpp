@@ -72242,16 +72242,6 @@ static ymcc::mousePolicy::Context mouseModeObserveForeground() {
     if(summon)context.ymcc=true;
     if(async){context.desktopBoundary=epochAtStart;context.desktopFocusEpoch=focusAtStart;}
     const auto target=g_gameValveObservation.load(std::memory_order_acquire);
-    if(automatic&&!desktopOnly&&context.foregroundPending&&context.pid&&target&&target->game.pid==context.pid){
-        const auto now=GetTickCount64();
-        // A matching fresh selected game can only revoke the grace. Admission
-        // still needs the normal PID/birth/path and mouse rule classification.
-        context.game=target->generation&&target->game.processCreated&&
-            target->discoveryState==NativeGameDiscoveryState::Complete&&target->qualificationObservedAt&&
-            now>=target->qualificationObservedAt&&now-target->qualificationObservedAt<DesktopGameProofMaxAgeMs&&
-            target->rulesEpoch==g_gameRulesEpoch.load(std::memory_order_acquire)&&
-            desktopMouseForegroundCurrent(context);
-    }
     if(desktopScoped){
         context.desktopOnly=desktopOnly;
         context.exclusiveDesktop=exclusiveDesktop;
@@ -72284,7 +72274,8 @@ static ymcc::mousePolicy::Context mouseModeObserveForeground() {
     GameContextRules rules;
     rules.observation=target?nativeGameDiscoveryStateName(target->discoveryState):"unavailable";
     if(target&&target->generation!=0){
-        // Positive game identity remains useful while recognition is refreshing.
+        // A selected game can classify the foreground only after the async
+        // identity read: a reused PID alone must not stop ordinary input.
         rules.targetPid=target->game.pid;rules.targetCreated=target->game.processCreated;
         rules.targetPath=lower(target->game.path);
     }

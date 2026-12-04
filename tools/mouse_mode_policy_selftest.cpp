@@ -644,10 +644,19 @@ static void joyAutoNativeGameGateCases(){
  target.discoveryState=NativeGameDiscoveryState::Complete;++target.rulesEpoch;
  need(awaitForeground(Mode::Auto,observe()),"superseded game rule epoch does not revoke pending Joy focus");
  --target.rulesEpoch;c=observe();
- need(c.game&&!awaitForeground(Mode::Auto,c)&&std::string_view(decide(Mode::Auto,c).scene)=="game",
-      "current foreground matching confirmed game owner bypasses Joy grace before process IO");
+ need(!c.game&&awaitForeground(Mode::Auto,c),"matching PID alone cannot revoke pending Joy focus");
  applicationForeground.created=601;std::exchange(queuedFocusIdentity,{})();c=observe();
  need(!c.foregroundPending&&!c.game&&decide(Mode::Auto,c).on,"settled Joy classification still checks game birth and path");
+ ++g_desktopMouseFocusEpoch;applicationForeground.created=600;
+ applicationForeground.foregroundImage="c:\\apps\\target.exe";
+ need(awaitForeground(Mode::Auto,observe()),"matching PID and cached birth are not an asynchronous path verdict");
+ std::exchange(queuedFocusIdentity,{})();c=observe();
+ need(!c.foregroundPending&&!c.game&&decide(Mode::Auto,c).on,"settled Joy classification rejects a mismatched full game path");
+ ++g_desktopMouseFocusEpoch;applicationForeground.foregroundImage="c:\\games\\target.exe";
+ need(awaitForeground(Mode::Auto,observe()),"actual game also waits only for the existing async identity read");
+ std::exchange(queuedFocusIdentity,{})();c=observe();
+ need(c.game&&!awaitForeground(Mode::Auto,c)&&std::string_view(decide(Mode::Auto,c).scene)=="game"&&!decide(Mode::Auto,c).on,
+      "matching full foreground identity blocks Joy as soon as the async game verdict is available");
  applicationPowerReady=false;c=observe();
  need(!c.foregroundPending&&!c.powerReady&&!queuedFocusIdentity&&std::string_view(decide(Mode::Auto,c).reason)=="power_not_ready",
       "suspended Auto queues no new foreground work");
