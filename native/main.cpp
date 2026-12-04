@@ -71009,7 +71009,9 @@ static json mousePolicyRelease() {
     std::lock_guard lock(g_mouseModeMx);
     const bool nativeStopped=desktopMouseDisarm();
     const auto joy=ymcc::mouseProcess::set(JOYXOFF_EXE,false,&ymcc::processEfficiency::createProcess);
-    const bool released=joy.ok&&nativeStopped&&retireLegacyGamebarMouse();
+    // Exit has no later policy retry. Attempt retirement even if another release failed.
+    const bool legacyStopped=retireLegacyGamebarMouse();
+    const bool released=joy.ok&&nativeStopped&&legacyStopped;
     auto state=mouseModeStateLocked();state["ok"]=released;
     if(!state.value("ok",false)){state["reason"]="policy_release_failed";state["error"]="鼠标后端关闭未确认。";}
     return state;

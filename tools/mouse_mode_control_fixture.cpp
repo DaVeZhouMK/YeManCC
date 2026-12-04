@@ -151,6 +151,21 @@ int main(){try{
  need(model.value("ok",false)&&model.value("stateKnown",false)&&!model.value("on",true)&&!gamebarOn,"lifecycle-release-reads-off-after-retiring-legacy-mapping");
  reset();g_mouseBackend="ymcc";g_legacyGamebarMouseRetirement=gamebarOn=true;requestedPersona="steamdeck";model=mousePolicyRelease();
  need(model.value("ok",false)&&!model.value("stateKnown",true)&&model.value("provider",std::string{})=="steam"&&!gamebarOn,"lifecycle-release-cannot-claim-steam-state-known");
+ for(unsigned failure:{1u,2u,3u}){
+  reset();g_mouseBackend="ymcc";g_legacyGamebarMouseRetirement=gamebarOn=true;
+  g_desktopMouseFeeding=joyRunning=true;
+  joyStopFails=(failure&1u)!=0;releaseSucceeds=(failure&2u)==0;
+  model=mousePolicyRelease();
+  need(gamebarStops==1&&!gamebarOn&&!g_legacyGamebarMouseRetirement&&savedGamepad["mouseBackend"]=="ymcc",
+      "lifecycle-release-retires-microsoft-even-when-another-release-fails");
+  need(!model.value("ok",true)&&model.value("reason",std::string{})=="policy_release_failed"&&
+      joyStops==1&&!g_desktopMouseFeeding&&joyStarts==0&&gamebarStarts==0,"lifecycle-release-preserves-the-other-failure-without-starting-a-provider");
+ }
+ reset();g_mouseBackend="ymcc";g_legacyGamebarMouseRetirement=gamebarOn=joyStopFails=settingsWriteFails=true;
+ model=mousePolicyRelease();
+ need(!model.value("ok",true)&&!gamebarOn&&g_legacyGamebarMouseRetirement&&saves==1,"lifecycle-release-keeps-retirement-pending-until-persistence-succeeds");
+ joyStopFails=settingsWriteFails=false;model=mousePolicyRelease();
+ need(model.value("ok",false)&&gamebarStops==1&&!g_legacyGamebarMouseRetirement&&saves==2,"lifecycle-release-retries-persistence-without-repeating-disable");
  reset();savedGamepad={{"mouseBackend","gamebar"},{"mouseMode","on"},{"otherUserSetting",71}};
  gamebarOn=true;summonLoad();
  need(savedGamepad["mouseBackend"]=="gamebar"&&g_mouseBackend=="ymcc"&&g_legacyGamebarMouseRetirement,"load-backfill-preserves-retirement-marker");
