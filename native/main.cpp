@@ -6751,7 +6751,13 @@ static void nativeValveStoreObservation(const NativeGameValveSnapshot& next,cons
        next.qualificationPower!=previous->qualificationPower||
        next.qualificationInventory!=previous->qualificationInventory)desktopMouseBoundary();
 }
-static std::shared_ptr<const NativeGameValveSnapshot> g_focusLightFallbackObservation;
+static std::atomic<std::shared_ptr<const NativeGameValveSnapshot>> g_focusLightFallbackObservation;
+static bool focusLightFallbackMatches(const NativeGameValveSnapshot& proof,const NativeGameValveSnapshot& fallback) noexcept {
+    return proof.qualificationObservedAt==fallback.qualificationObservedAt &&
+        proof.qualificationPower==fallback.qualificationPower &&
+        proof.qualificationRulesEpoch==fallback.qualificationRulesEpoch &&
+        proof.qualificationInventory==fallback.qualificationInventory;
+}
 static bool focusLightNoGameQualified(ULONGLONG now, const ymcc::sleeppower::SharedPowerV1* expectedPower = nullptr,
     ymcc::sleeppower::SharedPowerV1* capturedPower = nullptr) {
     ymcc::sleeppower::SharedPowerV1 sharedPower;
@@ -6796,7 +6802,7 @@ static void focusPrepareIsolationBeforeShow() {
 }
 static void focusEndIsolationOnUi() {
     steamLightGamepadEndIsolation();
-    g_focusLightFallbackObservation.reset();
+    g_focusLightFallbackObservation.store({},std::memory_order_release);
     g_focusIsolationPrepared.store(false, std::memory_order_release);
     g_focusIsolationGameOpen.store(false, std::memory_order_release);
     g_focusLightIsolationTicket.store({}, std::memory_order_release);
@@ -39050,16 +39056,13 @@ static bool hidHideRefreshPhysicalHide(const std::string& transactionId, const c
 #include "msi_foreground_isolation_runtime.h"
 static unsigned long long focusLightIsolationBegin() {
     g_focusLightIsolationTicket.store({}, std::memory_order_release);
-    const auto fallback = g_focusLightFallbackObservation;
+    const auto fallback = g_focusLightFallbackObservation.load(std::memory_order_acquire);
     const auto observation = fallback ? g_gameValveObservation.load(std::memory_order_acquire) : nullptr;
-    if (observation && observation->qualificationObservedAt == fallback->qualificationObservedAt &&
-        observation->qualificationPower == fallback->qualificationPower &&
-        observation->qualificationRulesEpoch == fallback->qualificationRulesEpoch &&
-        observation->qualificationInventory == fallback->qualificationInventory) return 0;
+    if (observation && focusLightFallbackMatches(*observation,*fallback)) return 0;
     ymcc::sleeppower::SharedPowerV1 sharedPower;
     if (!focusLightNoGameQualified(GetTickCount64(), nullptr, &sharedPower)) return 0;
     if (fallback && observation != g_gameValveObservation.load(std::memory_order_acquire)) return 0;
-    g_focusLightFallbackObservation.reset();
+    g_focusLightFallbackObservation.store({},std::memory_order_release);
     auto ticket = std::make_shared<FocusLightIsolationTicket>();
     static std::atomic<unsigned long long> ticketSerial{0};
     ticket->logSerial = ticketSerial.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -39105,7 +39108,7 @@ static void focusLightRecheckOnUi(bool presentationEdge = false) {
         const bool isolationEnabled = g_controllerFrontendIsolationEnabled.load(std::memory_order_acquire);
         if (!mainUiOwned || !isolationEnabled ||
             radialHasInputOwner() || customSteamLibraryInputSuppressed()) {
-            if (!mainUiOwned || !isolationEnabled) g_focusLightFallbackObservation.reset();
+            if (!mainUiOwned || !isolationEnabled) g_focusLightFallbackObservation.store({},std::memory_order_release);
             g_focusLightIsolationTicket.store({}, std::memory_order_release);
         } else if (const auto lightTicketSerial = focusLightIsolationCurrent() ? 0 : focusLightIsolationBegin()) {
             appendNativeLifecycleLog("summon-isolation-selected", {
@@ -39126,7 +39129,7 @@ static void focusLightRecheckOnUi(bool presentationEdge = false) {
         const bool ordinaryTakesOver = observation && !steamLightGamepadAttemptActive() &&
             focusLightNoGameQualified(GetTickCount64());
         if (sequence != g_focusSessionSequence) return;
-        if (ordinaryTakesOver) g_focusLightFallbackObservation = observation;
+        if (ordinaryTakesOver) g_focusLightFallbackObservation.store(observation,std::memory_order_release);
         appendNativeLifecycleLog("summon-light-ended", {{"session", sequence}, {"reason", "proof-or-context-revoked"},
             {"lightRearmNeedsFreshObservation", ordinaryTakesOver}});
         focusClearSession(true);
@@ -39136,6 +39139,7 @@ static void focusLightRecheckOnUi(bool presentationEdge = false) {
     if (presentationEdge || (nativeForegroundFamilyAllowed() &&
         g_msiNativeForegroundDesiredUi.load(std::memory_order_acquire) != msiNativeForegroundUiEligible()))
         msiNativeForegroundUiEvent();
+    msiNativeForegroundResumeAfterLightDecision();
 }
 
 static void controllerFrontendIsolationRefreshSettings(const json& input) {
@@ -71764,13 +71768,21 @@ static void mousePolicyLogContext(const json& state) noexcept {
     auto& failures=ymcc::logging::nativeLogFailureEvidence();
     try {
         const auto power=currentPowerGeneration();
-        if(logState.observe(state,power,failures)){
-            if(!domainLogEnabled("virtual"))return;
-            json sample=state;
+        const bool cached=logState.observe(state,power,failures);
+        if(cached && !domainLogEnabled("virtual"))return;
+        json sample=state;
+        const bool exclusiveSupported=nativeDesktopMouseSupported();
+        sample["desktopIsolationTrialSupported"]=exclusiveSupported;
+        if(exclusiveSupported){
+            const auto request=g_nativeDesktopMouseRequest.load(std::memory_order_acquire);
+            if(request)sample["desktopIsolationRequestInput"]=request->input.load(std::memory_order_acquire);
+            else sample["desktopIsolationRequestInput"]=nullptr;
+        }
+        if(cached){
             sample["cachedWindowSample"]=true;
             sample["powerGeneration"]=power;
-            appendNativeLifecycleLog("mouse-mode-context",sample);
-        }else appendNativeLifecycleLog("mouse-mode-context",state);
+        }
+        appendNativeLifecycleLog("mouse-mode-context",sample);
     } catch (...) {
         logState.known=false;
         failures.record(ymcc::logging::NativeLogFailureEvidence::preparationException,"mouse-mode-context");

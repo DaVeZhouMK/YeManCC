@@ -7,8 +7,18 @@ import {calibrationToolchainPreamble} from './fixtures/hc_reviewed_calibration/t
 
 const root=path.resolve(import.meta.dirname,'..'),out=path.resolve(process.argv[2]);
 const main=fs.readFileSync(path.join(root,'native/main.cpp'),'utf8');
+const isolation=fs.readFileSync(path.join(root,'native/msi_native_foreground_isolation_runtime.h'),'utf8');
 const consumer=['inputHostLifecycleWorkIsCleanup','inputHostDeferForDesktopMouse',
-  'inputHostDesktopMouseStopped','mousePolicyRelease'].map(name=>extract(main,name).code).join('\n');
+  'inputHostDesktopMouseStopped','mousePolicyRelease','focusLightFallbackMatches'].map(name=>extract(main,name).code)
+  .concat(['nativeDesktopMouseCompleteRefreshLocked','msiNativeForegroundLightOwnsFirstChoice',
+    'msiNativeForegroundWaitForLightDecision','msiNativeForegroundResumeAfterLightDecision']
+    .map(name=>extract(isolation,name).code)).join('\n');
+const refreshDispatch=extract(isolation,'msiNativeForegroundHandleWork').code;
+assert.equal(refreshDispatch.match(/!nativeDesktopMouseCompleteRefreshLocked\(\)/g)?.length,2);
+assert.ok(refreshDispatch.includes('!s.active && !desktop && facts.uiOwned && msiNativeForegroundWaitForLightDecision()'));
+const lastAdmission=refreshDispatch.indexOf('!s.desktopMouse && msiNativeForegroundWaitForLightDecision()');
+assert.ok(lastAdmission>0 && lastAdmission<refreshDispatch.indexOf('msiNativeForegroundDurableHide('));
+assert.ok(extract(main,'focusLightRecheckOnUi').code.includes('msiNativeForegroundResumeAfterLightDecision()'));
 const dispatch=extract(main,'inputHostRunQueuedLifecycleWork').code;
 assert.ok(dispatch.indexOf('inputHostDeferForDesktopMouse(reason,queuedReason)')>0);
 assert.ok(dispatch.indexOf('inputHostDeferForDesktopMouse(reason,queuedReason)')<dispatch.indexOf('inputHostStart()'));

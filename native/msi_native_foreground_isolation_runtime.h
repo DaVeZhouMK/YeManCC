@@ -289,6 +289,28 @@ static bool msiNativeForegroundUiEligible() {
 #endif
     return gamepadUiOutputIsolationEligible(); // the SAME authoritative boundary, never an MSI alternative
 }
+static std::atomic<bool> g_msiNativeForegroundWaitingForLight{false};
+static bool msiNativeForegroundLightOwnsFirstChoice() {
+    if(!g_mousePolicyMode.load(std::memory_order_acquire) ||
+        g_machineIdentity.deviceClass!="HandheldCompanion.Devices.GPDWin5" ||
+        !g_focusIsolationPrepared.load(std::memory_order_acquire) ||
+        radialHasInputOwner() || customSteamLibraryInputSuppressed() || gameOverlayOutputOwns() ||
+        steamLightGamepadFallbackRequired())return false;
+    const auto proof=g_gameValveObservation.load(std::memory_order_acquire);
+    if(!proof || !focusLightNoGameQualified(GetTickCount64()) ||
+        proof!=g_gameValveObservation.load(std::memory_order_acquire))return false;
+    const auto fallback=g_focusLightFallbackObservation.load(std::memory_order_acquire);
+    return !fallback || !focusLightFallbackMatches(*proof,*fallback);
+}
+static bool msiNativeForegroundWaitForLightDecision() {
+    if(!msiNativeForegroundLightOwnsFirstChoice())return false;
+    // The UI lane is choosing light mode. Publish before rechecking so a
+    // concurrent fallback can wake the parked owner on the existing queue.
+    g_msiNativeForegroundWaitingForLight.store(true,std::memory_order_release);
+    if(msiNativeForegroundLightOwnsFirstChoice())return true;
+    g_msiNativeForegroundWaitingForLight.store(false,std::memory_order_release);
+    return false;
+}
 static bool msiNativeForegroundSnapshot(HidHideVisibilitySnapshot& snapshot) {
 #ifdef YMCC_MSI_FOREGROUND_ISOLATION_TEST
     if(g_msiNativeForegroundTestIo.snapshot) return g_msiNativeForegroundTestIo.snapshot(snapshot);
@@ -543,6 +565,8 @@ static void msiNativeForegroundReceipt(const char* phase,const char* reason) {
         {"deferredVirtualWork",s.deferredVirtualWork},{"virtualContinuationEnded",s.virtualContinuationEnded},
         {"verificationScope","config-and-cycle-command-only"},{"externalInputBlocked","unverified"}};
     if(s.desktopMouse){
+        detail["desktopMouse"]=true;
+        detail["desktopMouseBackend"]=s.desktopMouse->reader.empty()?"ymcc":"joyxoff";
         detail["desktopReturnRetryAttempts"]=s.desktopReturnRetryAttempts;
         detail["desktopReturnRetryDueTick"]=g_desktopReturnRetryDue.load(std::memory_order_relaxed);
     }
@@ -586,6 +610,13 @@ static void msiNativeForegroundQueue(const MsiNativeForegroundReadyWork* ready=n
     }
     msiNativeForegroundDeferRevokedReady(*ready);
 }
+static void msiNativeForegroundResumeAfterLightDecision() {
+    if(!g_msiNativeForegroundWaitingForLight.load(std::memory_order_acquire))return;
+    const bool owned=g_msiNativeForegroundDesiredUi.load(std::memory_order_acquire);
+    if(owned && msiNativeForegroundLightOwnsFirstChoice())return;
+    if(g_msiNativeForegroundWaitingForLight.exchange(false,std::memory_order_acq_rel) && owned)
+        msiNativeForegroundQueue();
+}
 static bool nativeDesktopMouseSupported() noexcept {
 #ifndef YMCC_MSI_FOREGROUND_ISOLATION_TEST
     static const bool trial=[]() noexcept {
@@ -611,13 +642,6 @@ static bool nativeDesktopMouseRequestCurrent(const NativeDesktopMouseRequest& re
         (input==NativeDesktopMouseRequest::kFresh || input==NativeDesktopMouseRequest::kOutputClaimed ||
          input==ymcc::mousePolicy::ExclusiveInputStopping ||
          (input==0 && now>=request.started && now-request.started<12000));
-}
-static void nativeDesktopMousePublishRefresh(const std::shared_ptr<const NativeDesktopMouseRequest>& request) {
-    if(request && g_nativeDesktopMouseRequest.load(std::memory_order_acquire)==request &&
-        nativeDesktopMouseRequestCurrent(*request) && nativeDesktopMouseRequestMatches(*request)) {
-        request->refreshedAt.store(GetTickCount64(),std::memory_order_release);
-        g_nativeDesktopMouseRefreshed.store(request,std::memory_order_release);
-    }
 }
 static void msiNativeForegroundIdentityReady() {
     if(!ymcc::msi::kNativeForegroundHidHideBorrowEnabled)return;
@@ -2307,6 +2331,39 @@ static bool msiNativeForegroundReadyWorkAdmitted(const MsiNativeForegroundReadyW
     msiNativeForegroundDeferRevokedReady(*ready,true);
     return false;
 }
+// The helper can finish asynchronously after the pre-refresh configuration
+// read. Revalidate once on the lifecycle owner, before the sampler can admit
+// a frame. A failed readback returns the existing lease, never opens a reader.
+static bool nativeDesktopMouseCompleteRefreshLocked() {
+    auto& lease=g_msiNativeForegroundLease;
+    const auto request=lease.desktopMouse;
+    if(!request)return true;
+    const auto current=[&]{return request->input.load(std::memory_order_acquire)==0 &&
+        nativeDesktopMouseRequestCurrent(*request) && nativeDesktopMouseRequestMatches(*request) &&
+        msiNativeForegroundLeaseCurrent();};
+    const char* failure=nullptr;
+    HidHideVisibilitySnapshot after;
+    if(!current())failure="desktop-refresh-owner-retired";
+    else if(!msiNativeForegroundSnapshot(after) || !after.valid)failure="desktop-refresh-visibility-unverified";
+    else if(!after.cloaking || hidHideInverseApplicationListState(after.inverseRaw)!="off")
+        failure="desktop-refresh-filter-not-active";
+    else if(!hidHideContainsPath(after.applications,W2U(hidHideCurrentModulePath())) ||
+        (!request->reader.empty() && !hidHideContainsPath(after.applications,W2U(request->reader))))
+        failure="desktop-refresh-reader-not-exempt";
+    else if(lease.desktopHiddenTargets.empty() || std::any_of(lease.desktopHiddenTargets.begin(),
+        lease.desktopHiddenTargets.end(),[&](const auto& path){return !hidHideContainsPath(after.hidden,path);}))
+        failure="desktop-refresh-path-not-hidden";
+    if(!failure && !current())failure="desktop-refresh-owner-retired";
+    if(failure){
+        try{msiNativeForegroundReceipt("desktop-refresh-rejected",failure);}catch(...){}
+        (void)msiNativeForegroundRestoreLocked(failure);
+        return false;
+    }
+    request->refreshedAt.store(GetTickCount64(),std::memory_order_release);
+    g_nativeDesktopMouseRefreshed.store(request,std::memory_order_release);
+    return true;
+}
+
 static void msiNativeForegroundHandleWork(const MsiNativeForegroundReadyWork* ready=nullptr) {
     if(!msiNativeForegroundReadyWorkAdmitted(ready))return;
     if(msiColdReturnMaintainOwner("cold-native-work"))return;
@@ -2320,6 +2377,7 @@ static void msiNativeForegroundHandleWork(const MsiNativeForegroundReadyWork* re
     const auto suspendSerial=g_sharedPowerSuspendSerial.load(std::memory_order_acquire);
     std::shared_ptr<const NativeDesktopMouseRequest> desktop;
     auto facts=msiNativeForegroundFacts(&desktop);
+    if(!s.active && !desktop && facts.uiOwned && msiNativeForegroundWaitForLightDecision())return;
     // VC-GPD-LIVE-HOST-NOT-COLD-20261111. Virtual/UI observations must not
     // manufacture native return duty. Do not use hostAbsent/MayEnter here:
     // it includes the very historical duty this cold observer must settle.
@@ -2378,7 +2436,7 @@ static void msiNativeForegroundHandleWork(const MsiNativeForegroundReadyWork* re
                 if(refresh==2 || refresh==MsiNativeForegroundLease::kPowerDeferred)
                     (void)msiNativeForegroundRestoreLocked("game-interface-series-failed");
                 else if(refresh==0){
-                    nativeDesktopMousePublishRefresh(s.desktopMouse);
+                    if(!nativeDesktopMouseCompleteRefreshLocked())return;
                     msiNativeForegroundReceipt("config-cycle-accepted","native-foreground-entered");
                     if(!s.pendingGameSources.empty())msiNativeForegroundQueue();
                 }
@@ -2531,6 +2589,10 @@ static void msiNativeForegroundHandleWork(const MsiNativeForegroundReadyWork* re
             ymcc::msi::nativeForegroundMayEnter(facts) && facts.readerExempt && facts.inverseOff;
         msiNativeForegroundReceipt("deferred","native-visibility-contract-not-admitted");return;
     }
+    if(!s.desktopMouse && msiNativeForegroundWaitForLightDecision()){
+        s.attemptedEdge=0;
+        return;
+    }
     try{msiNativeForegroundReceipt("before-hide","native-input-before-visibility-write");}catch(...){}
     if(!msiNativeForegroundDurableHide(source,targets,s.before)){
         msiNativeForegroundReceipt("deferred","durable-native-hide-not-admitted");return;
@@ -2584,7 +2646,7 @@ static void msiNativeForegroundHandleWork(const MsiNativeForegroundReadyWork* re
     // It requests the SAME physical root, not a blanket restart or mode toggle.
     const int cycle=nativeForegroundRefreshLocked(false);
     if(cycle==2 || cycle==MsiNativeForegroundLease::kPowerDeferred){(void)msiNativeForegroundRestoreLocked("hide-refresh-failed");return;}
-    if(cycle==0)nativeDesktopMousePublishRefresh(s.desktopMouse);
+    if(cycle==0 && !nativeDesktopMouseCompleteRefreshLocked())return;
     g_msiNativeForegroundWatchGameSources=!s.desktopMouse;
     msiNativeForegroundReceipt(cycle==0?"config-cycle-accepted":"hide-wait",cycle==0?"native-foreground-entered":"port-refresh-pending");
 }
