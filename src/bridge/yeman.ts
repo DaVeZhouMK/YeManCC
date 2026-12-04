@@ -4170,7 +4170,7 @@ export async function steamStop(state: import('./steamUi').SteamUiState, intent:
 let steamLaunchInFlight = false;
 /** Only an actual in-flight command blocks another explicit launch. No time-based cooldown. */
 export function steamLaunchPending(): boolean { return steamLaunchInFlight; }
-export async function launchSteam(options?: { userInitiated: true; isCurrent?:()=>boolean; selectedExecutable?:string }): Promise<void> {
+export async function launchSteam(options?: { userInitiated: true; isCurrent?:()=>boolean; selectedExecutable?:string }): Promise<boolean> {
   if (options?.userInitiated !== true) throw new Error('Steam 只允许手动启动，不恢复上次启动操作');
   const selectedExecutable = options.selectedExecutable;
   if (selectedExecutable !== undefined && (typeof selectedExecutable !== 'string' || !/(?:^|[\\/])steam\.exe$/i.test(selectedExecutable)))
@@ -4183,7 +4183,7 @@ export async function launchSteam(options?: { userInitiated: true; isCurrent?:()
     // Native rechecks presence under the shared transaction lock. A separate
     // frontend process/CDP read only delays the user's explicit cold start.
     checkpoint();
-    const result = await invoke<{ok:boolean;reason?:string}>('steam.ui.launch', selectedExecutable === undefined ? { userInitiated: true } : { userInitiated: true, selectedExecutable }, { timeoutMs: 10000 });
+    const result = await invoke<{ok:boolean;reason?:string;dispatched?:boolean;alreadyRunning?:boolean}>('steam.ui.launch', selectedExecutable === undefined ? { userInitiated: true } : { userInitiated: true, selectedExecutable }, { timeoutMs: 10000 });
     if (result?.ok !== true) throw new Error('Steam 启动未发出：' + (result?.reason || '原生组件未确认，请更新 YMCC'));
   } finally { steamLaunchInFlight = false; }
 }
@@ -4199,3 +4199,4 @@ export async function launchSteamAddon(executable:string, options?:{userInitiate
     return await shell.execute(executable, []);
   }
 }
+    return result.dispatched===true&&result.alreadyRunning===false;

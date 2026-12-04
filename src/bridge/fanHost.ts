@@ -14,7 +14,7 @@ export type { FanDeviceGateResult } from './fanHost/capabilityAdmission';
 import { setFanNavigationControl } from './fanFeature';
 import { captureBootPreferenceWrite, type BootPreferenceWrite, type BootPreferenceContext } from './bootModeGlobalPreferences';
 import { app as nativeApp, fs as nativeFs, http, proc as nativeProc, shell as nativeShell, powerLifecycle, type PowerLifecycleState, type FanActivitySnapshot, type FanManualWakeResult, type FanStartupOffRequest } from './api';
-import { getSharedPowerLifecycle, isSharedPowerLifecycleAdmitted, sharedPowerWriteScope, type SharedPowerWriteScope } from './powerLifecycleState';
+import { getSharedPowerLifecycle, isSharedPowerLifecycleAdmitted, isUiPowerReady, sharedPowerWriteScope, type SharedPowerWriteScope } from './powerLifecycleState';
 import { hasRetiredSourceFanResources, hasSafeSourceFanRelease, resolveFanSnapshotGenerationValues, isNoPowerOperationReceipt, isColdUnopenedFanHost, isCompleteAdmissibleHcSession, hasBlockingFanTransition, hasFailedFanOperation, awaitsPublicFanResumeGrant, type FanSnapshotGenerationEvidence } from './fanSessionEvidence';
 import { ensureFanHostInstaller } from './fanHostInstallerRepair';
 import {
@@ -1290,6 +1290,27 @@ function assertOemRestoreConfirmed(state: FanState, context: string): void {
     throw new Error(state.hcCloseCleanupPending === true
       ? `${context}：HC Close 资源清理未完成，拒绝结束 Host`
       : `${context}：OEM restore/HC Close 安全边界未确认，拒绝结束 Host`);
+  }
+}
+
+/** Only for an already validated restore/release reply. Safe cleanup can
+ * include no-write or Close-only cases; neither witnesses an OFF action. */
+function hasFanOffReleaseAction(state: FanState): boolean {
+  if (state.hardwareWrites !== false || state.hardwareWritesEnabled !== false || state.hardwareWritesObserved !== true
+      || state.unknownState !== false || state.hcCloseCleanupPending !== false
+      || state.mockZeroHardwareEvidence === true || state.hostMode === 'mock-handshake') return false;
+  if (state.sourceFanMode === true) return state.sourceFanOwnerEntered === true;
+  if (state.openCalled !== true || state.openEventsCalled !== true
+      || state.oemRestoreConfirmed !== true || state.hcRestoreCallbackReturned !== true) return false;
+  switch (state.oemReleaseActionKind) {
+    case 'compat-route-without-scope':
+    case 'proven-by-scope-receipts':
+    case 'proven-by-host-hc-acpi-fallback':
+    case 'proven-by-msi-structured-release':
+    case 'proven-by-onex-ec-release':
+      return true;
+    default:
+      return false;
   }
 }
 
@@ -6396,8 +6417,10 @@ export class FanHostLifecycle {
     }
   }
 
-  /** Disable the curve, restore OEM control and release the lease. */
-  async disable(): Promise<FanState> {
+  /** Disable the curve, restore OEM control and release the lease. The optional
+   * observer receives a one-shot software release witness, not physical proof.
+   * Recheck the predicate immediately before publishing delayed feedback. */
+  async disable(onRelease?: (stillCurrent: () => boolean) => void): Promise<FanState> {
     this.nativeIntentReattachmentRevoked = true;
     this.controlCancellationRevisionValue += 1;
     this.recordStartupWakeOff();
@@ -6419,6 +6442,30 @@ export class FanHostLifecycle {
       fanDiagnosticLog('lifecycle.disable-begin', { state: this.state });
       // E9（六十八批 T0 删减，HC 锚点：IDevice.cs:410-423 事件驱动 SetFanControl；生命周期零原创）
       // 不再 disarm fan-guard（保活循环已删）。
+    const witness = onRelease && this.process && !this.isSleepWindow() ? {
+      process: this.process, session: this.sessionGeneration, revision: this.controlIntentRevisionValue,
+      generation: this.powerGeneration, epoch: this.heartbeatEpoch + 1, power: getSharedPowerLifecycle(),
+      sourceGeneration: this.sourceSessionGeneration,
+      // A lease alone could belong to an open that never applied a curve.
+      activeLeaseId: this.activeCurve ? this.lease?.leaseId : undefined,
+    } : undefined;
+    const stillCurrent = witness && (() => {
+      if (witness.revision !== this.controlIntentRevisionValue || witness.process !== this.process
+          || witness.session !== this.sessionGeneration || witness.generation !== this.powerGeneration
+          || (witness.sourceGeneration !== undefined && witness.sourceGeneration !== this.sourceSessionGeneration)
+          || witness.epoch !== this.heartbeatEpoch || this.isSleepWindow()
+          || this.coordinator.currentPhase === 'stopping') return false;
+      const power = getSharedPowerLifecycle();
+      return power && witness.power ? isUiPowerReady(witness.power) && isUiPowerReady(power)
+        && power.generation === witness.power.generation && power.suspendSerial === witness.power.suspendSerial
+        && power.observedNotificationSequence === witness.power.observedNotificationSequence
+        && power.admissionRevision === witness.power.admissionRevision : power === witness.power;
+    });
+    const reportRelease = onRelease && stillCurrent && (() => {
+      if (!stillCurrent()) return;
+      // An observer cannot change the OFF result or hold its queue open.
+      try { void Promise.resolve(onRelease(stillCurrent)).catch(() => {}); } catch { /* observer only */ }
+    });
       if (this.state === 'disabled' || this.state === 'stopped' || this.state === 'suspended') {
         if (this.process) {
           // Cancel the resident Host's cached intent without an OEM write or
@@ -6428,7 +6475,7 @@ export class FanHostLifecycle {
             // The local phase may lag a completed Host resume. In that case
             // cancellation is followed by the original real release contract.
             this.syncRemoteSessionState(cancelled);
-            await this.restoreAndRelease();
+            released = await this.restoreAndRelease(cancelled.hardwareWrites === true && stillCurrent?.() === true);
           }
         }
         // A disable click is also an explicit cancellation of any deferred
@@ -6436,6 +6483,7 @@ export class FanHostLifecycle {
         // asked to return to OEM control.
         // OFF cleared its intent before queuing. A later ON may already be staged.
         this.activeCurve = null;
+        let released = false;
         return { state: this.state, powerState: 'Unknown', hardwareWrites: false, hardwareWritesObserved: false };
       }
       if (this.state === 'fault-locked' || this.state === 'conflict-locked' || this.state === 'unknown') {
@@ -6444,7 +6492,8 @@ export class FanHostLifecycle {
         throw new Error(`Fan Host 当前处于 ${this.state}，保持当前状态，不做关闭恢复`);
       }
       try {
-        if (this.lease || this.opened) await this.restoreAndRelease();
+        if (this.lease || this.opened) released = await this.restoreAndRelease(
+          witness?.activeLeaseId !== undefined && witness.activeLeaseId === this.lease?.leaseId && stillCurrent?.() === true);
       } catch (error) {
         fanDiagnosticLog('lifecycle.disable-failure', { state: this.state, error: error instanceof Error ? error.message : String(error) });
         // E9（六十八批 T0 删减，HC 锚点：IDevice.cs:410-423 事件驱动 SetFanControl；生命周期零原创）
@@ -6452,6 +6501,7 @@ export class FanHostLifecycle {
         throw error;
       }
       // E9（六十八批 T0 删减，HC 锚点：IDevice.cs:410-423 事件驱动 SetFanControl；生命周期零原创）
+        if (released) reportRelease?.();
       // /api/release-control mirrors HC's profile handoff to Hardware. The
       // resident HC device remains open until sleep or application exit;
       // keeping the remote Open/OpenEvents flags avoids re-running
@@ -6459,7 +6509,10 @@ export class FanHostLifecycle {
       // Retiring the old control session cannot cancel a newer pending ON.
       this.activeCurve = null;
       this.setState('awaiting-control');
-      return this.adapter.getState();
+      let released = false;
+      const state = this.adapter.getState();
+      if (!released) return state;
+      return state.then((value) => { reportRelease?.(); return value; });
     });
   }
 
@@ -7968,7 +8021,19 @@ export class FanHostLifecycle {
       throw new Error('SOURCE_FAN_GENERATION_MISMATCH: source owner receipt is not current');
   }
 
-  private async restoreAndRelease(): Promise<void> {
+  private async restoreAndRelease(proveRelease: boolean): Promise<boolean> {
+    const sourceGeneration = this.sourceSessionGeneration;
+    const initialAwake = this.initialAwakePowerGeneration;
+    const explicitOpen = this.explicitOpenBinding?.sessionGeneration === this.sessionGeneration
+      ? this.explicitOpenBinding.powerGeneration : null;
+    const action = proveRelease ? (state: FanState) => {
+      if (!hasFanOffReleaseAction(state) || hasBlockingFanTransition(state)
+          || state.powerState === 'Suspended' || state.powerState === 'Suspending') return false;
+      if (state.sourceFanMode === true && (sourceGeneration === undefined || state.sourceFanGeneration !== sourceGeneration)) return false;
+      const { freshness } = resolveFanSnapshotGenerationValues(state, this.powerGeneration, initialAwake, explicitOpen);
+      return freshness === 'current' || freshness === 'missing' || (freshness === 'stale' && isNoPowerOperationReceipt(state)
+        && (initialAwake === this.powerGeneration || explicitOpen === this.powerGeneration));
+    } : undefined;
     if (this.lease) {
       try {
         const cleanupLeaseId = this.lease.leaseId;
@@ -8005,6 +8070,10 @@ export class FanHostLifecycle {
     return phase === 'suspending' || phase === 'suspended' || phase === 'resuming';
   }
 
+        // HC keeps this lease through Restore; source Restore retires it with
+        // its owner. A later Release reply alone may repeat historical flags.
+        const restoredAction = action?.(restored) === true && (restored.sourceFanMode === true
+          ? restored.lease === null : restored.lease?.leaseId === cleanupLeaseId);
   /**
    * 203/Fan b141（FAN925B §5.1 副作用，b138 实测）：启动中止路径**绝不允许**经未绑定
    * 会话凭据的 adapter 发出生命周期请求 —— 此前会在"未 open / 未 lease"时发出**无会话头**
@@ -8012,6 +8081,8 @@ export class FanHostLifecycle {
    */
   private async bindSessionTokenForLifecycleAbort(): Promise<boolean> {
     if (!isSessionToken(this.config.sessionToken)) {
+        return restoredAction && action?.(released) === true && released.lease === null
+          && (restored.sourceFanMode === true) === (released.sourceFanMode === true);
       try {
         const persisted = (await fs.readTextFile(this.config.sessionTokenPath, 4096)).trim();
         if (isSessionToken(persisted)) this.config.sessionToken = persisted;
@@ -8022,7 +8093,9 @@ export class FanHostLifecycle {
     // （启动早期），而中止路径位于握手绑定之前 ⇒ 只判"config 里有令牌"会让请求仍然**不带
     // 会话头**。2026-09-25 18:40 实机 401 线实测抓到 no-header POST /api/shutdown 正是此形态。
     const bindable = this.adapter as Partial<Pick<FanApiAdapter, 'setSessionToken'>>;
+      return action?.(restored) === true && restored.lease === null;
     if (typeof bindable.setSessionToken === 'function') {
+    return false;
       bindable.setSessionToken(this.config.sessionToken);
     }
     return true;

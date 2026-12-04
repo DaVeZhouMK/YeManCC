@@ -33,7 +33,7 @@ class Overlay {
   Overlay* owner=nullptr;HWND window=nullptr,inputWindow=nullptr;int id=0;std::string nonce,url;
   bool ready=false,closed=false,closing=false,neutral=false;ULONGLONG deadline=0,lastPad=0;WORD previous=0;
   bool feedbackPresented=false,feedbackRegions=false,feedbackOpened=false;unsigned feedbackPage=0;
-  std::string feedbackRequest;std::int64_t feedbackExpiresAt=0;
+  std::string feedbackRequest,feedbackChoice;std::int64_t feedbackExpiresAt=0;bool feedbackAwaitingFanRelease=false;
   TouchFeedback touchFeedback;WORD direction=0;ULONGLONG directionStarted=0;
   enum class Control {Stick,Navigation,Pointer};Control control=Control::Stick;
   float previousX=0,previousY=0,claimX=0,claimY=0;bool stickWasNeutral=true;Json payload;RECT rect{};double scale=1;
@@ -61,6 +61,11 @@ class Overlay {
   const auto now=unixMilliseconds();
   if(request.empty()||request.size()>100||expires<=now||expires>now+5500)return;
   s.feedbackRequest=request;s.feedbackExpiresAt=expires;
+  s.feedbackChoice.clear();s.feedbackAwaitingFanRelease=false;
+  const auto fan=intent.find("fanChoice"),utility=intent.find("utilityChoice");
+  if(fan!=intent.end()&&*fan=="off")s.feedbackChoice="off";
+  else if(utility!=intent.end()&&(*utility=="start"||*utility=="bigpicture"||*utility=="stop"))
+   s.feedbackChoice=utility->get_ref<const std::string&>();
  }
  static LRESULT CALLBACK inputProc(HWND h,UINT m,WPARAM w,LPARAM l){
   if(m==WM_MOUSEACTIVATE)return MA_NOACTIVATE;if(m==WM_POINTERACTIVATE)return PA_NOACTIVATE;
@@ -182,12 +187,29 @@ public:
  bool result(int id,const std::string& nonce,const Json& result){
   auto s=current;if(!s||s->id!=id||s->nonce!=nonce||s->closing)return false;
   const auto request=result.find("requestId");
+  const auto fieldIs=[&](const char* key,const auto& expected){const auto value=result.find(key);return value!=result.end()&&*value==expected;};
+  const bool feedbackOnly=fieldIs("feedbackOnly",true);
   if(!s->feedbackRequest.empty()&&request!=result.end()&&*request==s->feedbackRequest){
+   const bool valid=fieldIs("ok",true)&&unixMilliseconds()<s->feedbackExpiresAt;
+   // Audio-only results cannot unlock the renderer or claim a state change.
+   if(feedbackOnly){
+    if(!valid)return false;
+    const bool fan=s->feedbackChoice=="off"&&s->feedbackAwaitingFanRelease&&fieldIs("proof","fan-release-ack")&&fieldIs("feedbackProof","fan-off-released");
+    const bool steam=!s->feedbackChoice.empty()&&s->feedbackChoice!="off"&&fieldIs("utilityChoice",s->feedbackChoice)&&
+      fieldIs("proof","steam-shell-dispatch")&&fieldIs("feedbackProof","steam-command-dispatched");
+    if(!fan&&!steam)return false;
+    s->feedbackRequest.clear();
+    if(config.keyFeedback)config.keyFeedback(fan?L"ToggleOff":L"DefaultOk");
+    return true;
+   }
+   if(valid&&s->feedbackChoice=="off"&&fieldIs("proof","fan-off-awaiting-release")&&fieldIs("pending",true)&&
+      fieldIs("saved",false)&&fieldIs("applied",false)){
+    s->feedbackAwaitingFanRelease=true;send(s,"radial.result",result);return true;
+   }
    s->feedbackRequest.clear();
    // Explicit receipts from the main Host, never a generic OK or a renderer cue.
-   const auto proof=result.find("feedbackProof"),ok=result.find("ok");
-   if(ok!=result.end()&&*ok==true&&proof!=result.end()&&unixMilliseconds()<s->feedbackExpiresAt&&config.keyFeedback){
-    const auto fieldIs=[&](const char* key,const auto& expected){const auto value=result.find(key);return value!=result.end()&&*value==expected;};
+   const auto proof=result.find("feedbackProof");
+   if(valid&&proof!=result.end()&&config.keyFeedback){
     if(*proof=="windows-accepted"||(*proof=="tdp-write-ack"&&fieldIs("applied",true)&&fieldIs("proof","write-ack")))config.keyFeedback(L"DefaultOk");
     else if(fieldIs("saved",true)&&fieldIs("proof","settings-commit")){
      if(*proof=="performance-mode-saved"||*proof=="monitor-template-saved")config.keyFeedback(L"InnerTabs");
@@ -197,6 +219,7 @@ public:
     }
    }
   }
+  if(feedbackOnly)return false;
   send(s,"radial.result",result);return true;
  }
  void pad(float lx,float ly,WORD buttons,BYTE lt,BYTE rt,ULONGLONG now){auto s=current;if(!s||!s->ready||s->closing)return;

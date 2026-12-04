@@ -12,7 +12,7 @@ let toolScope;try{toolScope=beginRadialHostTools(root,process.argv[2]);}catch(er
 const {build}=require(toolScope.authority.compilerEntry);
 const development=process.argv.includes('--exercise-development');
 const sleepOnly=process.argv.includes('--sleep-lifecycle-only'),sleepBoundary=process.argv.find(value=>value.startsWith('--sleep-boundary='))?.slice('--sleep-boundary='.length)||'';
-const state={handlers:new Map(),calls:[],revision:0,generation:1,power:1,suspendSerial:0,ready:true,hardwareWritesAllowed:true,notificationPending:false,known:true,publicationRevision:1,capable:true,ack:false,writes:[],results:[],created:[],closed:[],windows:[],model:null,delay:null};
+const state={handlers:new Map(),calls:[],revision:0,generation:1,power:1,suspendSerial:0,ready:true,hardwareWritesAllowed:true,notificationPending:false,known:true,publicationRevision:1,capable:true,ack:false,writes:[],results:[],feedbackReceipts:[],created:[],closed:[],windows:[],model:null,delay:null};
 globalThis.__radialHostFixture=state;globalThis.window=new EventTarget();
 globalThis.document=Object.assign(new EventTarget(),{visibilityState:'hidden',createElement:()=>({})});
 // Keep original production host/actions. Only its interval clock is virtual;
@@ -36,13 +36,13 @@ state.utility={revision:0,monitor:{ymccTemplate:'A',enabled:false,output:'ymcc',
 state.input={revision:0,raw:{revision:1,applyStatus:'saved-pending',outputTarget:{persona:'disabled',buttonMappingEnabled:false,gyroEnabled:false},gyroMotion:{enabled:false,preset:'fps',virtualPadLink:true}},calls:[]};
 state.fan={preset:'balanced',active:false,ready:false,hasIntent:false,intent:0,cancel:0,display:null,source:{featureEnabled:true,preset:'balanced',nodes:[{tempC:40,dutyPercent:30}],presetCurves:{soft:[{tempC:40,dutyPercent:20}],balanced:[{tempC:40,dutyPercent:30}],aggressive:[{tempC:40,dutyPercent:50}]}},calls:[],revision:0};
 const modules={
- 'radial-utilities-host':`import {createRadialUtilityActions} from '@/radial/utilityActions';import {powerLifecycle} from '@/bridge/api';import {normalizeMonitorOutput,switchMonitorHudTemplate} from '@/bridge/monitorHudModel';const s=globalThis.__radialHostFixture,f=s.utility;const read=async(kind,value)=>{const held=f[kind];if(held&&held.skip--===0){f[kind]=null;held.entered=true;await held.promise;}return value};export const createLocalRadialUtilityActions=alive=>{const a=createRadialUtilityActions({alive,power:signal=>powerLifecycle.get(undefined,signal),now:()=>1000,nextRevision:()=>String(++f.revision),monitor:{read:()=>read('monitorRead',normalizeMonitorOutput(f.monitor)),busy:()=>false,save:async(template,revision,admit)=>{if(!admit(normalizeMonitorOutput(f.monitor)))throw Error('SOURCE_CHANGED');f.monitor=switchMonitorHudTemplate(normalizeMonitorOutput(f.monitor),template,revision);f.calls.push('template:'+template);return normalizeMonitorOutput(f.monitor)}},steam:{read:()=>read('steamRead',structuredClone(f.steam)),launchPending:()=>f.launchPending,launch:async admit=>{if(!admit())throw Error('CANCELED');f.calls.push('launch');f.launchPending=true;},switchMode:async state=>{f.calls.push('bigpicture:'+state.pid);f.steam.mode='bigpicture'},shutdown:async state=>{f.calls.push('stop:'+state.pid)}}});return {...a,observe:()=>()=>{}}};`,
+ 'radial-utilities-host':`import {createRadialUtilityActions} from '@/radial/utilityActions';import {powerLifecycle} from '@/bridge/api';import {normalizeMonitorOutput,switchMonitorHudTemplate} from '@/bridge/monitorHudModel';const s=globalThis.__radialHostFixture,f=s.utility;const read=async(kind,value)=>{const held=f[kind];if(held&&held.skip--===0){f[kind]=null;held.entered=true;await held.promise;}return value};export const createLocalRadialUtilityActions=alive=>{const a=createRadialUtilityActions({alive,power:signal=>powerLifecycle.get(undefined,signal),now:()=>1000,nextRevision:()=>String(++f.revision),monitor:{read:()=>read('monitorRead',normalizeMonitorOutput(f.monitor)),busy:()=>false,save:async(template,revision,admit)=>{if(!admit(normalizeMonitorOutput(f.monitor)))throw Error('SOURCE_CHANGED');f.monitor=switchMonitorHudTemplate(normalizeMonitorOutput(f.monitor),template,revision);f.calls.push('template:'+template);return normalizeMonitorOutput(f.monitor)}},steam:{read:()=>read('steamRead',structuredClone(f.steam)),launchPending:()=>f.launchPending,launch:async admit=>{if(!admit())throw Error('CANCELED');f.calls.push('launch');f.launchPending=true;return true;},switchMode:async state=>{f.calls.push('bigpicture:'+state.pid);f.steam.mode='bigpicture'},shutdown:async state=>{f.calls.push('stop:'+state.pid)}}});return {...a,observe:()=>()=>{}}};`,
  'radial-input-host':`import {createRadialInputActions} from '@/radial/inputActions';import {powerLifecycle} from '@/bridge/api';import {globalMirrorRead} from '@/bridge/deckyGlobalActions';import {tryAcquireQuickAction,isQuickActionBusy} from '@/bridge/quickActionLock';const s=globalThis.__radialHostFixture,f=s.input;f.busy=isQuickActionBusy;export const createLocalRadialInputActions=alive=>{const readGlobal=async()=>{const value=globalMirrorRead({},f.raw,null),read=f.readHold;if(read&&read.skip--===0){f.readHold=null;read.entered=true;await read.promise;}return value};const actions=createRadialInputActions({read:async()=>({scope:'global',global:await readGlobal(),policy:null,locked:false,busy:isQuickActionBusy()}),
  global:{allowed:alive,game:()=>null,locked:()=>false,targetPolicy:()=>null,side:()=>null,read:readGlobal,power:context=>context.readPower?context.readPower(signal=>powerLifecycle.get(undefined,signal)):powerLifecycle.get(),acquire:tryAcquireQuickAction,cas:async(revision,patch,admit)=>{if(revision!==f.raw.revision||admit&&!admit())return {ok:false,value:f.raw};for(const [key,value]of Object.entries(patch))f.raw[key]=value&&typeof value==='object'?{...f.raw[key],...value}:value;f.raw.revision++;f.calls.push(patch);const receipt=structuredClone(f.raw),cas=f.casHold;if(cas){f.casHold=null;cas.entered=true;await cas.promise;}return {ok:true,value:receipt}},closeJoyxoff:async()=>true,clearShortcut:async()=>true},
  game:{featureAllowed:alive,game:()=>null},nextRevision:()=>String(++f.revision)});return {...actions,observe:()=>()=>{}}};`,
  'radial-fan-host':`import {createRadialFanActions} from '@/radial/fanActions';const s=globalThis.__radialHostFixture,f=s.fan;export const createLocalRadialFanActions=alive=>createRadialFanActions({
   owner:{get state(){return f.ready?'ready':'idle'},get controlReady(){return f.ready},get hasControlIntent(){return f.hasIntent},get controlIntentRevision(){return f.intent},get controlCancellationRevision(){return f.cancel},recoveryActive:false,
-    stagePendingControlCurve(){f.intent++},async start(){f.calls.push('start');f.hasIntent=true;return {allowed:true,writeReady:true}},async apply(){f.calls.push('apply');f.ready=f.active=true;return {}},async applyPreset(preset){f.calls.push('preset:'+preset);f.ready=f.active=true;return {}},async disable(){f.calls.push('disable');f.cancel++;f.intent++;f.hasIntent=f.ready=f.active=false;return {}}},
+    stagePendingControlCurve(){f.intent++},async start(){f.calls.push('start');f.hasIntent=true;return {allowed:true,writeReady:true}},async apply(){f.calls.push('apply');f.ready=f.active=true;return {}},async applyPreset(preset){f.calls.push('preset:'+preset);f.ready=f.active=true;return {}},async disable(onRelease){f.calls.push('disable');const hadControl=f.ready,attempt=++f.intent;f.cancel++;f.hasIntent=f.ready=f.active=false;const held=f.offHold;if(held){f.offHold=null;held.entered=true;await held.promise;}if(hadControl&&!f.refuseOffReceipt)onRelease?.(()=>f.intent===attempt);return {}}},
   enabled:()=>f.active,currentPreset:()=>f.preset,read:async()=>structuredClone(f.source),curves:(source,preset)=>source.presetCurves[preset],save:async(preset,expected)=>{if(JSON.stringify(expected)!==JSON.stringify(f.source))throw Error('SOURCE_CHANGED');f.preset=preset;f.source={...f.source,preset,nodes:structuredClone(f.source.presetCurves[preset])};f.calls.push('save:'+preset);return structuredClone(f.source.nodes)},
   updateActive:()=>{},updateDuty:()=>{},power:async signal=>{const held=f.powerRead;if(held){f.powerRead=null;held.entered=true;held.signal=signal;await held.promise;}return s.nativePower()},featureAllowed:alive,uiBusy:()=>false,currentDisplay:()=>f.display,display:value=>f.display=value,nextRevision:()=>String(++f.revision)});`,
  '@/bridge/deckyFanDisplay':`export const onFanMirrorDisplay=()=>()=>{};export const onFanMirrorUiGate=()=>()=>{};`,
@@ -72,6 +72,12 @@ const utilityPage=defaultRadialSettings().pages[0];utilityPage.id='utility-test'
 state.nativePower=()=>({phase:state.ready?'ready':'suspending',generation:state.power,suspendSerial:state.suspendSerial,inputReady:state.ready,hardwareWritesAllowed:state.hardwareWritesAllowed,notificationPending:state.notificationPending,known:state.known,publicationRevision:state.publicationRevision,observedNotificationSequence:state.publicationRevision});
 state.invoke=async(cmd,args)=>{if(cmd==='power.lifecycle')return state.nativePower();if(cmd==='radial.testing.configure'){state.testingRequests.push(structuredClone(args));return {ok:!args.enabled||state.testingAck,enabled:!!args.enabled&&state.testingAck,reason:'fixture native admission refused'};}state.calls.push({cmd,args});if(cmd==='radial.create'){const receipt={id:state.created.length+1,nonce:args.nonce};state.created.push({receipt,args});if(state.delay)await state.delay.promise;return receipt;}if(cmd==='radial.result'){state.results.push(args);return true;}if(cmd==='radial.close'){state.closed.push(args);return true;}return true;};
 const nativePowerTransition=ready=>{state.ready=ready;state.hardwareWritesAllowed=ready;state.notificationPending=false;state.publicationRevision++;emit('power.lifecycleChanged',state.nativePower());};
+const invokeOrdinary=state.invoke;
+state.invoke=(cmd,args,options)=>{
+ if(cmd==='radial.result'&&args.result.feedbackOnly){state.feedbackReceipts.push(args);return Promise.resolve(true);}
+ return invokeOrdinary(cmd,args,options);
+};
+const cueFor=id=>state.feedbackReceipts.filter(row=>row.result.requestId===id);
 const emit=(event,data)=>{if(event==='radial.summon-request')data={issuedAt:Date.now(),expiresAt:Date.now()+4000,powerGeneration:state.power,powerSuspendSerial:state.suspendSerial,...data};for(const cb of state.handlers.get(event)||[])cb(data);};
 async function until(fn){for(let i=0;i<100;i++){if(fn())return;await new Promise(r=>setTimeout(r,2));}throw Error('Radial owner did not settle');}
 state.feedback=[];state.pageShows=0;
@@ -144,7 +150,6 @@ async function sleepFlush(){for(let n=0;n<180;n++)await Promise.resolve();await 
 async function exerciseSleepBoundaries(){
  host.stop();await sleepFlush();
  const selected=sleepBoundary?sleepBoundaryNames.filter(name=>name===sleepBoundary):sleepBoundaryNames;
- const deferred=()=>{let resolve;const promise=new Promise(done=>resolve=done);return {promise,resolve,entered:false};};
  const publish=(patch={},deliver=true)=>{Object.assign(state,patch);state.publicationRevision++;const value=state.nativePower();if(deliver)emit('power.lifecycleChanged',value);return value;};
  const pending=()=>{const fact=publish({ready:true,hardwareWritesAllowed:false,notificationPending:true}),shared=getSharedPowerLifecycle();assert(shared&&shared.known===true&&shared.phase==='ready'&&shared.notificationPending===true&&shared.hardwareWritesAllowed===false&&shared.generation===fact.generation,'actual shared source must consume the pending native fact');return fact;};
  const ready=(deliver=true)=>publish({ready:true,hardwareWritesAllowed:true,notificationPending:false,known:true},deliver);
@@ -152,6 +157,7 @@ async function exerciseSleepBoundaries(){
  const isClosed=current=>state.closed.some(row=>row.wheelId===current.wheelId&&row.nonce===current.nonce);
  let requestId=0;
  const sendIntent=(current,itemId,extra={})=>{const now=Date.now(),id='sleep-'+(++requestId);emit('radial.intent',{...current,intent:{requestId:id,itemId,revision:state.model.revision,issuedAt:now,expiresAt:now+4000,...extra}});return id;};
+const deferred=()=>{let resolve;const promise=new Promise(done=>resolve=done);return {promise,resolve,entered:false};};
  for(const name of selected){
   phase='sleep-'+name;let held=null,heldFrame,refuseFrame,stopEarlier;
   const invoke=state.invoke;
@@ -306,6 +312,7 @@ async function exerciseSleepBoundaries(){
     const expectedCalls=monitor?(post?['template:'+newTemplate,'template:'+oldTemplate]:['template:'+newTemplate]):steam?(post?['bigpicture:123','stop:123']:['stop:123']):[];
     assert.deepEqual(state.utility.calls.slice(before),expectedCalls);
     assert.equal(getResult(old)?.feedbackProof,undefined,'retired utility cannot confirm after a power notification');
+    assert.equal(cueFor(old).length,steam&&post?1:0,'Steam acceptance precedes the held read; preflight has no cue');
     assert.deepEqual(state.writes.slice(writes).map(row=>row.patch.tdp),utility?[]:[18]);
     assert.equal(getSharedPowerLifecycle().observedNotificationSequence,next.observedNotificationSequence);
     await closeCurrent(current);
@@ -314,10 +321,12 @@ async function exerciseSleepBoundaries(){
    }else if(settingsActionReadNames.includes(name)){
     const getResult=id=>state.results.find(r=>r.result.requestId===id)?.result;
     const frame=()=>state.calls.findLast(c=>c.cmd==='radial.frame'&&c.args.wheelId===current.wheelId&&c.args.frame.tdp.available);
+    if(steam)assert.equal(cueFor(successor).length,1);
     await until(frame);await sleepFlush();
     const prior=state.nativePower(),oldSettings=structuredClone(state.model),writes=state.writes.length;
     const shared=name==='held-action-shared-settings';
     held=deferred();held.shared=shared;held.skip=name==='held-tdp-final-settings'?1:0;state.settingsRead=held;
+    assert.equal(cueFor(old).length,steam&&post?1:0,'retiring an old read never replays its cue');
     state.ack=true;
     const old=sendIntent(current,'tdp',{value:16});await until(()=>held.entered||getResult(old));
     assert.equal(held.entered,true,'fixture must reach the selected settings checkpoint');
@@ -584,14 +593,15 @@ try{
  source=performanceFrame();result=await intent('pages',{control:'frequencyMHz',value:2300,controlRevision:source.sourceRevision});check(result.outcome.ok&&!result.outcome.feedbackProof&&state.writes.at(-1).patch.manual.frequencyMHz===2300);
  const confirmedCount=state.writes.length;emit('radial.intent',{...owner,intent:result.body});await new Promise(r=>setTimeout(r,5));check(state.writes.length===confirmedCount);
  source=performanceFrame();result=await intent('pages',{control:'coreMode',value:'bigOnly',controlRevision:source.sourceRevision});check(!result.outcome.ok&&state.writes.length===confirmedCount);
- const fanFrame=()=>state.results.filter(r=>r.wheelId===owner.wheelId&&r.result.fan).at(-1)?.result.fan??state.calls.filter(c=>c.cmd==='radial.frame'&&c.args.wheelId===owner.wheelId).at(-1)?.args.frame.fan;
+ const fanFrame=()=>{const args=state.calls.findLast(c=>c.args.wheelId===owner.wheelId&&(c.args.result?.fan||c.args.frame?.fan))?.args;return args?.result?.fan??args?.frame?.fan;};
+ const fanRevision=()=>fanFrame().sourceRevision;
  result=await intent('fanControls',{fanChoice:'soft',fanRevision:'stale'});check(!result.outcome.ok&&state.fan.calls.length===0);
  let fanSource=fanFrame();check(fanSource.available&&fanSource.choice==='off');
  result=await intent('fanControls',{fanChoice:'soft',fanRevision:fanSource.sourceRevision});check(result.outcome.ok&&result.outcome.saved&&result.outcome.pending&&!result.outcome.applied&&result.outcome.proof==='settings-commit'&&result.outcome.feedbackProof==='fan-preset-saved');await until(()=>state.fan.active);check(state.fan.calls.includes('save:soft')&&state.fan.calls.filter(c=>c==='start').length===1);
  const fanCalls=state.fan.calls.length;emit('radial.intent',{...owner,intent:result.body});await new Promise(r=>setTimeout(r,5));check(state.fan.calls.length===fanCalls);
- result=await intent('fanControls',{fanChoice:'invalid',fanRevision:fanFrame().sourceRevision});check(!result.outcome.ok&&state.fan.calls.length===fanCalls);
- state.fan.source.presetCurves.soft[0].dutyPercent++;result=await intent('fanControls',{fanChoice:'aggressive',fanRevision:fanFrame().sourceRevision});check(!result.outcome.ok&&state.fan.calls.length===fanCalls);
- result=await intent('fanControls',{fanChoice:'off',fanRevision:fanFrame().sourceRevision});check(result.outcome.ok&&!result.outcome.applied&&!result.outcome.feedbackProof);await until(()=>state.fan.calls.includes('disable'));check(!state.fan.active);
+ result=await intent('fanControls',{fanChoice:'invalid',fanRevision:fanRevision()});check(!result.outcome.ok&&state.fan.calls.length===fanCalls);
+ state.fan.source.presetCurves.soft[0].dutyPercent++;result=await intent('fanControls',{fanChoice:'aggressive',fanRevision:fanRevision()});check(!result.outcome.ok&&state.fan.calls.length===fanCalls);
+ result=await intent('fanControls',{fanChoice:'off',fanRevision:fanRevision()});check(result.outcome.ok&&!result.outcome.applied&&!result.outcome.feedbackProof&&result.outcome.proof==='fan-off-awaiting-release');await until(()=>cueFor(result.body.requestId).length);check(!state.fan.active&&cueFor(result.body.requestId).length===1&&cueFor(result.body.requestId)[0].result.feedbackProof==='fan-off-released');
  const inputFrame=()=>state.results.filter(r=>r.wheelId===owner.wheelId&&r.result.input).at(-1)?.result.input??state.calls.filter(c=>c.cmd==='radial.frame'&&c.args.wheelId===owner.wheelId).at(-1)?.args.frame.input;
  result=await intent('virtualPad',{inputField:'padPersona',inputValue:'elite',inputRevision:'stale'});check(!result.outcome.ok&&state.input.calls.length===0);
  let inputSource=inputFrame();check(inputSource.available&&inputSource.scope==='global');
@@ -620,7 +630,29 @@ try{
  }finally{stopSource();}
  let release;state.delay={promise:new Promise(r=>release=r)};const before=state.created.length;emit('radial.summon-request',{source:'shortcut'});await until(()=>state.created.length>before);const late=state.created.at(-1).receipt;host.stop();release();await until(()=>state.closed.some(c=>c.wheelId===late.id&&c.nonce===late.nonce));check(true);
  check([...state.handlers.values()].every(v=>v.size===0));
+ check(cueFor(result.body.requestId).length===1&&cueFor(result.body.requestId)[0].result.utilityChoice==='bigpicture');
+ result=await intent('utility-steam',{utilityChoice:'bigpicture',utilityRevision:utilityFrame('steam.controls').sourceRevision});check(result.outcome.ok&&cueFor(result.body.requestId).length===0);
  await exerciseSleepBoundaries();
+ check(cueFor(result.body.requestId).length===1&&cueFor(result.body.requestId)[0].result.utilityChoice==='stop');
+ // Keep the original result immediate, while a newer explicit operation retires the OFF audio ticket.
+ result=await intent('fanControls',{fanChoice:'aggressive',fanRevision:fanRevision()});check(result.outcome.ok);await until(()=>state.fan.ready);await advanceHeartbeat(2000);await sleepFlush();
+ const offHold=deferred();state.fan.offHold=offHold;
+ const retiringOff=await intent('fanControls',{fanChoice:'off',fanRevision:fanRevision()});
+ try{
+  assert.equal(retiringOff.outcome.pending,true,retiringOff.outcome.message);check(cueFor(retiringOff.body.requestId).length===0);await until(()=>offHold.entered);
+  await intent('utility-monitor',{utilityChoice:'A',utilityRevision:utilityFrame('monitor.templates').sourceRevision});
+ }finally{offHold.resolve();}
+ await sleepFlush();check(cueFor(retiringOff.body.requestId).length===0);
+ await advanceHeartbeat(2000);await sleepFlush();
+ result=await intent('fanControls',{fanChoice:'soft',fanRevision:fanRevision()});assert.equal(result.outcome.ok,true,result.outcome.message);await until(()=>state.fan.ready);await advanceHeartbeat(2000);await sleepFlush();
+ const sleepingOff=deferred();state.fan.offHold=sleepingOff;
+ const beforeSleep=await intent('fanControls',{fanChoice:'off',fanRevision:fanRevision()});
+ try{
+  await until(()=>sleepingOff.entered);check(beforeSleep.outcome.pending&&cueFor(beforeSleep.body.requestId).length===0);
+  nativePowerTransition(false);await until(()=>state.closed.some(row=>row.wheelId===owner.wheelId));
+ }finally{sleepingOff.resolve();}
+ await sleepFlush();check(cueFor(beforeSleep.body.requestId).length===0);
+ nativePowerTransition(true);owner=await summon();
  finalReport={pass:true,checks,defaultGateChecks,sleepBoundaries:sleepResults,selectedSleepNames:sleepBoundaryNames,heartbeat:{virtualTime:true,idleObservationMs:120000,idleCallbacks:idleCallbackDelta,normalPeriodMs:2000,slowReadPeakInFlight:1,ownedTimersAfterStop:heartbeatTimers.size},sourceHashes,toolScope:toolScope.report,gateContract:'Actual uiSettings -> setRadialTestingPreference -> syncRadialTestingPreference -> inert native receipt -> actual testingState; no environment bypass or direct ref write',actualConsumer:'src/radial/host.ts',performanceProvider:'memory fixture; real schedule writer separately covered by continuous_performance_selftest',hardwareWrites:0,installedApplicationMutated:false};
  }
 }finally{host.stop();await setRadialTestingPreference(false);assert.equal(isRadialTestingEnabled(),false,'Public contract restores default-closed admission');for(const [input,digest]of Object.entries(sourceHashes))assert.equal(hash(path.join(root,input)),digest,'Source changed: '+input);verifyRadialHostTools(toolScope);if(finalReport){finalReport.restoredAdmissionClosed=true;finalReport.testingRequests=state.testingRequests;const output=process.argv[2];if(output)fs.writeFileSync(output,JSON.stringify(finalReport,null,2));console.log(JSON.stringify({pass:true,checks,defaultGateChecks,restoredAdmissionClosed:true}));}globalThis.setInterval=originalSetInterval;globalThis.clearInterval=originalClearInterval;globalThis.setTimeout=originalSetTimeout;globalThis.clearTimeout=originalClearTimeout;globalThis.localStorage=originalStorage;delete globalThis.__radialHostFixture;}

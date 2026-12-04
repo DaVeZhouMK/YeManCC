@@ -11,6 +11,10 @@ struct OverlayTestAccess {
  static void arm(Overlay& o,const std::string& id,std::int64_t delta=5000){
   o.rememberFeedbackRequest(*o.current,{{"requestId",id},{"expiresAt",o.unixMilliseconds()+delta}});
  }
+ static void armChoice(Overlay& o,const char* id,const char* field,const char* choice){
+  Json intent={{"requestId",id},{"expiresAt",o.unixMilliseconds()+5000}};intent[field]=choice;
+  o.rememberFeedbackRequest(*o.current,intent);
+ }
  static void expire(Overlay& o){o.current->feedbackExpiresAt=o.unixMilliseconds()-1;}
  static void dismiss(Overlay& o){o.current->closing=true;}
 };
@@ -119,6 +123,26 @@ int main(){
   verify("wrongInputProof","input-gyro-off-saved",true,false,"write-ack",L"");
   verify("monitorTemplate","monitor-template-saved",true,false,"settings-commit",L"InnerTabs");
   verify("monitorReplaced","monitor-template-saved",true,false,"superseded",L"");
+  const auto steam=[](const char* id,const char* choice){return Json{{"requestId",id},{"ok",true},{"feedbackOnly",true},{"proof","steam-shell-dispatch"},{"feedbackProof","steam-command-dispatched"},{"utilityChoice",choice}};};
+  for(const auto* choice:{"start","bigpicture","stop"}){
+   const int before=cues;OverlayTestAccess::armChoice(o,choice,"utilityChoice",choice);
+   check(o.result(2,"second",steam(choice,choice))&&!o.result(2,"second",steam(choice,choice))&&cues==before+1&&lastCue==L"DefaultOk",choice);
+   check(o.result(2,"second",{{"requestId",choice},{"ok",true},{"pending",true}})&&cues==before+1,"Steam UI result does not replay acceptance");
+  }
+  int before=cues;OverlayTestAccess::armChoice(o,"wrongChoice","utilityChoice","stop");
+  check(!o.result(2,"second",steam("wrongChoice","start"))&&cues==before,"Steam choice must match the armed action");
+  check(o.result(2,"second",{{"requestId","wrongChoice"},{"ok",false}})&&!o.result(2,"second",steam("wrongChoice","stop"))&&cues==before,"A terminal refusal consumes the Steam request");
+  const auto progress=[](const char* id){return Json{{"requestId",id},{"ok",true},{"proof","fan-off-awaiting-release"},{"pending",true},{"saved",false},{"applied",false}};};
+  const auto off=[](const char* id){return Json{{"requestId",id},{"ok",true},{"feedbackOnly",true},{"proof","fan-release-ack"},{"feedbackProof","fan-off-released"}};};
+  OverlayTestAccess::armChoice(o,"fanOff","fanChoice","off");
+  check(!o.result(2,"second",off("fanOff"))&&o.result(2,"second",progress("fanOff"))&&cues==before,"Fan OFF progress is silent and must arrive before release");
+  check(o.result(2,"second",off("fanOff"))&&!o.result(2,"second",off("fanOff"))&&cues==++before&&lastCue==L"ToggleOff","Only one confirmed release plays OFF");
+  OverlayTestAccess::armChoice(o,"fanLate","fanChoice","off");o.result(2,"second",progress("fanLate"));OverlayTestAccess::expire(o);
+  check(!o.result(2,"second",off("fanLate"))&&cues==before,"Expired fan release is silent");
+  OverlayTestAccess::armChoice(o,"fanPrior","fanChoice","off");o.result(2,"second",progress("fanPrior"));OverlayTestAccess::arm(o,"successor");
+  check(!o.result(2,"second",off("fanPrior"))&&cues==before,"New intent retires the prior fan release");
+  OverlayTestAccess::armChoice(o,"closedFan","fanChoice","off");o.result(2,"second",progress("closedFan"));OverlayTestAccess::dismiss(o);
+  check(!o.result(2,"second",off("closedFan"))&&cues==before,"Closed or suspended wheel drops release");
   check(ymcc::keyfeedback::radialActionCue({{"cue","ToggleOff"}}).empty(),"Renderer cannot send gyro confirmation");
   windowShowFixture::test(check);
   std::cout<<"RADIAL_FEEDBACK_RECEIPT_OK "<<checks<<'\n';

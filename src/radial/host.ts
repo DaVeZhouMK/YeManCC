@@ -190,8 +190,11 @@ export function startRadialHost(router:Router){
       if(isUtilityGroup(item.action)){
         if(typeof v.utilityChoice!=='string'||typeof v.utilityRevision!=='string')throw Error('菜单选项请求无效');
         const group=item.action,observe=<T>(load:(signal?:AbortSignal)=>Promise<T>)=>readPower(signal,load);
+        const onSteamDispatched=group==='steam.controls'?()=>{
+          if(actionAdmitted())void result(true,'',{feedbackOnly:true,proof:'steam-shell-dispatch',feedbackProof:'steam-command-dispatched',utilityChoice:v.utilityChoice}).catch(()=>undefined);
+        }:undefined;
         refreshRetiredAction=()=>{if(signal.aborted)void refreshUtility(s,group);};
-        try{const outcome=await utilityActions.apply(group,{choice:v.utilityChoice,sourceRevision:v.utilityRevision},{generation:s.powerGeneration,checkpoint:()=>utilityCheckpoint(s,expiresAt),readPower:actionPower,checkAdmission,observe});
+        try{const outcome=await utilityActions.apply(group,{choice:v.utilityChoice,sourceRevision:v.utilityRevision},{generation:s.powerGeneration,checkpoint:()=>utilityCheckpoint(s,expiresAt),readPower:actionPower,checkAdmission,observe,onSteamDispatched});
           if(session!==s)return;s.utilities[group]=outcome.frame;await result(true,outcome.notice,{utilities:s.utilities,saved:outcome.saved,applied:outcome.applied,pending:outcome.pending,proof:outcome.proof,
             ...(outcome.feedbackProof&&actionAdmitted()?{feedbackProof:outcome.feedbackProof}:{})});return;
         }catch(error){if(session===s&&!signal.aborted){const next=await utilityActions.read(group,()=>utilityCheckpoint(s),false,observe).catch(()=>({...emptyRadialUtilities()[group],notice:(error as Error).message}));
@@ -207,10 +210,22 @@ export function startRadialHost(router:Router){
       }
       if(item.action==='fan'){
         if(!isRadialFanChoice(v.fanChoice)||typeof v.fanRevision!=='string')throw Error('风扇档位请求无效');
-        try{const outcome=await fanActions.apply({choice:v.fanChoice,sourceRevision:v.fanRevision},{generation:s.powerGeneration,
-          checkpoint:()=>{checkPowerRead(signal);fanCheckpoint(s,expiresAt);},readPower:actionPower});
-          if(session!==s)return;s.fan=outcome.frame;await result(outcome.applied||outcome.saved||outcome.pending===true,outcome.frame.pending?outcome.notice:outcome.frame.notice,{fan:s.fan,saved:outcome.saved,applied:outcome.applied,pending:outcome.pending===true,
-            ...(outcome.feedbackProof&&actionAdmitted()?{proof:'settings-commit',feedbackProof:outcome.feedbackProof}:{})});return;
+        const choice=v.fanChoice,seen=s.seen.size;
+        let releaseCurrent:(()=>boolean)|undefined,offProgress=false;
+        const confirmOff=()=>{
+          if(!offProgress||!releaseCurrent)return;
+          const current=releaseCurrent;releaseCurrent=undefined;
+          if(s.seen.size===seen&&actionAdmitted()&&current())
+            void result(true,'',{feedbackOnly:true,proof:'fan-release-ack',feedbackProof:'fan-off-released'}).catch(()=>undefined);
+        };
+        const onFanOffRelease=choice==='off'?(current:()=>boolean)=>{releaseCurrent=current;confirmOff();}:undefined;
+        try{const outcome=await fanActions.apply({choice,sourceRevision:v.fanRevision},{generation:s.powerGeneration,
+          checkpoint:()=>{checkPowerRead(signal);fanCheckpoint(s,expiresAt);},readPower:actionPower,onFanOffRelease});
+          if(session!==s)return;s.fan=outcome.frame;
+          const awaitRelease=choice==='off'&&outcome.pending===true&&actionAdmitted();
+          const accepted=await result(outcome.applied||outcome.saved||outcome.pending===true,outcome.frame.pending?outcome.notice:outcome.frame.notice,{fan:s.fan,saved:outcome.saved,applied:outcome.applied,pending:outcome.pending===true,
+            ...(outcome.feedbackProof&&actionAdmitted()?{proof:'settings-commit',feedbackProof:outcome.feedbackProof}:awaitRelease?{proof:'fan-off-awaiting-release'}:{})});
+          offProgress=awaitRelease&&accepted===true;confirmOff();return;
         }catch(error){if(session===s)s.fan=await fanActions.read(()=>fanCheckpoint(s)).catch(()=>({...emptyRadialFan(),notice:(error as Error).message}));throw error;}
       }
       if(item.action==='performance'){

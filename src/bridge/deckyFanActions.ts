@@ -16,7 +16,7 @@ export interface FanMirrorOwner {
   applyPreset(preset: FanPreset, nodes: readonly FanNode[]): Promise<FanState>;
   /** Retire an in-flight curve before the mirror submits the latest saved one. */
   stagePendingControlCurve?: (nodes: readonly FanNode[]) => void;
-  disable(): Promise<FanState>;
+  disable(onRelease?: (stillCurrent: () => boolean) => void): Promise<FanState>;
 }
 export interface FanMirrorDeps {
   owner: FanMirrorOwner;
@@ -38,6 +38,7 @@ export interface MirrorMutationContext {
   generation: number;
   checkpoint: () => void;
   readPower?: (load: (signal: AbortSignal) => Promise<PowerLifecycleState>) => Promise<PowerLifecycleState>;
+  onFanOffRelease?: (stillCurrent: () => boolean) => void;
 }
 export interface MirrorActionResult { saved: boolean; applied: boolean; pending?: boolean; notice: string; }
 type StagedFanPreset = { preset: FanPreset; nodes: FanNode[]; ready: Promise<void>; ownerRevision?: number };
@@ -124,7 +125,7 @@ export function createFanMirrorActions(deps: FanMirrorDeps) {
         if (desired === false) {
           // The original owner cancels recovery, restores OEM, and releases the existing lease.
           try {
-            const disabled = deps.owner.disable();
+            const disabled = context.onFanOffRelease ? deps.owner.disable(context.onFanOffRelease) : deps.owner.disable();
             // This synchronous increment belongs to this OFF, so its receipt
             // must not invalidate its own mirror context. Later OFFs still do.
             ownerCancellationRevision = deps.owner.controlCancellationRevision;
@@ -244,6 +245,7 @@ export function createFanMirrorActions(deps: FanMirrorDeps) {
           requested=false;waiting=false;pendingPreset=null;const own=++revision;
           deps.updateActive(false);deps.display({preset:deps.currentPreset(),active:false,pending:true,notice:'开启意图已取消，等待 YMCC 确认交还风扇'});
           const owned:MirrorMutationContext={generation:context.generation,checkpoint:()=>{synchronizeOwnerCancellation();if(own!==revision||!deps.featureAllowed())throw Error('FAN_MIRROR_INTENT_CANCELED');}};
+          if(context.onFanOffRelease)owned.onFanOffRelease=current=>context.onFanOffRelease?.(()=>own===revision&&deps.featureAllowed()&&current());
           acceptedContexts.add(owned);
           void actions.execute(command,args,owned).catch(()=>{if(own===revision)deps.display({preset:deps.currentPreset(),active:false,pending:false,notice:'开启意图已取消；YMCC 风扇交还尚未确认'});});
           return {saved:false,applied:false,pending:true,notice:'开启意图已取消，等待 YMCC 确认交还风扇'};
