@@ -189,11 +189,22 @@ struct NativeGameValveSnapshot {
     unsigned qualificationObservedAt=1,qualificationPower=2,qualificationRulesEpoch=3,qualificationInventory=4;
     unsigned generation=1;
     NativeGameDiscoveryState discoveryState=NativeGameDiscoveryState::Complete;
-    struct {unsigned pid=0;} game;
+    struct {unsigned pid=0;std::uint64_t processCreated=0;} game;
 };
 static std::atomic<std::uint64_t> g_desktopMouseGameLaunches{0},g_desktopMouseGameProofAfterLaunch{0};
 static std::atomic<std::shared_ptr<const NativeGameValveSnapshot>> g_gameValveObservation,g_focusLightFallbackObservation;
 static std::atomic<int> g_mousePolicyMode{0};
+static std::atomic<bool> g_desktopMouseFeeding{false};
+static std::atomic<std::uint64_t> g_gameRulesEpoch{3};
+namespace ymcc::gameInventory { static std::atomic<std::uint64_t> invalidation{4}; }
+static unsigned gameVerdictWakes=0,gameProofRevocations=0;
+static std::uint64_t lastWokenGameGeneration=0;
+static std::function<void()> gameVerdictWakeHook;
+static void mousePolicyWakeConfirmedGame(){
+    ++gameVerdictWakes;lastWokenGameGeneration=g_gameValveObservation.load()->generation;
+    if(gameVerdictWakeHook)gameVerdictWakeHook();
+}
+static void desktopMouseBoundary(){++gameProofRevocations;}
 static std::atomic<std::uint64_t> g_desktopMouseSafety{1},g_desktopMouseFocusEpoch{1};
 static std::atomic<bool> g_desktopMouseBackendSelected{false};
 static std::atomic<bool> g_focusIsolationPrepared{false},g_msiNativeForegroundWaitingForLight{false},g_msiNativeForegroundDesiredUi{false};
@@ -371,6 +382,46 @@ static void testDesktopProofDeadline(){
     need(remaining(end)==0,"an old proof cannot bridge a submitted game launch");
     g_desktopMouseGameProofAfterLaunch=0;
 }
+static void testNoGameRenewalPublication(){
+    const auto oldTick=testTick;
+    for(bool joy:{false,true}){
+        g_desktopMouseBackendSelected=!joy;g_mousePolicyMode=1;
+        g_desktopMouseFeeding=!joy;gameVerdictWakes=gameProofRevocations=0;
+        NativeGameValveSnapshot old;
+        testTick=old.qualificationObservedAt+DesktopGameProofMaxAgeMs+100;
+        auto renewed=old;++renewed.generation;renewed.qualificationObservedAt=static_cast<unsigned>(testTick-1);
+        nativeValveStoreObservation(renewed,&old);
+        need(gameVerdictWakes==1&&lastWokenGameGeneration==renewed.generation&&!gameProofRevocations,
+            "an unchanged empty selection with fresh proof wakes Auto after publishing, without revoking the handoff");
+        auto heartbeat=renewed;++heartbeat.generation;
+        nativeValveStoreObservation(heartbeat,&renewed);
+        need(gameVerdictWakes==1,"an empty heartbeat does not wake Auto");
+        ++heartbeat.qualificationObservedAt;
+        nativeValveStoreObservation(heartbeat,&renewed);
+        need(gameVerdictWakes==1,"renewal of still-current proof does not wake Auto");
+        auto bad=renewed;bad.qualificationInventory=5;
+        nativeValveStoreObservation(bad,&old);
+        need(gameVerdictWakes==1,"an obsolete inventory cannot publish an Auto renewal wake");
+        bad=renewed;bad.qualificationObservedAt=static_cast<unsigned>(testTick+1);
+        nativeValveStoreObservation(bad,&old);
+        need(gameVerdictWakes==1,"a future proof cannot wake Auto");
+        g_desktopMouseGameProofAfterLaunch=renewed.qualificationObservedAt;
+        nativeValveStoreObservation(renewed,&old);
+        need(gameVerdictWakes==1,"a pre-launch proof cannot wake Auto");
+        g_desktopMouseGameProofAfterLaunch=0;
+        g_mousePolicyMode=0;nativeValveStoreObservation(renewed,&old);
+        g_mousePolicyMode=2;nativeValveStoreObservation(renewed,&old);
+        need(gameVerdictWakes==1,"Off and manual On do not inherit the Auto wake");
+        g_mousePolicyMode=1;
+        auto game=renewed;++game.generation;game.game={9,99};
+        const auto revocations=gameProofRevocations;
+        nativeValveStoreObservation(game,&renewed);
+        need(gameVerdictWakes==2&&lastWokenGameGeneration==game.generation&&
+            gameProofRevocations==revocations+(joy?0u:1u),"a confirmed game still wakes immediately and revokes YMCC input");
+    }
+    testTick=oldTick;g_mousePolicyMode=0;g_desktopMouseFeeding=false;g_desktopMouseBackendSelected=false;
+    g_gameValveObservation.store({});
+}
 static void testRenewalRouting(bool joy){
     using Clock=std::chrono::steady_clock;
     Runtime worker;
@@ -400,9 +451,22 @@ static void testRenewalRouting(bool joy){
     auto next=base;next.window=2;
     send(waiting(next));tick=125;send(waiting(next));
     need(stops.load()==1&&starts.load()==1,"aged proof neither stops nor restarts on ordinary focus transitions");
-    send(next);
-    need(until([&]{return worker.state().value("foregroundWindow",std::string{})=="2";})&&starts.load()==1&&stops.load()==1,
-        "a fresh ordinary verdict retains the existing output");
+    // Resolve this pending classification through the shared publisher. No
+    // synthetic focus event may wake the worker between the two observations.
+    NativeGameValveSnapshot expired;
+    auto renewed=expired;++renewed.generation;
+    const auto previousTick=testTick;
+    testTick=expired.qualificationObservedAt+DesktopGameProofMaxAgeMs+100;
+    renewed.qualificationObservedAt=static_cast<unsigned>(testTick-1);
+    const auto publishedAt=Clock::now();
+    set(next);g_desktopMouseBackendSelected=!joy;g_mousePolicyMode=1;
+    gameVerdictWakeHook=[&]{worker.wake();};
+    nativeValveStoreObservation(renewed,&expired);
+    gameVerdictWakeHook={};
+    testTick=previousTick;g_desktopMouseBackendSelected=false;g_mousePolicyMode=0;g_gameValveObservation.store({});
+    need(until([&]{return worker.state().value("foregroundWindow",std::string{})=="2";})&&starts.load()==1&&stops.load()==1&&
+        Clock::now()-publishedAt<std::chrono::milliseconds(ForegroundTransientGraceMs/2),
+        "shared proof completion wakes the worker before grace expires without stopping or starting either provider");
     tick=100;send(waiting(next));
     auto game=waiting(next);game.game=true;
     const auto edge=Clock::now();send(game);
@@ -922,7 +986,7 @@ int main(){try{
     testClaimOutput();
     testLiveFilterReadback();
     testLiveDeviceStack();
-    testDesktopProofDeadline();testRenewalRouting(false);testRenewalRouting(true);
+    testDesktopProofDeadline();testNoGameRenewalPublication();testRenewalRouting(false);testRenewalRouting(true);
     testDesktopProviderGameBoundary();
     testFocusEventStillFencesEnable();
     for(bool joy:{false,true})for(bool tracked:{false,true})testConfirmedGameDuringFocusChurn(joy,tracked);

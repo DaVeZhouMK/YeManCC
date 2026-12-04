@@ -13,7 +13,8 @@ const requestGuard=fs.readFileSync(process.argv[4]??path.join(root,'native/main.
 const consumer=['ascii_lower','inputHostLifecycleWorkIsCleanup','inputHostDeferForDesktopMouse',
   'inputHostDesktopMouseStopped','mousePolicyRelease','focusLightFallbackMatches',
   'desktopMouseGameProofRemaining','desktopMouseGameClear','nativeDesktopMouseClaimOutput',
-  'nativeDesktopMouseColdFocusCurrent','nativeDesktopMouseCommitVisibility'].map(name=>extract(main,name).code)
+  'nativeDesktopMouseColdFocusCurrent','nativeDesktopMouseCommitVisibility',
+  'desktopMouseGameProofRenewed','nativeValveStoreObservation'].map(name=>extract(main,name).code)
   .concat([extract(requestGuard,'nativeDesktopMouseRequestMatches').code.replace('nativeDesktopMouseRequestMatches(', 'testNativeDesktopMouseRequestMatches(')])
   .concat([extract(sampler,'nativeDesktopMouseObserveXinput').code])
   .concat(['nativeDesktopMousePlanContains','nativeDesktopMouseExactXusbRoot','nativeDesktopMouseLateRefreshCurrent',

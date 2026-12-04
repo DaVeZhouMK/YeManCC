@@ -6774,12 +6774,15 @@ struct NativeGameValveSnapshot {
 static NativeGameValveSnapshot g_gameValveTarget;
 // Same elected authority, immutable publication for latency-sensitive focus consumers.
 static std::atomic<std::shared_ptr<const NativeGameValveSnapshot>> g_gameValveObservation;
+static bool desktopMouseGameProofRenewed(const NativeGameValveSnapshot& next,const NativeGameValveSnapshot* previous) noexcept;
 static void nativeValveStoreObservation(const NativeGameValveSnapshot& next,const NativeGameValveSnapshot* previous) {
     g_gameValveObservation.store(std::make_shared<const NativeGameValveSnapshot>(next),std::memory_order_release);
     if(next.game.pid&&next.game.processCreated&&next.qualificationObservedAt&&
        next.discoveryState==NativeGameDiscoveryState::Complete&&
        (!previous||previous->game.pid!=next.game.pid||previous->game.processCreated!=next.game.processCreated||
         previous->discoveryState!=NativeGameDiscoveryState::Complete||!previous->qualificationObservedAt))
+        mousePolicyWakeConfirmedGame();
+    else if(desktopMouseGameProofRenewed(next,previous))
         mousePolicyWakeConfirmedGame();
     if(!g_desktopMouseFeeding.load(std::memory_order_acquire)||!previous||previous->game.pid||
        previous->discoveryState!=NativeGameDiscoveryState::Complete||!previous->qualificationObservedAt)return;
@@ -70206,6 +70209,23 @@ static std::uint64_t desktopMouseGameProofRemaining(const NativeGameValveSnapsho
 static bool desktopMouseGameClear(const NativeGameValveSnapshot* snapshot,ULONGLONG now,
                                   std::uint64_t rules,std::uint64_t power,std::uint64_t inventory) noexcept {
     return desktopMouseGameProofRemaining(snapshot,now,rules,power,inventory,false)!=0;
+}
+
+static bool desktopMouseGameProofRenewed(const NativeGameValveSnapshot& next,const NativeGameValveSnapshot* previous) noexcept {
+    // An unchanged empty selection has no later game-target change event.
+    // Wake Auto only when a newer proof actually replaces an expired one.
+    if(!previous||next.game.pid||previous->game.pid||
+       previous->discoveryState!=NativeGameDiscoveryState::Complete||!previous->qualificationObservedAt||
+       next.qualificationObservedAt<=previous->qualificationObservedAt||
+       next.qualificationRulesEpoch!=previous->qualificationRulesEpoch||
+       next.qualificationPower!=previous->qualificationPower||next.qualificationInventory!=previous->qualificationInventory||
+       g_mousePolicyMode.load(std::memory_order_relaxed)!=1||
+       (!g_desktopMouseBackendSelected.load(std::memory_order_relaxed)&&!nativeDesktopMouseSupported()))return false;
+    const auto now=GetTickCount64();
+    return now>=previous->qualificationObservedAt&&
+        now-previous->qualificationObservedAt>=ymcc::mousePolicy::DesktopGameProofMaxAgeMs&&
+        desktopMouseGameClear(&next,now,g_gameRulesEpoch.load(std::memory_order_acquire),currentPowerGeneration(),
+            ymcc::gameInventory::invalidation.load(std::memory_order_acquire));
 }
 
 static bool desktopMouseSteamAppId(std::wstring_view id) {
