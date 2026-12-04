@@ -6,12 +6,13 @@ import path from 'node:path';
 import {spawnSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
 import {calibrationToolchainPreamble} from './fixtures/hc_reviewed_calibration/toolchain.mjs';
-const rulesOnly=process.argv.includes('--game-rules-only');
+const ruleEditOnly=process.argv.includes('--game-rule-edit-only');
+const rulesOnly=ruleEditOnly||process.argv.includes('--game-rules-only');
 const startupOnly=process.argv.includes('--startup-config-only');
 if(rulesOnly&&startupOnly)throw Error('Choose only one native configuration scope');
 if(process.env.YMCC_GAME_RULES_SOURCE&&!rulesOnly)throw Error('YMCC_GAME_RULES_SOURCE requires --game-rules-only');
 const rulesCase=Object.hasOwn(process.env,'YMCC_GAME_RULES_CASE')?process.env.YMCC_GAME_RULES_CASE:null;
-if(rulesCase!==null&&(!rulesOnly||!rulesCase))throw Error('YMCC_GAME_RULES_CASE requires --game-rules-only and a nonempty exact case name');
+if(rulesCase!==null&&(!rulesOnly||ruleEditOnly||!rulesCase))throw Error('YMCC_GAME_RULES_CASE requires --game-rules-only and a nonempty exact case name');
 const sourceOverride=rulesOnly?process.env.YMCC_GAME_RULES_SOURCE:startupOnly?process.env.YMCC_STARTUP_CONFIG_SOURCE:null;
 const sourceSelection=sourceOverride?(rulesOnly?'YMCC_GAME_RULES_SOURCE':'YMCC_STARTUP_CONFIG_SOURCE'):'default-mainline';
 const root=process.cwd(),sourcePath=sourceOverride?path.resolve(sourceOverride):path.join(root,'native/main.cpp'),sourceBytes=fs.readFileSync(sourcePath),source=sourceBytes.toString('utf8');
@@ -34,12 +35,20 @@ const raw=rulesOnly?'':fn('ymSettingsReadRaw');
 const utf8Functions=fn('W2U')+'\n'+source.match(/^static std::string W2U\(const std::wstring& w\).*$/m)[0];
 const ruleNames=['trim_ascii','sgBaseName','sgNamePatternMatches','sgNameExcludedBy'].map(fn).join('\n\n');
 function ipcBody(name){const start=source.indexOf('    ipc_on("'+name+'",');if(start<0)throw Error('Missing native IPC '+name);const begin=source.indexOf('{',start),end=source.indexOf('\n    });',begin);if(end<0)throw Error('Missing IPC end');return source.slice(begin+1,end)}
+function ruleEditPublishSource(){
+ const sync=source.indexOf('// ── 同步路径（原行为）──');
+ const post=source.indexOf('        ipc_post_json(targetChildId, resp);',sync);
+ const end=source.indexOf('        if (libraryCompleted) ipc_post_json(targetChildId,',post);
+ const asyncGate=fn('ipc_cmd_async');
+ if(sync<0||post<0||end<0||!asyncGate.includes('if (cmd == "game.rules.set") return false;'))throw Error('Rule edit must use the ordered synchronous publisher');
+ return source.slice(post,end);
+}
 const pathWire=rulesOnly?fn('U2W'):fn('normalizeWindowsPathForCompare')+'\n'+fn('sameWindowsPath')+'\n'+fn('U2W')+'\nstatic const std::wstring POWER_CONTROL_DIR=L"fixture-native-root";\n'+['location','read','reset'].map(name=>'static json fixtureSettings'+name+'(const json& a){'+ipcBody('settings.'+name)+'\n}').join('\n');
 
 const ruleOwnerNames=["nativeGameRulesDiskStamp", "nativeGameRulesDiskStampEquals", "nativeCustomExeStem", "nativeConfiguredGameExes", "nativeReadGameRulesSnapshotLocked", "nativeGameRulesUnknownLocked", "nativeReconcileGameRulesLocked", "nativeWriteGameRulesLocked"];
 const ruleStamp=source.slice(source.indexOf("struct NativeGameRulesFileStamp {"),source.indexOf("\n};",source.indexOf("struct NativeGameRulesFileStamp {"))+3);
 const ruleOwner=ruleStamp+"\nstatic std::vector<NativeGameRulesFileStamp> g_gameRulesDiskStamp;static bool g_gameRulesDiskStampReady=false;\n"+ruleOwnerNames.map(fn).join("\n\n");
-let cpp=(rulesOnly?'#define YMCC_FIXTURE_RULES_ONLY\n':'')+String.raw`#define NOMINMAX
+let cpp=(rulesOnly?'#define YMCC_FIXTURE_RULES_ONLY\n':'')+(ruleEditOnly?'#define YMCC_FIXTURE_RULE_EDIT_ONLY\n':'')+String.raw`#define NOMINMAX
 #include <windows.h>
 #include <string>
 #include <array>
@@ -106,7 +115,12 @@ struct FixtureFxSound { void configure(bool){} };static FixtureFxSound g_fxSound
 static bool fxSoundRecoveryEnabled(){return false;}
 static void appendNativeLifecycleLog(const char*,const json&){}
 #ifdef YMCC_FIXTURE_RULES_ONLY
+#ifdef YMCC_FIXTURE_RULE_EDIT_ONLY
+static unsigned ruleMouseChanges=0;
+static void mousePolicyGameContextChanged(){++ruleMouseChanges;}
+#else
 static void mousePolicyGameContextChanged(){}
+#endif
 // This storage-only fixture has no active Steam recovery control. Preserve the
 // synchronous publication leaf; this is not cancellation-owner coverage.
 static void steamOriginalRecoveryBusinessCommit(bool,const std::function<void()>& publication){publication();}
@@ -139,7 +153,15 @@ static unsigned fixtureRuleJournalProbes=0;
 static bool fixtureRuleJournalPath(const std::wstring& p){return p==SG_DIR+L"\\game-rules.transaction.json"||p==SG_DIR+L"\\game-rules.transaction.before.json";}
 static std::mutex g_gameRulesMx;static std::atomic<unsigned long long> g_gameRulesEpoch{1};
 static unsigned ruleEvents=0;
+#ifdef YMCC_FIXTURE_RULE_EDIT_ONLY
+static json ruleEvent;
+static json ruleReply;
+static std::string rulePublicationOrder;
+static void ipc_post_json(int, const json& payload){ruleReply=payload.at("result");rulePublicationOrder+='R';}
+static void ipc_emit(const char* name,const json& payload){++ruleEvents;ruleEvent={{"name",name},{"payload",payload}};rulePublicationOrder+='E';}
+#else
 static void ipc_emit(const char*,const json&){++ruleEvents;}
+#endif
 static const wchar_t* SG_BLACKLIST[]={
 #include "game_detection_blacklist_entries.h"
 };
@@ -197,7 +219,14 @@ static BOOL fixtureGetAttributes(LPCWSTR p,GET_FILEEX_INFO_LEVELS,LPVOID target)
 #define ReleaseMutex fixtureReleaseMutex
 #define CloseHandle fixtureCloseHandle
 #define GetFileAttributesExW fixtureGetAttributes
-`+(rulesOnly?'':guard+'\nstatic json ymSettingsSection(const char* section);\n'+names.map(body).join('\n\n'))+'\n'+pathWire+'\n'+ruleNames+'\n'+rulesPrefix+rulesFunctions.map(fn).join('\n\n')+'\n'+ruleOwner+'\nstatic json fixtureRuleSet(const json& a){'+ipcBody('game.rules.set')+'\n}'+String.raw`
+`+(rulesOnly?'':guard+'\nstatic json ymSettingsSection(const char* section);\n'+names.map(body).join('\n\n'))+'\n'+pathWire+'\n'+ruleNames+'\n'+rulesPrefix+rulesFunctions.map(fn).join('\n\n')+'\n'+ruleOwner+'\nstatic json fixtureRuleHandler(const json& a){'+ipcBody('game.rules.set')+'\n}'+(ruleEditOnly?`
+static json fixtureRuleSet(const json& args){
+ const std::string cmd="game.rules.set";
+ const int targetChildId=0;
+ json resp={{"result",fixtureRuleHandler(args)}};
+ ${ruleEditPublishSource()}
+ return ruleReply;
+}`:'\nstatic json fixtureRuleSet(const json& a){return fixtureRuleHandler(a);}')+String.raw`
 #undef CloseHandle
 #undef DeleteFileW
 #undef CreateMutexW
@@ -221,7 +250,142 @@ static json disk(){return json::parse(files.at(YM_SETTINGS_FILE));}
 static bool commit(const json& next){return ymSettingsWriteDocument(next.dump(),nullptr,&base);}
 #endif
 static void require(bool v){if(!v)throw std::runtime_error("invariant failed");}
-int main(int argc,char** argv){const bool selected=argc>1&&std::string(argv[1])=="--game-rules-only";const auto* exactCase=std::getenv("YMCC_GAME_RULES_CASE");if(exactCase&&(!selected||!*exactCase)){std::cerr<<"Invalid exact game-rule case selection";return 2;}json cases=json::array();auto check=[&](const char* name,std::function<void()> f){if(selected&&std::string(name).find("game rules")==std::string::npos&&std::string(name).find("game-rule")==std::string::npos)return;if(exactCase&&std::string(name)!=exactCase)return;reset();try{f();cases.push_back({{"name",name},{"ok",true}});}catch(const std::exception& e){cases.push_back({{"name",name},{"ok",false},{"error",e.what()}});}};
+int main(int argc,char** argv){const bool selected=argc>1&&std::string(argv[1])=="--game-rules-only";const auto* exactCase=std::getenv("YMCC_GAME_RULES_CASE");if(exactCase&&(!selected||!*exactCase)){std::cerr<<"Invalid exact game-rule case selection";return 2;}json cases=json::array();auto check=[&](const char* name,std::function<void()> f){
+#ifdef YMCC_FIXTURE_RULE_EDIT_ONLY
+ if(!std::string_view(name).starts_with("game-rule edit: "))return;
+ ruleMouseChanges=0;ruleEvent=nullptr;ruleReply=nullptr;rulePublicationOrder.clear();
+#endif
+ if(selected&&std::string(name).find("game rules")==std::string::npos&&std::string(name).find("game-rule")==std::string::npos)return;if(exactCase&&std::string(name)!=exactCase)return;reset();try{f();cases.push_back({{"name",name},{"ok",true}});}catch(const std::exception& e){cases.push_back({{"name",name},{"ok",false},{"error",e.what()}});}};
+
+#ifdef YMCC_FIXTURE_RULE_EDIT_ONLY
+ const auto editArgs=[](const char* kind,const std::string& rule,bool present,bool black,bool white){
+  return json{{"edit",{{"kind",kind},{"rule",rule},{"present",present},{"expected",{{"blacklist",black},{"whitelist",white}}}}}};
+ };
+ const auto requireQuiet=[] {require(ruleEvents==0&&ruleMouseChanges==0&&journalWrites==0);};
+ const auto requireSnapshot=[](const json& result,json blacklist,json whitelist) {
+  require(result.at("blacklist")==blacklist&&result.at("whitelist")==whitelist&&result.at("applicationCategories").is_object());
+ };
+ const auto requireChanged=[](json result) {
+  require(result.at("ok")==true&&result.at("changed")==true&&!result.contains("conflict")&&ruleEvents==1&&ruleMouseChanges==1&&journalWrites==2);
+  require(rulePublicationOrder=="RE");
+  result.erase("ok");result.erase("changed");
+  require(ruleEvent.at("name")=="game.rules.changed"&&ruleEvent.at("payload")==result);
+ };
+ const auto requireUserReads=[] {
+  // Once in the existing forced reconcile and once as normalized user lists.
+  for(const auto& p:{SG_GAME_PLAYER_BLACKLIST,SG_GAME_WHITELIST})
+   require(std::count(fixtureRuleReadPaths.begin(),fixtureRuleReadPaths.end(),p)==2);
+ };
+ check("game-rule edit: rejects malformed and mixed requests before disk reads",[&]{
+  const auto valid=editArgs("whitelist","sample",true,false,false);
+  std::vector<json> rejected={{{"edit",nullptr}},{{"edit",json::array()}},{{"edit",json::object()}}};
+  for(const auto* key:{"blacklist","whitelist","other"}){auto a=valid;a[key]=nullptr;rejected.push_back(a);}
+  for(const auto* key:{"kind","rule","present","expected"}){auto a=valid;a["edit"].erase(key);rejected.push_back(a);}
+  const std::vector<std::pair<const char*,json>> invalidFields={{"kind",17},{"kind","all"},{"kind","Whitelist"},{"rule",false},
+    {"present",1},{"present","false"},{"expected",json::array()},{"expected",{{"blacklist",false}}},
+    {"expected",{{"blacklist",0},{"whitelist",false}}},{"expected",{{"blacklist",false},{"whitelist","true"}}},
+    {"expected",{{"blacklist",false},{"whitelist",false},{"other",false}}},{"unknown",true}};
+  for(const auto& [key,value]:invalidFields){auto a=valid;a["edit"][key]=value;rejected.push_back(a);}
+  for(const auto& value:std::vector<std::string>{""," \t ","add#comment","a\nb","a\rb","a\tb",std::string("a\0b",3),
+      "\xc0\x80","@exe:broken",std::string(1024*1024+1,'a')})
+   rejected.push_back(editArgs("whitelist",value,true,false,false));
+  files[SG_GAME_PLAYER_BLACKLIST]="unrelated\n";
+  const auto before=files;
+  for(const auto& a:rejected){const auto result=fixtureRuleSet(a);require(result.at("ok")==false&&result.at("error").is_string()&&!result.contains("conflict"));}
+  require(files==before&&rawReads==0);requireQuiet();
+ });
+ check("game-rule edit: non-round-tripping alias cannot silently compare under a different stored key",[&]{
+  const auto first=sgNormalizeGameRule("unstable .exe");
+  require(first==L"unstable "&&sgNormalizeGameRule(W2U(first))==L"unstable");
+  files[SG_GAME_WHITELIST]="unstable\n";
+  const auto before=files;
+  const auto result=fixtureRuleSet(editArgs("whitelist","unstable .exe",false,false,true));
+  require(result.at("ok")==false&&result.at("error").is_string()&&!result.contains("conflict"));
+  require(files==before&&rawReads==0);requireQuiet();
+ });
+ check("game-rule edit: conflicts on the other list even when target is already absent",[&]{
+  files[SG_GAME_PLAYER_BLACKLIST]="other\n";
+  files[SG_GAME_WHITELIST]="sample\n";
+  const auto before=files;
+  const auto result=fixtureRuleSet(editArgs("blacklist","C:\\Games\\SAMPLE.ExE",false,false,false));
+  require(result.at("ok")==false&&result.at("conflict")==true&&result.at("error").is_string());
+  requireSnapshot(result,json::array({"other"}),json::array({"sample"}));
+  require(files==before);requireQuiet();requireUserReads();
+ });
+ check("game-rule edit: conflicts on target before returning a duplicate no-op",[&]{
+  files[SG_GAME_WHITELIST]="sample\n";
+  const auto before=files;
+  const auto result=fixtureRuleSet(editArgs("whitelist","sample",true,false,false));
+  require(result.at("ok")==false&&result.at("conflict")==true);
+  requireSnapshot(result,json::array(),json::array({"sample"}));
+  require(files==before);requireQuiet();requireUserReads();
+ });
+ check("game-rule edit: duplicate does not transfer a key already in both lists",[&]{
+  files[SG_GAME_PLAYER_BLACKLIST]="sample\n";
+  files[SG_GAME_WHITELIST]="sample\n";
+  const auto before=files;
+  const auto result=fixtureRuleSet(editArgs("whitelist","sample",true,true,true));
+  require(result.at("ok")==true&&result.at("changed")==false);
+  requireSnapshot(result,json::array({"sample"}),json::array({"sample"}));
+  require(files==before);requireQuiet();requireUserReads();
+ });
+ check("game-rule edit: a matching pattern is not exact membership",[&]{
+  files[SG_GAME_PLAYER_BLACKLIST]="sample*\n";
+  const auto before=files;
+  const auto result=fixtureRuleSet(editArgs("blacklist","sample",false,false,false));
+  require(result.at("ok")==true&&result.at("changed")==false);
+  requireSnapshot(result,json::array({"sample*"}),json::array());
+  require(files==before);requireQuiet();requireUserReads();
+ });
+ check("game-rule edit: system-covered blacklist add keeps the whitelist override",[&]{
+  files[SG_GAME_SYSTEM_BLACKLIST]="sample*\n";
+  files[SG_GAME_WHITELIST]="sample\n";
+  const auto before=files;
+  const auto result=fixtureRuleSet(editArgs("blacklist","sample",true,false,true));
+  require(result.at("ok")==true&&result.at("changed")==false);
+  requireSnapshot(result,json::array(),json::array({"sample"}));
+  require(files==before);requireQuiet();requireUserReads();
+ });
+ check("game-rule edit: single-list add does not materialize missing counterpart",[&]{
+  files[SG_GAME_SYSTEM_BLACKLIST]="sample\n";
+  const auto result=fixtureRuleSet(editArgs("whitelist"," SAMPLE.exe ",true,false,false));
+  requireChanged(result);requireSnapshot(result,json::array(),json::array({"sample"}));
+  require(files[SG_GAME_WHITELIST]=="sample\n"&&!files.count(SG_GAME_PLAYER_BLACKLIST));
+ });
+ check("game-rule edit: single-list removal leaves counterpart bytes and membership intact",[&]{
+  files[SG_GAME_PLAYER_BLACKLIST]="sample\nstay\n";
+  files[SG_GAME_WHITELIST]="# keep exact bytes\r\nsample\r\n";
+  const auto result=fixtureRuleSet(editArgs("blacklist","sample",false,true,true));
+  requireChanged(result);requireSnapshot(result,json::array({"stay"}),json::array({"sample"}));
+  require(files[SG_GAME_WHITELIST]=="# keep exact bytes\r\nsample\r\n");
+ });
+ check("game-rule edit: adding whitelist transfers only the normalized key",[&]{
+  files[SG_GAME_PLAYER_BLACKLIST]="sample\nsample*\nshared\n";
+  files[SG_GAME_WHITELIST]="shared\n";
+  const auto result=fixtureRuleSet(editArgs("whitelist","C:\\Games\\SAMPLE.ExE",true,true,false));
+  requireChanged(result);requireSnapshot(result,json::array({"sample*","shared"}),json::array({"shared","sample"}));
+ });
+ check("game-rule edit: adding blacklist preserves remaining managed ownership",[&]{
+  files[SG_GAME_WHITELIST]="manual\n# BEGIN YMCC custom-steam-library managed rules\nsample\nkeep\n# END YMCC custom-steam-library managed rules\n";
+  const auto result=fixtureRuleSet(editArgs("blacklist","sample",true,false,true));
+  requireChanged(result);requireSnapshot(result,json::array({"sample"}),json::array({"manual","keep"}));
+  require(files[SG_GAME_WHITELIST]=="manual\n# BEGIN YMCC custom-steam-library managed rules\nkeep\n# END YMCC custom-steam-library managed rules\n");
+ });
+ check("game-rule edit: literal repeated-exe alias transfers the exact literal key",[&]{
+  files[SG_GAME_PLAYER_BLACKLIST]="sample\n@exe:sample.exe.exe\n";
+  const auto result=fixtureRuleSet(editArgs("whitelist","SAMPLE.EXE.EXE",true,true,false));
+  requireChanged(result);requireSnapshot(result,json::array({"sample"}),json::array({"@exe:sample.exe.exe"}));
+ });
+ check("game-rule edit: second-file failure rolls back a transfer and emits nothing",[&]{
+  files[SG_GAME_PLAYER_BLACKLIST]="old-black\nnew-white\n";
+  files[SG_GAME_WHITELIST]="";
+  const auto before=files;
+  failWhiteNew=true;
+  const auto result=fixtureRuleSet(editArgs("whitelist","new-white",true,true,false));
+  require(result.at("ok")==false&&result.at("error").is_string()&&!result.contains("changed"));
+  require(files==before&&journalWrites>0&&ruleEvents==0&&ruleMouseChanges==0);
+ });
+#endif
 
 #ifndef YMCC_FIXTURE_RULES_ONLY
  check("native location response exposes exact effective settings paths",[]{auto r=fixtureSettingslocation({});require(r["directory"]==W2U(POWER_CONTROL_DIR)&&r["file"]==W2U(YM_SETTINGS_FILE)&&r["backup"]==W2U(YM_SETTINGS_BACKUP_FILE));});
@@ -604,7 +768,7 @@ const rulesIdentity=rulesOnly?{
  selectedCase:rulesCase,selectionSpec:rulesCase!==null?pin(rulesSpecPath):null,
  extractedClosure:rulesClosure,generatedCppSha256:digest(cpp),runner:pin(new URL(import.meta.url)),node:pin(process.execPath),
  repositoryInputs:['native/game_original_rules_lease.h','native/monitor_identity.h','native/game_rule_literal.h','native/game_application_catalog.h','native/game_library_blacklist_entries.h','native/game_detection_blacklist_entries.h','native/game_rule_file_guard.h','deps/json/json.hpp','tools/fixtures/hc_reviewed_calibration/toolchain.mjs'].map(p=>pin(path.join(root,p))),
- ports:['original in-memory filesystem/raw read/atomic write ports','fixed sgSelfBase() == L"yemancc"','real FilesGuard with counted CreateMutexW/WaitForSingleObject/ReleaseMutex/CloseHandle','precise create/wait failure ports; real WAIT_ABANDONED from joined mutex-owning thread','rulesOnly inert mousePolicyGameContextChanged notification'],
+ ports:['original in-memory filesystem/raw read/atomic write ports','fixed sgSelfBase() == L"yemancc"','real FilesGuard with counted CreateMutexW/WaitForSingleObject/ReleaseMutex/CloseHandle','precise create/wait failure ports; real WAIT_ABANDONED from joined mutex-owning thread',ruleEditOnly?'counted mouse and IPC notifications':'rulesOnly inert mousePolicyGameContextChanged notification'],
  unselectedSettingsGroupCompiled:false,
  compileEnvironment:{CL:process.env.CL||null,_CL_:process.env._CL_||null,LINK:process.env.LINK||null,VSLANG:process.env.VSLANG||null}
 }:{};

@@ -245,6 +245,114 @@ async function gameRulesBackFeedback(page,input,expected){
   assert.equal(await panel.getAttribute('data-gp-expanded'),'false');
   assert.deepEqual(await page.evaluate(()=>window.__fixture.gameRulesFeedback.writes),[]);
 }
+async function gameRuleEditFeedback(page,input,expected){
+  await page.evaluate(()=>{window.__fixture.gameRulesFeedback={allowEdits:true,holdRead:true,lists:{blacklist:['blocked'],whitelist:['allowed']},writes:[],picks:0};});
+  const panel=page.locator('[data-gp-game-rules]');
+  const entry=panel.locator('[data-gp-game-rules-entry]');
+  const body=panel.locator('[data-gp-game-rules-body]');
+  const pick=key=>body.locator(`[data-gp-rule-focus="${key}"]`);
+  const active=el=>el.evaluate(node=>node===document.activeElement);
+  const sounds=()=>page.evaluate(()=>window.__sectionFeedback.sounds.slice());
+  const clear=()=>page.evaluate(()=>{window.__sectionFeedback.sounds.length=0;});
+  const writes=()=>page.evaluate(()=>window.__fixture.gameRulesFeedback.writes);
+  const pending=kind=>page.waitForFunction(kind=>!!window.__fixture.gameRulesFeedback['release'+kind],kind);
+  const release=(kind,value)=>page.evaluate(([kind,value])=>window.__fixture.gameRulesFeedback['release'+kind](value),[kind,value]);
+  const idle=()=>body.locator('xpath=self::*[@aria-busy="false"]').waitFor();
+  const draft=pick('manual-input'), confirm=pick('manual-confirm'), file=pick('file-add');
+  const row=label=>body.getByRole('button',{name:new RegExp(`移除.* ${label}\\.exe`)});
+  const status=text=>body.locator('.game-rules-message').filter({hasText:text}).waitFor();
+  const nav=async (direction,to)=>{
+    assert.deepEqual(await input(`nav-${direction}`),expected('BasicNav'));
+    assert.equal(await active(to),true,`Direction ${direction} must reach the expected control`);
+  };
+  await input('edit-game');await panel.waitFor();
+  await input('nav-down');await nav('down',entry);
+  assert.deepEqual(await input('confirm'),expected('DefaultOk'));
+  await body.waitFor();await pending('Read');
+  assert.equal(await active(pick('current-blacklist')),true,'Pending load must not change the initial row');
+  assert.deepEqual(await input('confirm'),[],'No A cue when the rule snapshot is still unknown');
+  assert.deepEqual(await writes(),[]);
+  await release('Read',false);await status('读取黑白名单失败');
+  assert.deepEqual(await input('confirm'),[]);await pending('Read');
+  await release('Read',true);await idle();
+  assert.deepEqual(await writes(),[],'Snapshot recovery must not repeat the write');
+  await page.evaluate(()=>{window.__fixture.gameRulesFeedback.holdRead=false;});
+
+  await nav('right',pick('current-whitelist'));await nav('down',pick('editor-whitelist'));
+  assert.deepEqual(await input('confirm'),expected('DefaultOk'));
+  await nav('down',row('allowed'));
+  assert.deepEqual(await input('confirm'),[],'Removal must not sound before save');
+  await pending('Write');
+  assert.deepEqual(await input('confirm'),[],'Repeated A during save is silent');
+  assert.deepEqual(await writes(),[{edit:{kind:'whitelist',rule:'allowed',present:false,expected:{blacklist:false,whitelist:true}}}]);
+  await release('Write','saved');await row('allowed').waitFor({state:'detached'});await idle();
+  assert.equal(await active(draft),true,'Removing the last rule keeps focus inside the editor');
+  assert.deepEqual(await sounds(),expected('DefaultOk'),'Successful removal, without a second sound from restored focus');
+
+  await draft.fill('blocked.exe');await nav('right',confirm);
+  assert.deepEqual(await input('confirm'),[]);await pending('Write');
+  await page.evaluate(()=>window.__fixture.gameRulesFeedback.lists.blacklist.push('unrelated'));
+  await release('Write','saved');await row('blocked').waitFor();await idle();
+  assert.deepEqual(await sounds(),expected('DefaultOk'));
+  assert.deepEqual(await page.evaluate(()=>window.__fixture.gameRulesFeedback.lists),{blacklist:['unrelated'],whitelist:['blocked']});
+  await draft.fill('blocked.exe');await clear();await confirm.tap();
+  assert.equal((await writes()).length,2,'Duplicate rule is a local no-op');
+  assert.deepEqual(await sounds(),[]);
+
+  await draft.fill('contended.exe');await draft.press('Enter');await pending('Write');
+  await page.evaluate(()=>window.__fixture.gameRulesFeedback.lists.blacklist.push('contended'));
+  await release('Write','saved');await status('请核对后重试');
+  assert.equal(await draft.inputValue(),'contended.exe');
+  assert.deepEqual(await sounds(),[],'Conflict does not confirm or automatically resubmit');
+  assert.equal((await writes()).length,3);
+  await draft.press('Enter');await pending('Write');await release('Write','saved');await row('contended').waitFor();
+  assert.deepEqual(await sounds(),expected('DefaultOk'),'An explicit retry honors the fresh membership for both lists');
+
+  await nav('down',file);assert.deepEqual(await input('confirm'),[]);await pending('Pick');
+  await release('Pick',null);await idle();
+  assert.deepEqual(await sounds(),[]);assert.equal((await writes()).length,4);
+  await clear();await file.tap();await pending('Pick');
+  await release('Pick','C:\\Fixture\\Picked.exe');await pending('Write');assert.deepEqual(await sounds(),[]);
+  await release('Write','saved');await row('picked').waitFor();assert.deepEqual(await sounds(),expected('DefaultOk'));
+
+  await draft.fill('broken.exe');await clear();await confirm.tap();await pending('Write');
+  await release('Write','malformed');await status('保存名单失败');
+  assert.deepEqual(await sounds(),[],'Claimed changes without matching state are not accepted');
+  await confirm.tap();await idle();assert.equal((await writes()).length,6,'Reload after a bad receipt is not an implicit second write');
+  await confirm.tap();await pending('Write');await release('Write','system');await status('名单未变更');
+  assert.deepEqual(await sounds(),[]);
+
+  await draft.fill('covered.exe');await confirm.tap();await pending('Write');
+  await page.evaluate(()=>{const modal=document.createElement('div');modal.id='rules-test-cover';modal.dataset.gpModal='';modal.style='position:fixed;inset:0;z-index:99999';document.body.append(modal);});
+  await release('Write','saved');await idle();assert.deepEqual(await sounds(),[]);
+  await page.evaluate(()=>document.getElementById('rules-test-cover').remove());
+
+  await draft.fill('stale-power.exe');await draft.focus();await nav('right',confirm);
+  assert.deepEqual(await input('confirm',[2,2,9]),[]);
+  await pending('Write');await release('Write','saved');await row('stale-power').waitFor();
+  assert.deepEqual(await sounds(),[],'A stale input stamp cannot borrow the current sound scope');
+  await page.evaluate(()=>window.__sectionFeedback.setSound(false));
+  await draft.fill('muted.exe');await confirm.tap();await pending('Write');
+  await release('Write','saved');await row('muted').waitFor();
+  assert.deepEqual(await sounds(),[],'Disabling sound does not block a real save');
+  await page.evaluate(()=>window.__sectionFeedback.setSound(true));
+
+  await draft.fill('old-owner.exe');await confirm.tap();await pending('Write');
+  assert.deepEqual(await input('back'),expected('BasicNav'));
+  assert.deepEqual(await input('back'),expected('BasicNav'));
+  await entry.tap();await body.waitFor();await clear();
+  await release('Write','saved');await idle();
+  assert.deepEqual(await sounds(),[],'Old edit does not confirm in a reopened panel');
+  assert.equal(await active(pick('current-blacklist')),true);
+
+  await nav('right',pick('current-whitelist'));assert.deepEqual(await input('confirm'),[]);
+  await pending('Write');await release('Write','saved');await idle();
+  assert.deepEqual(await sounds(),expected('DefaultOk'));
+  await nav('left',pick('current-blacklist'));assert.deepEqual(await input('confirm'),[]);
+  await pending('Write');await release('Write','saved');await body.waitFor({state:'detached'});
+  await page.evaluate(()=>window.__setPolicyGame(null));
+  assert.deepEqual(await sounds(),expected('DefaultOk'),'Own rule receipt confirms before recognition retires the current game');
+}
 async function diagnosticControlsFeedback(page,input,expected){
   const diagnostics=page.locator('[data-settings-section="diagnostics"]');
   const appearance=page.locator('[data-settings-section="appearance"]');
@@ -3655,7 +3763,7 @@ async function wallpaperPositionFeedback(page,input,expected){
 }
 try{
   browser=await chromium.launch({headless:true,executablePath:process.env.YMCC_UI_BROWSER_EXE||'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'});
-  for(const height of [720,800])for(const [route,mode] of [['/fan'],['/sleep'],['/settings'],['/settings','wallpaper-position'],['/settings','theme-covered'],['/button-mapping'],['/button-mapping','shortcuts'],['/button-mapping','calibration'],['/touch-mouse'],['/gyro-motion'],['/schedule','dedicated'],['/schedule','top'],['/schedule','rules'],['/schedule','simulation'],['/schedule','choices'],['/schedule','choices-conflicts'],['/schedule','choices-ccd'],['/rtss'],['/radial'],['/steam'],['/steam','wallpaper'],['/quick','scanner'],['/quick','trainer-feedback'],['/quick','game-speed'],['/quick','game-refresh'],['/quick','game-menu'],['/quick','game-controls'],['/quick','shell-handoff'],['/quick','opti'],['/quick','lossless'],['/quick','music'],['/quick','music-volume'],['/quick','launch-menu'],['/quick','display-topology']]){
+  for(const height of [720,800])for(const [route,mode] of [['/fan'],['/sleep'],['/settings'],['/settings','wallpaper-position'],['/settings','theme-covered'],['/button-mapping'],['/button-mapping','shortcuts'],['/button-mapping','calibration'],['/touch-mouse'],['/gyro-motion'],['/schedule','dedicated'],['/schedule','top'],['/schedule','rules'],['/schedule','rules-edit'],['/schedule','simulation'],['/schedule','choices'],['/schedule','choices-conflicts'],['/schedule','choices-ccd'],['/rtss'],['/radial'],['/steam'],['/steam','wallpaper'],['/quick','scanner'],['/quick','trainer-feedback'],['/quick','game-speed'],['/quick','game-refresh'],['/quick','game-menu'],['/quick','game-controls'],['/quick','shell-handoff'],['/quick','opti'],['/quick','lossless'],['/quick','music'],['/quick','music-volume'],['/quick','launch-menu'],['/quick','display-topology']]){
     if(routeFilter&&route!==routeFilter)continue;
     if(modeFilter&&mode!==modeFilter)continue;
     const name=`${route}${mode?' '+mode:''} 1280x${height}`;
@@ -3740,6 +3848,7 @@ try{
         }
         const trigger=mode==='top'?page.getByRole('button',{name:'删除当前游戏专属配置'}):page.locator('[data-performance-remove]');
         if(mode==='rules')await gameRulesBackFeedback(page,input,expected);
+        else if(mode==='rules-edit')await gameRuleEditFeedback(page,input,expected);
         else if(mode==='scanner')await valueScannerFeedback(page,input,expected);
         else if(mode==='trainer-feedback')await trainerMenuFeedback(page,input,expected);
         else if(mode==='game-speed')await gameSpeedFeedback(page,input,expected);

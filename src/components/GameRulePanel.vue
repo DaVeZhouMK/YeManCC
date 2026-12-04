@@ -3,10 +3,11 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { dialog, keyboard } from '@/bridge/api';
 import AppIcon from '@/components/AppIcon.vue';
 import { focusGamepadElement } from '@/gamepad/focus';
+import { isControlAvailable, topGamepadModal } from '@/gamepad/controlScope';
 import { detectedGameName, type DetectedGame } from '@/bridge/gamedetect';
-import { gameRuleNameFromPath, getGameRules, setGameRuleList, type GameRuleList, type GameRulesSnapshot } from '@/bridge/gameRules';
+import { editGameRule, gameRuleNameFromPath, getGameRules, type GameRuleList, type GameRulesSnapshot } from '@/bridge/gameRules';
 import { tryAcquireQuickAction } from '@/bridge/quickActionLock';
-import { captureKeyFeedbackGamepadPower, feedbackOnGamepadReturn } from '@/bridge/keyFeedback';
+import { captureKeyFeedbackActivationPower, captureKeyFeedbackGamepadPower, feedbackOnGamepadReturn, sendKeyFeedback } from '@/bridge/keyFeedback';
 
 const props = defineProps<{ game: DetectedGame | null; open: boolean }>();
 const emit = defineEmits<{
@@ -23,8 +24,13 @@ const panel = ref<HTMLElement | null>(null);
 const rules = ref<GameRulesSnapshot>({ blacklist: [], whitelist: [] });
 const draft = ref('');
 const busy = ref(false);
+const ready = ref(false);
+const reading = ref(false);
+const pickerBusy = ref(false);
 const error = ref('');
 const message = ref('');
+const editing = computed(() => busy.value || pickerBusy.value);
+let ownerEpoch = 0, readEpoch = 0;
 
 const currentRule = computed(() => {
   const raw = props.game?.path || props.game?.name || '';
@@ -44,67 +50,145 @@ function status(messageText = '', errorText = ''): void {
 }
 
 async function loadRules(): Promise<void> {
-  if (!props.open) return;
+  if (!props.open || reading.value) return;
+  const read = ++readEpoch;
+  const current = () => props.open && readEpoch === read;
+  ready.value = false;
+  reading.value = true;
   try {
-    rules.value = await getGameRules();
+    const snapshot = await getGameRules();
+    if (current()) {
+      rules.value = snapshot;
+      ready.value = true;
+      error.value = '';
+    }
   } catch (e) {
-    status('', `读取黑白名单失败：${(e as Error).message}`);
+    if (current()) status('', `读取黑白名单失败：${(e as Error).message}`);
+  } finally {
+    if (current()) reading.value = false;
   }
 }
 
-function openEditor(kind: EditorKind): void {
+function canEdit(): boolean {
+  if (editing.value) return false;
+  if (ready.value) return true;
+  void loadRules();
+  return false;
+}
+
+function visibleOwner(target: HTMLElement): boolean {
+  const modal = topGamepadModal(document);
+  return target.isConnected && isControlAvailable(target) &&
+    (!modal || modal.contains(target));
+}
+
+function captureRuleAction(event: MouseEvent | KeyboardEvent) {
+  const button = event.currentTarget;
+  if (!(button instanceof HTMLElement) || !visibleOwner(button)) return null;
+  const owner = ownerEpoch;
+  return { button, power: captureKeyFeedbackActivationPower(event), current: () => props.open && owner === ownerEpoch };
+}
+type RuleAction = NonNullable<ReturnType<typeof captureRuleAction>>;
+
+function changePanel(event: MouseEvent, closing = false): void {
+  const button = event.currentTarget;
+  if (!(button instanceof HTMLElement) || !visibleOwner(button)) return;
+  const power = captureKeyFeedbackActivationPower(event), next = !props.open;
+  // A closing footer disappears; its surviving header owns this explicit fold.
+  const target = closing ? panel.value?.querySelector<HTMLElement>('[data-gp-game-rules-entry]') : button;
+  if (closing) emit('close');
+  else emit('toggle');
+  void nextTick(() => {
+    if (power && target && props.open === next && visibleOwner(target)) sendKeyFeedback('DefaultOk', target, power);
+  });
+}
+
+function openEditor(kind: EditorKind, event: MouseEvent): void {
+  const action = captureRuleAction(event);
+  if (!action || editing.value) return;
+  ++ownerEpoch;
   editorOpen.value = editorOpen.value === kind ? null : kind;
   draft.value = '';
   error.value = '';
-  void loadRules();
+  if (action.power) sendKeyFeedback('DefaultOk', action.button, action.power);
+  if (!ready.value) void loadRules();
 }
 
-async function saveRule(kind: GameRuleList, rawValue: string, allowPath = false): Promise<void> {
-  const value = rawValue.trim();
-  if (!value || busy.value) return;
+async function writeRule(kind: GameRuleList, rule: string, present: boolean, action: RuleAction): Promise<void> {
+  if (!action.current() || !visibleOwner(action.button) || !canEdit()) return;
+  const before = rules.value;
+  if (before[kind].includes(rule) === present) return;
+  const removedIndex = present ? -1 : before[kind].indexOf(rule);
   const release = tryAcquireQuickAction(`top-game-rule-${kind}`);
   if (!release) {
     status('', '已有其它快捷操作正在执行，请稍候');
     return;
   }
+  ++readEpoch;
   busy.value = true;
   try {
-    const trimmed = value.trim();
-    // 手动输入只接受进程名；文件选择器会传入完整路径，先取文件名再规范化。
-    if (!trimmed || (!allowPath && /[\\/]/.test(trimmed)) || /[*?]/.test(trimmed)) {
-      status('', '请输入有效的进程名');
+    const result = await editGameRule(kind, rule, present, before);
+    if (!action.current()) return;
+    rules.value = result.snapshot;
+    if (!present && !result.snapshot[kind].includes(rule)) void nextTick(() => restoreRemovedFocus(kind, removedIndex, action));
+    if (result.status === 'conflict') {
+      status('', '这条规则已被其他入口更改，请核对后重试');
       return;
     }
-    const baseName = trimmed.split(/[\\/]/).pop() || trimmed;
-    const rule = gameRuleNameFromPath(baseName);
-    if (!rule || rule.includes('*')) return;
-    const values = rules.value[kind].includes(rule)
-      ? rules.value[kind]
-      : [...rules.value[kind], rule];
-    rules.value = await setGameRuleList(kind, values);
-    draft.value = '';
-    status(`已添加${kind === 'blacklist' ? '黑名单' : '白名单'}：${displayRuleName(rule)}`);
+    if (result.status === 'unchanged') {
+      status('名单未变更');
+      return;
+    }
+    if (action.power && visibleOwner(action.button)) sendKeyFeedback('DefaultOk', action.button, action.power);
+    if (present) draft.value = '';
+    status(`已${present ? '添加' : '移除'}${kind === 'blacklist' ? '黑名单' : '白名单'}：${displayRuleName(rule)}`);
     emit('changed', {
       kind,
       value: rule,
-      currentBlacklisted: kind === 'blacklist' && rule === currentRule.value,
+      currentBlacklisted: present && kind === 'blacklist' && rule === currentRule.value,
     });
   } catch (e) {
-    status('', `保存${kind === 'blacklist' ? '黑名单' : '白名单'}失败：${(e as Error).message}`);
+    if (action.current()) {
+      ready.value = false;
+      status('', `保存名单失败：${(e as Error).message}`);
+    }
   } finally {
     busy.value = false;
     release();
   }
 }
 
-async function addCurrentToBlacklist(): Promise<void> {
-  if (!currentRule.value || busy.value) return;
-  await saveRule('blacklist', currentRule.value);
+function restoreRemovedFocus(kind: GameRuleList, removedIndex: number, action: RuleAction): void {
+  if (!action.current() || editorOpen.value !== kind ||
+      (document.activeElement !== action.button && document.activeElement !== document.body)) return;
+  const editor = panel.value?.querySelector<HTMLElement>(`[data-gp-rule-editor-kind="${kind}"]`);
+  if (!editor || !visibleOwner(editor)) return;
+  const items = editor.querySelectorAll<HTMLElement>('[data-gp-rule-focus="rule-item"]');
+  const next = items[Math.min(removedIndex, items.length - 1)] || editor.querySelector<HTMLElement>('[data-gp-rule-focus="manual-input"]');
+  if (next) focusGamepadElement(next);
 }
 
-async function addCurrentToWhitelist(): Promise<void> {
-  if (!currentRule.value || busy.value) return;
-  await saveRule('whitelist', currentRule.value);
+function toggleRule(kind: GameRuleList, rule: string, present: boolean, event: MouseEvent): void {
+  const action = captureRuleAction(event);
+  if (rule && action) void writeRule(kind, rule, present, action);
+}
+
+function saveDraft(kind: GameRuleList, raw: string, action: RuleAction, allowPath = false): void {
+  const value = raw.trim();
+  if (!value) return;
+  if ((!allowPath && /[\\/]/.test(value)) || /[*?]/.test(value)) {
+    status('', '请输入有效的进程名');
+    return;
+  }
+  try {
+    const rule = gameRuleNameFromPath(value.split(/[\\/]/).pop() || value);
+    if (rule) void writeRule(kind, rule, true, action);
+  } catch (e) { status('', (e as Error).message); }
+}
+
+function confirmDraft(event: MouseEvent | KeyboardEvent): void {
+  const action = captureRuleAction(event);
+  if (editorOpen.value && action && canEdit()) saveDraft(editorOpen.value, draft.value, action);
 }
 
 async function summonTouchKeyboard(): Promise<void> {
@@ -113,53 +197,28 @@ async function summonTouchKeyboard(): Promise<void> {
   await keyboard.open().catch(() => undefined);
 }
 
-async function chooseRuleExecutable(): Promise<void> {
-  if (!editorOpen.value || busy.value) return;
+async function chooseRuleExecutable(event: MouseEvent): Promise<void> {
+  const action = captureRuleAction(event);
+  if (!editorOpen.value || !action || !canEdit()) return;
   const kind = editorOpen.value;
+  let picked: string | null;
+  pickerBusy.value = true;
   try {
-    const picked = await dialog.openFile([
+    picked = await dialog.openFile([
       { name: '可执行程序', extensions: ['exe'] },
     ]);
-    if (!picked) return;
-    await saveRule(kind, picked, true);
   } catch (e) {
-    status('', `打开程序选择器失败：${(e as Error).message}`);
-  }
-}
-
-async function removeRule(kind: GameRuleList, value: string): Promise<void> {
-  if (busy.value) return;
-  const removedIndex = rules.value[kind].indexOf(value);
-  const release = tryAcquireQuickAction(`top-game-rule-remove-${kind}`);
-  if (!release) {
-    status('', '已有其它快捷操作正在执行，请稍候');
+    if (action.current()) status('', `打开程序选择器失败：${(e as Error).message}`);
     return;
-  }
-  busy.value = true;
-  try {
-    rules.value = await setGameRuleList(kind, rules.value[kind].filter((item) => item !== value));
-    nextTick(() => {
-      const editor = document.querySelector<HTMLElement>(`[data-gp-rule-editor-kind="${kind}"]`);
-      const items = editor
-        ? Array.from(editor.querySelectorAll<HTMLElement>('[data-gp-rule-focus="rule-item"]'))
-        : [];
-      const next = items[Math.min(Math.max(removedIndex, 0), Math.max(items.length - 1, 0))]
-        || editor?.querySelector<HTMLElement>('[data-gp-rule-focus="manual-input"]');
-      if (next) focusGamepadElement(next);
-    });
-    status(`已移除${kind === 'blacklist' ? '黑名单' : '白名单'}：${displayRuleName(value)}`);
-    emit('changed', { kind, value });
-  } catch (e) {
-    status('', `移除名单失败：${(e as Error).message}`);
   } finally {
-    busy.value = false;
-    release();
+    pickerBusy.value = false;
   }
+  if (picked && action.current() && visibleOwner(action.button)) saveDraft(kind, picked, action, true);
 }
 
 function focusOpenedBody(): void {
   nextTick(() => {
-    const first = document.querySelector<HTMLElement>(
+    const first = panel.value?.querySelector<HTMLElement>(
       '[data-gp-game-rules-body] button:not(:disabled), [data-gp-game-rules-body] select:not(:disabled), [data-gp-game-rules-body] input:not(:disabled), [data-gp-game-rules-body] [tabindex]:not([tabindex="-1"])',
     );
     if (first) focusGamepadElement(first);
@@ -197,12 +256,14 @@ function onBack(): void {
   if (!props.open) return;
   const origin = backOrigin();
   if (editorOpen.value) {
+    ++ownerEpoch;
     const closingKind = editorOpen.value;
     const pid = props.game?.pid, processCreated = props.game?.processCreated;
     editorOpen.value = null;
     draft.value = '';
     error.value = '';
     message.value = '';
+    if (!ready.value && !busy.value) void loadRules();
     nextTick(() => {
       if (!props.open || editorOpen.value || pid !== props.game?.pid || processCreated !== props.game?.processCreated) return;
       const editorButton = panel.value?.querySelector<HTMLElement>(
@@ -216,7 +277,11 @@ function onBack(): void {
   emit('close');
 }
 
-watch(() => [props.open, props.game?.pid, props.game?.processCreated], (next, previous) => {
+watch(() => [props.open, props.game?.pid, props.game?.processCreated, props.game?.path, props.game?.identityGeneration], (_next, previous) => {
+  ++ownerEpoch;
+  ++readEpoch;
+  ready.value = false;
+  reading.value = false;
   if (props.open) {
     rulesBack = null;
     editorOpen.value = null;
@@ -237,6 +302,8 @@ onMounted(() => {
 });
 
 onBeforeUnmount(() => {
+  ++ownerEpoch;
+  ++readEpoch;
   window.removeEventListener('game-quick-rules-back', onBack);
 });
 </script>
@@ -257,7 +324,8 @@ onBeforeUnmount(() => {
       data-gp-game-row="rules-entry"
       tabindex="0"
       :aria-expanded="open"
-      @click.stop="emit('toggle')"
+      data-key-feedback-own-cue
+      @click.stop="changePanel($event)"
     >
       <div>
         <AppIcon name="list" class="game-rules-head-icon" />
@@ -269,21 +337,21 @@ onBeforeUnmount(() => {
 
     <!-- 与专属配置使用同一套二级气泡展开动画，避免打开时突然跳出。 -->
     <Transition name="custom-submenu-pop" @before-leave="disableLeavingBody">
-      <div v-if="open" class="game-rules-body" data-gp-game-rules-body>
+      <div v-if="open" class="game-rules-body" data-gp-game-rules-body :aria-busy="reading || editing">
       <div v-if="currentRule" class="game-rule-actions game-rule-current-actions" data-gp-group="game-rule-current-actions">
-        <button type="button" class="danger" data-gp-game-row="rules-current" data-gp-rule-focus="current-blacklist" :disabled="busy || !currentRule" @click="addCurrentToBlacklist">
+        <button type="button" class="danger" data-gp-game-row="rules-current" data-gp-rule-focus="current-blacklist" data-key-feedback-own-cue @click="toggleRule('blacklist', currentRule, true, $event)">
           <AppIcon name="close" />排除到黑名单
         </button>
-        <button type="button" class="allow" data-gp-game-row="rules-current" data-gp-rule-focus="current-whitelist" :disabled="busy || !currentRule" @click="addCurrentToWhitelist">
+        <button type="button" class="allow" data-gp-game-row="rules-current" data-gp-rule-focus="current-whitelist" data-key-feedback-own-cue @click="toggleRule('whitelist', currentRule, true, $event)">
           <AppIcon name="check" />添加到白名单
         </button>
       </div>
 
       <div class="game-rule-actions game-rule-editor-actions" data-gp-group="game-rule-editor-actions">
-        <button type="button" data-gp-game-row="rules-editor" data-gp-rule-focus="editor-blacklist" :class="{ active: editorOpen === 'blacklist' }" :disabled="busy" @click="openEditor('blacklist')">
+        <button type="button" data-gp-game-row="rules-editor" data-gp-rule-focus="editor-blacklist" data-key-feedback-own-cue :class="{ active: editorOpen === 'blacklist' }" @click="openEditor('blacklist', $event)">
           <AppIcon name="list" />编辑黑名单
         </button>
-        <button type="button" data-gp-game-row="rules-editor" data-gp-rule-focus="editor-whitelist" :class="{ active: editorOpen === 'whitelist' }" :disabled="busy" @click="openEditor('whitelist')">
+        <button type="button" data-gp-game-row="rules-editor" data-gp-rule-focus="editor-whitelist" data-key-feedback-own-cue :class="{ active: editorOpen === 'whitelist' }" @click="openEditor('whitelist', $event)">
           <AppIcon name="list" />编辑白名单
         </button>
       </div>
@@ -294,7 +362,7 @@ onBeforeUnmount(() => {
           <small>{{ rules[editorOpen].length }} 项</small>
         </div>
         <div v-if="rules[editorOpen].length" class="game-rule-list">
-          <button v-for="item in rules[editorOpen]" :key="`${editorOpen}-${item}`" type="button" class="game-rule-item" data-gp-game-row="rules-dropdown" data-gp-rule-focus="rule-item" :aria-label="`移除${editorOpen === 'blacklist' ? '黑名单' : '白名单'}规则 ${displayRuleName(item)}`" :disabled="busy" @click="removeRule(editorOpen!, item)">
+          <button v-for="item in rules[editorOpen]" :key="`${editorOpen}-${item}`" type="button" class="game-rule-item" data-gp-game-row="rules-dropdown" data-gp-rule-focus="rule-item" data-key-feedback-own-cue :aria-label="`移除${editorOpen === 'blacklist' ? '黑名单' : '白名单'}规则 ${displayRuleName(item)}`" @click="toggleRule(editorOpen!, item, false, $event)">
             <span>{{ displayRuleName(item) }}</span>
             <AppIcon name="trash" />
           </button>
@@ -309,17 +377,17 @@ onBeforeUnmount(() => {
             type="text"
             placeholder="手动输入进程名按回车确认"
             @focus="void summonTouchKeyboard()"
-            @keydown.enter.prevent="saveRule(editorOpen!, draft)"
+            @keydown.enter.prevent="confirmDraft"
           />
-          <button type="button" class="game-rule-confirm" data-gp-rule-focus="manual-confirm" data-gp-row="4" data-gp-col="1" :disabled="busy" @click="saveRule(editorOpen!, draft)">确认</button>
+          <button type="button" class="game-rule-confirm" data-gp-rule-focus="manual-confirm" data-gp-row="4" data-gp-col="1" data-key-feedback-own-cue @click="confirmDraft">确认</button>
         </div>
-        <button type="button" class="game-rule-pick" data-gp-rule-focus="file-add" data-gp-row="5" data-gp-col="0" :disabled="busy" @click="chooseRuleExecutable"><AppIcon name="plus" />添加</button>
+        <button type="button" class="game-rule-pick" data-gp-rule-focus="file-add" data-gp-row="5" data-gp-col="0" data-key-feedback-own-cue @click="chooseRuleExecutable"><AppIcon name="plus" />添加</button>
       </div>
 
       <div v-if="message || error" class="game-rules-message" :class="{ error: !!error }">{{ error || message }}</div>
 
       <div class="game-rules-bottom-actions" data-gp-group="game-rules-bottom-actions" data-gp-game-row="rules-footer">
-        <button type="button" class="rules-close-bottom" data-gp-rule-focus="rules-close" @click="emit('close')"><span class="controller-key" data-controller-key="B">B</span>关闭页面</button>
+        <button type="button" class="rules-close-bottom" data-gp-rule-focus="rules-close" data-key-feedback-own-cue @click="changePanel($event, true)"><span class="controller-key" data-controller-key="B">B</span>关闭页面</button>
       </div>
       </div>
     </Transition>

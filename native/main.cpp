@@ -71249,13 +71249,16 @@ static ymcc::mousePolicy::Context mouseModeObserveForeground() {
     return classified;
 }
 
-static json sgGameRulesSnapshot() {
-    json blacklist = json::array();
-    for (const auto& rule : sgGamePlayerBlacklist())
-        blacklist.push_back(W2U(rule));
-    json whitelist = json::array();
-    for (const auto& rule : sgGameWhitelist())
-        whitelist.push_back(W2U(rule));
+static json sgGameRulesSnapshot(const std::vector<std::wstring>* currentBlacklist = nullptr,
+                                const std::vector<std::wstring>* currentWhitelist = nullptr) {
+    const auto serialize = [](const std::vector<std::wstring>& rules) {
+        json list = json::array();
+        for (const auto& rule : rules)
+            list.push_back(W2U(rule));
+        return list;
+    };
+    auto blacklist = currentBlacklist ? serialize(*currentBlacklist) : serialize(sgGamePlayerBlacklist());
+    auto whitelist = currentWhitelist ? serialize(*currentWhitelist) : serialize(sgGameWhitelist());
     return json{
         {"blacklist", std::move(blacklist)},
         {"whitelist", std::move(whitelist)},
@@ -79522,6 +79525,7 @@ static bool admitLosslessControl(const json& args, ymcc::sleeppower::SharedPower
 
 // ── 异步白名单：只放「无 UI、无全局可变状态、纯本地计算/IO」的命令 ──
 static bool ipc_cmd_async(const std::string& cmd) {
+    if (cmd == "game.rules.set") return false; // Rule-edit receipt and change notice share the WebView owner.
     if (cmd == "settings.quickApps.write" || cmd == "settings.fanPreset.write") return true; // File IO must stay off the UI in every mode.
     if(cmd=="gamepad.setLed" && std::string(ymccFamilyName(g_machineIdentity.family))=="ayanero")return true;
     // Memory-only observation/cancel must retain one ordered WebView owner,
@@ -80695,6 +80699,16 @@ static void ipc_dispatch(ICoreWebView2* sourceView, LPCWSTR raw) {
             if (dt >= 1) traceLog("IPC %-28s ui   exec=%llums", cmd.c_str(), (unsigned long long)dt);
         }
         ipc_post_json(targetChildId, resp);
+        if (cmd == "game.rules.set" && args.contains("edit")) {
+            const auto result = resp.find("result");
+            if (result != resp.end() && result->value("ok", false) && result->value("changed", false)) {
+                // Let the originating control receive its receipt before recognition refresh can dismiss it.
+                result->erase("ok");
+                result->erase("changed");
+                ipc_emit("game.rules.changed", std::move(*result));
+                mousePolicyGameContextChanged();
+            }
+        }
         if (libraryCompleted) ipc_post_json(targetChildId,
             {{"event","customSteamLibrary.mutationCompleted"},{"data",{{"ticket",libraryTicket}}}});
     } catch (...) {}
@@ -86698,6 +86712,80 @@ static void reg_shell_app() {
         ymcc::gamerules::FilesGuard coordinated(SG_DIR);
         const bool hasBlacklist = a.contains("blacklist");
         const bool hasWhitelist = a.contains("whitelist");
+        if (a.contains("edit")) {
+            if (hasBlacklist || hasWhitelist)
+                return json{{"ok", false}, {"error", "不能混用单条编辑和整名单保存"}};
+            const auto invalidEdit = [] { return json{{"ok", false}, {"error", "单条名单编辑格式无效"}}; };
+            const auto& edit = a["edit"];
+            if (a.size() != 1 || !edit.is_object() || edit.size() != 4 ||
+                !edit.contains("kind") || !edit["kind"].is_string() ||
+                !edit.contains("rule") || !edit["rule"].is_string() ||
+                !edit.contains("present") || !edit["present"].is_boolean() ||
+                !edit.contains("expected") || !edit["expected"].is_object())
+                return invalidEdit();
+            const auto& kind = edit["kind"];
+            const auto& expected = edit["expected"];
+            if ((kind != "blacklist" && kind != "whitelist") || expected.size() != 2 ||
+                !expected.contains("blacklist") || !expected["blacklist"].is_boolean() ||
+                !expected.contains("whitelist") || !expected["whitelist"].is_boolean())
+                return invalidEdit();
+
+            std::wstring rule;
+            try {
+                const auto& text = edit["rule"].get_ref<const std::string&>();
+                sgValidateGameRuleText(text);
+                if (text.find_first_of("\r\n#") != std::string::npos) return invalidEdit();
+                rule = sgNormalizeGameRule(text);
+                // A saved rule must read back as the same normalized key.
+                if (rule.empty() || sgNormalizeGameRule(W2U(rule)) != rule) return invalidEdit();
+                (void)sgGameRuleFileContent({rule});
+            } catch (const std::runtime_error&) { return invalidEdit(); }
+
+            nativeReconcileGameRulesLocked(true);
+            auto blacklist = sgGamePlayerBlacklist();
+            auto whitelist = sgGameWhitelist();
+            const auto black = std::find(blacklist.begin(), blacklist.end(), rule);
+            const auto white = std::find(whitelist.begin(), whitelist.end(), rule);
+            const bool inBlacklist = black != blacklist.end(), inWhitelist = white != whitelist.end();
+            if (inBlacklist != expected["blacklist"].get<bool>() || inWhitelist != expected["whitelist"].get<bool>()) {
+                auto result = sgGameRulesSnapshot(&blacklist, &whitelist);
+                result["ok"] = false;
+                result["conflict"] = true;
+                result["error"] = "名单条目已更改，请重试";
+                return result;
+            }
+
+            const bool editBlacklist = kind == "blacklist";
+            const bool present = edit["present"].get<bool>();
+            if (present == (editBlacklist ? inBlacklist : inWhitelist) ||
+                (present && editBlacklist && sgNameExcludedBy(rule, sgGameSystemBlacklist()))) {
+                auto result = sgGameRulesSnapshot(&blacklist, &whitelist);
+                result["ok"] = true;
+                result["changed"] = false;
+                return result;
+            }
+
+            auto& target = editBlacklist ? blacklist : whitelist;
+            const std::wstring* onlyPath = editBlacklist ? &SG_GAME_PLAYER_BLACKLIST : &SG_GAME_WHITELIST;
+            if (present) {
+                target.push_back(rule);
+                if (editBlacklist ? inWhitelist : inBlacklist) {
+                    // Transfer the exact key, not other matches or overlaps.
+                    if (editBlacklist) whitelist.erase(white);
+                    else blacklist.erase(black);
+                    onlyPath = nullptr;
+                }
+            } else {
+                target.erase(editBlacklist ? black : white);
+            }
+            if (!nativeWriteGameRulesLocked([&]{return sgWriteGameRuleFiles(blacklist, whitelist, onlyPath);}))
+                return json{{"ok", false}, {"error", editBlacklist ? "黑名单保存失败" : "白名单保存失败"}};
+
+            auto snapshot = sgGameRulesSnapshot();
+            snapshot["ok"] = true;
+            snapshot["changed"] = true;
+            return snapshot;
+        }
         if (hasBlacklist == hasWhitelist)
             return json{{"ok", false}, {"error", "只允许同时编辑一个名单"}};
 

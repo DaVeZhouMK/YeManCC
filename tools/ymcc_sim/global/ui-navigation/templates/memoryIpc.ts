@@ -398,6 +398,11 @@ export async function invoke(cmd:string,args:any={}){
   const png=fixture().monitorUnderlayPicker.png;
   return {exitCode:0,stdout:`${atob(png).length}|1|${png}`,stderr:''};
  }
+ if(cmd==='dialog.openFile'&&fixture()?.gameRulesFeedback?.allowEdits){
+  const rules=fixture().gameRulesFeedback;
+  rules.picks++;
+  return new Promise(resolve=>{rules.releasePick=(value:string|null)=>{delete rules.releasePick;resolve(value);};});
+ }
  if(cmd==='dialog.openFile')return fixture().selectedBackground||null;
  if(cmd==='dialog.openFolder'&&fixture().musicFeedback)return 'C:/fixture/music';
  if(cmd==='music.setFolder'&&fixture().musicFeedback)return {enabled:true,folder:args.folder,baseUrl:'https://music-assets.invalid/',reloadRecommended:false,volume:0.8,mode:'sequential'};
@@ -797,8 +802,28 @@ export async function invoke(cmd:string,args:any={}){
  }
  if(fixture()?.gameRulesFeedback){
   const rules=fixture().gameRulesFeedback;
-  if(cmd==='game.rules.get')return structuredClone(rules.lists);
-  if(cmd==='game.rules.set'){rules.writes.push(structuredClone(args));return {ok:false,error:'Unexpected rule write'};}
+  if(cmd==='game.rules.get'){
+   if(rules.holdRead){
+    const successful=await new Promise(resolve=>{rules.releaseRead=(value:boolean)=>{delete rules.releaseRead;resolve(value);};});
+    if(!successful)throw Error('Rule read refused');
+   }
+   return structuredClone(rules.lists);
+  }
+  if(cmd==='game.rules.set'){
+   rules.writes.push(structuredClone(args));
+   if(!rules.allowEdits||!args.edit)return {ok:false,error:'Unexpected rule write'};
+   const reply=await new Promise(resolve=>{rules.releaseWrite=(value:string)=>{delete rules.releaseWrite;resolve(value);};});
+   const {kind,rule,present,expected}=args.edit;
+   const other=kind==='blacklist'?'whitelist':'blacklist';
+   const snapshot=()=>structuredClone(rules.lists);
+   if(reply==='malformed')return {...snapshot(),ok:true,changed:true};
+   if(reply==='contradictory')return {...snapshot(),ok:true,changed:true,conflict:true};
+   if(rules.lists[kind].includes(rule)!==expected[kind]||rules.lists[other].includes(rule)!==expected[other])return {...snapshot(),ok:false,conflict:true};
+   if(reply==='system')return {...snapshot(),ok:true,changed:false};
+   rules.lists[kind]=rules.lists[kind].filter((v:string)=>v!==rule);
+   if(present){rules.lists[kind].push(rule);rules.lists[other]=rules.lists[other].filter((v:string)=>v!==rule);}
+   return {...snapshot(),ok:true,changed:true};
+  }
  }
  if(cmd.includes('gamepad.state'))return getLastGamepadState();
  if(cmd==='shortcut.recording.set')return {active:args.active===true,reason:'simulator'};
