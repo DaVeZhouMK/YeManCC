@@ -1,5 +1,6 @@
 #include "mouse_mode_policy.h"
 #include <algorithm>
+#include <bit>
 #include <deque>
 #include <iostream>
 #include <optional>
@@ -40,10 +41,12 @@ static json mouseModeStateLocked(){return {{"on",ymccHeld.load()||joyRunning.loa
 struct NativeDesktopMouseRequest {
     static constexpr int kFresh=1,kOutputClaimed=2;
     std::wstring reader;
+    std::uint64_t power=0;
     mutable std::atomic<int> input{0};
     mutable std::atomic<bool> topologyDirty{false};
     mutable std::atomic<std::uint64_t> topologyNotice{0},topologyChecked{0};
     mutable std::atomic<std::uint64_t> refreshedAt{0};
+    mutable std::uint64_t missingSince=0;
     mutable void (*afterTopologyRead)(const NativeDesktopMouseRequest&,bool)=nullptr;
     bool startupTopologyReady() const noexcept {
         const bool ready=topologyChecked.load()==topologyNotice.load();
@@ -96,7 +99,8 @@ static bool hidHideContainsPath(const std::vector<std::wstring>& list,const std:
     return std::find(list.begin(),list.end(),std::wstring(path.begin(),path.end()))!=list.end();
 }
 static std::string hidHideInverseApplicationListState(const std::string& raw){return raw;}
-static std::uint64_t GetTickCount64(){return 900;}
+static std::uint64_t testTick=900;
+static std::uint64_t GetTickCount64(){return testTick;}
 using ULONGLONG=std::uint64_t;
 enum class NativeGameDiscoveryState { Complete, Pending };
 struct NativeGameValveSnapshot {
@@ -118,10 +122,75 @@ static bool steamLightGamepadFallbackRequired(){return steamFallback;}
 static bool focusLightNoGameQualified(std::uint64_t){return qualified;}
 static unsigned queued=0;
 static void msiNativeForegroundQueue(){++queued;}
+using DWORD=unsigned long;
+namespace ymcc {
+struct VirtualOutputSourceWindow {std::uint64_t readStartedTick=899,readPowerGeneration=2;unsigned readTopologyGeneration=3;};
+static bool virtualOutputSourceCurrent(const VirtualOutputSourceWindow& w,std::uint64_t,std::uint64_t power,unsigned topology){
+    return w.readPowerGeneration==power&&w.readTopologyGeneration==topology;
+}
+}
+static std::uint64_t currentPowerGeneration(){return 2;}
+static std::atomic<unsigned> g_xinputSlotIdentityEpoch{4},g_xinputTopologyEpoch{3};
+static std::atomic<DWORD> g_xinputSlotReprobeMask{0};
+static DWORD g_xinputSlotUnknownMask=0,g_xinputVirtualEndpointMask=0,testBoundMask=1;
+struct InputHostFallbackXinputRead {ymcc::VirtualOutputSourceWindow window;DWORD physicalMask=1;unsigned identity=4;};
+struct NativeDesktopMouseCandidate {std::wstring route;std::uint64_t power,episode,ticket;unsigned identity,topology;bool singlePad;};
+static std::atomic<std::shared_ptr<const NativeDesktopMouseCandidate>> g_nativeDesktopMouseCandidate;
+static std::atomic<std::uint64_t> g_nativeDesktopMouseCandidateTick{0};
+static std::uint64_t desktopMouseXboxSampleBinding(DWORD slot,unsigned,std::uint64_t){return (testBoundMask&(1u<<slot))?slot+1:0;}
+static struct TestSlot { std::wstring_view path; std::wstring_view physicalPath(unsigned,std::uint64_t) const{return path;} }
+    g_xinputFeedbackIdentity[]={{L"selected"},{L"other"},{}, {}};
+static bool nativeDesktopMouseSameRoute(DWORD slot,unsigned identity,std::uint64_t power,const NativeDesktopMouseRequest&){
+    return slot==0&&desktopMouseXboxSampleBinding(slot,identity,power)!=0;
+}
 #include "desktop_mouse_virtual_handoff_consumer.inc"
 
 static int checks=0;
 static void need(bool value,const char* label){if(!value)throw std::runtime_error(label);++checks;}
+static void testJoySourceCompetition(){
+    using R=NativeDesktopMouseRequest;
+    const auto reset=[](int input,bool joy=true){
+        auto request=std::make_shared<R>();request->input=input;request->power=2;request->refreshedAt=800;
+        if(joy)request->reader=L"JoyXoff.exe";
+        g_nativeDesktopMouseRequest.store(request);g_nativeDesktopMouseRefreshed.store(request);
+        g_xinputSlotUnknownMask=g_xinputVirtualEndpointMask=0;g_xinputSlotReprobeMask=0;
+        testBoundMask=1;testTick=900;g_mousePolicyMode=1;
+        return request;
+    };
+    InputHostFallbackXinputRead sample;
+    auto request=reset(R::kOutputClaimed);
+    sample.physicalMask=3;
+    nativeDesktopMouseObserveXinput(sample,1);
+    need(request->input==ExclusiveInputStopping,"JoyXoff stops on a second physical slot outside YMCC admission");
+    request=reset(R::kOutputClaimed);sample.physicalMask=2;testBoundMask=2;
+    nativeDesktopMouseObserveXinput(sample,0);
+    need(request->input==ExclusiveInputStopping,"JoyXoff stops on a known replacement outside YMCC admission");
+    request=reset(R::kOutputClaimed);g_xinputSlotReprobeMask=2;testBoundMask=2;
+    nativeDesktopMouseObserveXinput(sample,0);
+    need(request->input==R::kOutputClaimed,"a slot pending reprobe is not a confirmed replacement");
+    request=reset(R::kFresh);sample.physicalMask=1;g_xinputVirtualEndpointMask=2;
+    nativeDesktopMouseObserveXinput(sample,1);
+    need(request->input==ExclusiveInputStopping&&!nativeDesktopMouseClaimOutput(),"known virtual slot blocks JoyXoff before output claim");
+    request=reset(R::kOutputClaimed);g_xinputSlotUnknownMask=2;
+    nativeDesktopMouseObserveXinput(sample,1);
+    need(request->input==R::kOutputClaimed,"unknown slot alone is not confirmed competition");
+    testTick=1149;sample.window.readStartedTick=1148;
+    nativeDesktopMouseObserveXinput(sample,1);
+    need(request->input==R::kOutputClaimed&&request->missingSince==900,"repeated pending samples do not renew grace");
+    testTick=1150;sample.window.readStartedTick=1149;
+    nativeDesktopMouseObserveXinput(sample,1);
+    need(request->input==ExclusiveInputStopping,"unresolved source grace has a fixed end");
+    request=reset(R::kOutputClaimed);sample.window.readStartedTick=899;sample.physicalMask=0;
+    nativeDesktopMouseObserveXinput(sample,0);
+    need(request->input==R::kOutputClaimed,"selected slot can briefly disappear during refresh");
+    testTick=910;sample.window.readStartedTick=909;sample.physicalMask=1;
+    nativeDesktopMouseObserveXinput(sample,1);
+    need(request->input==R::kOutputClaimed&&!request->missingSince,"current single slot recovers without a provider reset");
+    request=reset(R::kOutputClaimed,false);sample.window.readStartedTick=899;sample.physicalMask=3;
+    nativeDesktopMouseObserveXinput(sample,1);
+    need(request->input==R::kOutputClaimed,"YMCC keeps the selected physical route without following another controller");
+    g_nativeDesktopMouseRequest.store({});g_nativeDesktopMouseRefreshed.store({});g_nativeDesktopMouseCandidate.store({});g_mousePolicyMode=0;
+}
 static void testExactXusbRoot(){
     const std::string root=R"(USB\VID_045E&PID_028E\7&2EA17D0F&0&1)";
     const std::string child=R"(USB\VID_045E&PID_028E&MI_00\8&0&0000)";
@@ -500,6 +569,7 @@ static void testRelease(bool joy,bool steam){
     g_desktopMouseTakeover.setOwned(false);g_inputHostLifecycleWorkQueue.clear();g_inputHostLifecycleWorkRequested=false;
 }
 int main(){try{
+    testJoySourceCompetition();
     testExactXusbRoot();
     testRelease(false,false);testRelease(true,true);testRefreshReadback();testLightChoice();
     testClaimOutput();

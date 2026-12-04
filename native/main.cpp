@@ -61388,7 +61388,8 @@ static void nativeDesktopMouseObserveXinput(const InputHostFallbackXinputRead& s
     if(sample.identity!=g_xinputSlotIdentityEpoch.load(std::memory_order_acquire)||
        !ymcc::virtualOutputSourceCurrent(sample.window,now,currentPowerGeneration(),
             g_xinputTopologyEpoch.load(std::memory_order_acquire)))return;
-    const auto mask=admittedMask&~g_xinputSlotReprobeMask.load(std::memory_order_acquire)&0xFu;
+    const auto settledMask=~g_xinputSlotReprobeMask.load(std::memory_order_acquire)&0xFu;
+    const auto mask=admittedMask&settledMask;
     const bool singlePad=std::has_single_bit(sample.physicalMask)&&!g_xinputSlotUnknownMask&&
         !g_xinputVirtualEndpointMask;
     auto candidate=g_nativeDesktopMouseCandidate.load(std::memory_order_acquire);
@@ -61419,11 +61420,15 @@ static void nativeDesktopMouseObserveXinput(const InputHostFallbackXinputRead& s
        request->power!=power || !nativeDesktopMouseRequestCurrent(*request) ||
        sample.window.readStartedTick<=request->refreshedAt.load(std::memory_order_acquire))return;
     const bool joy=!request->reader.empty();
-    bool found=false,otherJoyRoute=false;
-    for(auto available=mask;available;available&=available-1){
+    // JoyXoff sees system slots, not our selection mask. Confirmed competition
+    // is a stop edge even if YMCC never admits the competing slot.
+    bool found=false,otherJoyRoute=joy&&(g_xinputVirtualEndpointMask ||
+        (sample.physicalMask && !std::has_single_bit(sample.physicalMask)));
+    const auto visibleMask=joy?(sample.physicalMask&settledMask):mask;
+    for(auto available=visibleMask;!otherJoyRoute&&available;available&=available-1){
         const auto slot=static_cast<DWORD>(std::countr_zero(available));
         if(nativeDesktopMouseSameRoute(slot,sample.identity,power,*request)){
-            if(!joy||singlePad){found=true;break;}
+            if(!joy||(singlePad&&(mask&(1u<<slot)))){found=true;break;}
         }else if(joy && desktopMouseXboxSampleBinding(slot,sample.identity,power)){
             // JoyXoff cannot restrict itself to our route. A confirmed other
             // pad is not a transient gap in the selected pad's readings.

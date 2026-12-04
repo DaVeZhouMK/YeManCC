@@ -8,9 +8,11 @@ import {calibrationToolchainPreamble} from './fixtures/hc_reviewed_calibration/t
 const root=path.resolve(import.meta.dirname,'..'),out=path.resolve(process.argv[2]);
 const main=fs.readFileSync(path.join(root,'native/main.cpp'),'utf8');
 const isolation=fs.readFileSync(path.join(root,'native/msi_native_foreground_isolation_runtime.h'),'utf8');
+const sampler=fs.readFileSync(process.argv[3]??path.join(root,'native/main.cpp'),'utf8');
 const consumer=['inputHostLifecycleWorkIsCleanup','inputHostDeferForDesktopMouse',
   'inputHostDesktopMouseStopped','mousePolicyRelease','focusLightFallbackMatches',
   'desktopMouseGameProofRemaining','desktopMouseGameClear','nativeDesktopMouseClaimOutput'].map(name=>extract(main,name).code)
+  .concat([extract(sampler,'nativeDesktopMouseObserveXinput').code])
   .concat(['nativeDesktopMouseExactXusbRoot','nativeDesktopMouseVisibilityFailureLocked','nativeDesktopMouseCompleteRefreshLocked',
     'nativeDesktopMouseRecheckTopologyLocked','msiNativeForegroundLightOwnsFirstChoice',
     'msiNativeForegroundWaitForLightDecision','msiNativeForegroundResumeAfterLightDecision']
