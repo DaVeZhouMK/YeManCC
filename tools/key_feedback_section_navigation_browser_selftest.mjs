@@ -1546,6 +1546,37 @@ async function mouseRuleFeedback(page,input,expected){
     await add(kind).focus();assert.deepEqual(await input('confirm'),expected('DefaultOk'));
     await textbox.fill(value);
   }
+  await clear();await add('blacklist').tap();await editor.waitFor();
+  assert.deepEqual(await sounds(),expected('DefaultOk'),'Touch opens the same editor with one cue');
+  assert.ok(await active(textbox));
+  await clear();await add('blacklist').tap();await editor.waitFor({state:'detached'});
+  assert.deepEqual(await sounds(),expected('DefaultOk'),'Touch collapses the editor with one cue');
+  assert.ok(await active(add('blacklist')));
+  await add('blacklist').focus();assert.deepEqual(await input('confirm'),expected('DefaultOk'));
+  await add('blacklist').focus();assert.deepEqual(await input('confirm'),expected('DefaultOk'));
+  assert.equal(await editor.count(),0);
+  await clear();await add('blacklist').evaluate(el=>el.click());await editor.waitFor();
+  assert.deepEqual(await sounds(),[],'Scripted opening does not confirm');
+  await page.evaluate(()=>{window.__fixture.mouseKeyboardFeedback={calls:0};});
+  const keyboard=editor.getByRole('button',{name:'键盘',exact:true});
+  await choose.focus();assert.deepEqual(await input('nav-right'),expected('BasicNav'));
+  assert.ok(await active(keyboard),'The real engine can reach the keyboard button');
+  const keyboardHeld=()=>page.waitForFunction(()=>window.__fixture.mouseKeyboardFeedback?.release);
+  const keyboardReply=launched=>page.evaluate(launched=>window.__fixture.mouseKeyboardFeedback.release(launched),launched);
+  assert.deepEqual(await input('confirm'),[],'Keyboard A must wait for its launch receipt');
+  await keyboardHeld();assert.ok(await keyboard.isDisabled());await keyboardReply(true);
+  await keyboard.waitFor();await page.waitForFunction(()=>document.querySelector('[data-mouse-keyboard]:enabled'));
+  assert.deepEqual(await sounds(),expected('DefaultOk'));
+  await clear();await keyboard.tap();await keyboardHeld();await keyboardReply(false);
+  await page.waitForFunction(()=>document.querySelector('[data-mouse-keyboard]:enabled'));
+  assert.deepEqual(await sounds(),[],'A failed keyboard launch is silent');
+  await clear();await keyboard.tap();await keyboardHeld();await add('blacklist').tap();
+  await editor.waitFor({state:'detached'});await clear();await keyboardReply(true);
+  await add('blacklist').tap();await editor.waitFor();
+  assert.deepEqual(await sounds(),expected('DefaultOk'),'Only reopening, not the old keyboard launch, confirms');
+  assert.equal(await page.evaluate(()=>window.__fixture.mouseKeyboardFeedback.calls),3);
+  await add('blacklist').tap();await editor.waitFor({state:'detached'});
+  assert.deepEqual(await calls(),[],'Disclosure and keyboard do not save a list');
   await page.evaluate(()=>{window.__fixture.mouseRules={blacklist:['moved.exe'],whitelist:[]};});
   // Reload through the real owner so the initial cross-list membership is visible.
   await page.locator('[data-touch-mouse-section="touch"]').tap();
@@ -5931,10 +5962,10 @@ async function wallpaperPositionFeedback(page,input,expected){
 try{
   browser=await chromium.launch({headless:true,executablePath:process.env.YMCC_UI_BROWSER_EXE||'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'});
   const settingsSwitchCases=[['/settings','diagnostic-preferences'],['/settings','switch-receipts'],['/settings','appearance-preferences'],['/settings','appearance-tuning'],['/settings','ccd-settings']];
-  for(const height of [720,800])for(const [route,mode] of [['/fan'],['/sleep'],['/settings'],...settingsSwitchCases,['/settings','update-actions'],['/settings','device-actions'],['/settings','undervolt-actions'],['/settings','wallpaper-position'],['/settings','wallpaper-selection'],['/settings','theme-covered'],['/button-mapping'],['/button-mapping','shortcuts'],['/button-mapping','shortcut-pager'],['/button-mapping','shortcut-editor-draft'],['/button-mapping','shortcut-card-sync'],['/button-mapping','calibration'],['/button-mapping','manual-vibration'],['/button-mapping','lighting-tuning'],['/touch-mouse'],['/touch-mouse','custom-touch-ranges'],['/gyro-motion'],['/gyro-motion','ranges'],['/schedule','dedicated'],['/schedule','undervolt-actions'],['/schedule','top'],['/schedule','profile-create'],['/schedule','rules'],['/schedule','rules-edit'],['/schedule','simulation'],['/schedule','choices'],['/schedule','choices-conflicts'],['/schedule','choices-ccd'],['/rtss'],['/radial'],['/steam'],['/steam','wallpaper'],['/steam','session-actions'],['/steam','library-handoff'],['/steam','linked-launch'],['/steam','linked-config'],['/quick','scanner'],['/quick','trainer-feedback'],['/quick','game-speed'],['/quick','game-refresh'],['/quick','game-menu'],['/quick','game-controls'],['/quick','shell-handoff'],['/quick','opti'],['/quick','lossless'],['/quick','music'],['/quick','music-transport'],['/quick','explicit-reads'],['/quick','music-volume'],['/quick','launch-menu'],['/quick','display-topology']]){
+  for(const height of [720,800])for(const [route,mode] of [['/fan'],['/sleep'],['/settings'],...settingsSwitchCases,['/settings','update-actions'],['/settings','device-actions'],['/settings','undervolt-actions'],['/settings','wallpaper-position'],['/settings','wallpaper-selection'],['/settings','theme-covered'],['/button-mapping'],['/button-mapping','shortcuts'],['/button-mapping','shortcut-pager'],['/button-mapping','shortcut-editor-draft'],['/button-mapping','shortcut-card-sync'],['/button-mapping','calibration'],['/button-mapping','manual-vibration'],['/button-mapping','lighting-tuning'],['/touch-mouse'],['/touch-mouse','mouse-rules'],['/touch-mouse','custom-touch-ranges'],['/gyro-motion'],['/gyro-motion','ranges'],['/schedule','dedicated'],['/schedule','undervolt-actions'],['/schedule','top'],['/schedule','profile-create'],['/schedule','rules'],['/schedule','rules-edit'],['/schedule','simulation'],['/schedule','choices'],['/schedule','choices-conflicts'],['/schedule','choices-ccd'],['/rtss'],['/radial'],['/steam'],['/steam','wallpaper'],['/steam','session-actions'],['/steam','library-handoff'],['/steam','linked-launch'],['/steam','linked-config'],['/quick','scanner'],['/quick','trainer-feedback'],['/quick','game-speed'],['/quick','game-refresh'],['/quick','game-menu'],['/quick','game-controls'],['/quick','shell-handoff'],['/quick','opti'],['/quick','lossless'],['/quick','music'],['/quick','music-transport'],['/quick','explicit-reads'],['/quick','music-volume'],['/quick','launch-menu'],['/quick','display-topology']]){
     if(routeFilter&&route!==routeFilter)continue;
     if(modeFilter&&mode!==modeFilter)continue;
-    if(mode==='library-handoff'&&modeFilter!==mode)continue;
+    if((mode==='library-handoff'||mode==='mouse-rules')&&modeFilter!==mode)continue;
     const name=`${route}${mode?' '+mode:''} 1280x${height}`;
     const page=await browser.newPage({viewport:{width:1280,height},hasTouch:true});
     const errors=[];
@@ -6064,6 +6095,15 @@ try{
       }
       if(mode==='explicit-reads'||mode==='shortcut-pager'||mode==='shortcut-card-sync'){
         await (mode==='explicit-reads'?explicitReadsFeedback:mode==='shortcut-pager'?shortcutPagerFeedback:shortcutCardSyncFeedback)(page,input,expected);
+        assert.deepEqual(errors,[]);
+        assert.deepEqual(await page.evaluate(()=>window.__previewErrors),[]);
+        cases.push(name);
+        console.log('PASS '+name);
+        continue;
+      }
+      if(route==='/touch-mouse'&&mode==='mouse-rules'){
+        await page.locator('[data-mouse-add="blacklist"]:enabled').waitFor();
+        await mouseRuleFeedback(page,input,expected);
         assert.deepEqual(errors,[]);
         assert.deepEqual(await page.evaluate(()=>window.__previewErrors),[]);
         cases.push(name);

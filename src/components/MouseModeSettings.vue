@@ -9,14 +9,15 @@ import {mouseModeState,acceptMouseModeState} from '@/bridge/mouseModeState';
 import {mouseModeText,type MousePolicyMode} from '@/bridge/mouseModePresentation';
 import {getMouseAutoRules,setMouseAutoRuleList,type MouseAutoRules,type MouseRuleKind} from '@/bridge/mouseAutoRules';
 import {focusGamepadElement} from '@/gamepad/focus';
-import {isControlAvailable,topGamepadModal} from '@/gamepad/controlScope';
-import {captureKeyFeedbackGamepadPower,captureKeyFeedbackPopupActivation,feedbackOnGamepadReturn,sendKeyFeedback,type KeyFeedbackScope} from '@/bridge/keyFeedback';
+import {isControlAvailable,openGamepadDropdown,topGamepadModal} from '@/gamepad/controlScope';
+import {captureKeyFeedbackAction,captureKeyFeedbackGamepadPower,captureKeyFeedbackPopupActivation,feedbackOnGamepadReturn,sendKeyFeedback,type KeyFeedbackScope} from '@/bridge/keyFeedback';
 const props=defineProps<{steamDeckActive?:boolean;disabled?:boolean;persona?:string}>();
 const modes=[{value:'off',label:'关闭'},{value:'auto',label:'自动'},{value:'on',label:'开启'}] as const;
 const lists=[{kind:'blacklist',label:'鼠标黑名单',hint:'对焦这些程序时关闭鼠标'},{kind:'whitelist',label:'鼠标白名单',hint:'对焦这些程序时开启鼠标'}] as const;
 const rules=ref<MouseAutoRules>({blacklist:[],whitelist:[]});
 const loaded=ref(false),busy=ref(false),error=ref('');
 const editor=ref<MouseRuleKind|null>(null),draft=ref('');
+const launchingKeyboard=ref(false);
 const root=ref<HTMLElement|null>(null);
 let alive=true;
 let active=false,refreshQueued=false,readRevision=0,admittingRead=false;
@@ -64,7 +65,7 @@ async function refresh(){
 }
 function invalidate(){
   ++readRevision;
-  ++editorSession;editor.value=null;draft.value='';
+  ++editorSession;editor.value=null;draft.value='';launchingKeyboard.value=false;
   loaded.value=modeLoaded.value=false;error.value='';
   rules.value={blacklist:[],whitelist:[]};
 }
@@ -104,8 +105,31 @@ function focusAdd(kind:MouseRuleKind,backPower?:KeyFeedbackScope|null){void next
   if(backPower===undefined)focusGamepadElement(target);
   else feedbackOnGamepadReturn(target,focusGamepadElement,backPower);
 });}
-function closeEditor(backPower?:KeyFeedbackScope|null){const kind=editor.value;editorSession++;editor.value=null;draft.value='';if(kind)focusAdd(kind,backPower);}
-function openEditor(kind:MouseRuleKind){editorSession++;editor.value=kind;draft.value='';void nextTick(()=>focusGamepadElement(root.value?.querySelector<HTMLElement>('.mouse-rule-editor input')??null));}
+function closeEditor(backPower?:KeyFeedbackScope|null){const kind=editor.value;editorSession++;editor.value=null;draft.value='';launchingKeyboard.value=false;if(kind)focusAdd(kind,backPower);}
+function openEditor(kind:MouseRuleKind){editorSession++;editor.value=kind;draft.value='';launchingKeyboard.value=false;void nextTick(()=>focusGamepadElement(root.value?.querySelector<HTMLElement>('.mouse-rule-editor input')??null));}
+function ownsRulesPanel(): boolean {
+  const panel=root.value;
+  if(!active||!panel?.isConnected||!isControlAvailable(panel))return false;
+  const modal=topGamepadModal(document);
+  return (!modal||modal.contains(panel))&&!openGamepadDropdown(modal);
+}
+function toggleEditor(kind:MouseRuleKind,event:MouseEvent){
+  if(blocked.value||!loaded.value||!ownsRulesPanel())return;
+  const confirm=captureKeyFeedbackAction(event);
+  if(editor.value===kind)closeEditor();else openEditor(kind);
+  confirm?.();
+}
+async function showKeyboard(event:MouseEvent){
+  const owner=scopeAbort,revision=readRevision,session=editorSession;
+  if(blocked.value||launchingKeyboard.value||!editor.value||!current(owner,revision)||!ownsRulesPanel())return;
+  const confirm=captureKeyFeedbackAction(event);
+  launchingKeyboard.value=true;
+  try{
+    const launched=await keyboard.open();
+    if(launched===true&&confirm&&current(owner,revision)&&session===editorSession&&!blocked.value&&ownsRulesPanel())confirm();
+  }catch{/* A failed launch does not confirm. */}
+  finally{if(current(owner,revision)&&session===editorSession)launchingKeyboard.value=false;}
+}
 async function save(kind:MouseRuleKind,values:string[]){
   const owner=scopeAbort,revision=readRevision;
   if(blocked.value||!loaded.value||!current(owner,revision))return false;busy.value=true;error.value='';
@@ -123,10 +147,7 @@ async function save(kind:MouseRuleKind,values:string[]){
   catch(e){if(current(owner,revision))error.value=(e as Error).message;return false;}finally{finish(owner);}
 }
 function confirmRule(origin:KeyFeedbackScope|null){
-  const panel=root.value;
-  if(!origin||!alive||!panel?.isConnected||!isControlAvailable(panel))return;
-  const modal=topGamepadModal(document);
-  if(!modal||modal.contains(panel))sendKeyFeedback('DefaultOk',panel,origin);
+  if(origin&&ownsRulesPanel())sendKeyFeedback('DefaultOk',root.value,origin);
 }
 async function add(path=draft.value,origin:KeyFeedbackScope|null=null){
   const kind=editor.value,session=editorSession;if(!kind||blocked.value||!loaded.value)return;
@@ -157,7 +178,7 @@ async function choose(event:MouseEvent){
   catch(e){if(current(owner,revision)&&session===editorSession)error.value=(e as Error).message;}
 }
 function pageCommand(event:Event){if((event as CustomEvent<{action:string}>).detail?.action==='back')back(event);}
-function back(event:Event){if(!editor.value||event.defaultPrevented||!root.value?.isConnected||!root.value.getClientRects().length||document.querySelector('.dd-open,[data-gp-modal]'))return;event.preventDefault();closeEditor(captureKeyFeedbackGamepadPower());}
+function back(event:Event){if(!editor.value||event.defaultPrevented||!ownsRulesPanel())return;event.preventDefault();closeEditor(captureKeyFeedbackGamepadPower());}
 function updatePower(state:SharedPowerLifecycleSnapshot|null){
   const next=powerKey(state);
   if(next===scope.value)return;
@@ -190,13 +211,13 @@ onBeforeUnmount(()=>{alive=false;stopPower?.();scopeAbort?.abort();window.remove
     <slot name="backend" :busy="busy" :desktopReady="desktopReady"/>
     <p v-if="desktopReady" class="mouse-settings-hint">{{visibleMode?.backend==='ymcc'?'仅限桌面；游戏运行和 YMCC 呼出时暂停，白名单不能解除。':'自动、开启均遵循鼠标名单，YMCC 内暂停；JoyXoff 开启挡沿用原规则。'}}</p>
     <section v-for="list in lists" :key="list.kind" class="mouse-rule-list" :data-mouse-rule-list="list.kind">
-      <div class="mouse-rule-heading"><h4>{{list.label}} <small>{{rules[list.kind].length}}</small></h4><button type="button" :data-mouse-add="list.kind" :disabled="blocked||!loaded" :aria-expanded="editor===list.kind" @click="editor===list.kind?closeEditor():openEditor(list.kind)">{{editor===list.kind?'收起':'添加程序'}}</button></div>
+      <div class="mouse-rule-heading"><h4>{{list.label}} <small>{{rules[list.kind].length}}</small></h4><button type="button" :data-mouse-add="list.kind" :disabled="blocked||!loaded" :aria-expanded="editor===list.kind" data-key-feedback-own-cue @click="toggleEditor(list.kind,$event)">{{editor===list.kind?'收起':'添加程序'}}</button></div>
       <p class="mouse-settings-hint">{{list.hint}}，覆盖系统判断。</p>
       <ul v-if="rules[list.kind].length"><li v-for="file in rules[list.kind]" :key="file"><span>{{file}}</span><button type="button" :disabled="blocked" :aria-label="'移除 '+file" data-key-feedback-own-cue @click="remove(list.kind,file,$event)">移除</button></li></ul>
       <p v-else class="mouse-rule-empty">{{loaded?'未添加程序，沿用系统规则':'名单尚未读取'}}</p>
       <form v-if="editor===list.kind" class="mouse-rule-editor" @submit.prevent="add()" @keydown.esc.prevent="closeEditor()">
         <label :for="'mouse-rule-'+list.kind">进程名</label><input :id="'mouse-rule-'+list.kind" v-model="draft" :disabled="blocked" placeholder="program.exe" autocomplete="off" spellcheck="false"/>
-        <div class="mouse-rule-actions"><button type="button" :disabled="blocked" data-key-feedback-own-cue @click="choose">选择 EXE</button><button type="button" :disabled="blocked" @click="keyboard.open().catch(()=>{})">键盘</button><button type="submit" :disabled="blocked||!draft.trim()" data-key-feedback-own-cue @click.prevent="submitRule">保存</button></div>
+        <div class="mouse-rule-actions"><button type="button" :disabled="blocked" data-key-feedback-own-cue @click="choose">选择 EXE</button><button type="button" :disabled="blocked||launchingKeyboard" data-mouse-keyboard data-key-feedback-own-cue @click="showKeyboard">键盘</button><button type="submit" :disabled="blocked||!draft.trim()" data-key-feedback-own-cue @click.prevent="submitRule">保存</button></div>
       </form>
     </section>
     <p class="mouse-settings-hint">同一程序只保留在一份名单中；添加到另一份时自动移出原名单。</p>

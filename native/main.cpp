@@ -103700,8 +103700,7 @@ static void reg_extras() {
         return returnToDesktop();
     });
     ipc_on("keyboard.open", [](const json&) -> json {
-        openTouchKeyboard();
-        return true;
+        return openTouchKeyboard();
     });
 
     // System theme detection

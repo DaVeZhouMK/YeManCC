@@ -606,6 +606,11 @@ export async function invoke(cmd:string,args:any={}){
   return new Promise(resolve=>{rules.releasePick=(value:string|null)=>{delete rules.releasePick;resolve(value);};});
  }
  if(cmd==='dialog.openFile')return fixture().selectedBackground||null;
+ if(cmd==='keyboard.open'&&fixture().mouseKeyboardFeedback){
+  const state=fixture().mouseKeyboardFeedback;
+  state.calls++;
+  return new Promise(resolve=>{state.release=(launched:boolean)=>{delete state.release;resolve(launched);};});
+ }
  const transport=fixture().musicTransport;
  if(transport&&cmd==='dialog.openFolder'){
   transport.picks++;
