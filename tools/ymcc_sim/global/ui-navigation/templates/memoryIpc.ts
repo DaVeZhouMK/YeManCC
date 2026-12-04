@@ -659,6 +659,12 @@ export async function invoke(cmd:string,args:any={}){
  }
  if(cmd==='settings.location')return {directory:'G:\\YMCC-H5-Memory',file:'G:\\YMCC-H5-Memory\\yeman-settings.json',backup:'G:\\YMCC-H5-Memory\\yeman-settings.json.bak'};
  if(cmd==='settings.read'){
+  const retry=fixture()?.launchMenuFeedback?.retry;
+  if(retry?.armed&&args.path===retry.path){
+   retry.armed=false;retry.reads++;
+   const valid=await new Promise<boolean>(resolve=>{retry.release=(valid:boolean)=>{delete retry.release;resolve(valid);};});
+   if(!valid)throw Error('Quick-app settings read rejected');
+  }
   const read=fixture()?.shortcutCard?.read;
   if(shortcutSeed&&args.path===shortcutSettingsPath&&read){
    read.calls++;
@@ -679,6 +685,8 @@ export async function invoke(cmd:string,args:any={}){
   return {stamp:String(stamp),unchanged:false,content:files.get(args.path)||JSON.stringify({input:{buttonMapping:{rules:{schemaVersion:2,shortcutRules:fixture().navigationShortcuts||[]}},outputTarget:{persona:'steamdeck',buttonMappingEnabled:true,gyroEnabled:true},gyroMotion:{enabled:true}},rtss:{monitorOutput:{enabled:true,output:'ymcc'}}})};
  }
  if(cmd==='settings.write'||cmd==='settings.controllerLighting.write'){
+  const retry=fixture()?.launchMenuFeedback?.retry;
+  if(retry&&args.path===retry.path)retry.generalWrites++;
   const lighting=fixture()?.lightingTuning;
   if(lighting){
    const proposed=JSON.parse(args.content).gamepad?.feedback?.lighting;
@@ -1004,7 +1012,19 @@ export async function invoke(cmd:string,args:any={}){
   return new Promise<boolean>(resolve=>{feedback.release=(accepted:boolean)=>{feedback.release=null;resolve(accepted);};});
  }
  if(cmd==='settings.quickApps.write'&&fixture().launchMenuFeedback){
-  fixture().launchMenuFeedback.conflicts++;
+  const feedback=fixture().launchMenuFeedback;
+  feedback.conflicts++;
+  const retry=feedback.retry;
+  if(retry){
+   retry.path=args.path;
+   retry.baselines.push(args.baseline.quickApps?.apps);
+   if(retry.remoteList!==undefined){
+    const disk=JSON.parse(files.get(args.path)!);
+    disk.quickApps.apps=retry.remoteList;
+    files.set(args.path,JSON.stringify(disk));stamp++;
+    delete retry.remoteList;
+   }
+  }
   return {ok:false,reason:'quick-app-list-conflict',content:''};
  }
  if(cmd==='shell.exec'||cmd==='shell.execute'||cmd.startsWith('proc.'))return {exitCode:0,stdout:'',stderr:''};

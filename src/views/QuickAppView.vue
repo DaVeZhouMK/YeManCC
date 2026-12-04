@@ -856,6 +856,7 @@ interface LaunchApp {
 }
 const launchApps = ref<LaunchApp[]>([]);
 const launchSection = ref<HTMLElement | null>(null);
+const restoreLaunchAppsButton = ref<HTMLButtonElement | null>(null);
 let launchAppsBaseline: unknown;
 const launchBusy = ref(false);
 const launchAppsReady = ref(false);
@@ -888,8 +889,8 @@ function normalizeLaunchApp(value: unknown): LaunchApp | null {
   return { ...item, name, path };
 }
 
-async function loadLaunchApps() {
-  if (launchBusy.value) return;
+async function loadLaunchApps(): Promise<boolean> {
+  if (launchBusy.value) return false;
   launchBusy.value = true;
   errMsg.value = '';
   statusMsg.value = '';
@@ -906,13 +907,28 @@ async function loadLaunchApps() {
       .map(normalizeLaunchApp)
       .filter((app): app is LaunchApp => app !== null);
     launchAppsReady.value = true;
+    return true;
   } catch (e) {
     // Keep the previous list, and never treat a failed read as a saved empty list.
     launchAppsReady.value = false;
     errMsg.value = '读取自定义应用失败：' + (e as Error).message;
+    return false;
   } finally {
     launchBusy.value = false;
   }
+}
+
+async function retryLaunchApps(event: MouseEvent) {
+  const trigger = event.currentTarget;
+  if (!quickPageActive || launchBusy.value || launchAppsReady.value || !(trigger instanceof HTMLElement) ||
+      !isControlAvailable(trigger) || topGamepadModal(document)) return;
+  const epoch = quickPageEpoch, origin = captureKeyFeedbackPopupActivation(event);
+  const wasFocused = document.activeElement === trigger;
+  if (!await loadLaunchApps()) return;
+  await nextTick();
+  if (!quickPageActive || epoch !== quickPageEpoch || !launchAppsReady.value || launchBusy.value || topGamepadModal(document)) return;
+  if (wasFocused && document.activeElement === document.body) focusGamepadElement(restoreLaunchAppsButton.value);
+  confirmLaunchAction(epoch, origin);
 }
 
 async function saveLaunchApps(next: LaunchApp[]): Promise<boolean | null> {
@@ -1281,8 +1297,8 @@ onUnmounted(() => {
       <div class="sub-head launch-apps-head">
         <span class="sub-title"><InlineIcon name="rocket" /> 添加自定义应用</span>
         <div class="launch-app-actions">
-          <button v-if="!launchAppsReady" class="add-app-btn" :disabled="launchBusy" @click="loadLaunchApps">重试读取</button>
-          <button class="add-app-btn restore-default-btn" :disabled="launchBusy || !launchAppsReady" data-key-feedback-own-cue @click="restoreDefaultLaunchApps">恢复默认</button>
+          <button v-if="!launchAppsReady" class="add-app-btn" :disabled="launchBusy" data-key-feedback-own-cue @click="retryLaunchApps">重试读取</button>
+          <button ref="restoreLaunchAppsButton" class="add-app-btn restore-default-btn" :disabled="launchBusy || !launchAppsReady" data-key-feedback-own-cue @click="restoreDefaultLaunchApps">恢复默认</button>
           <button class="add-app-btn" :disabled="launchBusy || !launchAppsReady" data-key-feedback-own-cue @click="addLaunchApp">+ 添加应用</button>
         </div>
       </div>

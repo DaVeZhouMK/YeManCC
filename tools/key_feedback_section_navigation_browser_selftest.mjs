@@ -5536,6 +5536,10 @@ async function launchMenuFeedback(page,input,expected){
   assert.deepEqual(await calls(),Array(3).fill('C:\\Windows\\explorer.exe'));
 
   const before=await page.locator('.launch-card').allTextContents();
+  await page.evaluate(()=>{
+    const f=window.__fixture.launchMenuFeedback;
+    f.retry={reads:0,generalWrites:0,baselines:[]};
+  });
   await open();
   assert.deepEqual(await input('nav-down'),expected('BasicNav'));
   assert.deepEqual(await input('nav-down'),expected('BasicNav'));
@@ -5545,6 +5549,96 @@ async function launchMenuFeedback(page,input,expected){
   assert.deepEqual(await sounds(),[],'A conflicting list write is not a confirmation');
   assert.deepEqual(await page.locator('.launch-card').allTextContents(),before);
   assert.equal(await page.evaluate(()=>window.__fixture.launchMenuFeedback.conflicts),1);
+
+  const retry=page.getByRole('button',{name:'重试读取',exact:true});
+  const restore=page.getByRole('button',{name:'恢复默认',exact:true});
+  const music=page.locator('.music-folder-btn');
+  const clear=()=>page.evaluate(()=>{window.__sectionFeedback.sounds.length=0;});
+  const readState=()=>page.evaluate(()=>{
+    const f=window.__fixture.launchMenuFeedback;
+    return {reads:f.retry.reads,generalWrites:f.retry.generalWrites,conflicts:f.conflicts,baselines:f.retry.baselines};
+  });
+  const setRemote=remoteList=>page.evaluate(remoteList=>{window.__fixture.launchMenuFeedback.retry.remoteList=remoteList;},remoteList);
+  const conflict=async remoteList=>{
+    await setRemote(remoteList);
+    const power=await page.evaluate(()=>window.__sectionFeedback.scope());
+    await card.focus();
+    assert.deepEqual(await input('confirm',power),expected('OpenSideMenu').map(r=>({...r,power})));
+    assert.ok(await active(launch));
+    await clear();
+    await menu.getByRole('button',{name:'删除',exact:true}).tap();
+    await retry.waitFor();
+    assert.deepEqual(await sounds(),[]);
+  };
+  let previousRemote;
+  for(const [index,kind] of ['A-fail','touch','A','covered','focus-moved','away','muted','stale','programmatic','sleep','empty'].entries()){
+    const remote=[{name:'Remote App '+index,path:'C:/Fixture/Remote'+index+'.exe',future:{unchanged:index}}];
+    if(index>1){
+      await conflict(kind==='empty'?[]:remote);
+      if(previousRemote!==undefined)assert.deepEqual((await readState()).baselines.at(-1),previousRemote,'The next guarded write sees the newer verified baseline');
+    }
+    const oldList=await page.locator('.launch-card').allTextContents();
+    const pre=await readState();
+    const power=await page.evaluate(()=>window.__sectionFeedback.scope());
+    const cues=cue=>expected(cue).map(r=>({...r,power}));
+    const currentInput=action=>input(action,power);
+    if(kind==='A'||kind==='A-fail')await reachByDirection(page,currentInput,cues,music,retry,['up','up','right','up']);
+    await page.evaluate(()=>{window.__fixture.launchMenuFeedback.retry.armed=true;});
+    if(kind==='covered'){
+      await cover();await clear();await retry.evaluate(el=>el.click());
+      assert.ok(await retry.isEnabled());
+      assert.deepEqual(await readState(),pre,'A covered retry cannot launch a read');
+      assert.deepEqual(await sounds(),[]);await uncover();
+    }
+    await clear();
+    if(kind==='A'||kind==='A-fail')assert.deepEqual(await currentInput('confirm'),[],'A cannot confirm before the read');
+    else if(kind==='stale'){await retry.focus();assert.deepEqual(await input('confirm',[2,2,9]),[]);}
+    else if(kind==='programmatic')await retry.evaluate(el=>el.click());
+    else await retry.tap();
+    await page.waitForFunction(()=>typeof window.__fixture.launchMenuFeedback.retry.release==='function');
+    assert.deepEqual(await sounds(),[],'Neither input confirms a pending read');
+    await retry.evaluate(el=>el.click());
+    assert.equal((await readState()).reads,pre.reads+1);
+    if(kind==='covered')await cover();
+    if(kind==='focus-moved')await music.focus();
+    if(kind==='away'){
+      await page.evaluate(()=>window.__navigate('/settings'));
+      await retry.waitFor({state:'hidden'});
+      await page.evaluate(()=>window.__navigate('/quick'));
+      await retry.waitFor();await clear();
+    }
+    if(kind==='muted')await page.evaluate(()=>{const f=window.__sectionFeedback;f.setSound(false);f.setSound(true);});
+    if(kind==='sleep'){
+      await page.evaluate(()=>{
+        const state={...window.__uiPowerFixture.state,generation:4,suspendSerial:3,observedNotificationSequence:11,publicationRevision:11};
+        window.__uiPowerFixture.state=state;window.__emitNativeEvent('power.lifecycleChanged',state);
+      });
+      await page.waitForFunction(()=>JSON.stringify(window.__sectionFeedback.scope())==='[4,3,11]');
+    }
+    await page.evaluate(valid=>window.__fixture.launchMenuFeedback.retry.release(valid),kind!=='A-fail');
+    if(kind==='A-fail'){
+      await page.getByText(/读取自定义应用失败/).waitFor();
+      await retry.locator('xpath=self::button[not(@disabled)]').waitFor();
+      assert.deepEqual(await page.locator('.launch-card').allTextContents(),oldList,'A read fault must not publish fallback data');
+    }else{
+      await retry.waitFor({state:'detached'});
+      if(kind==='touch'){
+        assert.deepEqual(await page.locator('.launch-card').allTextContents(),oldList);
+        previousRemote=undefined;
+      }else{
+        const labels=await page.locator('.launch-name').allTextContents();
+        assert.deepEqual(labels,kind==='empty'?[]:[remote[0].name]);
+        previousRemote=kind==='empty'?[]:remote;
+      }
+    }
+    assert.deepEqual(await sounds(),['touch','A','focus-moved','empty'].includes(kind)?cues('DefaultOk'):[],kind);
+    if(kind==='A')assert.ok(await active(restore),'Removed retry hands focus to the next toolbar control');
+    if(kind==='focus-moved')assert.ok(await active(music),'A new focus owner cannot be displaced');
+    if(kind==='covered')await uncover();
+    const after=await readState();
+    assert.equal(after.conflicts,pre.conflicts,'Retry does not replay the conflicted edit');
+    assert.equal(after.generalWrites,pre.generalWrites,'No additional general settings write for a verified complete document');
+  }
 }
 async function displayTopologyFeedback(page,input,expected){
   await page.evaluate(()=>{window.__fixture.displayTopologyFeedback={calls:[]};});
@@ -5858,7 +5952,7 @@ try{
           }});
         });
       }
-      if(mode==='music'||mode==='explicit-reads'){params.set('controllerScope','global');params.set('keepAlive','1');}
+      if(mode==='music'||mode==='explicit-reads'||mode==='launch-menu'){params.set('controllerScope','global');params.set('keepAlive','1');}
       await page.goto(`http://127.0.0.1:${server.address().port}/product.html?${params}`);
       await page.waitForFunction(()=>window.__previewReady);
       await page.evaluate(vibration=>{
