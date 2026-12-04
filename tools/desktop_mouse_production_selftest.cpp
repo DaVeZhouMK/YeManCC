@@ -93,7 +93,9 @@ static struct SharedInputSnapshot {
 static std::atomic<bool> g_desktopMouseFeeding{true};
 struct NativeDesktopMouseRequest {};
 static std::atomic<std::shared_ptr<const NativeDesktopMouseRequest>> g_nativeDesktopMouseRequest;
-static bool nativeDesktopMouseSupported(){return false;}
+static bool exclusiveDesktopSupported=false;
+static bool nativeDesktopMouseSupported(){return exclusiveDesktopSupported;}
+static bool nativeDesktopMouseClaimOutput(){return !exclusiveDesktopSupported;}
 static void nativeDesktopMouseInputChanged(){}
 static bool nativeDesktopMouseSameRoute(DWORD,unsigned,std::uint64_t,const NativeDesktopMouseRequest&){return false;}
 static int nativeDesktopMouseState(){return 0;}
@@ -2680,6 +2682,47 @@ int main(){
         ymcc::processInventory::processInvalidations==beforeStaleLaunchInvalidations+1,
         "the same launch cutoff cannot repeatedly invalidate the shared inventory");
     g_desktopMouseGameProofAfterLaunch=0;
+
+    {
+        refreshContext.desktop=false;
+        refreshContext.identityKnown=true;
+        refreshContext.classificationKnown=false;
+        refreshContext.foregroundImage="c:\\apps\\desktop-app.exe";
+        refreshContext.window=10;
+        refreshContext.desktopOnly=false;
+        backend="joyxoff";g_desktopMouseBackendSelected=false;g_mousePolicyMode=1;
+        publish(NativeGameValveSnapshot{});
+        next();source.live=true;
+        const auto before=offers;
+        refresh(nullptr,false);
+        verify(offers==before&&!queued,"ordinary JoyXoff does not borrow the desktop game-proof reader");
+        refreshContext.exclusiveDesktop=true;exclusiveDesktopSupported=true;
+        expectScan("exclusive JoyXoff can renew missing game proof in an identified ordinary application");
+        next();source.live=true;
+        auto fresh=noGame;fresh.qualificationObservedAt=modeledTick;
+        const auto freshOffers=offers;
+        refresh(&fresh,true);
+        verify(offers==freshOffers&&!queued,"exclusive JoyXoff does not rescan a fresh shared proof");
+        refreshContext.game=true;
+        skip("an identified game does not request optional desktop proof");
+        refreshContext.game=false;
+        refreshContext.customRule=-1;
+        skip("a blocked application does not request optional desktop proof");
+        refreshContext.customRule=0;
+        refreshContext.identityKnown=false;
+        skip("unidentified foreground does not request optional desktop proof");
+        refreshContext.identityKnown=true;
+        const auto beforeSwitch=detection.calls;
+        refresh(nullptr,false);
+        verify(!!queued,"exclusive JoyXoff queues through the existing pool");
+        backend="ymcc";g_desktopMouseBackendSelected=true;
+        deliver();
+        verify(detection.calls==beforeSwitch,"a queued JoyXoff renewal does not outlive its backend");
+        next();source.live=true;
+        refreshContext.desktopOnly=true;refreshContext.exclusiveDesktop=false;exclusiveDesktopSupported=false;
+        expectScan("YMCC can also renew missing game proof before an ordinary application is classified as desktop");
+        g_mousePolicyMode=2;
+    }
 
     const auto oldPower=g_desktopMousePower;
     verify(deckProof(DeckState::Clear,modeledTick),"seed a still-fresh Deck receipt before suspension");

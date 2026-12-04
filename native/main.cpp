@@ -70184,7 +70184,12 @@ static void desktopMouseRefreshDeckProof(const ymcc::sleeppower::SharedPowerV1& 
 static void desktopMouseRefreshGameProof(const ymcc::mousePolicy::Context& context,
                                         const NativeGameValveSnapshot* snapshot,bool clear,
                                         const ymcc::sleeppower::SharedPowerV1& power) {
-    if(!context.desktopOnly||!context.desktop||!context.powerReady||context.physicalDeck||
+    // A stale game snapshot cannot classify an ordinary app as desktop yet.
+    // Its resolved foreground identity can request a read, but not arm output.
+    const bool ordinaryPending=context.window&&context.identityKnown&&!context.foregroundImage.empty()&&!context.classificationKnown;
+    if((!context.desktopOnly&&!context.exclusiveDesktop)||(!context.desktop&&!ordinaryPending)||
+       context.steam||context.ymcc||context.foregroundPending||context.game||context.emulator||context.gameLibrary||
+       !context.customRulesKnown||context.customRule<0||!context.powerReady||context.physicalDeck||
        g_desktopMouseGameLaunches.load(std::memory_order_acquire))return;
     // The UI may stop its game-status subscription while hidden. Borrow the
     // same reader and already-running IPC pool, only when its publication ages.
@@ -70202,14 +70207,16 @@ static void desktopMouseRefreshGameProof(const ymcc::mousePolicy::Context& conte
     if(inFlight.exchange(true,std::memory_order_acq_rel))return;
     if(now<nextOffer){inFlight.store(false,std::memory_order_release);return;}
     nextOffer=now+ymcc::gameInventory::topologyIntervalMs;
-    if(!poolTrySubmitExisting([power,boundary=context.desktopBoundary]{
+    if(!poolTrySubmitExisting([power,boundary=context.desktopBoundary,ymccBackend=context.desktopOnly]{
         struct Done{~Done(){inFlight.store(false,std::memory_order_release);}} done;
         if(boundary!=g_desktopMouseBoundary.load(std::memory_order_acquire))return;
         auto cancellation=observeSharedPowerRevocation(power);
         const auto current=[&]{return cancellation&&!cancellation.cancelled()&&sharedPowerLifecycleCurrent(power)&&
             boundary==g_desktopMouseBoundary.load(std::memory_order_acquire)&&
             !g_desktopMouseGameLaunches.load(std::memory_order_acquire)&&
-            g_mousePolicyMode.load(std::memory_order_acquire)!=0&&mouseModeSelectedBackend()=="ymcc";};
+            g_mousePolicyMode.load(std::memory_order_acquire)!=0&&
+            (ymccBackend?mouseModeSelectedBackend()=="ymcc":
+                nativeDesktopMouseSupported()&&mouseModeSelectedBackend()=="joyxoff");};
         if(!current()||desktopMouseSourceKnownAbsent(power,GetTickCount64()))return;
         // Another consumer may have refreshed the shared proof while this job waited.
         const auto latest=g_gameValveObservation.load(std::memory_order_acquire);
