@@ -127,7 +127,7 @@ export function previewBackgroundOpacity(value: number): number {
 export async function setBackgroundOpacity(value: number): Promise<number> {
   const opacity = normalizeBackgroundOpacity(value);
   await setUiSettings({ backgroundOpacity: opacity });
-  return previewBackgroundOpacity(opacity);
+  return getBackgroundOpacity();
 }
 
 export function getBackgroundBlur(): number {
@@ -143,7 +143,7 @@ export function previewBackgroundBlur(value: number): number {
 export async function setBackgroundBlur(value: number): Promise<number> {
   const blur = normalizeBackgroundBlur(value);
   await setUiSettings({ backgroundBlur: blur });
-  return previewBackgroundBlur(blur);
+  return getBackgroundBlur();
 }
 
 export function getBackgroundPosition(): BackgroundPosition {

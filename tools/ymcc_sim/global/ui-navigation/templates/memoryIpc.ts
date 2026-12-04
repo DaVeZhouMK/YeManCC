@@ -638,6 +638,17 @@ export async function invoke(cmd:string,args:any={}){
  if(cmd==='settings.location')return {directory:'G:\\YMCC-H5-Memory',file:'G:\\YMCC-H5-Memory\\yeman-settings.json',backup:'G:\\YMCC-H5-Memory\\yeman-settings.json.bak'};
  if(cmd==='settings.read')return {stamp:String(stamp),unchanged:false,content:files.get(args.path)||JSON.stringify({input:{buttonMapping:{rules:{schemaVersion:2,shortcutRules:fixture().navigationShortcuts||[]}},outputTarget:{persona:'steamdeck',buttonMappingEnabled:true,gyroEnabled:true},gyroMotion:{enabled:true}},rtss:{monitorOutput:{enabled:true,output:'ymcc'}}})};
  if(cmd==='settings.write'){
+  const tuning=fixture()?.appearanceTuning;
+  if(tuning){
+   const submitted=JSON.parse(args.content);
+   tuning.writes.push({opacity:submitted.ui?.backgroundOpacity,blur:submitted.ui?.backgroundBlur});
+   if(tuning.hold){
+    tuning.hold=false;
+    const reply=await new Promise<string>(resolve=>{tuning.release=(reply:string)=>{tuning.release=null;resolve(reply);};});
+    if(reply==='reject')return {ok:false,content:''};
+    if(reply==='mismatch')return {ok:true,content:files.get(args.path)||JSON.stringify(args.baseline)};
+   }
+  }
   const prefs=fixture()?.diagnosticPreferences??fixture()?.appearancePreferences;
   if(prefs?.key){
    const key=prefs.key,value=JSON.parse(args.content).ui?.[key];

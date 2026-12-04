@@ -354,6 +354,124 @@ async function gameRuleEditFeedback(page,input,expected){
   await page.evaluate(()=>window.__setPolicyGame(null));
   assert.deepEqual(await sounds(),expected('DefaultOk'),'Own rule receipt confirms before recognition retires the current game');
 }
+async function appearanceTuningFeedback(page,input,expected,power){
+  const opacity=page.getByRole('slider',{name:'背景可见度',exact:true});
+  const blur=page.getByRole('slider',{name:'背景模糊',exact:true});
+  const tab=page.locator('[data-settings-section="appearance"]');
+  const device=page.locator('[data-settings-section="device"]');
+  const sounds=()=>page.evaluate(()=>window.__sectionFeedback.sounds.slice());
+  const clear=()=>page.evaluate(()=>{window.__sectionFeedback.sounds.length=0;});
+  const writes=()=>page.evaluate(()=>window.__fixture.appearanceTuning.writes.slice());
+  const value=async slider=>Number(await slider.inputValue());
+  const active=slider=>slider.evaluate(el=>el===document.activeElement);
+  const frame=()=>page.evaluate(()=>new Promise(requestAnimationFrame));
+  const arm=()=>page.evaluate(()=>{window.__fixture.appearanceTuning.hold=true;});
+  const held=()=>page.waitForFunction(()=>typeof window.__fixture.appearanceTuning.release==='function');
+  const release=reply=>page.evaluate(reply=>window.__fixture.appearanceTuning.release(reply),reply);
+  const start=async slider=>{await slider.focus();assert.deepEqual(await input('confirm'),expected('DefaultOk'));};
+  const step=()=>input('nav-right');
+  await page.evaluate(()=>{window.__fixture.appearanceTuning={writes:[]};});
+  await opacity.focus();
+  assert.deepEqual(await input('nav-down'),expected('BasicNav'));assert.equal(await active(blur),true);
+  assert.deepEqual(await input('nav-up'),expected('BasicNav'));assert.equal(await active(opacity),true);
+  assert.deepEqual(await input('back'),expected('BasicNav'));assert.equal(await active(tab),true);
+
+  const original=[await value(opacity),await value(blur)],cancelled=[];
+  for(const slider of [opacity,blur]){
+    await start(slider);assert.deepEqual(await step(),expected('SliderUp'));
+    assert.deepEqual(await input('back'),[]);
+    cancelled.push(await value(slider));
+  }
+  assert.deepEqual(cancelled,original,'B cancels both drafts, not only the edit mode');
+  assert.deepEqual(await writes(),[]);
+
+  await start(opacity);assert.deepEqual(await input('confirm'),expected('DefaultOk'));
+  await frame();assert.deepEqual(await writes(),[],'Unchanged edit closes without writing');
+  await start(opacity);assert.deepEqual(await step(),expected('SliderUp'));
+  await device.tap();await opacity.waitFor({state:'hidden'});await tab.tap();await opacity.waitFor();
+  assert.equal(await value(opacity),original[0]);
+  await clear();
+  const lateInput=slider=>slider.evaluate(el=>{el.value=String(Number(el.value)+3);el.dispatchEvent(new Event('input',{bubbles:true}));el.dispatchEvent(new Event('change',{bubbles:true}));});
+  await lateInput(opacity);
+  await frame();assert.deepEqual(await writes(),[]);assert.deepEqual(await sounds(),[]);
+
+  const waitEnabled=slider=>page.waitForFunction(name=>{
+    const el=[...document.querySelectorAll('.background-tuning input')].find(el=>el.getAttribute('aria-label')===name);
+    return el&&!el.disabled;
+  },slider===opacity?'背景可见度':'背景模糊');
+  for(const [index,slider] of [opacity,blur].entries()){
+    const getWritten=row=>index===0?Math.round(row.opacity*100):row.blur;
+    let saved=original[index];
+    for(const reply of ['match','reject','mismatch']){
+      const count=(await writes()).length;
+      await start(slider);assert.deepEqual(await step(),expected('SliderUp'));await arm();
+      assert.deepEqual(await input('confirm'),expected('DefaultOk'));
+      await held();assert.equal(await slider.isDisabled(),true,'Only a completed request may unlock the slider');
+      assert.equal((await writes()).length,count+1);assert.equal(getWritten((await writes()).at(-1)),saved+1);
+      await clear();await release(reply);await waitEnabled(slider);
+      if(reply==='match')saved++;
+      assert.equal(await value(slider),saved);assert.deepEqual(await sounds(),[],'No cue belongs to the save receipt');
+    }
+    const count=(await writes()).length;
+    await start(slider);assert.deepEqual(await step(),expected('SliderUp'));
+    await page.evaluate(({index,saved})=>window.__setAppearanceUiPreference(index===0?{backgroundOpacity:(saved+3)/100}:{backgroundBlur:saved+3}),{index,saved});
+    assert.equal(await value(slider),saved+3,'A new saved value retires the prior draft');
+    assert.deepEqual(await input('confirm'),expected('DefaultOk'),'A starts a fresh draft after conflict');
+    assert.deepEqual(await input('back'),[]);
+    assert.equal((await writes()).length,count+1,'An old draft cannot overwrite the new source');
+  }
+
+  const touch=await page.context().newCDPSession(page);
+  try{
+    await blur.scrollIntoViewIfNeeded();
+    const rect=await blur.boundingBox(),saved=await value(blur),count=(await writes()).length;
+    const gesture=async kind=>{
+      await clear();
+      await touch.send('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[{x:rect.x+rect.width*.35,y:rect.y+rect.height/2}]});
+      await touch.send('Input.dispatchTouchEvent',{type:'touchMove',touchPoints:[{x:rect.x+rect.width*.62,y:rect.y+rect.height/2}]});
+      await page.waitForFunction(saved=>Number(document.querySelector('[aria-label="背景模糊"]').value)>saved,saved);
+      assert.deepEqual(await sounds(),[]);assert.equal((await writes()).length,count);
+      await touch.send('Input.dispatchTouchEvent',{type:kind,touchPoints:[]});
+    };
+    await gesture('touchCancel');assert.equal(await value(blur),saved);assert.deepEqual(await sounds(),[]);
+    await arm();await gesture('touchEnd');await held();
+    assert.deepEqual(await sounds(),expected('SliderUp'));
+    assert.equal((await writes()).length,count+1);
+    await release('match');await waitEnabled(blur);
+    assert.deepEqual(await sounds(),expected('SliderUp'));
+  }finally{await touch.detach();}
+
+  await opacity.scrollIntoViewIfNeeded();
+  const opacityRect=await opacity.boundingBox(),beforeTap=(await writes()).length;
+  await arm();await clear();
+  await opacity.tap({position:{x:Math.round(opacityRect.width*.4),y:Math.floor(opacityRect.height/2)}});
+  await held();assert.deepEqual(await sounds(),expected('SliderDown'));
+  assert.equal((await writes()).length,beforeTap+1);
+  assert.equal((await writes()).at(-1).blur,await value(blur),'The opacity write preserves saved blur');
+  await release('match');await waitEnabled(opacity);
+  assert.deepEqual(await sounds(),expected('SliderDown'));
+
+  for(const scope of ['hidden','power']){
+    const saved=await value(opacity),count=(await writes()).length;
+    await start(opacity);assert.deepEqual(await step(),expected('SliderUp'));
+    await page.evaluate(scope=>{
+      window.__sectionFeedback.sounds.length=0;
+      if(scope==='hidden'){
+        window.dispatchEvent(new Event('ipc:window.hidden'));
+        window.dispatchEvent(new Event('ipc:window.shown'));
+      }else{
+        const state={...window.__uiPowerFixture.state,generation:4,observedNotificationSequence:11,publicationRevision:11};
+        window.__uiPowerFixture.state=state;
+        window.__emitNativeEvent('power.lifecycleChanged',state);
+      }
+    },scope);
+    if(scope==='power')await page.waitForFunction(old=>window.__sectionFeedback.scope()?.[0]!==old,power[0]);
+    assert.equal(await value(opacity),saved);
+    await lateInput(opacity);await frame();
+    assert.equal(await value(opacity),saved);assert.equal((await writes()).length,count);assert.deepEqual(await sounds(),[]);
+  }
+}
+
 async function appearancePreferenceFeedback(page,input,expected){
   const device=page.locator('[data-settings-section="device"]');
   const appearance=page.locator('[data-settings-section="appearance"]');
@@ -4760,7 +4878,7 @@ async function wallpaperPositionFeedback(page,input,expected){
 }
 try{
   browser=await chromium.launch({headless:true,executablePath:process.env.YMCC_UI_BROWSER_EXE||'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'});
-  const settingsSwitchCases=[['/settings','diagnostic-preferences'],['/settings','switch-receipts'],['/settings','appearance-preferences']];
+  const settingsSwitchCases=[['/settings','diagnostic-preferences'],['/settings','switch-receipts'],['/settings','appearance-preferences'],['/settings','appearance-tuning']];
   for(const height of [720,800])for(const [route,mode] of [['/fan'],['/sleep'],['/settings'],...settingsSwitchCases,['/settings','update-actions'],['/settings','device-actions'],['/settings','undervolt-actions'],['/settings','wallpaper-position'],['/settings','wallpaper-selection'],['/settings','theme-covered'],['/button-mapping'],['/button-mapping','shortcuts'],['/button-mapping','calibration'],['/touch-mouse'],['/gyro-motion'],['/schedule','dedicated'],['/schedule','undervolt-actions'],['/schedule','top'],['/schedule','profile-create'],['/schedule','rules'],['/schedule','rules-edit'],['/schedule','simulation'],['/schedule','choices'],['/schedule','choices-conflicts'],['/schedule','choices-ccd'],['/rtss'],['/radial'],['/steam'],['/steam','wallpaper'],['/steam','session-actions'],['/steam','library-handoff'],['/steam','linked-launch'],['/steam','linked-config'],['/quick','scanner'],['/quick','trainer-feedback'],['/quick','game-speed'],['/quick','game-refresh'],['/quick','game-menu'],['/quick','game-controls'],['/quick','shell-handoff'],['/quick','opti'],['/quick','lossless'],['/quick','music'],['/quick','music-volume'],['/quick','launch-menu'],['/quick','display-topology']]){
     if(routeFilter&&route!==routeFilter)continue;
     if(modeFilter&&mode!==modeFilter)continue;
@@ -4775,6 +4893,7 @@ try{
       const params=new URLSearchParams({route,nativeWidth:'1',sectionFeedback:'1',controllerScope:mode&&mode!=='simulation'&&!settingsSwitchCases.some(([,name])=>name===mode)?'dedicated':'global'});
       if(route==='/settings')params.set('settingsFeedback','1');
       if(mode==='device-actions')params.set('deviceActions','1');
+      if(mode==='appearance-tuning')params.set('appearanceTuning','1');
       if(mode==='switch-receipts'){
         params.set('settingsSwitchReceipts','1');
         params.set('deviceActions','1');
@@ -4875,6 +4994,7 @@ try{
         else if(mode==='diagnostic-preferences')await diagnosticPreferencesFeedback(page,input,expected);
         else if(mode==='switch-receipts')await settingsSwitchReceiptsFeedback(page,input,expected);
         else if(mode==='appearance-preferences')await appearancePreferenceFeedback(page,input,expected);
+        else if(mode==='appearance-tuning')await appearanceTuningFeedback(page,input,expected,power);
         else if(mode==='device-actions')await deviceActionFeedback(page,input,expected);
         else if(mode==='undervolt-actions')await undervoltActionFeedback(page,input,expected,route==='/settings');
         else if(mode==='wallpaper-position')await wallpaperPositionFeedback(page,input,expected);

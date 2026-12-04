@@ -151,10 +151,8 @@ async function onFloatingSummonChange(enabled: boolean, accepted: () => void): P
     floatingSummonBusy.value = false;
   }
 }
-const bgOpacity = ref(Math.round(getBackgroundOpacity() * 100));
 const bgOpacityMax = Math.round(BACKGROUND_OPACITY_MAX * 100);
 const bgOpacityMin = Math.round(BACKGROUND_OPACITY_MIN * 100);
-const bgBlur = ref(getBackgroundBlur());
 const bgPosition = ref(getBackgroundPosition());
 let bgPositionRevision = 0, bgPositionEditing = false;
 function previewPosition(value: BackgroundPosition) {
@@ -189,39 +187,65 @@ const onDynamicProgress = (event: Event) => {
   dynamicStatus.value = (event as CustomEvent<string>).detail || '正在处理动态背景';
 };
 
-function previewOpacity(value: string | number): void {
-  const percent = Number(value);
-  if (!Number.isFinite(percent)) return;
-  bgOpacity.value = percent;
-  previewBackgroundOpacity(percent / 100);
-}
-
-
-async function saveOpacity(): Promise<void> {
-  try { bgOpacity.value = Math.round(await setBackgroundOpacity(bgOpacity.value / 100) * 100); }
-  catch (error) {
-    bgOpacity.value = Math.round(getBackgroundOpacity() * 100);
-    previewBackgroundOpacity(bgOpacity.value / 100);
-    errMsg.value = `背景透明度保存失败：${(error as Error).message}`;
+function createBackgroundTuning(read: () => number, publish: (value: number) => void,
+  save: (value: number) => Promise<number>, label: string) {
+  const value = ref(read()), busy = ref(false);
+  let draft: { input: HTMLInputElement; baseline: number } | undefined;
+  const visible = () => settingsActive.value && settingsSection.value === 'appearance' && isUiVisible();
+  const present = (next: number) => {
+    if (value.value === next) return;
+    value.value = next;
+    publish(next);
+  };
+  function cancel() {
+    const input = draft?.input;
+    if (!input) return;
+    draft = undefined;
+    const panel = input.closest('.slider');
+    if (panel) window.dispatchEvent(new CustomEvent('gp:slider-edit-invalidated', { detail: { panel, input } }));
+    present(read());
   }
-}
-
-function previewBlur(value: string | number): void {
-  const blur = Number(value);
-  if (!Number.isFinite(blur)) return;
-  bgBlur.value = blur;
-  previewBackgroundBlur(blur);
-}
-
-
-async function saveBlur(): Promise<void> {
-  try { bgBlur.value = await setBackgroundBlur(bgBlur.value); }
-  catch (error) {
-    bgBlur.value = getBackgroundBlur();
-    previewBackgroundBlur(bgBlur.value);
-    errMsg.value = `背景模糊度保存失败：${(error as Error).message}`;
+  function begin(event: Event) {
+    const input = event.target;
+    if (!(input instanceof HTMLInputElement) || busy.value || !visible() || draft) return;
+    draft = { input, baseline: read() };
   }
+  function preview(next: number) {
+    if (draft && visible()) present(next);
+  }
+  function sync() {
+    if (busy.value) return;
+    const saved = read();
+    if (!draft) present(saved);
+    else if (draft.baseline !== saved) cancel();
+  }
+  async function commit(next: number) {
+    if (!draft) return;
+    if (!visible() || read() !== draft.baseline) { cancel(); return; }
+    const baseline = draft.baseline;
+    draft = undefined;
+    if (next === baseline) { present(baseline); return; }
+    busy.value = true;
+    errMsg.value = '';
+    try {
+      const saved = await save(next);
+      present(saved);
+      if (saved !== next) throw new Error('保存回读不一致');
+    } catch (error) {
+      present(read());
+      errMsg.value = `${label}保存失败：${error instanceof Error ? error.message : String(error)}`;
+    } finally { busy.value = false; }
+  }
+  return { value, busy, begin, preview, commit, cancel, sync };
 }
+
+const opacityTuning = createBackgroundTuning(
+  () => Math.round(getBackgroundOpacity() * 100), value => previewBackgroundOpacity(value / 100),
+  async value => Math.round(await setBackgroundOpacity(value / 100) * 100), '背景可见度');
+const blurTuning = createBackgroundTuning(getBackgroundBlur, previewBackgroundBlur, setBackgroundBlur, '背景模糊');
+const { value: bgOpacity, busy: opacitySaving } = opacityTuning;
+const { value: bgBlur, busy: blurSaving } = blurTuning;
+function cancelBackgroundTuning() { opacityTuning.cancel(); blurTuning.cancel(); }
 
 function applyBackgroundSelection(state: BackgroundState) {
   backgroundSelector = typeof state.selector === 'string' ? state.selector : '';
@@ -473,11 +497,17 @@ const uaReading = ref(false);
 const settingsActive = ref(false);
 const settingsSection = ref('');
 let settingsFeedbackEpoch = 0;
-watch([settingsActive, settingsSection], () => { ++settingsFeedbackEpoch; }, { flush: 'sync' });
+watch([settingsActive, settingsSection], () => {
+  ++settingsFeedbackEpoch;
+  cancelBackgroundTuning();
+}, { flush: 'sync' });
 
 watch(settingsActive, (active, _, onCleanup) => {
   if (active) onCleanup(onUiVisibilityChange((state, source) => {
-    if (source !== 'initial' && !state.visible) ++settingsFeedbackEpoch;
+    if (source !== 'initial' && !state.visible) {
+      ++settingsFeedbackEpoch;
+      cancelBackgroundTuning();
+    }
   }));
 }, { flush: 'sync' });
 
@@ -489,6 +519,7 @@ watch(settingsActive, (active, _, onCleanup) => {
   const stop = onSharedPowerLifecycle(state => {
     const next = sharedPowerOperationKey(state);
     if (next === scope) return;
+    cancelBackgroundTuning();
     scope = next;
     cancelConfirmation?.();
     cancelConfirmation = undefined;
@@ -1055,7 +1086,7 @@ function syncAppearanceSettings(): void {
   floatingSummonEnabled.value = getUiSetting('floatingSummonEnabled');
   fxSoundAutoRepair.value = getUiSetting('fxSoundAutoRepair');
   theme.value=getTheme();windowPlacement.value=getUiSetting('windowPlacement');
-  bgOpacity.value=Math.round(getBackgroundOpacity()*100);bgBlur.value=getBackgroundBlur();
+  opacityTuning.sync();blurTuning.sync();
   if (!bgPositionEditing) bgPosition.value=getBackgroundPosition();
   videoBatteryPause.value=getUiSetting('videoBatteryPause');dynamicEnabled.value=getDynamicBackgroundConfig().enabled;
 }
@@ -1090,8 +1121,8 @@ onMounted(async () => {
   fxSoundAutoRepair.value = getUiSetting('fxSoundAutoRepair');
   videoBatteryPause.value = getUiSetting('videoBatteryPause');
   windowPlacement.value = getUiSetting('windowPlacement');
-  bgOpacity.value = Math.round(getBackgroundOpacity() * 100);
-  bgBlur.value = getBackgroundBlur();
+  opacityTuning.sync();
+  blurTuning.sync();
   bgPosition.value = getBackgroundPosition();
   dynamicEnabled.value = getDynamicBackgroundConfig().enabled;
   load();
@@ -1114,6 +1145,7 @@ onActivated(() => {
 onDeactivated(() => { settingsActive.value = false; });
 onBeforeUnmount(() => {
   ++settingsFeedbackEpoch;
+  cancelBackgroundTuning();
   window.removeEventListener('dynamic-background:progress', onDynamicProgress);
   window.removeEventListener('ui-settings:changed',syncAppearanceSettings);
 });
@@ -1148,7 +1180,10 @@ const bugReportSettings = BUG_REPORTING_AVAILABLE ? defineAsyncComponent(() => i
   <div class="wallpaper-controls-column">
    <div class="background-choice-summary"><div class="background-source-line"><div><strong>{{bgEnabled?(bgKind==='video'?'视频背景':'图片背景'):'动态效果'}}</strong><span :title="backgroundFileLabel">{{bgEnabled?backgroundFileLabel:'未选择壁纸'}}</span></div></div></div>
    <div class="background-actions" :aria-busy="bgBusy"><button type="button" class="bg-icon-btn" data-key-feedback-own-cue @click="changeBackground($event)"><InlineIcon name="edit"/>{{bgBusy?'处理中…':bgEnabled?'更换背景':'选择背景'}}</button><button type="button" class="bg-icon-btn danger" data-key-feedback-own-cue :disabled="!bgEnabled" @click="changeBackground($event,true)"><InlineIcon name="trash"/>清除背景</button></div>
-   <div class="background-tuning"><Slider :model-value="bgOpacity" label="背景可见度" unit="%" :min="bgOpacityMin" :max="bgOpacityMax" :step="1" :accelerate="false" :disabled="!backgroundControlEnabled" @update:model-value="previewOpacity" @commit="saveOpacity"/><Slider :model-value="bgBlur" label="背景模糊" unit="px" :min="bgBlurMin" :max="bgBlurMax" :step="1" :accelerate="false" :disabled="!backgroundControlEnabled" @update:model-value="previewBlur" @commit="saveBlur"/></div>
+   <div class="background-tuning" data-gp-slider-draft @gp:slider-edit-cancel="cancelBackgroundTuning">
+     <Slider :model-value="bgOpacity" label="背景可见度" unit="%" :min="bgOpacityMin" :max="bgOpacityMax" :step="1" :accelerate="false" require-edit-start :disabled="!backgroundControlEnabled || opacitySaving" @gp:slider-edit-start="opacityTuning.begin" @update:model-value="opacityTuning.preview" @commit="opacityTuning.commit" />
+     <Slider :model-value="bgBlur" label="背景模糊" unit="px" :min="bgBlurMin" :max="bgBlurMax" :step="1" :accelerate="false" require-edit-start :disabled="!backgroundControlEnabled || blurSaving" @gp:slider-edit-start="blurTuning.begin" @update:model-value="blurTuning.preview" @commit="blurTuning.commit" />
+   </div>
  </div>
  <div class="settings-option-list wallpaper-footer"><Toggle :model-value="videoBatteryPause" label="离电暂停视频" color="accent" :disabled="videoBatteryPauseBusy" :commit="onVideoBatteryPauseChange"/><Toggle :model-value="dynamicEnabled" label="跟随当前游戏背景" color="accent" :disabled="dynamicToggleBusy" :commit="onDynamicToggle"/></div>
  <p v-if="dynamicEnabled" class="background-feedback" role="status">{{dynamicStatus}}</p>
