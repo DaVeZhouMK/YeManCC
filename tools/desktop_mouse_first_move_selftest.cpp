@@ -14,16 +14,18 @@ enum Action { LeftClick, RightClick, MiddleClick };
 struct Event {enum Kind { Move, Wheel, Down, Up }; Kind kind; Action action; int x,y; bool positionOnly;};
 struct Frame {bool fresh(ULONGLONG)const{return true;}};
 }
+namespace ymcc::mousePolicy { constexpr unsigned ForegroundTransientGraceMs=250; }
 using namespace ymcc::desktopMouse;
 
 static HWND window(unsigned n){return reinterpret_cast<HWND>(static_cast<UINT_PTR>(n));}
 static ULONGLONG now=1000;
 static DWORD flags=CURSOR_SHOWING,guiFlags=0;
 static bool demand=false,gameClear=true,sourceCurrent=true,cursorKnown=true,shape=true,failSubmit=false;
-static bool menuAtSubmission=false,loseFocusAtSubmission=false;
+static bool menuAtSubmission=false,loseFocusAtSubmission=false,moveFocusAtSubmission=false,foregroundMatches=true;
 static unsigned reads=0,positions=0,wakes=0,firstWakes=0,guiReads=0;
 static POINT pos{20,20};
-static HWND active=window(1),targetWindow=window(1),originWindow=window(1),capture=nullptr;
+static HWND active=window(1),targetWindow=window(1),originWindow=window(1),capture=nullptr,foreground=window(1);
+static std::atomic<int> g_mousePolicyMode{1};
 static std::atomic<bool> g_desktopMouseCursorEvents{true};
 static std::atomic<std::uint64_t> g_desktopMouseCursorEpoch{1};
 static std::optional<ULONGLONG> g_desktopMousePendingFocusSince;
@@ -35,10 +37,9 @@ static struct Mapper { bool pointerContinuation()const{return true;} bool pointe
 
 static void desktopMouseRecordRouteFact(RouteFact fact){if(fact==RouteFact::FirstMoveWakeSubmitted)++firstWakes;}
 static bool desktopMouseSetCursorDemand(bool wanted){const auto old=demand;demand=wanted;return old!=wanted;}
-static bool desktopMouseCurrent(){return gameClear;}
+static bool desktopMouseCurrent(){return gameClear&&foregroundMatches;}
 static bool desktopMouseSourceCurrent(const Frame&){return sourceCurrent;}
-static bool desktopMouseCanBridgeFocus(ULONGLONG){return gameClear;}
-static bool desktopMouseFocusCurrent(const Context&){return gameClear;}
+static bool desktopMouseFocusCurrent(const Context&){return foregroundMatches;}
 static bool desktopMouseAuthorityCurrent(){return gameClear;}
 static int desktopMouseSend(const Event&){return 1;}
 
@@ -47,7 +48,7 @@ static BOOL cursorPos(POINT* out){*out=pos;return TRUE;}
 static BOOL clip(RECT* out){*out={0,0,1000,800};return TRUE;}
 static BOOL position(int x,int y){++positions;pos={x,y};return TRUE;}
 static HWND hit(POINT pt){return pt.x==pos.x&&pt.y==pos.y?originWindow:targetWindow;}
-static DWORD owner(HWND h,LPDWORD pid){if(pid)*pid=h==window(8)?99:42;return h?6:0;}
+static DWORD owner(HWND h,LPDWORD pid){if(pid)*pid=h==window(8)?99:h==window(9)?777:42;return h?6:0;}
 static HWND root(HWND h,UINT){return h;}
 static HWND shell(){return window(2);}
 static int className(HWND h,LPWSTR out,int n){
@@ -58,6 +59,7 @@ static BOOL gui(DWORD,GUITHREADINFO* out){
     ++guiReads;out->hwndActive=active;out->hwndCapture=capture;out->flags=guiFlags;
     if(menuAtSubmission&&guiReads==2)out->hwndMenuOwner=active;
     if(loseFocusAtSubmission&&guiReads==2)gameClear=false;
+    if(moveFocusAtSubmission&&guiReads==2){foreground=window(8);foregroundMatches=false;}
     return TRUE;
 }
 static int metrics(int index){return index==SM_CXVIRTUALSCREEN?1000:index==SM_CYVIRTUALSCREEN?800:0;}
@@ -76,6 +78,8 @@ static UINT send(UINT count,INPUT* input,int size){
 #define SetCursorPos ::position
 #define WindowFromPoint ::hit
 #define GetWindowThreadProcessId ::owner
+#define GetForegroundWindow() ::foreground
+#define GetCurrentProcessId() 777UL
 #define GetAncestor ::root
 #define GetShellWindow ::shell
 #define GetClassNameW ::className
@@ -90,9 +94,10 @@ int main(){
     const auto check=[&](bool ok,const char* name){++total;if(!ok)++failed;std::cout<<(ok?"PASS ":"FAIL ")<<name<<'\n';};
     const auto reset=[&](unsigned n,const char* name){
         now+=1000;g_desktopMouseContext={true,false,true,n==8?99UL:42UL,n,name,1};
-        active=targetWindow=originWindow=window(n);capture=nullptr;guiFlags=0;pos={20,20};
+        active=targetWindow=originWindow=foreground=window(n);capture=nullptr;guiFlags=0;pos={20,20};
         flags=CURSOR_SHOWING;demand=false;gameClear=sourceCurrent=cursorKnown=shape=true;
-        failSubmit=menuAtSubmission=loseFocusAtSubmission=false;g_desktopMousePendingFocusSince.reset();
+        failSubmit=menuAtSubmission=loseFocusAtSubmission=moveFocusAtSubmission=false;foregroundMatches=true;
+        g_desktopMousePendingFocusSince.reset();g_mousePolicyMode=1;
         reads=positions=wakes=firstWakes=guiReads=0;
     };
     const auto move=[](bool positionOnly=false){guiReads=0;return desktopMouseDispatch({Event::Move,LeftClick,2,0,positionOnly},{});};
@@ -140,6 +145,27 @@ int main(){
     check(move(true)&&!reads&&!wakes&&positions==1,"position-only gesture does not spend its first wake");
     now+=8;
     check(move()&&firstWakes==1&&reads==1,"first safe movement after position-only motion can prime");
+    const auto focusChangesTo=[](unsigned n){active=foreground=window(n);foregroundMatches=false;};
+    reset(1,"CabinetWClass");focusChangesTo(8);
+    check(move()&&!reads&&!wakes&&positions==1&&g_desktopMousePendingFocusSince==now,
+        "Auto movement within the click batch bridges an early foreground change without waking the cursor");
+    const auto original=now;now+=249;focusChangesTo(5);
+    check(move()&&positions==2&&g_desktopMousePendingFocusSince==original,"another foreground change does not renew the movement grace");
+    ++now;
+    check(!move()&&positions==2&&!wakes,"unknown foreground motion ends at the original grace deadline");
+    reset(1,"CabinetWClass");moveFocusAtSubmission=true;
+    check(move()&&positions==1&&!wakes&&g_desktopMousePendingFocusSince==now,
+        "foreground movement during cursor wake preparation becomes position-only");
+    reset(1,"CabinetWClass");focusChangesTo(8);gameClear=false;
+    check(!move()&&!positions&&!wakes,"confirmed game cannot enter the movement grace");
+    reset(1,"CabinetWClass");focusChangesTo(9);
+    check(!move()&&!positions&&!wakes,"YMCC foreground does not receive bridged motion");
+    reset(1,"CabinetWClass");focusChangesTo(8);sourceCurrent=false;
+    check(!move()&&!positions&&!wakes,"pending motion must still come from the current hand controller");
+    reset(1,"CabinetWClass");active=window(8);
+    check(!move()&&!positions&&!wakes&&!g_desktopMousePendingFocusSince,"different GUI active window alone cannot open a foreground grace");
+    reset(1,"CabinetWClass");focusChangesTo(8);g_mousePolicyMode=2;
+    check(!move()&&!positions&&!wakes&&!g_desktopMousePendingFocusSince,"manual mode keeps its existing in-batch movement routing");
     std::cout<<total<<" checks, "<<failed<<" failed\n";
     return failed?1:0;
 }

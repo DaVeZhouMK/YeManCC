@@ -70703,9 +70703,21 @@ static int desktopMouseDispatch(const ymcc::desktopMouse::Event& e,const ymcc::d
     if(g_desktopMouseTakeover.view().owned())return 0;
     if(g_desktopMousePendingFocusSince)return desktopMouseDispatchPendingFocus(e,frame);
     const bool move=e.kind==Event::Move;
-    const auto deny=[move](RouteFact fact){if(move)desktopMouseRecordRouteFact(fact);return 0;};
-    if(move)desktopMouseRecordRouteFact(RouteFact::MoveDispatch);
     const auto& c=g_desktopMouseContext;
+    const auto deny=[&](RouteFact fact){
+        if(!move)return 0;
+        desktopMouseRecordRouteFact(fact);
+        // A click earlier in the batch can change focus before the next pump.
+        // Retry only a real focus transition, using the existing position-only grace.
+        if(c.desktop&&c.pid&&c.desktopFocusEpoch&&g_mousePolicyMode.load(std::memory_order_acquire)==1&&
+           fact!=RouteFact::StaleFrame&&fact!=RouteFact::SourceChanged&&fact!=RouteFact::CursorPositionChanged&&
+           !desktopMouseFocusCurrent(c)&&desktopMouseAuthorityCurrent()){
+            g_desktopMousePendingFocusSince=GetTickCount64();
+            return desktopMouseDispatchPendingFocus(e,frame);
+        }
+        return 0;
+    };
+    if(move)desktopMouseRecordRouteFact(RouteFact::MoveDispatch);
     if(!c.desktop||!c.pid)return deny(RouteFact::ContextRevoked);
     const bool wheel=e.kind==Event::Wheel;
     const bool pointer=move||wheel||(e.kind==Event::Down&&e.action>=LeftClick&&e.action<=MiddleClick);

@@ -10,7 +10,7 @@ const text=fs.readFileSync(process.argv[3]??path.join(root,'native/main.cpp'),'u
 const cursor=text.match(/^enum class DesktopCursor \{[^\r\n]+\};/m);
 assert.ok(cursor);
 const definitions=[extract(text,'DesktopCursorObservation','struct'),
-  ...['desktopMouseWindowPermitted','desktopMouseShellChromeRoot','desktopMouseCursorVisibility',
+  ...['desktopMouseCanBridgeFocus','desktopMouseWindowPermitted','desktopMouseShellChromeRoot','desktopMouseCursorVisibility',
     'desktopMousePrepareCursorWake','desktopMousePopup','desktopMouseDispatchPendingFocus','desktopMouseDispatch']
     .map(name=>extract(text,name))];
 fs.mkdirSync(out,{recursive:true});
