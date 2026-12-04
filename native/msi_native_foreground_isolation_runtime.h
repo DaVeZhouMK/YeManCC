@@ -114,6 +114,7 @@ struct MsiNativeForegroundLease {
     std::string root;
     std::vector<std::wstring> locations,owned;
     std::vector<std::string> xusbTargets;
+    std::vector<std::string> desktopHiddenTargets;
     std::vector<std::pair<HidHidePhysicalIdentity,uint64_t>> pendingGameSources;
     std::vector<std::pair<std::string,uint64_t>> gameSourceAttempts;
     std::string helperGameTarget;
@@ -1338,6 +1339,22 @@ static int nativeForegroundRefreshLocked(bool restoring) {
             if(!duplicate){lease.refreshTargets.push_back({source,true});++xusbCount;}
         }
         if(!xusbCount || lease.refreshTargets.size()>16)return 2;
+        if(lease.desktopMouse && !restoring){
+            // A same-root node can have changed since the hide was read back.
+            // Do not refresh or admit a plan outside the exact hidden set.
+            if(lease.refreshTargets.size()!=lease.desktopHiddenTargets.size())return 2;
+            for(const auto& path:lease.desktopHiddenTargets){
+                const auto wanted=ascii_lower(path);
+                if(std::none_of(lease.refreshTargets.begin(),lease.refreshTargets.end(),[&](const auto& target){
+                    return ascii_lower(target.source.deviceInstanceId)==wanted;
+                }))return 2;
+            }
+            if(xusbCount!=1 || lease.xusbTargets.size()!=1)return 2;
+            const auto xusbTarget=ascii_lower(lease.xusbTargets.front());
+            if(std::none_of(lease.refreshTargets.begin(),lease.refreshTargets.end(),[&](const auto& target){
+                return target.xusb && ascii_lower(target.source.deviceInstanceId)==xusbTarget;
+            }))return 2;
+        }
         lease.refreshSeriesActive=true;lease.cycleForRestore=restoring;
     }
     while(lease.nextRefreshTarget<lease.refreshTargets.size()){
@@ -2375,6 +2392,7 @@ static void msiNativeForegroundHandleWork(const MsiNativeForegroundReadyWork* re
     if(s.desktopMouse && s.xusbTargets.size()!=1){
         msiNativeForegroundReceipt("deferred","desktop-xusb-target-not-unique");return;
     }
+    if(s.desktopMouse)s.desktopHiddenTargets=targets;
     if(s.profile!=ymcc::nativeForeground::Profile::Msi && s.xusbTargets.empty()){
         g_msiNativeForegroundSourceRetryNeeded=true;msiNativeForegroundReceipt("deferred","current-xusb-game-interface-unverified");return;
     }

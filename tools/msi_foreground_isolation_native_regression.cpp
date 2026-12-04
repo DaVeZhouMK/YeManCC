@@ -21,8 +21,7 @@ static ULONGLONG gpdPreHostFixtureClock() noexcept {
 // an actual PnP call, and the controlled diagnostic facts remain an IO input.
 
 #include "../native/main.cpp"
-// Fixture support after the original #include ../native/main.cpp. No product
-// function is renamed/replaced, including ObserveNativeWait/query/returned/Start.
+// GPD prehost fixture uses the original ObserveNativeWait/query/returned/Start.
 struct GpdPreHostChildCleanup {
     HANDLE root=nullptr,primary=nullptr,observer=nullptr,job=nullptr;
     bool transferred=false,resumed=false,zero=false;
@@ -444,10 +443,223 @@ static std::pair<unsigned,unsigned> pauseMaskOnlyLogRegression() {
     return {cases,failures};
 }
 
+// Lease transitions and XInput observation are production code. Only discovery,
+// visibility and refresh I/O are injected; neither mouse provider is started.
+static std::pair<unsigned,unsigned> nativeDesktopMouseIsolationRegression() {
+    unsigned cases=0,failures=0;
+    auto check=[&](const char* name,bool ok){++cases;if(!ok)++failures;
+        std::cout<<(ok?"PASS ":"FAIL ")<<"desktop-native: "<<name<<'\n';};
+    auto& lease=g_msiNativeForegroundLease;
+    if(lease.active || lease.cycleProcess || lease.nativeRefreshWriter || g_msiNativeForegroundCyclePending ||
+       g_inputHostProcess || g_hidHideVisibilityJournal.active){
+        check("requires an idle offline lifecycle owner",false);return {cases,failures};
+    }
+
+    const std::string root="USB\\VID_045E&PID_028E\\WIN5", peerRoot=root+"-OTHER";
+    const std::string game="HID\\VID_045E&PID_028E&IG_02\\WIN5";
+    const std::wstring route=LR"(\\?\USB#VID_045E&PID_028E#WIN5#{fixture-xusb})", peerRoute=route+L"-other";
+    const std::wstring location=L"PCIROOT(0)#PCI(1400)#USBROOT(0)#USB(4)";
+    const std::wstring joy=L"C:\\YMCC-fixture\\JoyXoff\\JoyXoff.exe";
+    const auto module=hidHideCurrentModulePath();
+    const std::vector<std::wstring> baseline{L"HID\\THIRD-PARTY\\HIDDEN"};
+    const std::vector<std::wstring> isolated{baseline.front(),U2W(game),U2W(root)};
+    const std::vector<std::pair<std::wstring,bool>> exactWrites{{U2W(game),true},{U2W(root),true}};
+    auto inverseWrites=exactWrites;
+    inverseWrites.emplace_back(U2W(game),false);inverseWrites.emplace_back(U2W(root),false);
+    const std::vector<std::pair<std::string,bool>> forward{{game,false},{root,false}};
+    auto both=forward;both.emplace_back(game,true);both.emplace_back(root,true);
+    std::vector<std::wstring> hidden,apps;
+    std::vector<std::pair<std::wstring,bool>> writes;
+    std::vector<std::pair<std::string,bool>> refreshes;
+    std::vector<std::string> virtualJobs;
+    unsigned discovered=0,nativeJobs=0,unexpectedIo=0,xusbReads=0;
+    bool exactSource=true,inventoryComplete=true,dropJoyAfterHide=false,replaceXusbBeforeRefresh=false;
+    unsigned xusbCount=1;
+    int xusbResult=0,pollResult=-1;
+    auto source=[&](bool exact){HidHidePhysicalIdentity s;s.resolved=true;s.vendorId=0x045e;
+        s.productId=0x028e;s.usagePage=1;s.usage=5;s.deviceInstanceId=exact?game:game+"-OTHER";
+        s.baseContainerDeviceInstanceId=exact?root:peerRoot;s.baseContainerDevicePath=W2U(exact?route:peerRoute);
+        return s;};
+    g_msiNativeForegroundTestIo={};g_msiForegroundTestIo={};
+    auto& io=g_msiNativeForegroundTestIo;
+    io.queue=[&]{++nativeJobs;};
+    io.virtualQueue=[&](const std::string& wire){virtualJobs.push_back(wire);};
+    io.coldReturn=[](const char*){return true;};
+    io.clock=[] {return GetTickCount64();};
+    io.ui=[] {return false;};
+    io.candidates=[&]{++discovered;return exactSource?std::vector{source(false),source(true)}:std::vector{source(false)};};
+    g_msiForegroundTestIo.locations=[&](const std::string& selected){
+        if(selected!=root){++unexpectedIo;return std::vector<std::wstring>{};}
+        return std::vector{location};};
+    io.inventory=[&](const HidHidePhysicalIdentity& selected){
+        if(selected.baseContainerDeviceInstanceId!=root)++unexpectedIo;
+        HidHideInterfaceRecord row;row.instanceId=game;row.baseContainerDeviceInstanceId=root;
+        row.vendorId=0x045e;row.productId=0x028e;row.usagePage=1;row.usage=5;
+        auto peer=row;peer.instanceId=game+"-OTHER";peer.baseContainerDeviceInstanceId=peerRoot;
+        auto keyboard=row;keyboard.instanceId="HID\\KEYBOARD";keyboard.usage=6;
+        return std::vector{row,peer,keyboard};};
+    io.inventoryComplete=[&]{return inventoryComplete;};
+    io.xusbInventory=[&](const HidHidePhysicalIdentity& selected){
+        if(selected.baseContainerDeviceInstanceId!=root)++unexpectedIo;
+        MsiNativeForegroundXusbInventory result;result.complete=true;
+        result.interfaces.push_back({true,true,false,peerRoot,peerRoot});
+        const bool replaced=++xusbReads==2 && replaceXusbBeforeRefresh;
+        if(xusbCount>=1)result.interfaces.push_back({true,true,false,
+            replaced?"USB\\VID_045E&PID_028E&MI_00\\REPLACEMENT":root,root});
+        if(xusbCount>=2)result.interfaces.push_back({true,true,false,"USB\\VID_045E&PID_028E&MI_00\\SECOND",root});
+        return result;};
+    io.snapshot=[&](HidHideVisibilitySnapshot& s){s.valid=true;s.cloaking=true;s.inverseRaw="off";
+        s.hidden=hidden;s.applications=apps;return true;};
+    io.visibility=[&](const std::wstring& path,bool hide){writes.emplace_back(path,hide);
+        if(hide){hidden.push_back(path);if(dropJoyAfterHide)std::erase(apps,joy);}
+        else std::erase(hidden,path);
+        return true;};
+    io.cloak=[&](bool){++unexpectedIo;return false;};
+    auto refresh=[&](const HidHidePhysicalIdentity& target,const std::wstring& where,bool xusb){
+        if(where!=location || target.baseContainerDeviceInstanceId!=root)++unexpectedIo;
+        refreshes.emplace_back(target.deviceInstanceId,lease.cycleForRestore);
+        return xusb && !lease.cycleForRestore?xusbResult:0;};
+    io.gameRefresh=[&](const auto& target,const auto& where){return refresh(target,where,false);};
+    io.xusbRefresh=[&](const auto& target,const auto& where){return refresh(target,where,true);};
+    io.cycle=[&](const auto&,const auto&,bool){++unexpectedIo;return 2;};
+    io.poll=[&]{return pollResult;};
+
+    auto reset=[&]{
+        lease=MsiNativeForegroundLease{};g_msiNativeForegroundCyclePending=false;
+        g_nativeDesktopMouseRequest.store({});g_nativeDesktopMouseRefreshed.store({});
+        g_msiNativeForegroundEdge=1;g_msiNativeForegroundRetry={};
+        g_msiNativeForegroundPowerHold=false;g_msiNativeForegroundObserverActive=true;
+        g_msiNativeForegroundWatchGameSources=false;g_msiNativeForegroundVirtualYieldPending=false;
+        g_msiNativeForegroundSourceRetryNeeded=false;g_msiNativeForegroundWorkPowerDeferred=false;
+        g_machineIdentity.family=YmccFamily::Gpd;g_machineIdentity.manufacturer="GPD";
+        g_machineIdentity.product="G1618-05";g_machineIdentity.resolved=true;
+        g_machineIdentity.deviceClass="HandheldCompanion.Devices.GPDWin5";
+        g_realStickTest.enabled=true;g_realStickTest.virtualTargetEnabled=false;
+        g_realStickTest.virtualTargetPersona="disabled";
+        g_virtualStartProtection.~VirtualStartProtection();new (&g_virtualStartProtection) ymcc::VirtualStartProtection();
+        g_inputHostExitFence=false;g_inputHostReleaseQuarantined=false;
+        g_inputReady=true;g_powerLifecycle=PowerLifecycle::Ready;g_powerGeneration=3;g_sharedPowerSuspendSerial=0;
+        g_physicalReleaseWindowStage=0;g_physicalReleaseWindowTransition=0;g_physicalReleaseWindowNeutral=false;
+        g_gpdPreHostFixtureTick=10000;g_desktopMouseSafety=7;g_desktopMouseBackendSelected=false; // JoyXoff
+        g_xinputSlotReprobeMask=0;g_mousePolicyMode=1;
+        g_xinputSlotUnknownMask=0;g_xinputVirtualEndpointMask=0;
+        g_nativeDesktopMouseCandidate.store({});g_nativeDesktopMouseCandidateTick=0;
+        for(auto& slot:g_xinputFeedbackIdentity)slot=ymcc::input::identityRefresh::Slot{};
+        hidden=baseline;apps={module,joy};writes.clear();refreshes.clear();virtualJobs.clear();
+        nativeJobs=discovered=xusbReads=0;exactSource=inventoryComplete=true;dropJoyAfterHide=replaceXusbBeforeRefresh=false;
+        xusbCount=1;xusbResult=0;pollResult=-1;
+    };
+    auto request=[&](std::wstring_view path){auto mouse=std::make_shared<NativeDesktopMouseRequest>();
+        mouse->route=path;mouse->reader=joy;mouse->power=currentPowerGeneration();
+        mouse->suspend=g_sharedPowerSuspendSerial;mouse->started=GetTickCount64();
+        mouse->boundary=g_desktopMouseSafety.load();mouse->mode=g_mousePolicyMode.load();
+        nativeDesktopMouseSetRequest(mouse);return mouse;};
+    auto observe=[&](DWORD mask,ULONGLONG start){
+        std::lock_guard lock(g_gamepadReadMx);
+        const auto power=currentPowerGeneration();const auto identity=g_xinputSlotIdentityEpoch.load();
+        using ymcc::input::identityRefresh::Kind;
+        g_xinputSlotIdentityResolvedEpoch[0]=g_xinputSlotIdentityResolvedEpoch[1]=identity;
+        (void)g_xinputFeedbackIdentity[0].observe({true,false,false,false,peerRoute,Kind::Physical,identity,identity,power,power});
+        (void)g_xinputFeedbackIdentity[1].observe({true,false,false,false,route,Kind::Physical,identity,identity,power,power});
+        nativeDesktopMouseObserveXinput({{1,start,GetTickCount64(),power,g_xinputTopologyEpoch.load(),true},mask,identity},mask);};
+    auto poll=[&]{std::lock_guard hostLock(g_inputHostMx);std::lock_guard leaseLock(g_msiNativeForegroundMx);
+        return msiNativeForegroundPollCycleLocked();};
+    auto hasNoTransfer=[&]{return !lease.virtualHandoffHeld && !lease.virtualHandoffRequest &&
+        !g_hidHideVisibilityJournal.active && !g_inputHostProcess;};
+
+    reset();exactSource=false;request(route);msiNativeForegroundHandleWork();
+    check("same VID/PID on a different route cannot hide or refresh",discovered==1 && !lease.active && writes.empty() && refreshes.empty());
+    for(unsigned count:{0u,2u}){
+        reset();xusbCount=count;request(route);msiNativeForegroundHandleWork();
+        check(count?"ambiguous same-root XUSB rejected before hide":"no same-root XUSB rejected before hide",
+            discovered==1 && !lease.active && writes.empty() && refreshes.empty());
+    }
+    reset();g_machineIdentity.deviceClass="OtherGpd";request(route);msiNativeForegroundHandleWork();
+    check("other GPD model cannot enter the desktop lease",!lease.active && !discovered && writes.empty());
+    reset();const auto stale=request(route);++g_desktopMouseSafety;msiNativeForegroundHandleWork();
+    check("stale desktop intent prevents discovery and writes",!nativeDesktopMouseRequestMatches(*stale) &&
+        !lease.active && !discovered && writes.empty() && refreshes.empty());
+    reset();inventoryComplete=false;request(route);msiNativeForegroundHandleWork();
+    check("incomplete game inventory prevents writes",discovered==1 && !lease.active && writes.empty() && refreshes.empty());
+    reset();apps={module,joy+L".other"};request(route);msiNativeForegroundHandleWork();
+    check("missing exact Joy allowlist path prevents writes",discovered==1 && !lease.active && writes.empty() && refreshes.empty());
+    reset();dropJoyAfterHide=true;const auto removed=request(route);msiNativeForegroundHandleWork();
+    check("lost Joy allowlist readback rolls back only owned paths",!lease.active && hidden==baseline && writes==inverseWrites &&
+        !g_nativeDesktopMouseRefreshed.load() && removed->input==-1 && nativeDesktopMouseState()==-1);
+
+    reset();replaceXusbBeforeRefresh=true;const auto changed=request(route);msiNativeForegroundHandleWork();
+    check("same-root replacement XUSB cannot refresh outside the hidden target set",xusbReads>=2 &&
+        std::none_of(refreshes.begin(),refreshes.end(),[](const auto& leaf){return !leaf.second;}) &&
+        !lease.active && hidden==baseline && writes==inverseWrites &&
+        !g_nativeDesktopMouseRefreshed.load() && changed->input==-1);
+
+    reset();xusbResult=1;const auto mouse=request(U2W(ascii_lower(W2U(route))));msiNativeForegroundHandleWork();
+    check("exact route isolates only its game and XUSB paths",lease.active && lease.desktopMouse==mouse && lease.root==root &&
+        nativeDesktopMouseRequestMatches(*mouse) && hidden==isolated && writes==exactWrites && refreshes==forward &&
+        !g_controllerIsolationHidPermit.load());
+    const auto edge=g_msiNativeForegroundEdge.load();const auto queued=nativeJobs;
+    nativeDesktopMouseSetRequest(mouse);msiNativeForegroundHandleWork();
+    check("same request keeps the same edge and live helper",g_msiNativeForegroundEdge==edge && nativeJobs==queued &&
+        lease.desktopMouse==mouse && g_msiNativeForegroundCyclePending && writes==exactWrites && refreshes==forward);
+    observe(3,GetTickCount64());const auto live=poll();
+    const auto candidate=g_nativeDesktopMouseCandidate.load();
+    check("live refresh cannot publish or admit input",!g_nativeDesktopMouseRefreshed.load() && mouse->refreshedAt==0 &&
+        mouse->input==0 && nativeDesktopMouseState()==1 && candidate && candidate->route==peerRoute && live==-1);
+    pollResult=0;++g_gpdPreHostFixtureTick;const auto completed=poll();msiNativeForegroundHandleWork();
+    check("only terminal same-owner refresh publishes the fence",completed==0 && lease.desktopMouse==mouse &&
+        g_nativeDesktopMouseRefreshed.load()==mouse && mouse->refreshedAt==GetTickCount64() && refreshes==forward);
+    observe(2,GetTickCount64());++g_gpdPreHostFixtureTick;observe(1,GetTickCount64());
+    g_xinputSlotReprobeMask=2;observe(2,GetTickCount64());g_xinputSlotReprobeMask=0;
+    check("at-fence, wrong-route and reprobe samples do not admit input",mouse->input==0 && nativeDesktopMouseState()==1);
+    observe(3,GetTickCount64());
+    check("Joy remains pending when a second physical pad is present",mouse->input==0 && nativeDesktopMouseState()==1);
+    observe(2,GetTickCount64());observe(2,GetTickCount64());
+    check("fresh exact single-pad XInput route admits Joy",mouse->input==1 && nativeDesktopMouseState()==2);
+    ++g_desktopMouseSafety;msiNativeForegroundHandleWork();
+    check("admitted owner remains hidden until ordered provider return",!nativeDesktopMouseRequestMatches(*mouse) &&
+        lease.active && lease.desktopMouse==mouse &&
+        mouse->input==1 && hidden==isolated && writes==exactWrites && refreshes==forward);
+    g_desktopMouseSafety=mouse->boundary;
+    ++g_gpdPreHostFixtureTick;observe(1,GetTickCount64());
+    g_gpdPreHostFixtureTick+=249;observe(1,GetTickCount64());
+    check("brief route loss retains the admitted request",mouse->input==1 && lease.active && hidden==isolated);
+    ++g_gpdPreHostFixtureTick;observe(1,GetTickCount64());msiNativeForegroundHandleWork();
+    check("sustained route loss retires input and returns exact own visibility",mouse->input==-1 && nativeDesktopMouseState()==-1 &&
+        !lease.active && !g_nativeDesktopMouseRefreshed.load() && hidden==baseline && writes==inverseWrites && refreshes==both);
+
+    reset();xusbResult=1;const auto old=request(route);msiNativeForegroundHandleWork();const auto successor=request(route);
+    msiNativeForegroundHandleWork();
+    check("replacement request cannot adopt old writes or live refresh",lease.active && lease.desktopMouse==old &&
+        lease.configurationReturned && g_msiNativeForegroundCyclePending && old->input==-1 && successor->input==0 &&
+        hidden==baseline && writes==inverseWrites && refreshes==forward);
+    pollResult=0;const auto retired=poll();msiNativeForegroundHandleWork();
+    check("old terminal completion does not publish for its successor",retired==0 && !lease.active &&
+        !g_nativeDesktopMouseRefreshed.load() && !successor->refreshedAt && writes==inverseWrites && refreshes==both);
+
+    reset();xusbResult=1;const auto donor=request(route);msiNativeForegroundHandleWork();
+    const std::string wire="persona-transition";
+    g_realStickTest.virtualTargetEnabled=true;g_realStickTest.virtualTargetPersona="steamdeck";
+    const auto intent=g_virtualStartProtection.admit("steamdeck",inputHostStartProtectionNow());
+    const auto mayProceed=msiNativeForegroundBeforeVirtualWork(wire);
+    check("virtual intent returns desktop visibility without taking ownership",intent.accepted && !mayProceed && hasNoTransfer() &&
+        lease.desktopMouse==donor && lease.configurationReturned && donor->input==-1 &&
+        g_msiNativeForegroundCyclePending && hidden==baseline && writes==inverseWrites && refreshes==forward && virtualJobs.empty());
+    pollResult=0;const auto donorTerminal=poll();msiNativeForegroundHandleWork();msiNativeForegroundHandleWork();
+    check("only original virtual work resumes after the old helper retires",donorTerminal==0 && hasNoTransfer() && !lease.active &&
+        !g_nativeDesktopMouseRefreshed.load() && hidden==baseline && writes==inverseWrites &&
+        refreshes==forward && virtualJobs==std::vector<std::string>{wire});
+    check("no root cycle, other-root operation or cloak write",unexpectedIo==0);
+
+    reset();g_gpdPreHostFixtureTick=0;g_mousePolicyMode=0;io={};g_msiForegroundTestIo={};
+    std::cout<<"NATIVE_DESKTOP_MOUSE_ISOLATION checks="<<cases<<" failures="<<failures<<" realHardwareAccess=false\n";
+    return {cases,failures};
+}
+
 int wmain(int argc,wchar_t** argv) {
     if(argc==2 && std::wstring(argv[1])==L"--gpd-terminal-inert-leaf")return 6;
     if(argc==2 && std::wstring(argv[1])==L"--gpd-return-inert-leaf-exit2")return 2;
-    if(argc!=2 && !(argc==3 && (std::wstring(argv[2])==L"--shield-mutation-probes" || std::wstring(argv[2])==L"--shield-priority-probes" || std::wstring(argv[2])==L"--shield-native-off-probes" || std::wstring(argv[2])==L"--native-visibility-write" || std::wstring(argv[2])==L"--native-handoff-cycle" || std::wstring(argv[2])==L"--native-handoff-before" || std::wstring(argv[2])==L"--native-handoff-partial-before"))) return 2;
+    const bool desktopMouseOnly=argc==3 && std::wstring_view(argv[2])==L"--native-desktop-mouse";
+    if(!desktopMouseOnly && argc!=2 && !(argc==3 && (std::wstring(argv[2])==L"--shield-mutation-probes" || std::wstring(argv[2])==L"--shield-priority-probes" || std::wstring(argv[2])==L"--shield-native-off-probes" || std::wstring(argv[2])==L"--native-visibility-write" || std::wstring(argv[2])==L"--native-handoff-cycle" || std::wstring(argv[2])==L"--native-handoff-before" || std::wstring(argv[2])==L"--native-handoff-partial-before"))) return 2;
     const bool mutationProbesOnly=argc==3 && std::wstring(argv[2])==L"--shield-mutation-probes";
     const bool priorityProbesOnly=argc==3 && std::wstring(argv[2])==L"--shield-priority-probes";
     const bool nativeOffProbesOnly=argc==3 && std::wstring(argv[2])==L"--shield-native-off-probes";
@@ -460,6 +672,7 @@ int wmain(int argc,wchar_t** argv) {
         try{const auto result=msiNativeForegroundRegression(false,false,false,selected);return result.second?3:0;}
         catch(const std::exception& e){std::cerr<<"GPD_PREHOST_PREPARATION_OR_ASSERTION_FAIL "<<e.what()<<'\n';return 3;}
     }
+    if(desktopMouseOnly)return nativeDesktopMouseIsolationRegression().second?3:0;
 
     if(argc==3 && (std::wstring(argv[2])==L"--native-handoff-cycle" || std::wstring(argv[2])==L"--native-handoff-before" || std::wstring(argv[2])==L"--native-handoff-partial-before")){
         const auto own=gpdNativeHandoffCycleChecks(std::wstring(argv[2])==L"--native-handoff-before",std::wstring(argv[2])==L"--native-handoff-partial-before");
@@ -929,5 +1142,6 @@ int wmain(int argc,wchar_t** argv) {
     const auto helperFacts=msiHelperDiagnosticAttributionRegression();cases+=helperFacts.first;failures+=helperFacts.second;
     const auto cleanupColdOff=msiCleanupColdOffRegression();cases+=cleanupColdOff.first;failures+=cleanupColdOff.second;
     const auto pauseLogCap=pauseMaskOnlyLogRegression();cases+=pauseLogCap.first;failures+=pauseLogCap.second;
+    const auto desktopMouse=nativeDesktopMouseIsolationRegression();cases+=desktopMouse.first;failures+=desktopMouse.second;
     return finish();
 }
