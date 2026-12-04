@@ -1595,6 +1595,62 @@ int main(){
     // Earlier synthetic visibility cases use a later clock epoch.
     // Do not inherit their absolute wake deadline when the model rewinds.
     modeledTick=std::max<ULONGLONG>(modeledTick,8000);
+    const auto beforePointerDemand=modeledTick;
+    for(const unsigned preset:{0u,1u}){
+        const auto previousProfile=g_desktopMouseActiveProfile;
+        const auto previousCursor=cursor;
+        g_desktopMouseActiveProfile=defaults(static_cast<int>(preset));
+        g_desktopMouseStickInterest.store(stickInterest(g_desktopMouseActiveProfile));
+        g_xinputPads[1]={};cursor={-200,30};
+        verify(deckProof(DeckState::Clear,modeledTick),"refresh Deck proof for pointer observer demand");
+        armFocusCase(false);read(2);desktopMousePump();
+        const auto step=[&]{modeledTick+=16;read(2);desktopMousePump();};
+        const auto hookRequests=cursorHookReconciles;
+        const auto button=defaults(static_cast<int>(preset)).buttons[A];
+        auto& pad=g_xinputPads[1];
+        auto& pointer=preset==0?pad.sThumbLX:pad.sThumbRX;
+        auto& nonPointer=preset==0?pad.sThumbRY:pad.sThumbLY;
+        pointer=32767;
+        step();
+        verify(g_desktopMouseCursorDemand&&cursorHookReconciles==hookRequests+1,
+            "a qualified pointer gesture requests the observer in either preset");
+        const auto beforeClick=injected.size();
+        pad.wButtons=XINPUT_GAMEPAD_A;
+        step();
+        verify(g_desktopMouseCursorDemand&&injected.size()==beforeClick+1&&
+            injected.back().kind==Event::Down&&injected.back().action==button,
+            "pressing a mapped button while pointing retains the observer and owns the requested down");
+        pointer=0;
+        const auto visibilityReads=cursorInfoReads;
+        step();
+        verify(!g_desktopMouseCursorDemand&&cursorHookReconciles==hookRequests+2&&g_desktopMouseInputActive&&g_desktopMouseFeeding,
+            "a held button alone releases cursor observation without retiring desktop input");
+        nonPointer=32767;
+        for(int i=0;i<8;++i)step();
+        verify(!g_desktopMouseCursorDemand&&cursorHookReconciles==hookRequests+2&&cursorInfoReads==visibilityReads,
+            "non-pointer stick and button input do not resubscribe or read visibility");
+        verify(std::any_of(injected.begin()+beforeClick,injected.end(),[&](const Event& e){
+            return preset==0?e.kind==Event::Wheel:e.kind==Event::Down&&e.action==Up;
+        }),"the other stick can still scroll or navigate while the cursor observer is closed");
+        pad.wButtons=0;
+        step();
+        verify(std::count_if(injected.begin()+beforeClick,injected.end(),[&](const Event& e){return e.kind==Event::Up&&e.action==button;})==1,
+            "the held button releases once after the observer is closed");
+        verify(g_desktopMouseInputActive&&!g_desktopMouseCursorDemand&&cursorHookReconciles==hookRequests+2,
+            "non-pointer stick alone does not keep the observer alive");
+        nonPointer=0;
+        step();
+        pointer=32767;
+        step();
+        verify(g_desktopMouseCursorDemand&&cursorHookReconciles==hookRequests+3&&cursorInfoReads==visibilityReads+1,
+            "the next pointer gesture resubscribes and samples visibility without waiting for a hook event");
+        desktopMouseDisarm();cursor=previousCursor;
+        g_desktopMouseActiveProfile=previousProfile;
+        g_desktopMouseStickInterest.store(stickInterest(previousProfile));
+        g_xinputPads[1]={};
+    }
+    modeledTick=beforePointerDemand;
+    verify(deckProof(DeckState::Clear,modeledTick),"restore the original fixture clock and Deck proof after pointer demand tests");
     for(const WORD button:std::array<WORD,2>{XINPUT_GAMEPAD_A,XINPUT_GAMEPAD_X}){
         const auto action=button==XINPUT_GAMEPAD_A?LeftClick:RightClick;
         for(bool hideOnRelease:{false,true}){

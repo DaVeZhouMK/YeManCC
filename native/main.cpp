@@ -70534,14 +70534,15 @@ static void desktopMousePump() {
             continue;
         }
         const bool detail=g_domainLogEnabled[1].load(std::memory_order_relaxed);
+        const bool observingCursor=g_desktopMouseCursorDemand.load(std::memory_order_relaxed);
         const bool buttons=frame.live&&digital(frame.pad);
-        const auto sticks=frame.live&&(!buttons||detail)?interest.activeMask(frame.pad):0;
+        const auto sticks=frame.live&&(!buttons||detail||observingCursor)?interest.activeMask(frame.pad):0;
         g_desktopMouseInputActive=buttons||sticks;
         if(detail){
             g_desktopMouseRouteFacts.record(RouteFact::ConsumerFrames);
             if(interest.pointing(sticks))g_desktopMouseRouteFacts.record(RouteFact::ConsumerPointerFrames);
         }
-        if(!g_desktopMouseInputActive)desktopMouseSetCursorDemand(false);
+        if(observingCursor&&!interest.pointing(sticks))desktopMouseSetCursorDemand(false);
         if(!g_desktopMouseMapper.frame(frame,p,c.pointerOnly,[&](const Event& e){return desktopMouseDispatch(e,frame);})){
             desktopMouseRecordRouteFact(RouteFact::MapperReset);
             g_desktopMouseInputActive=false;
