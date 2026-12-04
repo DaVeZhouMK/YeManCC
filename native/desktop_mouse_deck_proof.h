@@ -63,14 +63,18 @@ public:
         }
         return readToken()==token;
     }
-    DeckState state(std::uint64_t now, PowerStamp power) const noexcept {
+    DeckState state(std::uint64_t now, PowerStamp power, std::uint64_t* clearToken=nullptr) const noexcept {
+        if(clearToken)*clearToken=0;
         const auto publication=publication_.load();
         if((publication&1)||!samePower(power))return DeckState::Unknown;
         const auto at=checkedAt_.load();
         if(!at||now<at||now-at>=MaxAgeMs)return DeckState::Unknown;
         const auto result=result_.load();
-        return (result&~WriterMask)==readToken()&&publication==publication_.load()?
-            static_cast<DeckState>(result&WriterMask):DeckState::Unknown;
+        const auto token=readToken();
+        if((result&~WriterMask)!=token||publication!=publication_.load())return DeckState::Unknown;
+        const auto state=static_cast<DeckState>(result&WriterMask);
+        if(clearToken&&state==DeckState::Clear)*clearToken=token;
+        return state;
     }
 };
 }

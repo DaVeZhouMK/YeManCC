@@ -69614,7 +69614,7 @@ static void desktopMouseRecordRouteFact(ymcc::desktopMouse::RouteFact fact) noex
 struct DesktopMouseFocusResume {
     std::optional<ymcc::desktopMouse::Mapper::PointerContinuation> pointer;
     ymcc::desktopMouse::DeckProof::PowerStamp power;
-    std::uint64_t safety=0,inventory=0,rules=0,retiredAt=0;
+    std::uint64_t safety=0,inventory=0,rules=0,retiredAt=0,deckToken=0;
 };
 static DesktopMouseFocusResume g_desktopMouseFocusResume; // policy worker
 
@@ -69724,6 +69724,11 @@ static ymcc::desktopMouse::DeckProof::PowerStamp desktopMouseDeckPower(const ymc
     return {power.generation,power.suspendSerial,power.observedNotificationSequence};
 }
 
+static bool desktopMouseDeckCurrent(std::uint64_t token,ymcc::desktopMouse::DeckProof::PowerStamp power,ULONGLONG now) noexcept {
+    std::uint64_t clearToken=0;
+    return token&&g_desktopMouseDeckProof.state(now,power,&clearToken)==ymcc::desktopMouse::DeckState::Clear&&clearToken==token;
+}
+
 static void desktopMousePauseForFocus() {
     const auto& c=g_desktopMouseContext;
     const auto pointer=g_desktopMouseMapper.pointerContinuation();
@@ -69732,7 +69737,7 @@ static void desktopMousePauseForFocus() {
     // Without new motion, keep the original handoff deadline, not a fresh one.
     const auto retiredAt=pointer?pointer->handoffStartedAt.value_or(now):now;
     const DesktopMouseFocusResume resume{pointer,desktopMouseDeckPower(g_desktopMousePower),c.desktopSafety,
-        c.desktopInventory,c.rulesEpoch,retiredAt};
+        c.desktopInventory,c.rulesEpoch,retiredAt,c.desktopDeckToken};
     if(desktopMouseDisarm())g_desktopMouseFocusResume=resume;
     g_mousePolicy.wake();
 }
@@ -69741,6 +69746,7 @@ static bool desktopMouseFocusCanResume(const DesktopMouseFocusResume& resume,con
                                        ymcc::desktopMouse::DeckProof::PowerStamp power,ULONGLONG now) {
     return resume.pointer&&resume.safety==c.desktopSafety&&resume.safety==g_desktopMouseSafety.load(std::memory_order_acquire)&&
        resume.power==power&&resume.inventory==c.desktopInventory&&resume.rules==c.rulesEpoch&&
+       resume.deckToken==c.desktopDeckToken&&desktopMouseDeckCurrent(resume.deckToken,power,now)&&
        now>=resume.retiredAt&&now-resume.retiredAt<=750&&g_desktopMouseSourceFence.current(resume.pointer->serial);
 }
 
@@ -70035,7 +70041,7 @@ static bool desktopMouseCurrent() {
         c.desktopInventory==inventory&&desktopMouseGameClear(game.get(),now,c.rulesEpoch,g_desktopMousePower.generation,inventory)&&
         c.desktopBoundary==g_desktopMouseBoundary.load(std::memory_order_acquire)&&
         c.desktopSafety==g_desktopMouseSafety.load(std::memory_order_acquire)&&
-        g_desktopMouseDeckProof.state(now,desktopMouseDeckPower(g_desktopMousePower))==ymcc::desktopMouse::DeckState::Clear;
+        desktopMouseDeckCurrent(c.desktopDeckToken,desktopMouseDeckPower(g_desktopMousePower),now);
 }
 
 static bool desktopMouseFocusGap(const ymcc::mousePolicy::Context& previous) {
@@ -70048,7 +70054,6 @@ static bool desktopMouseFocusGap(const ymcc::mousePolicy::Context& previous) {
     const auto game=g_gameValveObservation.load(std::memory_order_acquire);
     return desktopMouseFocusCanResume(g_desktopMouseFocusResume,previous,desktopMouseDeckPower(power),now)&&
         now>=g_desktopMouseSummonUntil.load(std::memory_order_acquire)&&
-        g_desktopMouseDeckProof.state(now,desktopMouseDeckPower(power))==ymcc::desktopMouse::DeckState::Clear&&
         previous.rulesEpoch==g_gameRulesEpoch.load(std::memory_order_acquire)&&previous.desktopInventory==inventory&&
         desktopMouseGameClear(game.get(),now,previous.rulesEpoch,power.generation,inventory);
 }
@@ -70439,7 +70444,7 @@ static void desktopMousePump() {
         desktopMouseRecordRouteFact(RouteFact::FeedSafety);
         desktopMouseDisarm();return;
     }
-    if(g_desktopMouseDeckProof.state(GetTickCount64(),desktopMouseDeckPower(g_desktopMousePower))!=DeckState::Clear){
+    if(!desktopMouseDeckCurrent(g_desktopMouseContext.desktopDeckToken,desktopMouseDeckPower(g_desktopMousePower),GetTickCount64())){
         desktopMouseRecordRouteFact(RouteFact::FeedDeckProof);
         desktopMouseDisarm();
         // The proof can recover before the next observation. Mark the
@@ -71680,14 +71685,16 @@ static ymcc::mousePolicy::Context mouseModeObserveForeground() {
     ymcc::sleeppower::SharedPowerV1 desktopPower;
     const bool powerReady=!desktopOnly||!enabled||captureSharedPowerLifecycle(desktopPower);
     // OFF keeps its existing explicit provider observation and cleanup.
+    std::uint64_t deckToken=0;
     const auto deck=desktopOnly&&enabled&&powerReady?
-        g_desktopMouseDeckProof.state(GetTickCount64(),desktopMouseDeckPower(desktopPower)):DeckState::Unknown;
+        g_desktopMouseDeckProof.state(GetTickCount64(),desktopMouseDeckPower(desktopPower),&deckToken):DeckState::Unknown;
     if(desktopOnly&&enabled&&!physicalDeck&&powerReady)desktopMouseRefreshDeckProof(desktopPower);
     auto context=observeForeground(desktopOnly&&enabled?deck==DeckState::Owned:mouseModeSteamDeckBlocked(),
         enabled&&(!desktopOnly||deck==DeckState::Clear));
     if(desktopOnly){
         context.desktopOnly=true;
         context.desktopDeckKnown=!enabled||deck!=DeckState::Unknown;
+        context.desktopDeckToken=deckToken;
         context.desktopBoundary=epochAtStart;
         context.desktopSafety=safetyAtStart;
         context.desktopInventory=ymcc::gameInventory::invalidation.load(std::memory_order_acquire);

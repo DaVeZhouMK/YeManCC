@@ -63,7 +63,7 @@ static ymcc::desktopMouse::RouteFacts g_desktopMouseRouteFacts;
 struct DesktopMouseFocusResume {
     std::optional<ymcc::desktopMouse::Mapper::PointerContinuation> pointer;
     ymcc::desktopMouse::DeckProof::PowerStamp power;
-    std::uint64_t safety=0,inventory=0,rules=0,retiredAt=0;
+    std::uint64_t safety=0,inventory=0,rules=0,retiredAt=0,deckToken=0;
 };
 static DesktopMouseFocusResume g_desktopMouseFocusResume;
 static std::atomic<int> g_mousePolicyMode{2};
@@ -269,6 +269,10 @@ int main(){
     auto publish=[](const NativeGameValveSnapshot& value){g_gameValveObservation.store(std::make_shared<const NativeGameValveSnapshot>(value));};
     const auto deckProof=[](DeckState state,ULONGLONG at){return g_desktopMouseDeckProof.publish(
         g_desktopMouseDeckProof.readToken(),state,at,desktopMouseDeckPower(g_desktopMousePower));};
+    const auto observeDeck=[](ymcc::mousePolicy::Context& c){
+        c.desktopDeckKnown=g_desktopMouseDeckProof.state(modeledTick,desktopMouseDeckPower(g_desktopMousePower),
+            &c.desktopDeckToken)!=DeckState::Unknown;
+    };
     NativeGameValveSnapshot noGame;
     g_desktopMousePower.generation=21;
     g_desktopMousePower.flags=ymcc::sleeppower::kKnown|ymcc::sleeppower::kHardwareAllowed;
@@ -286,6 +290,7 @@ int main(){
     verify(offers==1&&queued,"Deck proof queues on the existing pool");
     desktopMouseRefreshDeckProof(g_desktopMousePower);verify(offers==1,"focus wakes share one pending Deck proof");
     deliver();offers=0;
+    observeDeck(g_desktopMouseContext);
     verify(desktopMouseCurrent(),"empty proof uses qualification rules, not positive target rules");
     g_desktopMouseContext.desktop=false;
     verify(!desktopMouseCurrent(),"stable same-process but unclassified new app denied despite fresh proof");
@@ -304,6 +309,8 @@ int main(){
     inputHostClearBoundPersona();
     verify(!desktopMouseCurrent()&&desktopMouseReadDeckState()==DeckState::Clear,"Deck teardown cannot revive a pre-transition proof");
     verify(deckProof(DeckState::Clear,modeledTick),"fresh Deck clearance can restore the qualified desktop");
+    verify(!desktopMouseCurrent(),"returning to Clear cannot revive a desktop lease from before the Steam Deck handoff");
+    observeDeck(g_desktopMouseContext);
     g_desktopMouseSummonUntil=101;verify(!desktopMouseCurrent(),"summon fences output before presentation");g_desktopMouseSummonUntil=0;
     g_desktopMouseBoundary=2;verify(!desktopMouseCurrent(),"obsolete lease cannot emit");g_desktopMouseBoundary=1;
     ++g_gameRulesEpoch;verify(!desktopMouseCurrent(),"new rules retire old admission");--g_gameRulesEpoch;
@@ -377,6 +384,7 @@ int main(){
     }
     verify(!desktopMouseCurrent(),"commit completion does not validate old Deck evidence");
     verify(deckProof(DeckState::Clear,modeledTick),"fresh receipt restores movement after a settled write");
+    observeDeck(g_desktopMouseContext);
     {
         const auto originalTick=modeledTick;
         modeledTick+=ymcc::desktopMouse::DeckProof::MaxAgeMs;
@@ -1215,6 +1223,7 @@ int main(){
         g_desktopMouseContext.desktopBoundary=g_desktopMouseBoundary.load();
         g_desktopMouseContext.desktopSafety=g_desktopMouseSafety.load();
         g_desktopMouseContext.window=observedWindow;g_desktopMouseContext.pid=observedPid;
+        observeDeck(g_desktopMouseContext);
         g_desktopMouseArmedAt.store(modeledTick);
         ++g_desktopMouseFeedSession;
         g_desktopMouseFeeding.store(true);
@@ -1719,6 +1728,43 @@ int main(){
     modeledTick=beforeExpiryTick;publish(noGame);
     verify(deckProof(DeckState::Clear,modeledTick),"restore the modeled clock and its Deck proof");
 
+    {
+        const auto deckRoundTrip=[&]{
+            inputHostBeginBuildPersona("steamdeck");
+            inputHostSetBoundPersona("steamdeck");
+            inputHostEndBuildPersona();
+            inputHostClearBoundPersona();
+            verify(deckProof(DeckState::Clear,modeledTick),"Deck returned ownership before desktop pump could observe it");
+        };
+        const auto step=[&]{modeledTick+=16;read(2);desktopMousePump();};
+        const auto before=injected.size();
+        const auto beforeMoves=moves;
+        armFocusCase(false);g_xinputPads[1]={};cursor={-300,30};step();
+        g_xinputPads[1].wButtons=XINPUT_GAMEPAD_A;g_xinputPads[1].sThumbLX=32767;step();
+        verify(injected.size()==before+1&&moves==beforeMoves+1,"desktop holds A and motion before a Deck round trip");
+        verify(deckProof(DeckState::Clear,modeledTick)&&desktopMouseCurrent(),"same-owner renewal does not retire a desktop lease");
+        g_xinputPads[1].wButtons|=XINPUT_GAMEPAD_X;modeledTick+=16;read(2);
+        deckRoundTrip();
+        desktopMousePump();
+        verify(!g_desktopMouseFeeding&&moves==beforeMoves+1&&injected.size()==before+2&&injected.back().kind==Event::Up&&
+            injected.back().action==LeftClick,"round trip drops queued movement and X, and settles only the old A");
+        armFocusCase(false);step();
+        verify(injected.size()==before+2&&moves==beforeMoves+1,"held controls do not replay after new Deck clearance");
+        g_xinputPads[1]={};step();g_xinputPads[1].sThumbLX=32767;step();
+        verify(moves==beforeMoves+2,"fresh neutral permits physical stick motion again");
+
+        const auto prior=g_desktopMouseContext;
+        observedWindow=0;desktopMouseFocusBoundary();desktopMousePump();
+        verify(desktopMouseFocusGap(prior),"same Deck lease can bridge a temporary empty foreground");
+        deckRoundTrip();
+        verify(!desktopMouseFocusGap(prior),"a Deck round trip ends the previous empty-foreground grace");
+        auto next=prior;
+        observedWindow=10;next.desktopBoundary=g_desktopMouseBoundary.load();observeDeck(next);
+        verify(desktopMouseRebindFocus(next,[]{return true;})==FocusRebind::Rejected&&
+            !g_desktopMouseFeeding,"a fresh Deck lease cannot reuse the retired pointer continuation");
+        desktopMouseDisarm();g_xinputPads[1]={};
+    }
+
     // Renew the Deck receipt between a pump retirement and the next policy
     // observation. The policy must not keep the now-dead confirmed ON state.
     {
@@ -1736,7 +1782,7 @@ int main(){
             auto c=sameWindow;
             c.desktopBoundary=g_desktopMouseBoundary.load();
             c.desktopSafety=g_desktopMouseSafety.load();
-            c.desktopDeckKnown=g_desktopMouseDeckProof.state(modeledTick,desktopMouseDeckPower(g_desktopMousePower))!=DeckState::Unknown;
+            observeDeck(c);
             ++observations;
             return c;
         };

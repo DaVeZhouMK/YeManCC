@@ -38,7 +38,7 @@ struct Context {
  std::string applicationCategory,gameObservation;
  int customRule=0;bool customRulesKnown=true;std::uint64_t customRulesEpoch=0;
  bool desktopOnly=false,powerReady=true,physicalDeck=false,gameRunning=false,pointerOnly=false,explorer=false;
- std::uint64_t desktopBoundary=0,desktopInventory=0,desktopSafety=0;
+ std::uint64_t desktopBoundary=0,desktopInventory=0,desktopSafety=0,desktopDeckToken=0;
  bool desktopDeckKnown=true;
  bool operator==(const Context&)const=default;
 };
