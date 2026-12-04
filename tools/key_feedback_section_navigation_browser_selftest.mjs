@@ -4535,6 +4535,24 @@ async function optiPickerFeedback(page,input,expected){
   await panel.waitFor({state:'detached'});
   assert.deepEqual(await sounds(),expected('HideModal'));
   assert.equal(await active(entry),true);
+  const help=panel.getByRole('button',{name:'反作弊离线说明',exact:true});
+  const accept=panel.getByRole('button',{name:'确认方案并继续',exact:true});
+  const guide=page.locator('.quick-dialog').filter({has:page.locator('.quick-dialog-title').filter({hasText:'反作弊离线使用说明'})});
+  for(const method of ['controller','stale-controller','touch','script']){
+    await open();await clear();await help.tap();
+    assert.deepEqual(await sounds(),expected('DefaultOk'),'Only the draft change is confirmed');
+    await clear();
+    if(method==='touch')await accept.tap();
+    else if(method==='script')await accept.evaluate(el=>el.click());
+    else{await accept.focus();await input('confirm',method==='stale-controller'?[2,2,9]:undefined);}
+    await guide.waitFor();
+    const audible=method==='controller'||method==='touch';
+    assert.deepEqual(await sounds(),audible?expected('ShowModal'):[],'Handoff never stacks close/open sounds or borrows fresh scope');
+    await panel.waitFor({state:'detached'});
+    assert.deepEqual(await input('back'),audible?expected('HideModal'):[]);
+    await guide.waitFor({state:'detached'});
+    assert.equal(await active(entry),true);
+  }
   assert.deepEqual(await page.evaluate(()=>window.__previewCalls.filter(x=>/optiscaler|gameproc\.close|dialog\.openFile/.test(x.cmd))),[]);
 }
 async function losslessFeedback(page,input,expected){

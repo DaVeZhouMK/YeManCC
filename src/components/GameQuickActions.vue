@@ -13,7 +13,7 @@ import SwitchControl from '@/components/SwitchControl.vue';
 import {losslessToggleValue,type LosslessProgramState} from '@/bridge/losslessProgramState';
 import {retainLosslessObservation,readLosslessProgram} from '@/bridge/losslessRuntimeState';
 import { focusGamepadElement } from '@/gamepad/focus';
-import { isControlAvailable, topGamepadModal } from '@/gamepad/controlScope';
+import { gamepadTargetInCurrentLayer, isControlAvailable, topGamepadModal } from '@/gamepad/controlScope';
 import {
   captureKeyFeedbackGamepadPower, captureKeyFeedbackPopupActivation, captureKeyFeedbackPower,
   createPopupKeyFeedback, feedbackOnChange, sendKeyFeedback, type KeyFeedbackScope,
@@ -122,7 +122,8 @@ const fsrDialogPanelEl = ref<HTMLElement | null>(null);
 const fsrDialogMode = ref<'confirm' | 'backend'>('confirm');
 const fsrBackendChoice = ref<OptiAction>('fsr');
 const OPTI_BACKEND_CHOICES: OptiBackend[] = ['fsr', 'xess'];
-let fsrResolve: ((value: boolean | OptiAction | null) => void) | null = null;
+type OptiBackendDecision = { action: OptiAction; origin: KeyFeedbackScope | null };
+let fsrResolve: ((value: boolean | OptiAction | null, origin: KeyFeedbackScope | null) => void) | null = null;
 const fsrFeedback = createPopupKeyFeedback();
 
 // 打开前尝试同步暂存登记；不关闭客户端或游戏进程。
@@ -713,7 +714,8 @@ async function runLosslessScaling(action: 'on' | 'off' | 'remove', origin: KeyFe
   }
 }
 
-function openDialog(title: string, description: string, confirmLabel = '确认', cancelLabel = '取消', confirmFirst = true): Promise<boolean> {
+function openDialog(title: string, description: string, confirmLabel = '确认', cancelLabel = '取消', confirmFirst = true,
+  origin = captureKeyFeedbackPower()): Promise<boolean> {
   fsrDialogMode.value = 'confirm';
   fsrDialogTitle.value = title;
   fsrDialogDescription.value = description;
@@ -723,14 +725,14 @@ function openDialog(title: string, description: string, confirmLabel = '确认',
   positionOptiDialog();
   return new Promise<boolean>((resolve) => {
     fsrResolve = (value) => resolve(value === true);
-    presentDialog(() => confirmFirst ? fsrDialogConfirmEl.value : fsrDialogCancelEl.value);
+    presentDialog(() => confirmFirst ? fsrDialogConfirmEl.value : fsrDialogCancelEl.value, origin);
   });
 }
 
-function presentDialog(focus: () => HTMLElement | null | undefined, power = captureKeyFeedbackPower()): void {
+function presentDialog(focus: () => HTMLElement | null | undefined, power: KeyFeedbackScope | null): void {
   const owner = fsrResolve;
   void nextTick(() => {
-    if (disposed || !props.open || !fsrDialogOpen.value || fsrResolve !== owner) return;
+    if (fsrResolve !== owner || !ownsOptiDialog()) return;
     positionOptiDialog();
     focusGamepadElement(focus() ?? null);
     fsrFeedback.show(fsrDialogPanelEl.value, power);
@@ -750,7 +752,7 @@ function resizeOptiDialog(): void {
   if (fsrDialogOpen.value) nextTick(positionOptiDialog);
 }
 
-function openBackendDialog(origin: KeyFeedbackScope | null): Promise<OptiAction | null> {
+function openBackendDialog(origin: KeyFeedbackScope | null): Promise<OptiBackendDecision | null> {
   fsrDialogMode.value = 'backend';
   fsrBackendChoice.value = 'fsr';
   fsrDialogTitle.value = '选择 OptiScaler 方案';
@@ -759,21 +761,15 @@ function openBackendDialog(origin: KeyFeedbackScope | null): Promise<OptiAction 
   fsrDialogCancelLabel.value = '取消';
   fsrDialogOpen.value = true;
   positionOptiDialog();
-  return new Promise<OptiAction | null>((resolve) => {
-    fsrResolve = (value) => resolve(value === 'fsr' || value === 'xess' || value === 'client' || value === 'uninstall' || value === 'help' ? value : null);
+  return new Promise<OptiBackendDecision | null>((resolve) => {
+    fsrResolve = (value, decisionOrigin) => resolve(typeof value === 'string' ? { action: value, origin: decisionOrigin } : null);
     presentDialog(() => fsrDialogPanelEl.value?.querySelector<HTMLElement>('.quick-opti-option-btn'), origin);
   });
 }
 
 function ownsOptiDialog(): boolean {
   const panel = fsrDialogPanelEl.value;
-  if (disposed || !props.open || !fsrDialogOpen.value || !panel?.isConnected) return false;
-  const modals = document.querySelectorAll<HTMLElement>('[data-gp-modal]');
-  for (let i = modals.length - 1; i >= 0; --i) {
-    const modal = modals[i];
-    if (modal.getClientRects().length && getComputedStyle(modal).visibility === 'visible') return modal === panel;
-  }
-  return false;
+  return !disposed && props.open && fsrDialogOpen.value && !!panel?.isConnected && topGamepadModal(document) === panel;
 }
 
 function selectOptiBackend(event: MouseEvent, backend: OptiAction): void {
@@ -784,23 +780,32 @@ function selectOptiBackend(event: MouseEvent, backend: OptiAction): void {
 function closeDialog(value: boolean | OptiAction | null, userDismissed = false, origin: KeyFeedbackScope | null = null): void {
   if (!fsrDialogOpen.value && !fsrResolve) return;
   const active = document.activeElement;
-  const restoreFocus = active === document.body || !!fsrDialogPanelEl.value?.contains(active);
+  const panel = fsrDialogPanelEl.value;
+  const restoreFocus = active === document.body || !!panel?.contains(active);
   fsrFeedback.close(userDismissed && props.open && !disposed, origin);
+  if (panel) {
+    panel.inert = true;
+    panel.removeAttribute('data-gp-modal');
+  }
   fsrDialogOpen.value = false;
   const resolve = fsrResolve;
   fsrResolve = null;
-  resolve?.(value);
+  resolve?.(value, origin);
   void nextTick(async () => {
     // Resolving the dialog releases busy in its caller, after this render flush.
     await nextTick();
     if (!restoreFocus || disposed || !props.open || fsrDialogOpen.value ||
         (document.activeElement !== document.body && document.activeElement !== active)) return;
-    focusGamepadElement(document.querySelector<HTMLElement>('[data-gp-game-control="fsr-import"]:not(:disabled)'));
+    const target = document.querySelector<HTMLElement>('[data-gp-game-control="fsr-import"]:not(:disabled)');
+    if (target && gamepadTargetInCurrentLayer(target)) focusGamepadElement(target);
   });
 }
 
 function dismissOptiDialog(event: MouseEvent, value: boolean | OptiAction): void {
-  if (ownsOptiDialog()) closeDialog(value, true, captureKeyFeedbackPopupActivation(event));
+  const target = event.currentTarget;
+  if (!(target instanceof HTMLElement) || !ownsOptiDialog() || !fsrDialogPanelEl.value?.contains(target)) return;
+  // Entering the guide is one presentation, not a dismiss followed by a second cue.
+  closeDialog(value, value !== 'help', captureKeyFeedbackPopupActivation(event));
 }
 
 function onGamepadBack(e: Event): void {
@@ -840,10 +845,11 @@ async function runFsr(event?: MouseEvent): Promise<void> {
     ? !!fsrTargetGuard && !fsrTargetGuard.invalidated && (!getCurrentGame() || isCurrentGameTarget(target))
     : epoch === targetEpoch);
   try {
-    const picked = await openBackendDialog(origin);
-    if (!picked) { if (epoch === targetEpoch && !disposed) status('已取消 OptiScaler 操作'); return; }
+    const decision = await openBackendDialog(origin);
+    if (!decision) { if (epoch === targetEpoch && !disposed) status('已取消 OptiScaler 操作'); return; }
+    const picked = decision.action;
     if (picked === 'client') { await onOpenOptiConsole(); return; }
-    if (picked === 'help') { await openDialog('反作弊离线使用说明', OPTI_OFFLINE_GUIDE, '知道了', '关闭'); return; }
+    if (picked === 'help') { await openDialog('反作弊离线使用说明', OPTI_OFFLINE_GUIDE, '知道了', '关闭', true, decision.origin); return; }
     if (targetGame.value) {
       target = await ensureTarget();
       fsrTargetGuard = { target, allowExit: false, invalidated: false };
@@ -1107,7 +1113,7 @@ onBeforeUnmount(() => {
 
     <Teleport to="body">
       <Transition name="quick-dialog">
-        <div v-if="fsrDialogOpen" ref="fsrDialogPanelEl" class="quick-dialog" :class="{ above: fsrDialogAbove }" :style="fsrDialogStyle" data-gp-modal data-gp-game-quick-dialog role="alertdialog" aria-modal="true">
+        <div v-if="fsrDialogOpen" :key="fsrDialogMode" ref="fsrDialogPanelEl" class="quick-dialog" :class="{ above: fsrDialogAbove }" :style="fsrDialogStyle" data-gp-modal data-gp-game-quick-dialog role="alertdialog" aria-modal="true">
           <div class="quick-dialog-title"><AppIcon name="bolt" />{{ fsrDialogTitle }}</div>
           <p>{{ fsrDialogDescription }}</p>
           <template v-if="fsrDialogMode === 'backend'">
