@@ -70591,8 +70591,8 @@ struct DesktopCursorObservation {
     ULONGLONG confirmAt=0;
     bool firstMove=true;
 
-    bool wakeDue(bool trustedFirstMove) const noexcept {
-        return wakeRemaining&&!confirmAt&&((trustedFirstMove&&firstMove)||
+    bool wakeDue() const noexcept {
+        return wakeRemaining&&!confirmAt&&(firstMove||
             state==DesktopCursor::Hidden||state==DesktopCursor::Suppressed);
     }
     void submitted(ULONGLONG recheckAt) noexcept {
@@ -70874,12 +70874,11 @@ static int desktopMouseDispatch(const ymcc::desktopMouse::Event& e,const ymcc::d
         if(move){
             // Sample only movement that could need a wake. Start menus and
             // drags use checked positioning regardless of cursor visibility.
-            bool mayWake=activeMatches&&ownedHit&&!c.pointerOnly&&!e.positionOnly&&!gui.hwndCapture&&!gui.hwndMenuOwner&&
+            bool mayWake=activeMatches&&ownedHit&&pointerRoot==foreground&&!c.pointerOnly&&!e.positionOnly&&!gui.hwndCapture&&!gui.hwndMenuOwner&&
                 !menuMode&&!(gui.flags&GUI_INMOVESIZE)&&!g_desktopMouseMapper.pointerButtonHeld()&&
                 cursorEpoch==g_desktopMouseCursorEpoch.load(std::memory_order_acquire);
             if(mayWake&&c.explorer){
-                mayWake=pointerRoot==foreground;
-                if(mayWake&&c.foregroundClass!="CabinetWClass"&&c.foregroundClass!="ExploreWClass"){
+                if(c.foregroundClass!="CabinetWClass"&&c.foregroundClass!="ExploreWClass"){
                     // Use the classified window on steady motion. Prove shell
                     // ownership live only when about to submit a wake.
                     shellChromeWake=c.foregroundClass=="Progman"||c.foregroundClass=="WorkerW"||
@@ -70921,14 +70920,14 @@ static int desktopMouseDispatch(const ymcc::desktopMouse::Event& e,const ymcc::d
     }
     static ULONGLONG nextWakeAt=0; // active motion only
     // A successful position change does not establish that the user can see
-    // the pointer. Prime one eligible Explorer move per gesture.
-    const bool firstMoveWake=cursorObservation&&c.explorer&&cursorObservation->firstMove;
-    bool dueWake=cursorObservation&&cursorObservation->wakeDue(c.explorer)&&
+    // the pointer. Prime one eligible move per gesture inside the active root.
+    const bool firstMoveWake=cursorObservation&&cursorObservation->firstMove;
+    bool dueWake=cursorObservation&&cursorObservation->wakeDue()&&
         GetTickCount64()>=nextWakeAt&&cursorEpoch==g_desktopMouseCursorEpoch.load(std::memory_order_acquire);
     const auto shellWakeCurrent=[&](HWND window){return !shellChromeWake||GetShellWindow()==foreground||
         desktopMouseShellChromeRoot(window,true)==foreground;};
-    if(dueWake&&c.explorer){
-        // An Explorer wake must start and end in the same authorized root.
+    if(dueWake){
+        // An injected wake must start and end in the same authorized root.
         HWND root=nullptr;
         if(WindowFromPoint(target)!=pointerWindow||!desktopMouseWindowPermitted(pointerWindow,c.pid,&root)||
            root!=foreground)return deny(RouteFact::WakeRouteChanged);
@@ -70955,8 +70954,8 @@ static int desktopMouseDispatch(const ymcc::desktopMouse::Event& e,const ymcc::d
             const auto wakeRoute=[&]{
                 HWND root=nullptr;
                 if(WindowFromPoint(target)!=pointerWindow||!desktopMouseWindowPermitted(pointerWindow,c.pid,&root))return WakeRoute::Invalid;
-                if(c.explorer&&(root!=foreground||!desktopMouseWindowPermitted(WindowFromPoint(start),c.pid,&root)||
-                   root!=foreground||!shellWakeCurrent(pointerWindow)))return WakeRoute::Invalid;
+                if(root!=foreground||!desktopMouseWindowPermitted(WindowFromPoint(start),c.pid,&root)||
+                   root!=foreground||!shellWakeCurrent(pointerWindow))return WakeRoute::Invalid;
                 GUITHREADINFO current{};current.cbSize=sizeof(current);
                 POINT last{};
                 if(!GetGUIThreadInfo(0,&current)||current.hwndActive!=foreground||current.hwndCapture||

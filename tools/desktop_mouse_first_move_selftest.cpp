@@ -126,6 +126,20 @@ int main(){
     check(move()&&wakes==1&&firstWakes==0&&positions==1,"rejected wake falls back to positioning");
     reset(1,"OtherDesktopApp");g_desktopMouseContext.explorer=false;shape=false;
     check(move()&&wakes==1,"showing without a cursor handle is not visible");
+    reset(1,"OtherDesktopApp");g_desktopMouseContext.explorer=false;
+    check(move()&&wakes==1&&firstWakes==1&&reads==1,"ordinary app first thrust primes even when reported visible");
+    for(unsigned i=0;i<60;++i){now+=8;move();}
+    check(wakes==1&&reads==2,"ordinary app steady motion needs no extra injection");
+    reset(1,"OtherDesktopApp");g_desktopMouseContext.explorer=false;cursorKnown=false;
+    check(move()&&wakes==1&&firstWakes==1,"unknown visibility still primes an eligible first thrust");
+    reset(1,"OtherDesktopApp");g_desktopMouseContext.explorer=false;originWindow=window(5);
+    check(move()&&!wakes&&positions==1,"same process across roots only positions");
+    reset(1,"OtherDesktopApp");g_desktopMouseContext.explorer=false;targetWindow=window(5);flags=CURSOR_SUPPRESSED;
+    check(move()&&!wakes&&!reads&&positions==1,"foreign root does not request a visibility read or wake");
+    reset(1,"OtherDesktopApp");g_desktopMouseContext.explorer=false;
+    check(move(true)&&!reads&&!wakes&&positions==1,"position-only gesture does not spend its first wake");
+    now+=8;
+    check(move()&&firstWakes==1&&reads==1,"first safe movement after position-only motion can prime");
     std::cout<<total<<" checks, "<<failed<<" failed\n";
     return failed?1:0;
 }
