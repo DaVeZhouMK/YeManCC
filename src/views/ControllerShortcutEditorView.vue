@@ -254,35 +254,62 @@ const oemTriggerOptions = computed(() => {
   if (!activeOemClickOnly.value) return CONTROLLER_TRIGGER_OPTIONS;
   return CONTROLLER_TRIGGER_OPTIONS.filter((option) => option.value === 'press' || option.value === 'double');
 });
-function changeInputMethod(value: 'record' | 'oem'): void {
-  if (busy.value || recordingBusy.value || value === inputMethod.value) return;
-  cancelRecording();
-  pendingCombination.value = null;
-  inputMethod.value = value;
-  recordingStatus.value = value === 'oem' ? '选择真实专用键或背部按键，无需按下实体键。' : '按下录制后输入组合；将尝试临时屏蔽专用按键的原动作。';
+function changeInputMethod(value: 'record' | 'oem', event: MouseEvent): void {
+  if (value === inputMethod.value) return;
+  runDraftCommand(event, () => {
+    cancelRecording();
+    pendingCombination.value = null;
+    inputMethod.value = value;
+    recordingStatus.value = value === 'oem' ? '选择真实专用键或背部按键，无需按下实体键。' : '按下录制后输入组合；将尝试临时屏蔽专用按键的原动作。';
+    return true;
+  }, true);
 }
-function bindOemKey(keyId: string): void {
-  if (busy.value || recording.value || recordingBusy.value || inputMethod.value !== 'oem') return;
-  const key = oemKeys.value.keys.find((candidate) => candidate.keyId === keyId);
-  if (!oemSupported.value || !key || key.captureImplemented === false) return;
-  const before = pendingCombination.value || activeRule.value?.inputs.filter(input => input.source === 'oem') || [];
-  const present = before.some(input => input.source === 'oem' && input.code === keyId);
-  if (!present && before.length >= CONTROLLER_SHORTCUT_MAX_INPUTS) { recordingStatus.value = '最多选择 4 个输入，请先取消一个按键。'; return; }
-  pendingCombination.value = present ? before.filter(input => input.source !== 'oem' || input.code !== keyId) : [...before, { source: 'oem', code: keyId }];
-  recordingStatus.value = '已更新预览，点击“使用所选按键”确认。';
+function bindOemKey(keyId: string, event: MouseEvent): void {
+  if (inputMethod.value !== 'oem') return;
+  runDraftCommand(event, () => {
+    const key = oemKeys.value.keys.find((candidate) => candidate.keyId === keyId);
+    if (!oemSupported.value || !key || key.captureImplemented === false) return false;
+    const before = pendingCombination.value ?? activeRule.value?.inputs.filter(input => input.source === 'oem') ?? [];
+    const present = before.some(input => input.source === 'oem' && input.code === keyId);
+    if (!present && before.length >= CONTROLLER_SHORTCUT_MAX_INPUTS) {
+      recordingStatus.value = '最多选择 4 个输入，请先取消一个按键。';
+      return false;
+    }
+    pendingCombination.value = present ? before.filter(input => input.source !== 'oem' || input.code !== keyId) : [...before, { source: 'oem', code: keyId }];
+    recordingStatus.value = '已更新预览，点击“使用所选按键”确认。';
+    return true;
+  });
 }
-function confirmOemCombination(): void {
-  if (inputMethod.value !== 'oem' || !pendingCombination.value?.length || busy.value || recording.value || recordingBusy.value) return;
+function confirmOemCombination(event: MouseEvent): void {
   const inputs = pendingCombination.value;
-  if (hasUnavailableOemInput(inputs)) return;
-  stageCombination(inputs);
-  recordingStatus.value = '已使用所选按键；应用保存后保存。';
-  void nextTick(() => focusEditorControl(true));
+  const rule = activeRule.value;
+  if (inputMethod.value !== 'oem' || !inputs?.length || !rule) return;
+  runDraftCommand(event, () => {
+    if (hasUnavailableOemInput(inputs)) return false;
+    const panel = overlayEl.value;
+    const focused = document.activeElement;
+    const changed = stageCombination(inputs);
+    recordingStatus.value = '已使用所选按键；应用保存后保存。';
+    void nextTick(() => {
+      if (!canEditDraft() || overlayEl.value !== panel || activeRule.value?.id !== rule.id ||
+          inputMethod.value !== 'oem' || pendingCombination.value !== null) return;
+      if (document.activeElement === focused || document.activeElement === document.body) focusEditorControl(true);
+    });
+    return changed;
+  });
 }
 
-function commitCombination(inputs: ControllerShortcutInput[]): void {
+function cancelOemCombination(event: MouseEvent): void {
+  if (inputMethod.value !== 'oem' || pendingCombination.value === null) return;
+  runDraftCommand(event, () => {
+    pendingCombination.value = null;
+    return true;
+  });
+}
+
+function commitCombination(inputs: ControllerShortcutInput[]): boolean {
   const current = activeRule.value;
-  if (!current) return;
+  if (!current) return false;
   // A chord recorded in a different order is still the same binding.
   const changed = inputs.length > 0 && (inputs.length !== current.inputs.length ||
     inputs.some(input => !current.inputs.some(previous => inputIdentity(previous) === inputIdentity(input))));
@@ -290,12 +317,15 @@ function commitCombination(inputs: ControllerShortcutInput[]): void {
   const resetTrigger = changed || (inputs.some(isGpdMenu) && current.trigger !== 'press') ||
     (clickOnly && current.trigger !== 'press' && current.trigger !== 'double');
   updateRule({ inputs, ...(resetTrigger ? { trigger: 'press' as const } : {}) });
+  return resetTrigger;
 }
-function stageCombination(inputs: ControllerShortcutInput[]): void {
+function stageCombination(inputs: ControllerShortcutInput[]): boolean {
   pendingCombination.value = null;
-  commitCombination(inputs);
+  const changed = commitCombination(inputs);
   recordMode.value = shortcutRecordMode(inputs);
+  const advanced = creating.value && newStep.value !== 'trigger';
   if (creating.value) {newStep.value='trigger';creationProblem.value=''}
+  return changed || advanced;
 }
 
 function acceptCombination(): void {
@@ -311,12 +341,20 @@ function toggleManualButton(code: string): void {
   if (!present && inputs.length >= CONTROLLER_SHORTCUT_MAX_INPUTS) return;
   commitCombination(present ? inputs.filter(input => input.code !== code) : [...inputs, { source: 'controller', code }]);
 }
-function clearCombination(): void {
-  if (inputMethod.value === 'oem') { pendingCombination.value = []; recordingStatus.value = '已清空选择，请选择专用键或背部按键。'; return; }
-  if (busy.value || recording.value || recordingBusy.value) return;
-  pendingCombination.value = null;
-  if (recordMode.value === 'oem') clearOemInputs();
-  else updateRule({ inputs: [] });
+function clearCombination(event: MouseEvent): void {
+  runDraftCommand(event, () => {
+    if (inputMethod.value === 'oem') {
+      if (!(pendingCombination.value ?? activeRule.value?.inputs)?.length) return false;
+      pendingCombination.value = [];
+      recordingStatus.value = '已清空选择，请选择专用键或背部按键。';
+      return true;
+    }
+    if (!activeRule.value?.inputs.length) return false;
+    pendingCombination.value = null;
+    if (recordMode.value === 'oem') clearOemInputs();
+    else updateRule({ inputs: [] });
+    return true;
+  });
 }
 function clearOemInputs(): void {
   if (!activeRule.value) return;
@@ -536,11 +574,11 @@ function toggleParameter(event: MouseEvent, id: string, fallback: unknown): void
   const read = () => Boolean(activeRule.value?.params[id] ?? fallback);
   feedbackOnChange(event, 'switch', !read(), read, () => updateParameter(id, !read()));
 }
-function canEditDraft(): boolean {
-  return !closing.value && !busy.value && !recording.value && !recordingBusy.value && ownsFeedbackLayer(overlayEl.value);
+function canEditDraft(allowRecording = false): boolean {
+  return !closing.value && !busy.value && (allowRecording || !recording.value) && !recordingBusy.value && ownsFeedbackLayer(overlayEl.value);
 }
-function runDraftCommand(event: MouseEvent, apply: () => boolean): void {
-  if (!canEditDraft()) return;
+function runDraftCommand(event: MouseEvent, apply: () => boolean, allowRecording = false): void {
+  if (!canEditDraft(allowRecording)) return;
   const confirm = captureKeyFeedbackAction(event);
   if (apply()) confirm?.();
 }
@@ -786,6 +824,13 @@ function cancelRecording(reason = '已取消录制。'): void {
   recordingStatus.value = reason;
   clearDesktopRecording();
   void stopNativeRecording();
+}
+function cancelRecordingFromClick(event: MouseEvent): void {
+  if (!recording.value || inputMethod.value !== 'record') return;
+  runDraftCommand(event, () => {
+    cancelRecording();
+    return true;
+  }, true);
 }
 async function startRecording(event: MouseEvent): Promise<void> {
   if (!activeRule.value || inputMethod.value !== 'record' || busy.value || recording.value || recordingBusy.value || editorDisposed) return;
@@ -1164,7 +1209,7 @@ onBeforeUnmount(() => {
               <div v-if="creating" class="creation-guide" aria-live="polite"><div class="creation-guide-row"><b>新建动作 · {{creationSteps.findIndex(step=>step.id===newStep)+1}} / 4</b><button v-if="newStep==='input' && inputMethod==='record'" class="creation-record-entry" type="button" :disabled="busy||recording||recordingBusy" data-key-feedback-own-cue @click="startRecording">开始录制</button></div><p>{{creationHelp}}</p></div>
               <p v-if="inputIssue" class="input-issue" role="alert" data-input-issue><InlineIcon name="warning"/>{{inputIssue}}</p>
 
-              <div v-show="(!creating || newStep==='input') && (!outputPickerOpen || outputActionVariant === 'library')" class="editor-bubble recorder-bubble"><ControllerComboInput :method="inputMethod" :variant="inputFlowVariant" :mode="recordMode" :persona="diagramPersona" :inputs="activeRule.inputs" :captured="recordingInputs" :candidate="pendingCombination" :catalog="oemKeys" :recording="recording" :busy="busy" :recording-busy="recordingBusy" :status="recordingStatus" @mode="onRecordingMode" @method="changeInputMethod" @oem-key="bindOemKey" @confirm-oem="confirmOemCombination" @cancel-oem="pendingCombination=null" @record="startRecording" @cancel-recording="cancelRecording" @clear="clearCombination" @oem="bindOemKey" @toggle-button="toggleManualButton" @accept="acceptCombination" @discard-candidate="pendingCombination = null" /></div>
+              <div v-show="(!creating || newStep==='input') && (!outputPickerOpen || outputActionVariant === 'library')" class="editor-bubble recorder-bubble"><ControllerComboInput :method="inputMethod" :variant="inputFlowVariant" :mode="recordMode" :persona="diagramPersona" :inputs="activeRule.inputs" :captured="recordingInputs" :candidate="pendingCombination" :catalog="oemKeys" :recording="recording" :busy="busy" :recording-busy="recordingBusy" :status="recordingStatus" @mode="onRecordingMode" @method="changeInputMethod" @oem-key="bindOemKey" @confirm-oem="confirmOemCombination" @cancel-oem="cancelOemCombination" @record="startRecording" @cancel-recording="cancelRecordingFromClick" @clear="clearCombination" @toggle-button="toggleManualButton" @accept="acceptCombination" @discard-candidate="pendingCombination = null" /></div>
 
               <div v-show="(!creating || newStep==='trigger') && (!outputPickerOpen || outputActionVariant === 'library')" class="editor-bubble action-trigger-bubble"><div class="action-trigger-grid"><div><span class="field-label">怎么触发</span><SegButton :model-value="activeRule.trigger" :options="oemTriggerOptions" full :disabled="busy || recording" @update:model-value="updateRule({ trigger: $event as ControllerShortcutRule['trigger'] })" /><p v-if="activeOemClickOnly" class="field-hint">当前专用键为一次性点击事件，仅支持按下/双击。</p><div class="timing-row"><label v-if="activeRule.trigger === 'hold' || activeRule.trigger === 'repeat'"><span>长按阈值</span><Dropdown :teleport-to="teleportTo" :model-value="activeRule.holdMs" :options="activeRule.trigger === 'repeat' ? repeatHoldTimeOptions : holdTimeOptions" color="accent" :disabled="busy || recording" @update:model-value="updateTiming('holdMs', $event)" /></label><label v-if="activeRule.trigger === 'double'"><span>双击窗口</span><Dropdown :teleport-to="teleportTo" :model-value="activeRule.doubleWindowMs" :options="doubleTimeOptions" color="accent" :disabled="busy || recording" @update:model-value="updateTiming('doubleWindowMs', $event)" /></label><label v-if="activeRule.trigger === 'repeat'"><span>连发间隔</span><Dropdown :teleport-to="teleportTo" :model-value="activeRule.intervalMs" :options="repeatIntervalOptions" color="accent" :disabled="busy || recording" @update:model-value="updateTiming('intervalMs', $event)" /></label></div></div></div></div>
               <div v-show="!creating || newStep==='output' || newStep==='finish'" class="editor-bubble output-bubble"><ControllerOutputAction :summary-label="outputLabel(activeRule)" :variant="outputActionVariant" :unselected="creating && !newOutputChosen" :rule="activeRule" :disabled="busy || recording || recordingBusy" @action="choosePickerAction" @key="chooseOutputKey" @combo="chooseOutputCombo" @sequence="chooseKeyboardSequence" @open="outputPickerOpen = $event">

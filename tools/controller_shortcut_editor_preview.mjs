@@ -27,6 +27,14 @@ export async function buildEditorPreview({root=process.cwd(),settingsPath='C:/SO
   '@/bridge/settingsRepository': `export async function loadSettings(){window.__editorPreview.settingsReads=(window.__editorPreview.settingsReads||0)+1;return structuredClone(window.__editorPreview.settings)};export async function compareAndSwapInputSettings(expected,patch,isCurrent){if(isCurrent&&!isCurrent())return {ok:false,reason:"cancelled",value:structuredClone(window.__editorPreview.settings.input)};return window.__editorPreview.save(expected,patch)}`,
   '@/bridge/api': 'export const dialog={openFile:async()=>null},keyboard={open:async()=>false};export const fs={},settingsStore={},shell={},windowApi={controllerEditorWidth:async(owner,active,scale)=>(window.__editorPreviewWidthSession?{ok:true,edge:"left",scale:scale||1}:{ok:false}),startResize:async()=>false}',
  };
+ mocks['@/bridge/yeman']+=`;
+ import { NATIVE_DEFAULT_SHORTCUTS, readControllerShortcutRules } from '@/bridge/controllerShortcutRules';
+ export async function syncSummonShortcutRules(container){
+   if(!Array.isArray(container.shortcutRules))throw Error('Invalid committed shortcut rules');
+   const rules=readControllerShortcutRules(container);
+   return summonSet(Object.fromEntries(NATIVE_DEFAULT_SHORTCUTS.map(({defaultKey})=>[defaultKey,rules.some(rule=>rule.origin==='native-default'&&rule.defaultKey===defaultKey&&rule.enabled)])));
+ }`;
+ mocks['@/bridge/settingsRepository']+=`;export function getSettingsRecoveryState(){return {status:'ready',persisted:true,source:'main'}}`;
  if(withGamepadEngine){mocks['@/router']=`export const ROUTES=[{path:'/button-mapping',title:'控制器'}]`;mocks['@/bridge/performanceSchedule']=`export async function loadPerformanceSchedule(){return {enabled:false}}`;}
  if(recordingFeedback)mocks['recording-feedback-power']=`export const getSharedPowerLifecycle=()=>window.__editorPreview.recordingFeedbackPower;export const sharedPowerWriteScope=power=>power;`;
  if(durableSettings){

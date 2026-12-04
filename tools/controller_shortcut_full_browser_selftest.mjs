@@ -23,7 +23,7 @@ if(selectedCase==='recording-start-feedback'){
  const browser=await chromium.launch({channel:'msedge',headless:true}),checks=[],errors=[];
  let scenario;
  try{
-  const page=await browser.newPage({viewport:{width:1280,height:720}});
+  const page=await browser.newPage({viewport:{width:1280,height:720},hasTouch:true});
   page.setDefaultTimeout(5000);page.on('pageerror',error=>errors.push(String(error)));
   const snapshot=()=>page.evaluate(()=>{const p=window.__editorPreview;return {cues:p.recordingCues,requests:p.recordingRequests,recording:p.recording,writes:p.writes,nativeWrites:p.nativeWrites};});
   const settle=()=>page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
@@ -31,7 +31,7 @@ if(selectedCase==='recording-start-feedback'){
   const expectedCue={cue:'DefaultOk',document:'controller-recording-fixture',power:[7,2,10]};
   const ensureUiRecording=active=>page.locator(`.combo-input-editor[data-recording="${active}"]`).waitFor();
   async function exercise(selector,input,outcome){
-   scenario=`${selector} ${input} ${outcome}`;
+   scenario=`${page.viewportSize().height} ${selector} ${input} ${outcome}`;
    await page.goto(pathToFileURL(path.join(previewOut,'editor.html')).href);
    await page.locator('.rule-row').first().waitFor();
    if(selector==='.creation-record-entry')await page.locator('.new-action').click();
@@ -76,18 +76,95 @@ if(selectedCase==='recording-start-feedback'){
    assert.deepEqual(await snapshot(),{cues:outcome==='accepted'?[expectedCue]:[],requests:[true],recording:active,writes:0,nativeWrites:0});
    if(outcome==='accepted'){
     const cancel=page.locator('.record-action.recording');
-    await cancel.focus();await controllerAction('confirm');await ensureUiRecording(false);
+    if(input==='A'){await cancel.focus();await controllerAction('confirm');}else await cancel.tap();
+    await ensureUiRecording(false);
     await page.waitForFunction(()=>!window.__editorPreview.recording);
     await page.locator('.capture-status').filter({hasText:'已取消录制'}).waitFor();await settle();
-    assert.deepEqual(await snapshot(),{cues:[expectedCue,expectedCue],requests:[true,false],recording:false,writes:0,nativeWrites:0},'A on the active cancel button retains its generic cue and stops once');
+    assert.deepEqual(await snapshot(),{cues:[expectedCue,expectedCue],requests:[true,false],recording:false,writes:0,nativeWrites:0},'explicit cancellation confirms exactly once and stops once');
    }
    assert.deepEqual(errors,[]);checks.push(scenario);console.log('PASS '+scenario);
   }
-  for(const selector of ['.record-action','.creation-record-entry']){
-   for(const input of ['A','click'])await exercise(selector,input,'accepted');
-   for(const [input,outcome] of [['A','refused'],['click','throw'],['A','old-power'],['click','old-presentation']])await exercise(selector,input,outcome);
+  async function exercisePicker(input,height){
+   scenario=`${height} OEM input with ${input}`;
+   await page.goto(pathToFileURL(path.join(previewOut,'editor.html')).href);
+   await page.locator('.rule-row').first().waitFor();
+   await page.evaluate(()=>window.__editorPreview.setCatalog('rog'));
+   await page.locator('.rule-row').first().click();
+   await page.locator('.action-manage-cancel').click();
+   await page.evaluate(()=>{
+    const p=window.__editorPreview;
+    p.recordingRequests=[];
+    p.recordingPort=async active=>{p.recordingRequests.push(active);throw Error('Picker must not call the native recorder');};
+   });
+   const method=page.locator('.input-methods button'), key=id=>page.locator(`[data-oem-picker] [data-oem-key="${id}"]`);
+   const clear=page.locator('[data-oem-picker]').getByRole('button',{name:'清空',exact:true});
+   const cancel=page.getByRole('button',{name:'取消选择',exact:true});
+   const apply=page.locator('[data-editor-action=apply]');
+   const accept=page.locator('.confirm-oem-input');
+   const chips=()=>page.locator('.combo-chip').count();
+   const resetCues=()=>page.evaluate(()=>{window.__editorPreview.recordingCues=[];});
+   const state=expected=>snapshot().then(s=>assert.deepEqual(s,{cues:expected,requests:[],recording:false,writes:0,nativeWrites:0},scenario));
+   const navCue={...expectedCue,cue:'BasicNav'};
+   async function step(control,expected=expectedCue,{from,direction,label}={}){
+    scenario=`${height} ${input}: ${label||await control.innerText()}`;
+    await resetCues();
+    if(input==='A'){
+     await (from||control).focus();
+     if(from){
+      await controllerAction(direction);
+      assert(await control.evaluate(el=>el===document.activeElement),scenario+' direction target');
+      await state([navCue]);
+      await resetCues();
+     }
+     await controllerAction('confirm');
+    }else await control.tap();
+    await settle();
+    await state(expected?[expected]:[]);
+    checks.push(scenario);
+   }
+   await step(method.nth(1),expectedCue,{from:method.nth(0),direction:'nav-right',label:'switch to manual'});
+   await step(method.nth(1),null,{label:'same method is silent'});
+   await step(key('ac'),expectedCue,{from:key('lib'),direction:'nav-left',label:'select OEM key'});
+   await step(key('ac'),expectedCue,{label:'remove OEM key from candidate'});
+   assert.equal(await chips(),0);
+   assert(await accept.isDisabled());
+   await step(cancel,expectedCue,{label:'cancel empty candidate'});
+   assert.equal(await chips(),1,'cancel restores the original chord');
+   for(const id of ['ac','cc','lib','m1'])await step(key(id));
+   await step(key('m2'),null,{label:'reject the fifth key'});
+   assert.equal(await chips(),4);
+   await step(clear,expectedCue,{label:'clear candidate only'});
+   assert.equal(await chips(),0);
+   assert(await clear.isDisabled());
+   await step(cancel,expectedCue,{label:'restore original chord'});
+   assert.equal(await chips(),1);
+   assert(await apply.isDisabled(),'candidate actions never dirty the rule');
+   await resetCues();
+   await key('m1').evaluate(el=>el.click());
+   await state([]);
+   await step(accept,expectedCue,{label:'accept candidate into the draft'});
+   assert(await apply.isEnabled());
+   assert.equal(await page.locator('.combo-chip').getAttribute('data-input-source'),'oem');
+   await step(key('m1'),expectedCue,{label:'unselect the current chord'});
+   await step(key('m1'),expectedCue,{label:'reselect the same chord'});
+   await step(accept,null,{label:'equivalent chord is silent'});
+   await step(method.nth(0),expectedCue,{from:method.nth(1),direction:'nav-left',label:'return to recording method'});
+   await step(page.locator('.clear-combination'),expectedCue,{from:page.locator('.record-action'),direction:'nav-right',label:'clear draft chord'});
+   assert.equal(await chips(),0);
+   assert(await page.locator('.clear-combination').isDisabled());
+   assert(await apply.isEnabled());
+   assert.deepEqual(errors,[]);
+   console.log(`PASS ${height} OEM input with ${input}`);
   }
-  fs.writeFileSync(path.join(out,'ACCEPTANCE.json'),JSON.stringify({pass:true,selectedCase,checks,errors,recordingIo:'memory only',physicalInput:false},null,2));
+  for(const height of [720,800]){
+   await page.setViewportSize({width:1280,height});
+   for(const selector of ['.record-action','.creation-record-entry']){
+    for(const input of ['A','click'])await exercise(selector,input,'accepted');
+    for(const [input,outcome] of [['A','refused'],['click','throw'],['A','old-power'],['click','old-presentation']])await exercise(selector,input,outcome);
+   }
+   for(const input of ['A','touch'])await exercisePicker(input,height);
+  }
+  fs.writeFileSync(path.join(out,'ACCEPTANCE.json'),JSON.stringify({pass:true,selectedCase,checks,errors,resolutions:[720,800],recordingIo:'memory only',physicalInput:false},null,2));
  }catch(error){
   fs.writeFileSync(path.join(out,'FAILURE.json'),JSON.stringify({pass:false,selectedCase,scenario,checks,errors,error:String(error)},null,2));throw error;
  }finally{await browser.close();}
