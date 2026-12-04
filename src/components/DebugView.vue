@@ -65,7 +65,8 @@ async function taskDelete() {
   }
 }
 
-const logsText = computed(() => {
+const logsText = computed<string>((previous) => {
+  if (tab.value !== 'log') return previous ?? '';
   if (!store.logs.length) return '';
   const formatter = new Intl.DateTimeFormat('zh-CN', {
     hour: 'numeric', minute: 'numeric', second: 'numeric', hour12: false,
