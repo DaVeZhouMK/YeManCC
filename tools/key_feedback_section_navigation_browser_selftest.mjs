@@ -2508,6 +2508,141 @@ async function optiPickerFeedback(page,input,expected){
   assert.equal(await active(entry),true);
   assert.deepEqual(await page.evaluate(()=>window.__previewCalls.filter(x=>/optiscaler|gameproc\.close|dialog\.openFile/.test(x.cmd))),[]);
 }
+async function losslessFeedback(page,input,expected){
+  await input('edit-game');
+  const entry=page.locator('[data-gp-game-control="lossless-scaling"]');
+  const panel=page.locator('[data-lossless-menu]');
+  const off=panel.locator('[data-lossless-off]');
+  const remove=panel.locator('[data-gp-game-control="lossless-remove"]');
+  const cancel=panel.locator('.lossless-menu-cancel');
+  const active=control=>control.evaluate(el=>el===document.activeElement);
+  const clear=()=>page.evaluate(()=>{window.__sectionFeedback.sounds.length=0;});
+  const sounds=()=>page.evaluate(()=>window.__sectionFeedback.sounds.slice());
+  const snapshot=()=>page.evaluate(()=>{
+    const m=window.__losslessMemory;
+    return {xml:m.read(),launches:m.launches,closes:m.closes,writes:m.writes.length};
+  });
+  const ready=()=>page.waitForFunction(()=>document.querySelector('[data-gp-game-control="lossless-scaling"]:enabled'));
+  const cover=()=>page.evaluate(()=>{
+    const el=document.createElement('div');el.dataset.gpModal='lossless-cover';el.style.height='10px';document.body.append(el);
+  });
+  const uncover=()=>page.locator('[data-gp-modal="lossless-cover"]').evaluate(el=>el.remove());
+  const assertDetached=()=>panel.waitFor({state:'detached'});
+  const holdScaling=windowRefreshed=>page.evaluate(windowRefreshed=>{
+    const m=window.__losslessMemory;
+    m.nextScalingReply=()=>new Promise(resolve=>{
+      m.releaseScaling=()=>{delete m.releaseScaling;resolve({ok:true,enabled:true,windowRefreshed,invoked:true,pending:false,cancelled:false});};
+    });
+  },windowRefreshed);
+  const held=()=>page.waitForFunction(()=>!!window.__losslessMemory.releaseScaling);
+  const release=()=>page.evaluate(()=>window.__losslessMemory.releaseScaling());
+  const sound=value=>page.evaluate(value=>window.__sectionFeedback.setSound(value),value);
+  async function open(stamp){
+    await entry.focus();
+    assert.deepEqual(await input('confirm',stamp),stamp?[]:expected('ShowModal'));
+    await panel.waitFor();
+    assert.equal(await active(off),true);
+  }
+  await ready();
+  await page.locator('[data-gp-game-control="fsr-import"]').focus();
+  assert.deepEqual(await input('nav-right'),expected('BasicNav'));
+  assert.equal(await active(entry),true);
+  assert.deepEqual(await input('confirm'),[],'A cannot report success before the scaling receipt');
+  await ready();
+  assert.match((await snapshot()).xml,/Cyberpunk2077/,JSON.stringify(await page.evaluate(()=>({
+    status:document.querySelector('.game-recognition-message')?.textContent,
+    modals:[...document.querySelectorAll('[data-gp-modal]')].map(el=>({className:el.className,visible:el.getClientRects().length,ownership:!!el.querySelector('.quick-lossless')})),
+    power:window.__uiPowerState(),calls:window.__previewCalls?.slice(-16),
+  }))));
+  assert.equal((await snapshot()).launches,1);
+  assert.deepEqual(await sounds(),[],'The program and saved profile do not confirm scaling');
+
+  const before=await snapshot();
+  await open();
+  assert.deepEqual(await input('nav-down'),expected('BasicNav'));
+  assert.equal(await active(remove),true);
+  assert.deepEqual(await input('nav-right'),expected('FailedNav'),'A blocked direction keeps its existing boundary cue');
+  assert.equal(await active(remove),true);
+  assert.deepEqual(await input('nav-down'),expected('BasicNav'));
+  assert.equal(await active(cancel),true);
+  await cover();
+  assert.deepEqual(await input('back'),[]);
+  await page.keyboard.press('Escape');
+  await remove.evaluate(el=>el.click());
+  assert.equal(await panel.count(),1,'A covered popup does not own B, Escape or an old action');
+  assert.deepEqual(await snapshot(),before);
+  await uncover();
+  assert.deepEqual(await input('back'),expected('HideModal'));
+  await assertDetached();
+  assert.equal(await active(entry),true);
+
+  await open();
+  await cancel.focus();
+  assert.deepEqual(await input('confirm'),expected('HideModal'),'A on Close owns the closing cue, not a second confirm');
+  await assertDetached();
+  await open([2,2,9]);
+  assert.deepEqual(await input('back'),[],'An uncredited presentation cannot produce a closing cue');
+  await assertDetached();
+  await open();
+  await clear();await cancel.evaluate(el=>el.click());
+  await assertDetached();
+  assert.deepEqual(await sounds(),[],'Programmatic dismissal cannot borrow live input');
+  await entry.tap();await panel.waitFor();
+  assert.deepEqual(await sounds(),expected('ShowModal'));
+  await clear();await page.keyboard.press('Escape');await assertDetached();
+  assert.deepEqual(await sounds(),expected('HideModal'));
+  assert.deepEqual(await snapshot(),before,'Dismissals do not write any configuration');
+
+  await open();
+  await clear();await off.tap();await assertDetached();await ready();
+  assert.deepEqual(await sounds(),expected('ToggleOff'),'Touch off owns one confirmed cue, not a closing cue');
+  assert.match((await snapshot()).xml,/<AutoScale>false<\/AutoScale>/);
+
+  const disabled=await snapshot();
+  await page.evaluate(()=>{window.__losslessMemory.rejectNextWrite=true;});
+  await entry.focus();assert.deepEqual(await input('confirm'),[]);await ready();
+  assert.match(await page.locator('.game-recognition-message').innerText(),/操作失败/);
+  assert.deepEqual(await sounds(),[],'A rejected write does not confirm the action');
+  assert.deepEqual(await snapshot(),disabled);
+
+  for(const [reason,windowRefreshed] of [['unconfirmed window',false],['covered',true],['muted then re-enabled',true],['confirmed',true]]){
+    await holdScaling(windowRefreshed);
+    await entry.focus();assert.deepEqual(await input('confirm'),[]);
+    await held();
+    if(reason==='covered')await cover();
+    if(reason==='muted then re-enabled'){await sound(false);await sound(true);}
+    await release();await ready();
+    assert.deepEqual(await sounds(),reason==='confirmed'?expected('ToggleOn'):[],reason);
+    assert.match(await page.locator('.game-recognition-message').innerText(),windowRefreshed?/缩放请求已应用/:/实际插帧状态待确认/);
+    if(reason==='covered')await uncover();
+    if(reason==='confirmed')break;
+    await open();
+    await input('confirm');
+    await assertDetached();await ready();
+    assert.deepEqual(await sounds(),expected('ToggleOff'),'Handheld A and touch use the same confirmed off cue');
+  }
+  await open();
+  assert.deepEqual(await input('nav-down'),expected('BasicNav'));
+  assert.equal(await active(remove),true);
+  await input('confirm');
+  await assertDetached();await ready();
+  assert.deepEqual(await sounds(),expected('DefaultOk'),'Only removal of the original EXE produces the remove cue');
+  assert.doesNotMatch((await snapshot()).xml,/Cyberpunk2077/);
+  assert.match((await snapshot()).xml,/Other\.exe/);
+
+  await entry.focus();assert.deepEqual(await input('confirm'),[]);await ready();
+  await open();
+  const beforeSwitch=await snapshot();
+  await clear();
+  await page.evaluate(()=>{
+    window.__fixture.game={name:'Other.exe',title:'Other',path:'C:/Games/Other.exe',pid:88,processCreated:'100088'};
+    window.dispatchEvent(new CustomEvent('ipc:game.target.changed'));
+  });
+  await assertDetached();
+  assert.deepEqual(await sounds(),[],'Changing games retires the popup without a closing cue');
+  assert.deepEqual(await snapshot(),beforeSwitch);
+}
+
 async function valueScannerFeedback(page,input,expected){
   const trainer=page.locator('[data-gp-game-control="trainer-menu"]');
   const menu=page.locator('[data-trainer-menu]'), entry=menu.locator('[data-trainer-value-scan]');
@@ -2896,7 +3031,7 @@ async function wallpaperPositionFeedback(page,input,expected){
 }
 try{
   browser=await chromium.launch({headless:true,executablePath:process.env.YMCC_UI_BROWSER_EXE||'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'});
-  for(const height of [720,800])for(const [route,mode] of [['/fan'],['/sleep'],['/settings'],['/settings','wallpaper-position'],['/settings','theme-covered'],['/button-mapping'],['/button-mapping','shortcuts'],['/button-mapping','calibration'],['/touch-mouse'],['/gyro-motion'],['/schedule','dedicated'],['/schedule','top'],['/schedule','rules'],['/schedule','simulation'],['/schedule','choices'],['/schedule','choices-conflicts'],['/schedule','choices-ccd'],['/rtss'],['/radial'],['/steam'],['/steam','wallpaper'],['/quick','scanner'],['/quick','opti'],['/quick','music'],['/quick','music-volume'],['/quick','launch-menu'],['/quick','display-topology']]){
+  for(const height of [720,800])for(const [route,mode] of [['/fan'],['/sleep'],['/settings'],['/settings','wallpaper-position'],['/settings','theme-covered'],['/button-mapping'],['/button-mapping','shortcuts'],['/button-mapping','calibration'],['/touch-mouse'],['/gyro-motion'],['/schedule','dedicated'],['/schedule','top'],['/schedule','rules'],['/schedule','simulation'],['/schedule','choices'],['/schedule','choices-conflicts'],['/schedule','choices-ccd'],['/rtss'],['/radial'],['/steam'],['/steam','wallpaper'],['/quick','scanner'],['/quick','opti'],['/quick','lossless'],['/quick','music'],['/quick','music-volume'],['/quick','launch-menu'],['/quick','display-topology']]){
     if(routeFilter&&route!==routeFilter)continue;
     if(modeFilter&&mode!==modeFilter)continue;
     const name=`${route}${mode?' '+mode:''} 1280x${height}`;
@@ -2911,6 +3046,7 @@ try{
       if(route==='/touch-mouse')params.set('steamMouseSeed','standard');
       if(mode==='shortcuts'){params.set('shortcutSeed','empty');params.set('shortcutFeedback','1');}
       if(mode==='scanner'){params.set('trainerMenu','scanner-close');params.set('controllerScope','global');}
+      if(mode==='lossless'){params.set('trainerMenu','lossless-xbox');params.set('controllerScope','global');}
       if(mode==='opti'||mode==='launch-menu'||mode==='display-topology')params.set('controllerScope','global');
       if(mode?.startsWith('choices'))params.set('controllerScope','global');
       if(mode==='calibration')params.set('controllerScope','global');
@@ -2973,6 +3109,7 @@ try{
         if(mode==='rules')await gameRulesBackFeedback(page,input,expected);
         else if(mode==='scanner')await valueScannerFeedback(page,input,expected);
         else if(mode==='opti')await optiPickerFeedback(page,input,expected);
+        else if(mode==='lossless')await losslessFeedback(page,input,expected);
         else if(mode==='music')await musicControlsFeedback(page,input,expected);
         else if(mode==='music-volume')await musicVolumeFeedback(page,input,expected);
         else if(mode==='launch-menu')await launchMenuFeedback(page,input,expected);

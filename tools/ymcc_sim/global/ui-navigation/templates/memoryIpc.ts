@@ -193,6 +193,8 @@ const losslessSeed=new URLSearchParams(location.search).get('trainerMenu')==='lo
 const losslessFile='Q:\\LsMemory\\Lossless Scaling\\Settings.xml';
 const losslessExe='C:\\SOFT\\Lossless.Scaling\\LosslessScaling.exe';
 const losslessMemory={running:false,stamp:'731',writes:[] as string[],launches:0,closes:0,focus:[] as any[],pathReads:0,legacyPathQueries:0,
+ writeTicket:0,writeState:'unknown',rejectNextWrite:false,
+ nextScalingReply:null as (()=>unknown)|null,
  read:()=>files.get(losslessFile)||''};
 if(losslessSeed){
  files.set(losslessFile,'<Settings><Unknown>retained</Unknown>\n  <GameProfiles>\n    <Profile><Title>Other</Title><Path>C:/Games/Other.exe</Path><AutoScale>true</AutoScale></Profile>\n  </GameProfiles>\n</Settings>');
@@ -240,7 +242,20 @@ export async function invoke(cmd:string,args:any={}){
  if(cmd==='lossless.detect')return {known:true,running:losslessSeed&&losslessMemory.running,readable:false,pid:losslessMemory.running?731:0,processCreated:losslessMemory.stamp,path:losslessExe,button:'',status:'',reason:'UIA unavailable',configRevision:0};
  if(losslessSeed){
   if(cmd==='lossless.ensureRunning'){const started=!losslessMemory.running;if(started){losslessMemory.running=true;losslessMemory.launches++;}return {ok:true,pid:731,processCreated:losslessMemory.stamp,path:losslessExe,started,reused:!started,reason:'',win32Error:0};}
-  if(cmd==='lossless.ensureScaling')return {ok:false,enabled:null,invoked:false,pending:false,cancelled:false,reason:'no-focus-automation-unavailable'};
+  if(cmd==='lossless.ensureScaling'){
+   const reply=losslessMemory.nextScalingReply;losslessMemory.nextScalingReply=null;
+   return reply?reply():{ok:false,enabled:null,invoked:false,pending:false,cancelled:false,reason:'no-focus-automation-unavailable'};
+  }
+  if(cmd==='fs.losslessSettingsWriteCurrent')return {ticket:losslessMemory.writeTicket,state:losslessMemory.writeState,remainingMs:0};
+  if(cmd==='fs.losslessSettingsWriteTicket'){
+   if(losslessMemory.writeState==='reserved'||!Array.isArray(args.powerScope)||args.powerScope.length!==3)return 0;
+   losslessMemory.writeState='reserved';return ++losslessMemory.writeTicket;
+  }
+  if(cmd==='fs.losslessSettingsWriteStatus'){
+   const same=args.ticket===losslessMemory.writeTicket;
+   if(same&&losslessMemory.writeState==='reserved')losslessMemory.writeState='retired';
+   return {ticket:args.ticket,state:same?losslessMemory.writeState:'unknown'};
+  }
 
   if(cmd==='fs.exists'&&(args.path===losslessExe||String(args.path).startsWith('Q:\\LsMemory')))return args.path===losslessExe||files.has(args.path);
   if(cmd==='fs.readTextFile'&&String(args.path).startsWith('Q:\\LsMemory'))return files.get(args.path)||'';
@@ -250,8 +265,11 @@ export async function invoke(cmd:string,args:any={}){
    const bytes=new TextEncoder().encode(content);return {content:new TextDecoder().decode(bytes.subarray(0,args.maxBytes)),offset:0,size:bytes.byteLength};
   }
   if(cmd==='fs.writeTextFileAtomic'&&String(args.path).startsWith('Q:\\LsMemory')){
-   if(args.path===losslessFile&&losslessMemory.running)throw Error('LS_CONFIG_REPLACED_WHILE_RUNNING');
-   losslessMemory.writes.push(args.path);files.set(args.path,args.content);return true;
+   if(args.losslessSettingsWriteTicket!==losslessMemory.writeTicket||losslessMemory.writeState!=='reserved')throw Error('LS_WRITE_NOT_RESERVED');
+   if(losslessMemory.rejectNextWrite||args.path===losslessFile&&losslessMemory.running){
+    losslessMemory.rejectNextWrite=false;losslessMemory.writeState='failed';throw Error('LS_CONFIG_WRITE_REJECTED');
+   }
+   losslessMemory.writes.push(args.path);files.set(args.path,args.content);losslessMemory.writeState='committed';return true;
   }
   if(cmd==='proc.findExact'&&args.path===losslessExe)return {found:losslessMemory.running,pid:losslessMemory.running?731:0};
   if(cmd==='process.identity'&&args.pid===731)return {valid:losslessMemory.running,pid:731,processCreated:losslessMemory.stamp,path:losslessExe};

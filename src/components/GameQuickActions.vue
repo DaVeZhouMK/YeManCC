@@ -13,9 +13,10 @@ import SwitchControl from '@/components/SwitchControl.vue';
 import {losslessToggleValue,type LosslessProgramState} from '@/bridge/losslessProgramState';
 import {retainLosslessObservation,readLosslessProgram} from '@/bridge/losslessRuntimeState';
 import { focusGamepadElement } from '@/gamepad/focus';
+import { topGamepadModal } from '@/gamepad/controlScope';
 import {
   captureKeyFeedbackGamepadPower, captureKeyFeedbackPopupActivation, captureKeyFeedbackPower,
-  createPopupKeyFeedback, feedbackOnChange, type KeyFeedbackScope,
+  createPopupKeyFeedback, feedbackOnChange, sendKeyFeedback, type KeyFeedbackScope,
 } from '@/bridge/keyFeedback';
 import { getOptiDialogPlacement } from './optiDialogLayout';
 import { getCurrentGame, isCurrentGameTarget, isGameStatusCurrent, refreshGameStatusStrict, subscribeGameTargetReadiness, validateGameTarget, detectedGameName, type DetectedGame } from '@/bridge/gamedetect';
@@ -92,7 +93,8 @@ let stopLosslessState: (() => void) | null = null;
 let stopLosslessObservation:(()=>void)|null=null;
 const losslessProgram=ref<LosslessProgramState|null>(null);
 const losslessHint=computed(()=>!losslessProgram.value?.known?'LosslessScaling状态待确认':losslessProgram.value.running?'LosslessScaling已运行':'LosslessScaling未运行');
-const losslessMenuTarget=ref<DetectedGame|null>(null);
+const losslessEntry = ref<HTMLButtonElement | null>(null);
+const losslessMenu = ref<{ target: DetectedGame; origin: KeyFeedbackScope | null } | null>(null);
 const losslessNext=computed(()=>losslessToggleValue(losslessState.value));
 
 let taskViewActionSequence = 0;
@@ -502,7 +504,7 @@ function syncCurrentTarget(next: DetectedGame | null): void {
   ++losslessReadEpoch;
   trainerCancelRequested.value = true;
   trainerMenuOpen.value = false;
-  losslessMenuTarget.value = null;
+  closeLosslessMenu();
   rulesOpen.value = false;
   pauseStateKnown.value = false;
   paused.value = false;
@@ -594,24 +596,31 @@ async function refreshLosslessState(): Promise<void> {
     if (epoch === losslessReadEpoch) losslessState.value = null;
   } finally { if (epoch === losslessReadEpoch) losslessReading.value = false; }
 }
-function onLosslessClick(): void {
-  if (disabledForAction.value || !targetGame.value || losslessReading.value || losslessState.value?.pending || !losslessState.value?.controlAvailable) return;
-  if (losslessNext.value === 'off') losslessMenuTarget.value = { ...targetGame.value };
-  else void runLosslessScaling('on');
+function ownsLosslessEntry(): boolean {
+  const entry = losslessEntry.value;
+  if (disposed || !props.open || !entry?.isConnected || !entry.getClientRects().length || getComputedStyle(entry).visibility !== 'visible') return false;
+  const modal = topGamepadModal(document);
+  return !modal || modal.contains(entry);
 }
-function closeLosslessMenu(): void { losslessMenuTarget.value = null; }
-async function onLosslessMenuAction(action: 'off' | 'remove'): Promise<void> {
-  const target = losslessMenuTarget.value;
+function onLosslessClick(event: MouseEvent): void {
+  if (disabledForAction.value || !targetGame.value || losslessReading.value || losslessState.value?.pending || !losslessState.value?.controlAvailable || !ownsLosslessEntry()) return;
+  const origin = captureKeyFeedbackPopupActivation(event);
+  if (losslessNext.value === 'off') losslessMenu.value = { target: { ...targetGame.value }, origin };
+  else void runLosslessScaling('on', origin);
+}
+function closeLosslessMenu(): void { losslessMenu.value = null; }
+async function onLosslessMenuAction(action: 'off' | 'remove', origin: KeyFeedbackScope | null): Promise<void> {
+  const target = losslessMenu.value?.target;
   closeLosslessMenu();
   // Menu actions belong to the game for which it was opened, never a new target.
   if (!target || !isTargetCurrent(target)) return;
-  await runLosslessScaling(action);
+  await runLosslessScaling(action, origin);
   await nextTick();
-  if (props.open && isTargetCurrent(target) && document.activeElement === document.body && !document.querySelector('[data-gp-game-quick-dialog]')) {
-    focusGamepadElement(document.querySelector<HTMLElement>('[data-gp-game-control="lossless-scaling"]'));
+  if (isTargetCurrent(target) && document.activeElement === document.body && ownsLosslessEntry()) {
+    focusGamepadElement(losslessEntry.value);
   }
 }
-async function runLosslessScaling(action: 'on' | 'off' | 'remove'): Promise<void> {
+async function runLosslessScaling(action: 'on' | 'off' | 'remove', origin: KeyFeedbackScope | null): Promise<void> {
   const remove = action === 'remove';
   if (disabledForAction.value || !targetGame.value || losslessReading.value || losslessState.value?.pending || !losslessState.value?.controlAvailable || (remove && !losslessState.value.profile)) return;
   const enabled=action==='on';
@@ -630,6 +639,9 @@ async function runLosslessScaling(action: 'on' | 'off' | 'remove'): Promise<void
       ? await removeLosslessGameProfile(target.path, checkpoint, target)
       : await setLosslessScalingEnabled(target.path, enabled, checkpoint, target);
     checkpoint();
+    if (origin && result.confirmed && !result.pending && ownsLosslessEntry()) {
+      sendKeyFeedback(remove ? 'DefaultOk' : enabled ? 'ToggleOn' : 'ToggleOff', losslessEntry.value, origin);
+    }
     status(result.notice);
   } catch (error) {
     if (epoch === targetEpoch && !disposed && (!target || isActionTargetCurrent(target))) status('', (remove?'删除此游戏配置失败：':'小黄鸭开关操作失败：') + (error as Error).message);
@@ -1009,11 +1021,11 @@ onBeforeUnmount(() => {
       <button type="button" class="quick-action quick-fsr" data-gp-game-row="actions-1" data-gp-row="1" data-gp-col="0" data-gp-game-control="fsr-import" data-key-feedback-own-cue :disabled="disabledForAction" @click="runFsr">
         <AppIcon name="bolt" /><span><strong>FSR4.1.2/XeSS-OPT自动导入</strong><small>FSR4 / XeSS 自动套用 · OPT 客户端</small></span>
       </button>
-      <button type="button" class="quick-action quick-lossless" data-gp-game-row="actions-1" data-gp-row="1" data-gp-col="1" data-gp-game-control="lossless-scaling"
-        :disabled="disabledForAction || !targetGame || losslessReading || losslessState?.pending || !losslessState?.controlAvailable" :aria-expanded="!!losslessMenuTarget" :aria-haspopup="losslessNext==='off' ? 'dialog' : undefined" @click="onLosslessClick">
+      <button ref="losslessEntry" type="button" class="quick-action quick-lossless" data-gp-game-row="actions-1" data-gp-row="1" data-gp-col="1" data-gp-game-control="lossless-scaling" data-key-feedback-own-cue
+        :disabled="disabledForAction || !targetGame || losslessReading || losslessState?.pending || !losslessState?.controlAvailable" :aria-expanded="!!losslessMenu" :aria-haspopup="losslessNext==='off' ? 'dialog' : undefined" @click="onLosslessClick">
         <img class="lossless-app-icon" :src="losslessAppIcon" alt="" aria-hidden="true" /><span class="quick-lossless-text"><strong>一键插帧-小黄鸭</strong><small role="status" title="仅表示程序运行状态"><span class="lossless-program-dot" :class="{ running:losslessProgram?.known && losslessProgram.running,unknown:!losslessProgram?.known }" aria-hidden="true"></span>{{ losslessHint }}</small></span>
       </button>
-      <GameLosslessMenu v-if="losslessMenuTarget" :game-name="targetName" :removable="!!losslessState?.profile" :disabled="disabledForAction || losslessReading || !!losslessState?.pending || !losslessState?.controlAvailable" @close="closeLosslessMenu" @action="onLosslessMenuAction" />
+      <GameLosslessMenu v-if="losslessMenu" :origin="losslessMenu.origin" :game-name="targetName" :removable="!!losslessState?.profile" :disabled="disabledForAction || losslessReading || !!losslessState?.pending || !losslessState?.controlAvailable" @close="closeLosslessMenu" @action="onLosslessMenuAction" />
       <button type="button" class="quick-action" data-gp-game-row="actions-2" data-gp-row="2" data-gp-col="0" data-gp-game-control="trainer-menu" :disabled="disabledForAction" :aria-expanded="trainerMenuOpen" aria-haspopup="dialog" @click="status(''); trainerMenuOpen = true">
         <AppIcon :name="trainerBusy ? 'close' : 'play'" /><span><strong>{{ trainerButtonLabel }}</strong><small>{{ trainerButtonHint }}</small></span>
       </button>
