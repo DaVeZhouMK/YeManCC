@@ -5420,6 +5420,10 @@ static json workspaceLaunchFileActionWithAccounts(const std::string& command,con
     const auto settings=workspaceLaunchSettings(owner,submitted);
     if(command=="saveLaunchConfiguration") {
         const auto mode=jsonStringOr(submitted,"mode");
+        if(const auto expected=arguments.find("editorExpectedLaunch");expected!=arguments.end()){
+            const auto current=previous==configurations.end()?json(nullptr):previous->second.value;
+            if(*expected!=current)throw std::runtime_error("启动配置已变化，请重新打开编辑后再保存");
+        }
         const auto prior=std::move(saved);
         // Persist the selected source (blank means follow the current EXE), not the expanded default.
         saved={{"mode",mode},{"source",jsonStringOr(submitted,"source")},
@@ -5477,6 +5481,7 @@ static json workspaceLaunchFileActionWithAccounts(const std::string& command,con
             throw;
         }
         auto result=state();result["saved"]=true;
+        result["editorConfigChanged"]=configChanged&&prior!=saved&&std::string_view(scriptSync)!="preserved";
         if(mode=="auto")result["scriptSync"]=scriptSync;
         return result;
     }
@@ -5557,13 +5562,22 @@ static json executeWorkspaceCommand(
         for(size_t i=0;i<operations.size();++i)if(jsonStringOr(operations[i],"command")=="setPrimary"&&i!=0)throw std::runtime_error("请先保存主程序选择，再保存名称和素材");
         for(const auto& operation:operations)if(jsonStringOr(operation,"command")=="identifyOne")validateManualIdentityIds(operation["arguments"]);
         json launchSave;
+        size_t confirmedEditorChanges=0;
+        bool verifiableEditorSave=!operations.empty();
         for(const auto& operation:operations) {
             const auto action=jsonStringOr(operation,"command");
             auto args=operation["arguments"];args["deferSnapshot"]=true;
             auto receipt=executeWorkspaceCommand(action,args,action=="saveLaunchConfiguration"?backgroundJob:nullptr);
+            if(action=="saveManualName"&&args.contains("editorExpectedName")&&jsonBoolOr(receipt,"saved",false)){
+                if(!jsonBoolOr(receipt,"unchanged",false))++confirmedEditorChanges;
+            }else if(action=="saveLaunchConfiguration"&&args.contains("editorExpectedLaunch")&&jsonBoolOr(receipt,"saved",false)&&
+                     jsonStringOr(receipt,"scriptSync")!="preserved"){
+                if(jsonBoolOr(receipt,"editorConfigChanged",false))++confirmedEditorChanges;
+            }else verifiableEditorSave=false;
             if(action=="saveLaunchConfiguration")launchSave=std::move(receipt);
         }
         auto result=workspaceSnapshot(false,json::object(),nullptr,jsonBoolOr(arguments,"refreshNativeArtwork",false));
+        if(verifiableEditorSave&&confirmedEditorChanges)result["editorSaveFeedback"]={{"operations",operations.size()},{"changed",confirmedEditorChanges}};
         if(launchSave.is_object())result["launchSave"]=std::move(launchSave);
         return result;
     }
@@ -6170,6 +6184,11 @@ static json executeWorkspaceCommand(
         if (!overrides.is_object()) overrides = json::object();
         overrides["schemaVersion"] = 1;
         if (!overrides.contains("items") || !overrides["items"].is_object()) overrides["items"] = json::object();
+        if(const auto expected=arguments.find("editorExpectedName");expected!=arguments.end()){
+            const auto current=jsonStringOr(manualArtworkOverrideForExecutable(overrides,executableText),"name");
+            if(!expected->is_string()||expected->get_ref<const std::string&>()!=current)
+                throw std::runtime_error("游戏名称已变化，请重新打开编辑后再保存");
+        }
         const auto key = toUtf8(normalizedPathKey(executable));
         auto& item = overrides["items"][key];
         if (!item.is_object()) item = json::object();
@@ -10379,22 +10398,23 @@ static bool libraryFeedbackCurrent(HWND window) {
         !IsIconic(window)&&!g_updateHealthOnly&&!g_shuttingDown.load()&&!g_closeAfterWrites.load();
 }
 
-static HWND libraryPlaybackFeedbackParent() {
+static HWND librarySaveFeedbackParent(const wchar_t* capabilityName) {
     if(!parentInputModeEnabled()||g_updateHealthOnly)return nullptr;
     for(HWND window=nullptr;(window=FindWindowExW(nullptr,window,L"QQ",nullptr))!=nullptr;){
         DWORD pid=0;GetWindowThreadProcessId(window,&pid);
-        if(pid==g_launchOptions.parentPid&&GetPropW(window,ymcc::libraryfeedback::playbackCapability))return window;
+        if(pid==g_launchOptions.parentPid&&GetPropW(window,capabilityName))return window;
     }
     return nullptr;
 }
 
-struct LibraryPlaybackFeedbackTicket {
+struct LibrarySaveFeedbackTicket {
     uint64_t sequence{}, ticket{}, binding{}, document{}, focus{}, started{};
     HWND parent{};
+    ymcc::libraryfeedback::Action action{};
 };
-static LibraryPlaybackFeedbackTicket g_libraryPlaybackFeedbackTicket;
+static LibrarySaveFeedbackTicket g_libraryPlaybackFeedbackTicket;
 
-static void handleLibraryPlaybackFeedback(const json& arguments,uint64_t binding) {
+static void handleLibrarySaveFeedback(const json& arguments,uint64_t binding,bool editorSave) {
     using namespace ymcc::libraryfeedback;
     if(!arguments.is_object()||!arguments.contains("sequence")||!arguments["sequence"].is_number_unsigned()||
        !arguments.contains("committed")||!arguments["committed"].is_boolean())return;
@@ -10404,28 +10424,30 @@ static void handleLibraryPlaybackFeedback(const json& arguments,uint64_t binding
     const auto document=g_libraryFeedbackDocument;
     const auto focus=g_libraryFeedbackFocusEpoch;
     const auto now=GetTickCount64();
+    const auto action=editorSave?Action::EditorSave:Action::Playback;
+    const auto capabilityName=editorSave?editorSaveCapability:playbackCapability;
     const bool current=libraryFeedbackCurrent(window)&&document&&document==g_webviewExpectedNavigationId.load()&&
         g_webviewMainDocumentReady.load()&&binding==g_webviewBindingEpoch.load();
     if(!arguments["committed"].get<bool>()){
         g_libraryPlaybackFeedbackTicket={};
         if(!current)return;
-        const auto parent=libraryPlaybackFeedbackParent();
+        const auto parent=librarySaveFeedbackParent(capabilityName);
         if(!parent)return;
-        Request request{0,Action::Playback};
-        COPYDATASTRUCT data{playbackBeginTag,sizeof(request),&request};
+        Request request{0,action};
+        COPYDATASTRUCT data{editorSave?editorSaveBeginTag:playbackBeginTag,sizeof(request),&request};
         DWORD_PTR ticket=0;
         if(SendMessageTimeoutW(parent,WM_COPYDATA,reinterpret_cast<WPARAM>(window),reinterpret_cast<LPARAM>(&data),
             SMTO_ABORTIFHUNG|SMTO_BLOCK,25,&ticket)&&ticket)
-            g_libraryPlaybackFeedbackTicket={sequence,ticket,binding,document,focus,now,parent};
+            g_libraryPlaybackFeedbackTicket={sequence,ticket,binding,document,focus,now,parent,action};
         return;
     }
-    if(g_libraryPlaybackFeedbackTicket.sequence!=sequence)return;
+    if(g_libraryPlaybackFeedbackTicket.sequence!=sequence||g_libraryPlaybackFeedbackTicket.action!=action)return;
     const auto saved=std::exchange(g_libraryPlaybackFeedbackTicket,{});
     if(!current||saved.binding!=binding||saved.document!=document||saved.focus!=focus||now-saved.started>playbackLifetimeMs)return;
     DWORD pid=0;GetWindowThreadProcessId(saved.parent,&pid);
-    if(!pid||pid!=g_launchOptions.parentPid||!GetPropW(saved.parent,playbackCapability))return;
+    if(!pid||pid!=g_launchOptions.parentPid||!GetPropW(saved.parent,capabilityName))return;
     Receipt receipt{saved.ticket,Result::Confirm};
-    COPYDATASTRUCT data{playbackResultTag,sizeof(receipt),&receipt};
+    COPYDATASTRUCT data{editorSave?editorSaveResultTag:playbackResultTag,sizeof(receipt),&receipt};
     DWORD_PTR ignored=0;
     (void)SendMessageTimeoutW(saved.parent,WM_COPYDATA,reinterpret_cast<WPARAM>(window),reinterpret_cast<LPARAM>(&data),
         SMTO_ABORTIFHUNG|SMTO_BLOCK,25,&ignored);
@@ -11144,7 +11166,8 @@ static void handleWorkspaceNavigationCompleted(
     g_webviewMainDocumentReady = true;
     g_libraryFeedbackDocument = navigationId;
     g_libraryPlaybackFeedbackTicket = {};
-    if(libraryPlaybackFeedbackParent())postWebMessageNoThrow({{"kind","event"},{"event","library-playback-feedback"}});
+    if(librarySaveFeedbackParent(ymcc::libraryfeedback::playbackCapability))postWebMessageNoThrow({{"kind","event"},{"event","library-playback-feedback"}});
+    if(librarySaveFeedbackParent(ymcc::libraryfeedback::editorSaveCapability))postWebMessageNoThrow({{"kind","event"},{"event","library-editor-save-feedback"}});
     g_webviewNavigationRetries = 0;
     g_webviewProcessRecoveries = 0;
     finishWorkspaceNavigationPresentation();
@@ -11214,8 +11237,8 @@ static bool bindWorkspaceWebView(ICoreWebView2Controller* controller) {
                     const auto command = request.value("command", std::string{});
                     const auto arguments = request.value("arguments", json::object());
                     const auto browserId=request.value("id",uint64_t{0});
-                    if(!browserId&&command=="libraryPlaybackFeedback"){
-                        handleLibraryPlaybackFeedback(arguments,binding);
+                    if(!browserId&&(command=="libraryPlaybackFeedback"||command=="libraryEditorSaveFeedback")){
+                        handleLibrarySaveFeedback(arguments,binding,command=="libraryEditorSaveFeedback");
                         return S_OK;
                     }
                     id=registerWorkspaceReply(browserId);

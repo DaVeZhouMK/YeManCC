@@ -9,11 +9,13 @@
 namespace ymcc::libraryfeedback {
 inline constexpr wchar_t capability[] = L"YeManCC.LibraryKeyFeedback.V1";
 inline constexpr wchar_t playbackCapability[] = L"YeManCC.LibraryPlaybackFeedback.V1";
+inline constexpr wchar_t editorSaveCapability[] = L"YeManCC.LibraryEditorSaveFeedback.V1";
 inline constexpr std::uint32_t requestTag=0x594D4641, resultTag=0x594D4652;
 inline constexpr std::uint32_t playbackBeginTag=0x594D4650, playbackResultTag=0x594D4653;
+inline constexpr std::uint32_t editorSaveBeginTag=0x594D4645, editorSaveResultTag=0x594D4646;
 inline constexpr std::uint64_t lifetimeMs=450;
 inline constexpr std::uint64_t playbackLifetimeMs=5000;
-enum class Action : std::uint32_t { None, Left, Right, Up, Down, Accept, Back, Previous, Next, Edit, Playback };
+enum class Action : std::uint32_t { None, Left, Right, Up, Down, Accept, Back, Previous, Next, Edit, Playback, EditorSave };
 enum class Result : std::uint32_t { Silent, Move, Section, Open, Close, Confirm };
 struct Request { std::uint64_t id{}; Action action{}; std::uint32_t reserved{}; };
 struct Receipt { std::uint64_t id{}; Result result{}; std::uint32_t reserved{}; };
@@ -29,7 +31,7 @@ inline constexpr Action action(std::wstring_view text) noexcept {
     return Action::None;
 }
 inline constexpr std::wstring_view cue(Action a,Result result) noexcept {
-    if(a==Action::Playback)return result==Result::Confirm?L"DefaultOk":L"";
+    if(a==Action::Playback||a==Action::EditorSave)return result==Result::Confirm?L"DefaultOk":L"";
     if(a>=Action::Left&&a<=Action::Down)return result==Result::Move?L"BasicNav":L"";
     if(a==Action::Previous||a==Action::Next)return result==Result::Section?L"InnerTabs":L"";
     if(a==Action::Back){
@@ -61,11 +63,12 @@ class Pending {
     std::mutex lock_;
     std::array<Slot,8> slots_{};
     std::uint64_t last_{};
-    const bool playback_;
+    const Action deferred_;
 public:
-    explicit Pending(bool playback=false) : playback_(playback) {}
+    explicit Pending(Action deferred=Action::None) : deferred_(deferred) {}
+    explicit Pending(bool playback) : Pending(playback?Action::Playback:Action::None) {}
     Request issue(Action value, const Scope& scope, std::uint64_t now) {
-        if((playback_?value!=Action::Playback:name(value).empty())||!scope.child||!scope.pid||!sleeppower::powerAdmitted(scope.power))return {};
+        if((deferred_==Action::None?name(value).empty():value!=deferred_)||!scope.child||!scope.pid||!sleeppower::powerAdmitted(scope.power))return {};
         std::lock_guard guard(lock_);
         if(++last_==0)++last_;
         const Request request{last_,value};
@@ -84,7 +87,7 @@ public:
         if(slot.request.id!=receipt.id||slot.scope.child!=live.child||slot.scope.pid!=live.pid)return {};
         const auto request=slot.request;
         slot.request={};
-        if(now<slot.issued||now-slot.issued>(playback_?playbackLifetimeMs:lifetimeMs)||slot.scope.policy!=live.policy||
+        if(now<slot.issued||now-slot.issued>(deferred_==Action::None?lifetimeMs:playbackLifetimeMs)||slot.scope.policy!=live.policy||
             !sleeppower::samePowerRevocation(slot.scope.power,live.power))return {};
         const auto selected=cue(request.action,receipt.result);
         return selected.empty()?Accepted{}:Accepted{selected,slot.scope.power};

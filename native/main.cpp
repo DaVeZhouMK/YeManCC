@@ -62667,6 +62667,7 @@ static const char* customSteamLibrarySemanticAction(const char* action) {
 #include "library_key_feedback.h"
 static ymcc::libraryfeedback::Pending g_libraryKeyFeedback;
 static ymcc::libraryfeedback::Pending g_libraryPlaybackFeedback(true);
+static ymcc::libraryfeedback::Pending g_libraryEditorSaveFeedback(ymcc::libraryfeedback::Action::EditorSave);
 static std::atomic<std::uint64_t> g_libraryFeedbackPolicy{1};
 
 static bool libraryKeyFeedbackWindowCurrent(std::uintptr_t owner,std::uint32_t pid) noexcept {
@@ -108317,10 +108318,12 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     if (m == WM_COPYDATA) {
         const auto* data = reinterpret_cast<const COPYDATASTRUCT*>(l);
         if(data&&(data->dwData==ymcc::libraryfeedback::resultTag||data->dwData==ymcc::libraryfeedback::playbackBeginTag||
-                  data->dwData==ymcc::libraryfeedback::playbackResultTag)){
+                  data->dwData==ymcc::libraryfeedback::playbackResultTag||data->dwData==ymcc::libraryfeedback::editorSaveBeginTag||
+                  data->dwData==ymcc::libraryfeedback::editorSaveResultTag)){
             using namespace ymcc::libraryfeedback;
             const HWND child=reinterpret_cast<HWND>(w);
-            const bool begin=data->dwData==playbackBeginTag;
+            const bool editorSave=data->dwData==editorSaveBeginTag||data->dwData==editorSaveResultTag;
+            const bool begin=data->dwData==playbackBeginTag||data->dwData==editorSaveBeginTag;
             if(h!=g_hwnd||!child||g_exitRequested.load(std::memory_order_acquire)||
                 data->cbData!=(begin?sizeof(Request):sizeof(Receipt))||!data->lpData||
                 !g_keyFeedbackSoundEnabled.load(std::memory_order_acquire)||GetForegroundWindow()!=child||
@@ -108334,13 +108337,14 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             if(begin){
                 Request request;
                 std::memcpy(&request,data->lpData,sizeof(request));
-                if(request.id||request.reserved||request.action!=Action::Playback||!customSteamLibraryProcessMatches(child)||
+                if(request.id||request.reserved||request.action!=(editorSave?Action::EditorSave:Action::Playback)||!customSteamLibraryProcessMatches(child)||
                     GetForegroundWindow()!=child)return FALSE;
-                return static_cast<LRESULT>(g_libraryPlaybackFeedback.issue(request.action,scope,GetTickCount64()).id);
+                auto& tracker=editorSave?g_libraryEditorSaveFeedback:g_libraryPlaybackFeedback;
+                return static_cast<LRESULT>(tracker.issue(request.action,scope,GetTickCount64()).id);
             }
             Receipt receipt;
             std::memcpy(&receipt,data->lpData,sizeof(receipt));
-            auto& tracker=data->dwData==playbackResultTag?g_libraryPlaybackFeedback:g_libraryKeyFeedback;
+            auto& tracker=editorSave?g_libraryEditorSaveFeedback:data->dwData==playbackResultTag?g_libraryPlaybackFeedback:g_libraryKeyFeedback;
             const auto accepted=tracker.take(receipt,scope,GetTickCount64());
             if(accepted.cue.empty()||GetForegroundWindow()!=child)return FALSE;
             if(!g_exitRequested.load(std::memory_order_acquire))keyFeedbackOwner().request(accepted.cue,accepted.power,
@@ -116890,6 +116894,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, LPWSTR, int ns) {
     if (g_hwnd) (void)g_customSteamLibraryPropertyNames.attach(g_hwnd);
     if (g_hwnd) SetPropW(g_hwnd, ymcc::steaminfo::property, reinterpret_cast<HANDLE>(static_cast<ULONG_PTR>(ymcc::steaminfo::protocol)));
     if (g_hwnd) SetPropW(g_hwnd, ymcc::libraryfeedback::playbackCapability, reinterpret_cast<HANDLE>(static_cast<ULONG_PTR>(1)));
+    if (g_hwnd) SetPropW(g_hwnd, ymcc::libraryfeedback::editorSaveCapability, reinterpret_cast<HANDLE>(static_cast<ULONG_PTR>(1)));
     msiNativeForegroundIdentityReady(); // resolve may have completed before CreateWindow
     nativeAyaLightingIdentityReady();
     traceLog("BOOT window-created ok=%d", g_hwnd != nullptr ? 1 : 0);

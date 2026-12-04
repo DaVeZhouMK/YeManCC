@@ -16,7 +16,9 @@ assert([build,coreEvidence].some(base=>root.startsWith(base+path.sep)) && !fs.ex
 fs.mkdirSync(root, { recursive: true });
 fs.mkdirSync(path.join(root,'case-observations'),{recursive:false});
 const selectedSidebarCases=process.env.YMCC_LIBRARY_CONTROLLER_CASES?JSON.parse(process.env.YMCC_LIBRARY_CONTROLLER_CASES):null;
+const editorSaveCases=[720,800].map(height=>'editor-save-feedback-'+height);
 const sidebarCaseNames=[[1280,720],[1280,800],[1920,1080]].map(([w,h])=>'single-card-action-row-and-controller-navigation-'+w+'x'+h).concat([...fs.readFileSync(fileURLToPath(import.meta.url),'utf8').matchAll(/await test\('([^']+)'\s*,/g)].map(match=>match[1]).filter(name=>!name.endsWith('-')));
+sidebarCaseNames.push(...editorSaveCases);
 if(selectedSidebarCases)assert(Array.isArray(selectedSidebarCases)&&selectedSidebarCases.length>0&&new Set(selectedSidebarCases).size===selectedSidebarCases.length&&selectedSidebarCases.every(name=>sidebarCaseNames.includes(name)),'Unknown/empty/duplicate controller sidebar selection');
 const ui = process.env.YEMAN_LIBRARY_UI_DIRECTORY ? path.resolve(process.env.YEMAN_LIBRARY_UI_DIRECTORY) : path.join(repo, 'CustomSteamLibrary/workspace-ui');
 assert(ui === path.join(repo, 'CustomSteamLibrary/workspace-ui') || ui.startsWith(build + path.sep), 'UI override must be an isolated Build package');
@@ -64,6 +66,10 @@ const mock = `
         if(request.command==='commit'&&window.fixtureSteamRunning){listeners.forEach(listener=>listener({data:{kind:'response',id:request.id,ok:false,error:'fixture Steam is running'}}));return;}
         listeners.forEach(listener=>listener({data:{kind:'response',id:request.id,ok:true,result}}));
       };
+      if(request.command==='saveEditor'&&window.fixtureSaveReply){
+        result=structuredClone(window.fixtureSaveReply);window.fixtureSaveReply=null;
+        if(window.fixtureHoldSave){window.fixtureReleaseSave=complete;return;}
+      }
       if(request.command==='plan'&&window.fixtureHoldPlan){(window.fixturePlanReleases||=[]).push(complete);return;}
       if(request.command==='commit'&&window.fixtureHoldCommit){(window.fixtureCommitReleases||=[]).push(complete);return;}
       if(request.command==='refreshSteamArtwork'&&window.fixtureHoldArtworkRepair){window.fixtureReleaseArtworkRepair=complete;return;}
@@ -146,6 +152,73 @@ try {
       openEdit(game);await frames();fixtureCalls.length=0;
     };
   `);
+  if(!selectedSidebarCases||editorSaveCases.some(name=>selectedSidebarCases.includes(name))){
+    await command('Emulation.setFocusEmulationEnabled',{enabled:true});
+    for(const [index,height] of [720,800].entries()){
+      const name=editorSaveCases[index];
+      if(selectedSidebarCases&&!selectedSidebarCases.includes(name))continue;
+      await command('Emulation.setDeviceMetricsOverride',{width:1280,height,deviceScaleFactor:1,mobile:false});
+      await command('Emulation.setTouchEmulationEnabled',{enabled:true,maxTouchPoints:1});
+      let error;
+      try{
+        await evaluate(`(async()=>{
+          window.saveTraces=()=>fixtureCalls.filter(call=>call.command==='libraryEditorSaveFeedback');
+          window.saveRequests=()=>fixtureCalls.filter(call=>call.command==='saveEditor');
+          window.saveAction=action=>{const e=new CustomEvent('workspace-action',{detail:action});e.ymccFeedback=0;window.dispatchEvent(e);return e.ymccFeedback;};
+          window.stageSave=async(kind='name',reply='match')=>{
+            if(editorOpen())closeEdit();
+            fixtureCalls.length=0;fixtureHoldSave=false;window.fixtureReleaseSave=null;
+            const data=structuredClone(fixtureSnapshot),key=normalizedUiPath(fixtureGame.primaryExecutable);
+            data.dataRoot='G:/Fixture/Data';data.manualOverrides={items:{[key]:{name:'Saved name',launchConfiguration:{mode:'direct',source:'',workingDirectory:'',command:''}}}};
+            applyLibrarySnapshot(data);openEdit(mergedGames()[0]);await frames();
+            check(document.hasFocus()&&activeWorkspaceModal()?.id==='edit-modal','Editor is not the current foreground layer');
+            const next=structuredClone(data),config={mode:'manual',source:'',workingDirectory:'',command:'game.exe'};
+            if(kind==='name'){$('#identity-name').value='New name';$('#identity-name').dispatchEvent(new Event('input',{bubbles:true}));next.manualOverrides.items[key].name=reply==='foreign'?'Different name':'New name';}
+            if(kind==='launch'){changeEditLaunch(config);next.manualOverrides.items[key].launchConfiguration=config;next.launchSave={saved:true,configuration:config};}
+            if(kind==='bucket'){editDraft.bucket='non-game';next.config.manualBuckets={[keyFor(editDraft.game)]:{bucket:'non-game'}};}
+            if(kind!=='none'&&reply!=='missing')next.editorSaveFeedback={operations:1,changed:reply==='zero'?0:reply==='malformed'?'1':1};
+            if(reply==='wrong-root')next.dataRoot='G:/Fixture/Other';
+            window.fixtureSaveReply=next;
+            focusWorkspaceElement($('#edit-search-game'));
+            lastDirectionalActionAt=0;
+            check(saveAction('navigate-right')===1&&document.activeElement.id==='edit-save-content','Adjacent direction did not reach Save with BasicNav');
+          };
+          window.pressSave=()=>check(saveAction('accept')===0,'Save emitted a synchronous cue');
+          window.checkSave=async(committed,started=true,expectedWrites=1)=>{
+            await waitFor(()=>!editSaveInFlight);await frames();
+            const cues=saveTraces().map(call=>call.arguments);
+            check(saveRequests().length===expectedWrites,'Save request count mismatch');
+            check(cues.length===Number(started)+Number(committed),'Save feedback count mismatch '+JSON.stringify(cues));
+            if(started)check(cues[0].committed===false,'Did not begin feedback before save');
+            if(committed)check(cues[1].committed===true&&cues[1].sequence===cues[0].sequence,'Wrong commit feedback sequence');
+          };
+          fixtureEmit({kind:'event',event:'library-editor-save-feedback'});
+          await stageSave();pressSave();await checkSave(true);
+          check(saveRequests()[0].arguments.operations[0].arguments.editorExpectedName==='Saved name','Name write did not carry its original baseline');
+          await stageSave('launch');pressSave();await checkSave(true);
+          check(saveRequests()[0].arguments.operations[0].arguments.editorExpectedLaunch.mode==='direct','Launch write did not carry its original baseline');
+          await stageSave('none');pressSave();await checkSave(false,false,0);
+          for(const reply of ['foreign','zero','missing','malformed','wrong-root']){await stageSave('name',reply);pressSave();await checkSave(false);}
+          await stageSave('bucket');pressSave();await checkSave(false,false);
+          await stageSave();fixtureFailures.saveEditor='Configuration changed';pressSave();await checkSave(false);delete fixtureFailures.saveEditor;
+          await stageSave();fixtureHoldSave=true;pressSave();pressSave();window.dispatchEvent(new Event('blur'));fixtureReleaseSave();await checkSave(false);
+          await stageSave();fixtureHoldSave=true;pressSave();saveAction('back');fixtureReleaseSave();await checkSave(false);
+          await stageSave();fixtureHoldSave=true;pressSave();$('#identity-name').value='Later draft';$('#identity-name').dispatchEvent(new Event('input',{bubbles:true}));fixtureReleaseSave();await checkSave(false);
+          await stageSave();$('#edit-save-content').click();await checkSave(false,false);
+          await stageSave();
+        })()`);
+        const point=await evaluate(`(()=>{const r=$('#edit-save-content').getBoundingClientRect();return {x:r.x+r.width/2,y:r.y+r.height/2};})()`);
+        await command('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[point]});
+        await command('Input.dispatchTouchEvent',{type:'touchEnd',touchPoints:[]});
+        await evaluate(`(async()=>{await waitFor(()=>saveRequests().length===1);await checkSave(true);closeEdit();})()`);
+      }catch(cause){error=cause;}
+      cases.push({name,passed:!error,...(error?{error:error.message}:{})});
+      fs.writeFileSync(path.join(root,'case-observations',String(cases.length)+'.json'),JSON.stringify(cases.at(-1),null,2),{flag:'wx'});
+      if(error)throw error;
+    }
+    await command('Emulation.setTouchEmulationEnabled',{enabled:false});
+    await command('Emulation.setFocusEmulationEnabled',{enabled:false});
+  }
   await test('native-covers-without-primary-are-pointer-and-controller-editable', `
     const previous=snapshot,previousFixtures=fixtureSnapshot,previousTab=activeTab;
     const previousFocus=Object.getOwnPropertyDescriptor(document,'hasFocus');
