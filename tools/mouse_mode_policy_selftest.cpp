@@ -475,31 +475,32 @@ static void joyAutoPendingCases(){
  Context pending;pending.window=2;pending.pid=20;pending.foregroundPending=true;
  std::mutex mutex;Context observed=pending;
  Runtime runtime;
- std::atomic<unsigned> reads{0},starts{0},stops{0},releases{0};
+ std::atomic<unsigned> reads{0},starts{0},stops{0},releases{0},offAttempts{0};
  std::atomic<bool> live{false};
  auto receipt=[](const char* backend,bool on){return Json{{"ok",true},{"on",on},{"stateKnown",true},{"controlAllowed",true},{"backend",backend}};};
  const auto move=[&](Context c){ {std::lock_guard lock(mutex);observed=std::move(c);}runtime.wake(); };
  const auto waitScene=[&](const char* scene){return until([&]{const auto state=runtime.state();return !state.value("pending",true)&&state.value("scene",std::string{})==scene;});};
  runtime.start({[&]{std::lock_guard lock(mutex);++reads;return observed;},[&](bool on,const std::function<bool()>& valid){
    if(!valid())return receipt("joyxoff",live.load());
-   if(on)++starts;else ++stops;live=on;
+   if(on){++starts;live=true;}
+   else {++offAttempts;if(live.exchange(false))++stops;}
    return receipt("joyxoff",on);
  },[&]{++releases;live=false;return receipt("joyxoff",false);},{},[](const Json&){return true;}},Mode::Auto);
- need(waitScene("unknown")&&!live&&starts==0&&stops==1,"cold pending never starts Joy and expires as unknown");
+ need(waitScene("unknown")&&!live&&starts==0&&stops==0&&offAttempts==1,"cold pending never starts Joy and expires as unknown");
  move(ordinary);need(waitScene("desktop")&&starts==1&&live,"cold positive foreground is required to start Joy");
  auto before=reads.load();move(pending);
- need(until([&]{return reads>before;})&&live&&stops==1,"warm Joy is not stopped just because foreground is pending");
+ need(until([&]{return reads>before;})&&live&&stops==0,"warm Joy is not stopped just because foreground is pending");
  auto next=ordinary;next.window=2;move(next);
- need(waitScene("desktop")&&starts==1&&stops==1&&live,"ordinary focus adopts new identity without restarting Joy");
+ need(waitScene("desktop")&&starts==1&&stops==0&&live,"ordinary focus adopts new identity without restarting Joy");
  before=reads.load();move(pending);
  need(until([&]{return reads>before;})&&live,"Joy remains live until the actual game verdict");
  auto game=pending;game.game=true;move(game);
- need(waitScene("game")&&!live&&stops==2,"confirmed game preempts a pending Joy focus");
+ need(waitScene("game")&&!live&&stops==1,"confirmed game preempts a pending Joy focus");
  move(ordinary);need(waitScene("desktop")&&live,"ordinary focus resumes Joy after game");
  before=reads.load();move(pending);
  need(until([&]{return reads>before;})&&live,"a new unknown interval gets one grace window");
  for(unsigned i=0;i<12;++i){++pending.window;move(pending);std::this_thread::sleep_for(std::chrono::milliseconds(25));}
- need(waitScene("unknown")&&!live&&starts==2&&stops==3,"pending window churn cannot renew Joy grace or masquerade as game");
+ need(waitScene("unknown")&&!live&&starts==2&&stops==2,"pending window churn cannot renew Joy grace or masquerade as game");
 
  for(unsigned i=0;i<3;++i){
   move(ordinary);need(waitScene("desktop")&&live,"Joy active before an explicit pause boundary");
