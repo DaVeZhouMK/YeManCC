@@ -62666,6 +62666,7 @@ static const char* customSteamLibrarySemanticAction(const char* action) {
 
 #include "library_key_feedback.h"
 static ymcc::libraryfeedback::Pending g_libraryKeyFeedback;
+static ymcc::libraryfeedback::Pending g_libraryPlaybackFeedback(true);
 static std::atomic<std::uint64_t> g_libraryFeedbackPolicy{1};
 
 static bool libraryKeyFeedbackWindowCurrent(std::uintptr_t owner,std::uint32_t pid) noexcept {
@@ -108315,9 +108316,13 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
 
     if (m == WM_COPYDATA) {
         const auto* data = reinterpret_cast<const COPYDATASTRUCT*>(l);
-        if(data&&data->dwData==ymcc::libraryfeedback::resultTag){
+        if(data&&(data->dwData==ymcc::libraryfeedback::resultTag||data->dwData==ymcc::libraryfeedback::playbackBeginTag||
+                  data->dwData==ymcc::libraryfeedback::playbackResultTag)){
+            using namespace ymcc::libraryfeedback;
             const HWND child=reinterpret_cast<HWND>(w);
-            if(h!=g_hwnd||!child||data->cbData!=sizeof(ymcc::libraryfeedback::Receipt)||!data->lpData||
+            const bool begin=data->dwData==playbackBeginTag;
+            if(h!=g_hwnd||!child||g_exitRequested.load(std::memory_order_acquire)||
+                data->cbData!=(begin?sizeof(Request):sizeof(Receipt))||!data->lpData||
                 !g_keyFeedbackSoundEnabled.load(std::memory_order_acquire)||GetForegroundWindow()!=child||
                 !IsWindowVisible(child)||IsIconic(child)||!GetPropW(child,ymcc::libraryfeedback::capability)||
                 customSteamLibraryWindowProperty(child,kCustomSteamLibraryInputOwnerProperty)!=kCustomSteamLibraryParentInputOwnerMarker||
@@ -108325,10 +108330,18 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             DWORD pid=0;GetWindowThreadProcessId(child,&pid);
             ymcc::sleeppower::SharedPowerV1 power;
             if(!pid||!captureSharedPowerLifecycle(power))return FALSE;
-            ymcc::libraryfeedback::Receipt receipt;
+            const Scope scope{reinterpret_cast<std::uintptr_t>(child),pid,g_libraryFeedbackPolicy.load(std::memory_order_acquire),power};
+            if(begin){
+                Request request;
+                std::memcpy(&request,data->lpData,sizeof(request));
+                if(request.id||request.reserved||request.action!=Action::Playback||!customSteamLibraryProcessMatches(child)||
+                    GetForegroundWindow()!=child)return FALSE;
+                return static_cast<LRESULT>(g_libraryPlaybackFeedback.issue(request.action,scope,GetTickCount64()).id);
+            }
+            Receipt receipt;
             std::memcpy(&receipt,data->lpData,sizeof(receipt));
-            const auto accepted=g_libraryKeyFeedback.take(receipt,{reinterpret_cast<std::uintptr_t>(child),pid,
-                g_libraryFeedbackPolicy.load(std::memory_order_acquire),power},GetTickCount64());
+            auto& tracker=data->dwData==playbackResultTag?g_libraryPlaybackFeedback:g_libraryKeyFeedback;
+            const auto accepted=tracker.take(receipt,scope,GetTickCount64());
             if(accepted.cue.empty()||GetForegroundWindow()!=child)return FALSE;
             if(!g_exitRequested.load(std::memory_order_acquire))keyFeedbackOwner().request(accepted.cue,accepted.power,
                 {reinterpret_cast<std::uintptr_t>(child),pid,libraryKeyFeedbackWindowCurrent});
@@ -116876,6 +116889,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, LPWSTR, int ns) {
     g_wakeGameRecoveryStatusWindow.store(g_hwnd, std::memory_order_release);
     if (g_hwnd) (void)g_customSteamLibraryPropertyNames.attach(g_hwnd);
     if (g_hwnd) SetPropW(g_hwnd, ymcc::steaminfo::property, reinterpret_cast<HANDLE>(static_cast<ULONG_PTR>(ymcc::steaminfo::protocol)));
+    if (g_hwnd) SetPropW(g_hwnd, ymcc::libraryfeedback::playbackCapability, reinterpret_cast<HANDLE>(static_cast<ULONG_PTR>(1)));
     msiNativeForegroundIdentityReady(); // resolve may have completed before CreateWindow
     nativeAyaLightingIdentityReady();
     traceLog("BOOT window-created ok=%d", g_hwnd != nullptr ? 1 : 0);

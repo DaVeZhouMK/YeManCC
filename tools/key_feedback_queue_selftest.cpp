@@ -188,6 +188,33 @@ int wmain(int argc, wchar_t** argv) {
             cue(Action::Next,Result::Move).empty()&&cue(Action::Edit,Result::Confirm).empty()&&
             cue(Action::Back,Result::Open).empty()&&cue(Action::None,Result::Confirm).empty();
     });
+    test("accepted library playback save submits one confirmation through the existing owner", [](auto& f) {
+        using namespace ymcc::libraryfeedback;
+        Pending saves(true), navigation;
+        const Scope origin{1,235,9,f.power};
+        if(navigation.issue(Action::Playback,origin,10).id||saves.issue(Action::Accept,origin,10).id)return false;
+        const auto ticket=saves.issue(Action::Playback,origin,10);
+        if(!ticket.id)return false;
+        const auto accepted=saves.take({ticket.id,Result::Confirm},origin,1500);
+        if(accepted.cue!=L"DefaultOk"||!saves.take({ticket.id,Result::Confirm},origin,1501).cue.empty())return false;
+        f.admit([&]{f.owner.request(accepted.cue,accepted.power,{1,235,QueueFixture::windowCurrent});});
+        f.drain();
+        return f.played({21})&&f.misses.empty();
+    });
+    test("playback save receipts do not cross owner, sound, sleep or expiry", [](auto& f) {
+        using namespace ymcc::libraryfeedback;
+        Pending saves(true);
+        const Scope origin{1,235,9,f.power};
+        const auto issued=[&]{return saves.issue(Action::Playback,origin,10).id;};
+        auto stale=origin;++stale.policy;
+        if(!saves.take({issued(),Result::Confirm},stale,15).cue.empty())return false;
+        stale=origin;++stale.power.suspendSerial;
+        if(!saves.take({issued(),Result::Confirm},stale,15).cue.empty())return false;
+        stale=origin;++stale.child;
+        if(!saves.take({issued(),Result::Confirm},stale,15).cue.empty())return false;
+        return saves.take({issued(),Result::Confirm},origin,11+playbackLifetimeMs).cue.empty()&&
+            saves.take({issued(),Result::Open},origin,20).cue.empty()&&!f.busy();
+    });
     test("a queued library cue does not submit after its window loses focus", [](auto& f) {
         f.admit([&]{f.owner.request(L"BasicNav",f.power,{1,235,QueueFixture::windowCurrent});});
         f.playbackWindowCurrent=false;

@@ -1,5 +1,6 @@
 const pending = new Map();
 let requestId = 1;
+let libraryPlaybackFeedbackAvailable = false, libraryPlaybackFeedbackSequence = 0, libraryPlaybackFeedback = null;
 let snapshot = { config: {}, manualOverrides: { items: {} }, library: { games: [] }, steamPlan: { items: [], summary: {} } };
 let activeTab = 'not-in-steam';
 let selectedSteamTarget = { accountId: '', steamRoot: '' };
@@ -304,7 +305,11 @@ function workspaceDropdownSelect(state, index, item) {
   const changed = state.select.selectedIndex !== index;
   state.select.selectedIndex = index;
   closeWorkspaceDropdown(true);
-  if (changed) state.select.dispatchEvent(new Event('change', { bubbles: true }));
+  if (changed) {
+    const event = new Event('change', { bubbles: true });
+    event.workspaceUserSelection = workspaceFeedbackTarget(state.trigger);
+    state.select.dispatchEvent(event);
+  }
 }
 function workspaceDropdownMove(state, direction) {
   if (!state?.open) return false;
@@ -5006,8 +5011,9 @@ function resumeSilentRefresh(){
   else if(silentRenderPending)renderSilentSnapshot();
 }
 window.addEventListener('focus',resumeSilentRefresh);
-document.addEventListener('visibilitychange',()=>{if(document.hidden){suspendCardOperationState();cancelEditReturnFocus();}resumeSilentRefresh();});
+document.addEventListener('visibilitychange',()=>{if(document.hidden){libraryPlaybackFeedback=null;suspendCardOperationState();cancelEditReturnFocus();}resumeSilentRefresh();});
 window.addEventListener('blur',()=>{
+  libraryPlaybackFeedback=null;
   syncLibraryAnimationActivity();
   syncEditorSearchActivity();
   suspendCardOperationState();cancelEditReturnFocus();
@@ -5015,6 +5021,7 @@ window.addEventListener('blur',()=>{
   refreshAfterScrapeTimer=0;
 });
 window.addEventListener('pagehide',()=>{
+  libraryPlaybackFeedback=null;
   suspendCardOperationState();cancelEditReturnFocus();
   silentRefreshClosed=true;++silentRefreshEpoch;silentRefreshPending=true;
   cancelPendingConfirmations();
@@ -5034,6 +5041,10 @@ function workspaceRefreshRequested(message) {
 
 window.chrome.webview.addEventListener('message', event => {
   const message = isWorkspaceRecord(event.data) ? event.data : {};
+  if (message.kind==='event'&&message.event==='library-playback-feedback') {
+    libraryPlaybackFeedbackAvailable=true;
+    return;
+  }
   if (message.kind === 'response') {
     if (message.id === 0) {
       if (message.ok && isWorkspaceRecord(message.result) && ('library' in message.result || 'steamPlan' in message.result || 'config' in message.result)) {
@@ -5573,7 +5584,27 @@ function renderSharedWallpaperPreview(){
     replaceEditorArtworkMarkup(target,'shared-image',`<img src="${escapeHtml(entry.staticPreviewUrl)}" alt="静态壁纸预览">`);
   }else replaceEditorArtworkMarkup(target,'slot:wallpaper',artworkSlotMarkup(artworkDraft.wallpaper,'wallpaper'),'wallpaper');
 }
-function queueSharedWallpaperPlayback(){
+function sendLibraryPlaybackFeedback(sequence,committed){
+  try{
+    window.chrome.webview.postMessage({id:0,command:'libraryPlaybackFeedback',arguments:{sequence,committed}});
+    return true;
+  }catch{return false;}
+}
+function beginLibraryPlaybackFeedback(event,owner){
+  libraryPlaybackFeedback=null;
+  if(!libraryPlaybackFeedbackAvailable||!event?.workspaceUserSelection||!libraryRenderAllowed()||
+     activeWorkspaceModal()!==$('#shared-wallpaper-playback-modal'))return null;
+  const intent={sequence:++libraryPlaybackFeedbackSequence,draft:editDraft,owner};
+  return sendLibraryPlaybackFeedback(intent.sequence,false)?libraryPlaybackFeedback=intent:null;
+}
+function finishLibraryPlaybackFeedback(intent,saved){
+  if(!intent||libraryPlaybackFeedback!==intent)return;
+  libraryPlaybackFeedback=null;
+  if(saved&&intent.draft===editDraft&&libraryRenderAllowed()&&activeWorkspaceModal()===$('#shared-wallpaper-playback-modal')&&
+    sameWallpaperWriteOwner(intent.owner,{key:keyFor(selectedActionGame||{}),executable:normalizedUiPath(selectedActionGame?.primaryExecutable),
+      dataRoot:normalizedUiPath(snapshot.dataRoot)}))sendLibraryPlaybackFeedback(intent.sequence,true);
+}
+function queueSharedWallpaperPlayback(event){
   const owner=captureSharedWallpaperWrite();if(!owner)return;
   showSharedWallpaperPlaybackFeedback('');
   const previous=pendingSharedWallpaperPlayback()||owner.entry?.playback||WALLPAPER_DEFAULT_PLAYBACK;
@@ -5584,7 +5615,8 @@ function queueSharedWallpaperPlayback(){
   if(sameWallpaperPlayback(previous,playback))return;
   const active=sharedWallpaperActivePlayback;
   const predecessor=sameWallpaperWriteOwner(active?.owner,owner)?active:null;
-  sharedWallpaperPendingPlayback.set(owner.key,{owner,playback,predecessor});
+  const feedback=beginLibraryPlaybackFeedback(event,owner);
+  sharedWallpaperPendingPlayback.set(owner.key,{owner,playback,predecessor,feedback});
   presentSharedWallpaperEditor();
   void flushSharedWallpaperPlayback();
 }
@@ -5592,7 +5624,7 @@ async function flushSharedWallpaperPlayback(){
   if(sharedWallpaperBusy||sharedWallpaperActivePlayback||!sharedWallpaperPendingPlayback.size)return;
   const [key,pending]=sharedWallpaperPendingPlayback.entries().next().value;sharedWallpaperPendingPlayback.delete(key);
   sharedWallpaperActivePlayback=pending;
-  let saved=false;
+  let saved=false,wrote=false;
   try{
     const {owner,predecessor,playback}=pending;
     const live=owner.entry?.key?snapshot.gameMedia?.entries?.[owner.entry.key]:null;
@@ -5600,6 +5632,7 @@ async function flushSharedWallpaperPlayback(){
       owner.entry?.key&&(!live||!advanceWallpaperPlayback(pending,live,predecessor)))return;
     if(sameWallpaperPlayback((live||owner.entry)?.playback??WALLPAPER_DEFAULT_PLAYBACK,playback)) {saved=true;return;}
     saved=await updateSharedWallpaper('playback',playback,owner);
+    wrote=saved;
   }
   finally{
     pending.saved=saved;
@@ -5608,9 +5641,10 @@ async function flushSharedWallpaperPlayback(){
     const queued=sharedWallpaperPendingPlayback.get(key);
     if(queued?.predecessor===pending){
       if(saved&&advanceWallpaperPlayback(queued,pending.owner.entry,pending))queued.predecessor=null;
-      else sharedWallpaperPendingPlayback.delete(key);
+      else {sharedWallpaperPendingPlayback.delete(key);finishLibraryPlaybackFeedback(queued.feedback,false);}
     }
     sharedWallpaperActivePlayback=null;
+    finishLibraryPlaybackFeedback(pending.feedback,wrote);
     if(!saved&&!sharedWallpaperPendingPlayback.has(key)&&selectedActionGame&&keyFor(selectedActionGame)===key&&normalizedUiPath(selectedActionGame.primaryExecutable||'')===pending.owner.executable&&normalizedUiPath(snapshot.dataRoot)===pending.owner.dataRoot){
       showSharedWallpaperPlaybackFeedback('播放设置未保存，已恢复原设置。');
       presentSharedWallpaperEditor(true);
@@ -5915,6 +5949,7 @@ function showSharedWallpaperPlaybackFeedback(message){
 function closeSharedWallpaperPlayback(restoreFocus=true){
   const modal=$('#shared-wallpaper-playback-modal');
   if(!modal||modal.classList.contains('hidden'))return false;
+  libraryPlaybackFeedback=null;
   closeWorkspaceDropdown(false);
   modal.classList.add('hidden');
   $('#edit-modal').inert=false;
@@ -5933,6 +5968,9 @@ function closeSharedWallpaperPlayback(restoreFocus=true){
   const playbackButton=document.createElement('button');playbackButton.type='button';playbackButton.className='button hidden';playbackButton.id='shared-wallpaper-playback-open';playbackButton.textContent='播放设置';playbackButton.setAttribute('aria-haspopup','dialog');playbackButton.setAttribute('aria-controls','shared-wallpaper-playback-modal');playbackButton.setAttribute('aria-expanded','false');choice.appendChild(playbackButton);
   aside.appendChild(choice);pane.appendChild(aside);
   const modal=$('#shared-wallpaper-playback-modal'),tools=$('#shared-wallpaper-playback');
+  document.addEventListener('focusin',()=>{
+    if(libraryPlaybackFeedback&&activeWorkspaceModal()!==modal)libraryPlaybackFeedback=null;
+  });
   const startMode=tools.querySelector('#shared-wallpaper-start-mode'),skips=tools.querySelector('#shared-wallpaper-skip'),lengths=tools.querySelector('#shared-wallpaper-length');
   for(const value of [0,3,5,8,10,15,20,30]){const option=document.createElement('option');option.value=String(value);option.textContent=value===0?'不跳过':value===8?'8 秒（推荐）':value+' 秒';skips.appendChild(option);}
   for(const value of [30,60,90,120,0]){const option=document.createElement('option');option.value=String(value);option.textContent=value?value+' 秒':'完整播放';lengths.appendChild(option);}

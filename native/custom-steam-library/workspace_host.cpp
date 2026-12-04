@@ -10379,6 +10379,58 @@ static bool libraryFeedbackCurrent(HWND window) {
         !IsIconic(window)&&!g_updateHealthOnly&&!g_shuttingDown.load()&&!g_closeAfterWrites.load();
 }
 
+static HWND libraryPlaybackFeedbackParent() {
+    if(!parentInputModeEnabled()||g_updateHealthOnly)return nullptr;
+    for(HWND window=nullptr;(window=FindWindowExW(nullptr,window,L"QQ",nullptr))!=nullptr;){
+        DWORD pid=0;GetWindowThreadProcessId(window,&pid);
+        if(pid==g_launchOptions.parentPid&&GetPropW(window,ymcc::libraryfeedback::playbackCapability))return window;
+    }
+    return nullptr;
+}
+
+struct LibraryPlaybackFeedbackTicket {
+    uint64_t sequence{}, ticket{}, binding{}, document{}, focus{}, started{};
+    HWND parent{};
+};
+static LibraryPlaybackFeedbackTicket g_libraryPlaybackFeedbackTicket;
+
+static void handleLibraryPlaybackFeedback(const json& arguments,uint64_t binding) {
+    using namespace ymcc::libraryfeedback;
+    if(!arguments.is_object()||!arguments.contains("sequence")||!arguments["sequence"].is_number_unsigned()||
+       !arguments.contains("committed")||!arguments["committed"].is_boolean())return;
+    const auto sequence=arguments["sequence"].get<uint64_t>();
+    if(!sequence)return;
+    const auto window=g_window.load();
+    const auto document=g_libraryFeedbackDocument;
+    const auto focus=g_libraryFeedbackFocusEpoch;
+    const auto now=GetTickCount64();
+    const bool current=libraryFeedbackCurrent(window)&&document&&document==g_webviewExpectedNavigationId.load()&&
+        g_webviewMainDocumentReady.load()&&binding==g_webviewBindingEpoch.load();
+    if(!arguments["committed"].get<bool>()){
+        g_libraryPlaybackFeedbackTicket={};
+        if(!current)return;
+        const auto parent=libraryPlaybackFeedbackParent();
+        if(!parent)return;
+        Request request{0,Action::Playback};
+        COPYDATASTRUCT data{playbackBeginTag,sizeof(request),&request};
+        DWORD_PTR ticket=0;
+        if(SendMessageTimeoutW(parent,WM_COPYDATA,reinterpret_cast<WPARAM>(window),reinterpret_cast<LPARAM>(&data),
+            SMTO_ABORTIFHUNG|SMTO_BLOCK,25,&ticket)&&ticket)
+            g_libraryPlaybackFeedbackTicket={sequence,ticket,binding,document,focus,now,parent};
+        return;
+    }
+    if(g_libraryPlaybackFeedbackTicket.sequence!=sequence)return;
+    const auto saved=std::exchange(g_libraryPlaybackFeedbackTicket,{});
+    if(!current||saved.binding!=binding||saved.document!=document||saved.focus!=focus||now-saved.started>playbackLifetimeMs)return;
+    DWORD pid=0;GetWindowThreadProcessId(saved.parent,&pid);
+    if(!pid||pid!=g_launchOptions.parentPid||!GetPropW(saved.parent,playbackCapability))return;
+    Receipt receipt{saved.ticket,Result::Confirm};
+    COPYDATASTRUCT data{playbackResultTag,sizeof(receipt),&receipt};
+    DWORD_PTR ignored=0;
+    (void)SendMessageTimeoutW(saved.parent,WM_COPYDATA,reinterpret_cast<WPARAM>(window),reinterpret_cast<LPARAM>(&data),
+        SMTO_ABORTIFHUNG|SMTO_BLOCK,25,&ignored);
+}
+
 static void dispatchWorkspaceFeedback(HWND window,HWND parent,const ymcc::libraryfeedback::Request& request) {
     using namespace ymcc::libraryfeedback;
     const auto actionName=name(request.action);
@@ -11091,6 +11143,8 @@ static void handleWorkspaceNavigationCompleted(
 
     g_webviewMainDocumentReady = true;
     g_libraryFeedbackDocument = navigationId;
+    g_libraryPlaybackFeedbackTicket = {};
+    if(libraryPlaybackFeedbackParent())postWebMessageNoThrow({{"kind","event"},{"event","library-playback-feedback"}});
     g_webviewNavigationRetries = 0;
     g_webviewProcessRecoveries = 0;
     finishWorkspaceNavigationPresentation();
@@ -11157,9 +11211,14 @@ static bool bindWorkspaceWebView(ICoreWebView2Controller* controller) {
                 uint64_t id=0;
                 try {
                     const auto request = json::parse(toUtf8(text));
-                    id=registerWorkspaceReply(request.value("id",uint64_t{0}));
                     const auto command = request.value("command", std::string{});
                     const auto arguments = request.value("arguments", json::object());
+                    const auto browserId=request.value("id",uint64_t{0});
+                    if(!browserId&&command=="libraryPlaybackFeedback"){
+                        handleLibraryPlaybackFeedback(arguments,binding);
+                        return S_OK;
+                    }
+                    id=registerWorkspaceReply(browserId);
                     beginCommand(id, command, arguments);
                 } catch (const std::exception& error) {
                     if(id)postWebMessageNoThrow({{"kind","response"},{"id",id},{"ok",false},{"error",error.what()}});
