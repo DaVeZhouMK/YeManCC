@@ -7,6 +7,8 @@ import { buildEditorPreview } from './controller_shortcut_editor_preview.mjs';
 
 assert(process.argv[2], 'Specify a fresh output directory');
 const pickerOnly = process.argv.includes('--output-picker');
+const triggerOnly = process.argv.includes('--trigger-timing');
+assert(process.argv.length === 3 || (process.argv.length === 4 && (pickerOnly || triggerOnly)), 'Unknown sequence feedback selection');
 const out = path.resolve(process.argv[2]);
 fs.mkdirSync(out);
 const runtime = process.env.YMCC_UI_BROWSER_MODULE_DIR || 'C:/Users/DaVe/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules';
@@ -41,7 +43,178 @@ try {
   const apply = page.locator('[data-editor-action=apply]');
   const summary = page.locator('.output-summary');
   const key = code => keyboard.locator(`[data-key-code="${code}"]:is(button)`);
-  if (pickerOnly) for (const height of [720, 800]) {
+  if (triggerOnly) for (const height of [720, 800]) {
+    await page.setViewportSize({ width: 1280, height });
+    const triggers = page.locator('.action-trigger-bubble');
+    const trigger = label => triggers.getByRole('button', { name: label, exact: true });
+    const timing = label => triggers.locator('label').filter({ hasText: label }).locator('.dd-trigger');
+    const menu = page.locator('[role=listbox]:not([inert])');
+    const option = label => menu.getByRole('option', { name: label, exact: true });
+    const selected = () => triggers.locator('.seg-btn.active .seg-main').allTextContents();
+    const load = async setup => {
+      await page.goto(pathToFileURL(path.join(preview, 'editor.html')).href);
+      await once.waitFor();
+      if (setup) await page.evaluate(setup);
+    };
+    const focused = control => control.evaluate(el => el === document.activeElement);
+    const setPower = power => page.evaluate(power => { window.__editorPreview.recordingFeedbackPower = power; }, power);
+    for (const input of ['touch', 'A']) {
+      await load();
+      const saved = await snapshot();
+      const click = async control => {
+        if (input === 'touch') await control.tap();
+        else {
+          await control.scrollIntoViewIfNeeded();
+          await control.focus();
+          await controller('confirm');
+        }
+      };
+      const check = async (label, apply, cues, changed, settings = saved.rule) => {
+        scenario = `${height}/${input}: ${label}`;
+        await resetCues();
+        await apply();
+        await expectCues(...cues);
+        const s = await snapshot();
+        assert.deepEqual({ writes: s.writes, syncs: s.syncs, rule: s.rule }, { writes: 0, syncs: 0, rule: settings });
+        assert.equal(await page.locator('[data-editor-action=discard]').isEnabled(), changed);
+        checks.push(scenario);
+      };
+      const hold = timing('长按阈值'), interval = timing('连发间隔'), double = timing('双击窗口');
+      await check('repeat reselect is silent', () => click(trigger('连发')), [], false);
+      await check('open hold menu', () => click(hold), ['DefaultOk'], false);
+      await check('same threshold closes silently', () => click(option('300 ms')), [], false);
+      await check('open interval menu', () => click(interval), ['DefaultOk'], false);
+      await check('repeat timing options include 40 ms', async () => {
+        assert.equal(await option('40 ms').count(), 1);
+        assert.equal(await option('0 ms').count(), 0);
+        assert(await focused(option('40 ms')), 'legacy 180 ms is not a selectable interval');
+        await controller('nav-down');
+        assert(await focused(option('60 ms')));
+      }, ['BasicNav'], false);
+      await check('cancel interval menu', async () => {
+        await controller('back');
+        await menu.waitFor({ state: 'hidden' });
+        assert(await focused(interval));
+      }, ['DefaultOk'], false);
+      await check('open interval again', () => click(interval), ['DefaultOk'], false);
+      await check('apply changed interval', () => click(option('40 ms')), ['DefaultOk'], true);
+      assert.equal(await interval.innerText(), '40 ms');
+      await check('open hold menu for immediate repeat', () => click(hold), ['DefaultOk'], true);
+      await check('accept immediate repeat', () => click(option('立即（0 ms）')), ['DefaultOk'], true);
+      assert.match(await hold.innerText(), /0 ms/);
+      if (input === 'A') {
+        await trigger('连发').focus();
+        await check('left reaches double without confirming', async () => {
+          await controller('nav-left');
+          assert(await focused(trigger('双击')));
+          assert.deepEqual(await selected(), ['连发']);
+        }, ['BasicNav'], true);
+        await check('A confirms focused trigger', () => controller('confirm'), ['DefaultOk'], true);
+      } else await check('touch confirms double trigger', () => click(trigger('双击')), ['DefaultOk'], true);
+      assert.deepEqual(await selected(), ['双击']);
+      await check('open double window', () => click(double), ['DefaultOk'], true);
+      assert.equal(await option('100 ms').count(), 0);
+      assert.equal(await option('3000 ms').count(), 0);
+      await check('accept changed double window', () => click(option('2000 ms')), ['DefaultOk'], true);
+      assert.equal(await double.innerText(), '2000 ms');
+      await check('switch to non-repeat hold', () => click(trigger('长按')), ['DefaultOk'], true);
+      assert.equal(await hold.innerText(), '100 ms');
+      await check('open hold before coverage test', () => click(hold), ['DefaultOk'], true);
+      assert.equal(await option('立即（0 ms）').count(), 0);
+      await check('expanded menu blocks background trigger and covered option', async () => {
+        await trigger('连发').evaluate(el => el.click());
+        assert.deepEqual(await selected(), ['长按']);
+        await menu.evaluate(el => {
+          const top = document.createElement('div');
+          top.setAttribute('data-gp-modal', 'fixture-cover');
+          top.style.cssText = 'position:fixed;inset:0;z-index:2147483647';
+          document.body.append(top);
+          el.querySelectorAll('.dd-option')[1].click();
+          top.remove();
+        });
+        assert.equal(await hold.innerText(), '100 ms');
+      }, [], true);
+      await check('late closing-menu option is ignored', async () => {
+        await menu.evaluate(el => {
+          el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+          el.querySelectorAll('.dd-option')[1].click();
+        });
+        assert.equal(await hold.innerText(), '100 ms');
+      }, [], true);
+      await check('choose repeat again', () => click(trigger('连发')), ['DefaultOk'], true);
+      await check('loop repairs repeat to press', () => click(toggle), ['DefaultOk'], true);
+      assert.deepEqual(await selected(), ['按下']);
+      assert.equal(await trigger('连发').count(), 0);
+      await check('leaving loop restores repeat choice', () => click(once), ['DefaultOk'], true);
+      await check('repeat is selectable again', () => click(trigger('连发')), ['DefaultOk'], true);
+      await check('open interval before power change', () => click(interval), ['DefaultOk'], true);
+      await setPower([8, 2, 10]);
+      await check('old menu does not confirm in a new power generation', () => click(option('60 ms')), [], true);
+      await setPower([7, 2, 10]);
+      const remote = await page.evaluate(() => {
+        const p = window.__editorPreview, r = p.settings.input.buttonMapping.rules.shortcutRules[0];
+        r.intervalMs = 750;
+        p.settings.input.revision++;
+        const save = p.save;
+        p.save = (...args) => { p.attempts = (p.attempts ?? 0) + 1; return save(...args); };
+        return structuredClone(r);
+      });
+      await check('same timing field conflict preserves both versions', async () => {
+        await click(apply);
+        await page.locator('.status-bubble').filter({ hasText: '其他页面修改' }).waitFor();
+        assert.equal(await page.evaluate(() => window.__editorPreview.attempts), 1);
+        assert.notEqual(await interval.innerText(), '750 ms');
+      }, [], true, remote);
+    }
+    scenario = `${height}: old repeat and loop conflict is not silently rewritten`;
+    await load(async () => {
+      const p = window.__editorPreview, r = p.settings.input.buttonMapping.rules.shortcutRules[0];
+      const s = JSON.parse(r.params.keySequence);
+      s.mode = 'toggle';
+      r.params.keySequence = JSON.stringify(s);
+      await p.setCatalog('none');
+    });
+    await trigger('按下').waitFor();
+    assert.deepEqual(await selected(), []);
+    assert.equal(await trigger('连发').count(), 0);
+    assert(await apply.isDisabled());
+    assert.equal((await snapshot()).rule.trigger, 'repeat');
+    await resetCues();
+    await trigger('按下').tap();
+    await expectCues('DefaultOk');
+    assert.deepEqual(await selected(), ['按下']);
+    assert(await apply.isEnabled());
+    checks.push(scenario);
+
+    scenario = `${height}: explicit 500 ms summon survives save and reload`;
+    await load(async () => {
+      const p = window.__editorPreview, r = p.settings.input.buttonMapping.rules.shortcutRules[0];
+      Object.assign(r, { origin: 'native-default', defaultKey: 'enabled', actionId: 'window.summon', trigger: 'hold',
+        holdMs: 500, params: {}, inputs: [{ source: 'controller', code: 'lb' }, { source: 'controller', code: 'a' }] });
+      await p.setCatalog('none');
+    });
+    const hold = timing('长按阈值');
+    await hold.waitFor();
+    assert.equal(await hold.innerText(), '500 ms');
+    await hold.tap();
+    await resetCues();
+    await option('500 ms').tap();
+    await expectCues('DefaultOk');
+    assert(await apply.isEnabled());
+    await apply.tap();
+    await page.waitForFunction(() => window.__editorPreview.nativeWrites === 1);
+    assert.equal((await snapshot()).rule.params.explicitSummonHold, true);
+    await page.evaluate(() => window.__editorPreview.setCatalog('none'));
+    await hold.waitFor();
+    assert.equal(await hold.innerText(), '500 ms');
+    await hold.tap();
+    await resetCues();
+    await option('500 ms').tap();
+    await expectCues();
+    assert(await apply.isDisabled());
+    assert.equal((await snapshot()).writes, 1);
+    checks.push(scenario);
+  } else if (pickerOnly) for (const height of [720, 800]) {
     await page.setViewportSize({ width: 1280, height });
     for (const input of ['touch', 'A']) {
       await page.goto(pathToFileURL(path.join(preview, 'editor.html')).href);

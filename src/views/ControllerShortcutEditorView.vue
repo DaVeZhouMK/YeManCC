@@ -254,6 +254,24 @@ const oemTriggerOptions = computed(() => {
   if (!activeOemClickOnly.value) return CONTROLLER_TRIGGER_OPTIONS;
   return CONTROLLER_TRIGGER_OPTIONS.filter((option) => option.value === 'press' || option.value === 'double');
 });
+const triggerOptions = computed(() => {
+  const rule = activeRule.value;
+  return rule?.actionId.startsWith('keyboard.') && parseKeyboardSequence(rule.params.keySequence)?.mode === 'toggle'
+    ? oemTriggerOptions.value.filter(option => option.value !== 'repeat') : oemTriggerOptions.value;
+});
+const showTriggerControls = computed(() => (!creating.value || newStep.value === 'trigger') &&
+  (!outputPickerOpen.value || props.outputActionVariant === 'library'));
+const triggerDisabled = computed(() => busy.value || recording.value || recordingBusy.value);
+const triggerHasTiming = computed(() => triggerOptions.value.some(option => option.value === activeRule.value?.trigger));
+function chooseTrigger(value: string | number, event: MouseEvent): void {
+  runDraftCommand(event, () => {
+    const rule = activeRule.value;
+    const option = triggerOptions.value.find(candidate => candidate.value === value);
+    if (!showTriggerControls.value || !rule || !option || rule.trigger === option.value) return false;
+    updateRule({ trigger: option.value as ControllerShortcutRule['trigger'] });
+    return true;
+  });
+}
 function changeInputMethod(value: 'record' | 'oem', event: MouseEvent): void {
   if (value === inputMethod.value) return;
   runDraftCommand(event, () => {
@@ -572,20 +590,30 @@ function chooseKeyboardOutput(id: string, keys: KeyboardOutputKey[], kind: 'sing
   if (creating.value) { newOutputChosen.value = true; newStep.value = 'finish'; creationProblem.value = ''; }
   accept(true);
 }
-function updateNumber(key: 'holdMs' | 'doubleWindowMs' | 'intervalMs', event: Event): void {
-  const value = Number((event.target as HTMLInputElement).value);
-  if (!Number.isFinite(value)) return;
-  updateRule({ [key]: Math.round(value) });
+function isDefaultSummon(rule: ControllerShortcutRule): boolean {
+  return rule.defaultKey === 'enabled' && rule.origin === 'native-default' && rule.actionId === 'window.summon';
 }
-function updateTiming(key: 'holdMs' | 'doubleWindowMs' | 'intervalMs', value: string | number): void {
-  const numeric = Number(value);
-  if (!Number.isFinite(numeric)) return;
-  const rounded = Math.round(numeric);
+async function updateTiming(key: 'holdMs' | 'doubleWindowMs' | 'intervalMs', value: string | number, accepted: () => void): Promise<void> {
   const current = activeRule.value;
-  if (key === 'holdMs' && current?.defaultKey === 'enabled' && current.origin === 'native-default' && current.actionId === 'window.summon') {
+  if (!current || typeof value !== 'number' || triggerDisabled.value || closing.value || editorDisposed) return;
+  // Dropdown has retired its own menu. Let the DOM clear its expanded state before checking the editor layer.
+  await nextTick();
+  if (current !== activeRule.value || !showTriggerControls.value || !triggerHasTiming.value || !canEditDraft()) return;
+  const trigger = current.trigger;
+  const options = key === 'holdMs' ? (trigger === 'repeat' ? repeatHoldTimeOptions : trigger === 'hold' ? holdTimeOptions : [])
+    : key === 'doubleWindowMs' ? (trigger === 'double' ? doubleTimeOptions : [])
+    : trigger === 'repeat' ? repeatIntervalOptions : [];
+  if (!options.some(option => option.value === value)) return;
+  if (key === 'holdMs' && isDefaultSummon(current)) {
     // An explicit 500 ms edit is not the stored 500 ms factory template.
-    updateRule({ holdMs: rounded, params: { ...current.params, explicitSummonHold: rounded === 500 } });
-  } else updateRule({ [key]: rounded });
+    const explicitSummonHold = value === 500;
+    if (current.holdMs === value && (current.params.explicitSummonHold === true) === explicitSummonHold) return;
+    updateRule({ holdMs: value, params: { ...current.params, explicitSummonHold } });
+  } else {
+    if (current[key] === value) return;
+    updateRule({ [key]: value });
+  }
+  accepted();
 }
 function updateParameter(id: string, value: string | number | boolean): void {
   const current = activeRule.value;
@@ -1238,7 +1266,31 @@ onBeforeUnmount(() => {
 
               <div v-show="(!creating || newStep==='input') && (!outputPickerOpen || outputActionVariant === 'library')" class="editor-bubble recorder-bubble"><ControllerComboInput :method="inputMethod" :variant="inputFlowVariant" :mode="recordMode" :persona="diagramPersona" :inputs="activeRule.inputs" :captured="recordingInputs" :candidate="pendingCombination" :catalog="oemKeys" :recording="recording" :busy="busy" :recording-busy="recordingBusy" :status="recordingStatus" @mode="onRecordingMode" @method="changeInputMethod" @oem-key="bindOemKey" @confirm-oem="confirmOemCombination" @cancel-oem="cancelOemCombination" @record="startRecording" @cancel-recording="cancelRecordingFromClick" @clear="clearCombination" @toggle-button="toggleManualButton" @accept="acceptCombination" @discard-candidate="pendingCombination = null" /></div>
 
-              <div v-show="(!creating || newStep==='trigger') && (!outputPickerOpen || outputActionVariant === 'library')" class="editor-bubble action-trigger-bubble"><div class="action-trigger-grid"><div><span class="field-label">怎么触发</span><SegButton :model-value="activeRule.trigger" :options="oemTriggerOptions" full :disabled="busy || recording" @update:model-value="updateRule({ trigger: $event as ControllerShortcutRule['trigger'] })" /><p v-if="activeOemClickOnly" class="field-hint">当前专用键为一次性点击事件，仅支持按下/双击。</p><div class="timing-row"><label v-if="activeRule.trigger === 'hold' || activeRule.trigger === 'repeat'"><span>长按阈值</span><Dropdown :teleport-to="teleportTo" :model-value="activeRule.holdMs" :options="activeRule.trigger === 'repeat' ? repeatHoldTimeOptions : holdTimeOptions" color="accent" :disabled="busy || recording" @update:model-value="updateTiming('holdMs', $event)" /></label><label v-if="activeRule.trigger === 'double'"><span>双击窗口</span><Dropdown :teleport-to="teleportTo" :model-value="activeRule.doubleWindowMs" :options="doubleTimeOptions" color="accent" :disabled="busy || recording" @update:model-value="updateTiming('doubleWindowMs', $event)" /></label><label v-if="activeRule.trigger === 'repeat'"><span>连发间隔</span><Dropdown :teleport-to="teleportTo" :model-value="activeRule.intervalMs" :options="repeatIntervalOptions" color="accent" :disabled="busy || recording" @update:model-value="updateTiming('intervalMs', $event)" /></label></div></div></div></div>
+              <div v-show="showTriggerControls" class="editor-bubble action-trigger-bubble">
+                <div class="action-trigger-grid"><div>
+                  <span class="field-label">怎么触发</span>
+                  <SegButton :model-value="activeRule.trigger" :options="triggerOptions" full :disabled="triggerDisabled" :commit="chooseTrigger" />
+                  <p v-if="activeOemClickOnly" class="field-hint">当前专用键为一次性点击事件，仅支持按下/双击。</p>
+                  <div v-if="triggerHasTiming" :key="activeRule.id + ':' + activeRule.trigger" class="timing-row">
+                    <label v-if="activeRule.trigger === 'hold' || activeRule.trigger === 'repeat'">
+                      <span>长按阈值</span>
+                      <Dropdown :teleport-to="teleportTo" :model-value="activeRule.holdMs" :options="activeRule.trigger === 'repeat' ? repeatHoldTimeOptions : holdTimeOptions" color="accent" :disabled="triggerDisabled"
+                        :retry-current="activeRule.holdMs === 500 && isDefaultSummon(activeRule) && activeRule.params.explicitSummonHold !== true"
+                        :commit="(value, accepted) => updateTiming('holdMs', value, accepted)" />
+                    </label>
+                    <label v-if="activeRule.trigger === 'double'">
+                      <span>双击窗口</span>
+                      <Dropdown :teleport-to="teleportTo" :model-value="activeRule.doubleWindowMs" :options="doubleTimeOptions" color="accent" :disabled="triggerDisabled"
+                        :commit="(value, accepted) => updateTiming('doubleWindowMs', value, accepted)" />
+                    </label>
+                    <label v-if="activeRule.trigger === 'repeat'">
+                      <span>连发间隔</span>
+                      <Dropdown :teleport-to="teleportTo" :model-value="activeRule.intervalMs" :options="repeatIntervalOptions" color="accent" :disabled="triggerDisabled"
+                        :commit="(value, accepted) => updateTiming('intervalMs', value, accepted)" />
+                    </label>
+                  </div>
+                </div></div>
+              </div>
               <div v-show="!creating || newStep==='output' || newStep==='finish'" class="editor-bubble output-bubble"><ControllerOutputAction :summary-label="outputLabel(activeRule)" :variant="outputActionVariant" :unselected="creating && !newOutputChosen" :rule="activeRule" :disabled="busy || recording || recordingBusy" @action="choosePickerAction" @keyboard="chooseKeyboardOutput" @sequence="chooseKeyboardSequence" @open="outputPickerOpen = $event">
               <div v-if="activeAction?.parameters?.some(p => p.presentation !== 'key-grid')" class="editor-bubble"><span class="field-label">动作参数</span><details v-if="activeAction.description" class="output-help"><summary>功能说明</summary><p class="field-hint">{{ activeAction.description }}</p></details><div class="parameter-grid" :class="{ 'keyboard-key-grid': keyGridParameter }" :style="keyGridParameter ? { '--key-grid-columns': keyGridParameter.gridColumns || 6 } : undefined"><template v-for="parameter in (activeAction?.parameters || []).filter(p => p.presentation !== 'key-grid')" :key="parameter.id"><template v-if="parameter.presentation === 'key-grid'"><button v-for="option in parameter.options || []" :key="option.value" class="keyboard-key-action" :class="{ active: String(activeRule.params[parameter.id] ?? parameter.default) === option.value }" type="button" :disabled="busy || recording" @click="updateParameter(parameter.id, option.value)">{{ option.label }}</button></template><label v-else-if="parameter.type !== 'boolean'"><span>{{ parameter.label }}</span><Dropdown :teleport-to="teleportTo" v-if="parameter.type === 'select'" :model-value="String(activeRule.params[parameter.id] ?? parameter.default)" :options="parameter.options || []" color="accent" :disabled="busy || recording" @update:model-value="updateParameter(parameter.id, $event)" /><input v-else type="number" :min="parameter.min" :max="parameter.max" :step="parameter.step || 1" :value="Number(activeRule.params[parameter.id] ?? parameter.default)" :disabled="busy || recording" @change="updateParameter(parameter.id, Number(($event.target as HTMLInputElement).value))"></label><label v-else class="parameter-toggle-field"><span>{{ parameter.label }}</span><button class="parameter-toggle-action" :class="{ active: Boolean(activeRule.params[parameter.id] ?? parameter.default) }" type="button" :disabled="busy || recording" role="switch" :aria-checked="Boolean(activeRule.params[parameter.id] ?? parameter.default)" data-key-feedback-own-cue @click="toggleParameter($event, parameter.id, parameter.default)">{{ parameter.label }}{{ Boolean(activeRule.params[parameter.id] ?? parameter.default) ? '已开启' : '已关闭' }}</button></label></template></div></div>
               </ControllerOutputAction></div>
