@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { captureKeyFeedbackAction, captureKeyFeedbackActivationPower, captureKeyFeedbackPopupActivation, feedbackOnChange, feedbackOnSwitch, sendKeyFeedback, type KeyFeedbackScope } from '@/bridge/keyFeedback';
+import { captureKeyFeedbackAction, captureKeyFeedbackPopupActivation, feedbackOnChange, feedbackOnSwitch, sendKeyFeedback, type KeyFeedbackScope } from '@/bridge/keyFeedback';
 // [AI:USER:MONITOR] “显示监控”控制显示，“弹出提示”独立；切自定义/RTSS→使用选中的输出，切页不等于关闭监控。
 // 编辑→修改当前模板；返回→回到监控页。缺数据如实显示未知/无数据，不能把预览、期望转速或TDP上限当实测。
 // 输出恢复与失败状态按实际结果呈现；具体协调读 bridge/monitorOutputCoordinator.ts，UI/手柄共性见 [AI:UI:*]。
@@ -21,8 +21,8 @@ import { getSharedPowerLifecycle, isUiPowerReady, onSharedPowerLifecycle, shared
 import { focusGamepadElement } from '@/gamepad/focus';
 import { isControlAvailable, topGamepadModal } from '@/gamepad/controlScope';
 import { HUD_DEFAULT_TEMPLATE_SCALES, HUD_TEXT_SCALE_MAX, HUD_TEMPLATES, switchMonitorHudTemplate, resetMonitorHudTemplate, type HudTemplateId, HUD_CROSSHAIRS, HUD_VISIBILITIES, HUD_UNDERLAY_PRESETS, HUD_DATA_PRESETS, hudDataPresetFields, type HudDataPresetId, hudMetricControlLabel, HUD_METRICS, HUD_LAYOUTS, HUD_FONTS, HUD_FPS_FONTS, isHorizontalHudLayout, isVerticalHudLayout, selectableMonitorOutput, monitorOutputChoice, RTSS_MONITOR_TEMPLATES, MONITOR_OUTPUTS, makeHudFixture, hudFromUniformSnapshot, normalizeMonitorOutput, type HudMetricId, type HudAppearance, type HudData } from '@/bridge/monitorHudModel';
-import { readMonitorOutputPreferences, saveMonitorOutputPreferences, saveMonitorHudChoice, onMonitorOutputPreferencesChanged, readMonitorOutputRuntime, monitorOutputCoordinator, onMonitorHudAvailability } from '@/bridge/monitorOutput';
-import { monitorHudChoiceContext, matchesMonitorHudChoice, MonitorUnderlayChanged, type MonitorHudChoice } from '@/bridge/monitorHudModel';
+import { readMonitorOutputPreferences, saveMonitorEditorChanges, type MonitorEditorChange, saveMonitorHudChoice, onMonitorOutputPreferencesChanged, readMonitorOutputRuntime, monitorOutputCoordinator, onMonitorHudAvailability } from '@/bridge/monitorOutput';
+import { monitorEditorContext, monitorHudChoiceContext, matchesMonitorHudChoice, MonitorUnderlayChanged, type MonitorHudChoice } from '@/bridge/monitorHudModel';
 import { setRtssZoom } from '@/bridge/yeman';
 import { subscribeMonitorSnapshot, subscribeMonitorTdpState, type MonitorSnapshotView, type TdpRuntimeSnapshot } from '@/bridge/monitorData';
 import type { AppliedMonitorOutput } from '@/bridge/monitorOutputCoordinator';
@@ -33,7 +33,8 @@ const emit=defineEmits<{(event:'close',origin:KeyFeedbackScope|null):void;(event
 const props = withDefaults(defineProps<{ previewOnly?: boolean; overviewOnly?: boolean; editorVariant?:'a'|'b'|'c' }>(), { previewOnly: false, editorVariant:'a' });
 const prefs = reactive(normalizeMonitorOutput());
 const loading = ref(true), editBusy = ref(false), outputChoiceBusy = ref(false), status = ref('读取监控配置…'), failed = ref(false);
-const busy = computed(() => editBusy.value || outputChoiceBusy.value);
+const templateSwitching=ref(false);
+const busy = computed(() => editBusy.value || outputChoiceBusy.value || templateSwitching.value);
 const applied = ref<AppliedMonitorOutput>('unknown'), backend = ref(false), ymccAvailable = ref(false);
 const editorElement=ref<HTMLElement|null>(null),editorHeight=ref(0);
 let editorResize:ResizeObserver|null=null,editorFitFrame:number|null=null;
@@ -109,18 +110,18 @@ const fieldColumns=(_group:string)=>props.editorVariant==='a'?3:2;
 const metricGroups = [...new Set(HUD_METRICS.map(metricSettingsGroup))].map(name => ({ name, metrics: HUD_METRICS.filter(m => metricSettingsGroup(m) === name) }));
 const selectedOutput = computed(() => monitorOutputChoice(prefs));
 const workbenchPanels = computed(() => prefs.output === 'ymcc' ? isHorizontalHudLayout(prefs.ymcc.layout) ? ['preview', 'appearance'] : ['appearance', 'preview'] : ['rtss']);
-const activeFieldGroup = computed({ get: () => prefs.ymcc.fieldGroup, set: value => { if (!busy.value) { prefs.ymcc.fieldGroup = value; persist(false, true); } } });
+const activeFieldGroup = computed(() => prefs.ymcc.fieldGroup);
 const FIELD_CATEGORY_COLUMNS = 2;
 const selectedMetrics = computed(() => HUD_METRICS.filter(metric => prefs.ymcc.fields[metric.id]));
 const groupLabel = (name: string) => ({ '帧率': '帧率', '内存': '内存', '读写': '读写', '电池': '电池', '附加': '附加' })[name] || name;
 
-let active = true, saveQueue: Promise<unknown> = Promise.resolve(), readEpoch = 0;
+let active = true, readEpoch = 0;
 let feedbackEpoch = 0;
 async function refresh() {
   if (!active || busy.value) return;
   const epoch = ++readEpoch;
   try {
-    await liveEdits.flush(); await saveQueue;
+    await liveEdits.flush();
     const saved = await readMonitorOutputPreferences();
     if (!active || epoch !== readEpoch) return;
     // Saved selection is user intent, not a live-output receipt. Keep it even
@@ -140,10 +141,14 @@ async function refresh() {
   } catch (error) { if (active && epoch === readEpoch) { applied.value = 'unknown'; status.value = '读取失败：' + String(error); failed.value = true; } }
   finally { if (active && epoch === readEpoch) { loading.value = false; if(props.overviewOnly)emit('ready'); } }
 }
-function save(snapshot = normalizeMonitorOutput(prefs)) {
-  ++readEpoch;
-  const result = saveQueue.then(() => saveMonitorOutputPreferences(snapshot)); saveQueue = result.catch(() => {});
-  return result.catch(error => { const message = '保存失败：' + String(error); if (active) { status.value = message; failed.value = true; } throw Error(message); });
+function adoptSaved(saved: MonitorOutputPreferences) {
+  if (!active) return;
+  if ((prefs.ymccTemplateRevision ?? 0) > (saved.ymccTemplateRevision ?? 0)) return;
+  if (monitorEditorContext(prefs) === monitorEditorContext(saved) &&
+      (prefs.ymcc.dragRevision ?? 0) > (saved.ymcc.dragRevision ?? 0)) {
+    const {dragX, dragY, dragLocked, dragRevision} = prefs.ymcc;
+    Object.assign(prefs, normalizeMonitorOutput({...saved, ymcc: {...saved.ymcc, dragX, dragY, dragLocked, dragRevision}}));
+  } else Object.assign(prefs, saved);
 }
 async function applyMonitorOutput(snapshot: MonitorOutputPreferences) {
   const result = await monitorOutputCoordinator.apply(snapshot);
@@ -151,9 +156,10 @@ async function applyMonitorOutput(snapshot: MonitorOutputPreferences) {
   if (!result.ok) throw Error(result.reason);
   if (active) { backend.value = true; failed.value = false; status.value = ''; }
 }
-const liveEdits = createMonitorLiveEdits({
+const liveEdits = createMonitorLiveEdits<MonitorOutputPreferences, MonitorEditorChange>({
   snapshot: () => normalizeMonitorOutput(prefs),
-  async save(snapshot) { return { saved: await save(snapshot) }; },
+  save: (_, changes) => saveMonitorEditorChanges(changes),
+  settled: adoptSaved,
   apply: applyMonitorOutput,
   async steam() { /* Native Steam appearance has no user entry. */ },
   async rtss(snapshot) { if (snapshot.output === 'rtss') await setRtssZoom(Math.round(snapshot.rtssScale / 20)); },
@@ -161,8 +167,17 @@ const liveEdits = createMonitorLiveEdits({
   failure: error => { if (active) { status.value = String(error instanceof Error ? error.message : error); failed.value = true; } },
   timer: (callback, delay) => window.setTimeout(callback, delay), clearTimer: handle => window.clearTimeout(handle as number),
 });
-function persist(output = false, immediate = false, confirmation?: MonitorEditConfirmation<MonitorOutputPreferences>) {
-  ++readEpoch; failed.value = false; liveEdits.request({ preferences: true, output, immediate, confirmation });
+function liveChange(key: string, change: Omit<MonitorEditorChange, 'context'>,
+  flags: {output?: boolean; rtss?: boolean; immediate?: boolean; confirmation?: MonitorEditConfirmation<MonitorOutputPreferences>; preview?: boolean} = {}) {
+  const context = monitorEditorContext(prefs);
+  const { preview = true, ...intent } = flags;
+  if (preview) change.update(prefs);
+  ++readEpoch; failed.value = false;
+  liveEdits.request({ preferences: true, ...intent, change: { key, value: { context, ...change } } });
+}
+function saveSelection(key: string, context: string, change: Omit<MonitorEditorChange, 'context'>) {
+  ++readEpoch;
+  return saveMonitorEditorChanges(new Map([[key, {context, ...change}]]));
 }
 let outputChoiceWork: Promise<void> | undefined;
 function commitOutputChoice(event: MouseEvent, matches: (value: MonitorOutputPreferences) => boolean,
@@ -177,6 +192,7 @@ function commitOutputChoice(event: MouseEvent, matches: (value: MonitorOutputPre
 async function applyOutputChoice(event: MouseEvent, matches: (value: MonitorOutputPreferences) => boolean,
   update: (value: MonitorOutputPreferences) => void) {
   const epoch = feedbackEpoch;
+  const context = monitorEditorContext(prefs);
   const origin = captureKeyFeedbackPopupActivation(event);
   const target = event.currentTarget as HTMLElement;
   outputChoiceBusy.value = true;
@@ -184,13 +200,11 @@ async function applyOutputChoice(event: MouseEvent, matches: (value: MonitorOutp
   try {
     await liveEdits.flush();
     if (!active || epoch !== feedbackEpoch) return;
-    const requested = normalizeMonitorOutput(prefs);
-    const changed = !matches(requested);
-    update(requested);
-    const saved = changed ? await save(requested) : requested;
+    if (failed.value) return;
+    const { saved } = await saveSelection('outputChoice', context, { matches, update });
     if (!matches(saved)) throw Error('监控设置保存回读不一致');
     // A failed apply must keep the acknowledged preference available for retry.
-    if (active && epoch === feedbackEpoch && changed) update(prefs);
+    if (active && epoch === feedbackEpoch) adoptSaved(saved);
     await applyMonitorOutput(saved);
   } catch (error) {
     if (active && epoch === feedbackEpoch) {
@@ -228,7 +242,7 @@ function commitHudChoice(choice: MonitorHudChoice, accepted?: () => void, admit?
     try {
       // Drain preceding slider edits before the scoped write, but never copy an
       // unacknowledged dropdown value into their editable snapshot.
-      await liveEdits.flush(); await saveQueue;
+      await liveEdits.flush();
       if (!active || epoch !== feedbackEpoch || failed.value || monitorHudChoiceContext(prefs) !== context || (admit && !admit())) return false;
       const saved = await saveMonitorHudChoice(context, choice, admit);
       if (!matchesMonitorHudChoice(saved, context, choice)) throw Error('监控设置保存回读不一致');
@@ -269,32 +283,39 @@ function chooseHudLayout(value: string | number, accepted: () => void) {
   const layout = HUD_LAYOUTS.find(item => item.value === value)?.value;
   if (layout) void commitHudChoice({key: 'layout', value: layout}, accepted);
 }
-const templateSwitching=ref(false);
 const editingTemplate=computed(()=>prefs.ymccTemplate ?? 'A');
-const templateControlsDisabled=computed(()=>loading.value || busy.value || templateSwitching.value);
-async function chooseTemplate(value:HudTemplateId, event:MouseEvent) {
+const templateControlsDisabled=computed(()=>loading.value || busy.value);
+let templateWork: Promise<void> | undefined;
+function chooseTemplate(value:HudTemplateId, event:MouseEvent) {
   if(value!=='A'&&value!=='B'||templateControlsDisabled.value||value===editingTemplate.value)return;
-  const power=captureKeyFeedbackActivationPower(event), target=event.currentTarget as HTMLElement;
+  const accepted=captureKeyFeedbackAction(event,'InnerTabs'), context=monitorEditorContext(prefs);
+  return commitTemplate('template',context,{
+    matches: p=>p.ymccTemplate===value,
+    update: p=>Object.assign(p,switchMonitorHudTemplate(p,value)),
+  },accepted);
+}
+function commitTemplate(key: string, context: string, change: Omit<MonitorEditorChange, 'context'>, accepted?: () => void) {
   const epoch=feedbackEpoch;
+  failed.value=false;
   templateSwitching.value=true;
-  try {
-    await liveEdits.flush();await saveQueue;
-    if(!active)return;
-    Object.assign(prefs,switchMonitorHudTemplate(normalizeMonitorOutput(prefs),value));
-    persist(false,true,power ? {key:'ymccTemplate',accepted:saved=>{
-      if(active && epoch===feedbackEpoch && editingTemplate.value===value && saved.ymccTemplate===value &&
-         target.getClientRects().length && getComputedStyle(target).visibility==='visible') sendKeyFeedback('InnerTabs',target,power);
-    }} : undefined);
-  } finally {templateSwitching.value=false;}
+  const work=(async()=>{
+    try {
+      await liveEdits.flush();
+      if(!active || epoch!==feedbackEpoch || failed.value)return;
+      const {saved,changed}=await saveSelection(key,context,change);
+      if(active && epoch===feedbackEpoch){adoptSaved(saved);if(changed.size && change.matches(prefs))accepted?.();}
+    } catch(error) {
+      if(active && epoch===feedbackEpoch){status.value='保存失败：'+String(error instanceof Error?error.message:error);failed.value=true;}
+    }
+  })().finally(()=>{ if(templateWork===work){templateWork=undefined;templateSwitching.value=false;} });
+  templateWork=work;
+  return work;
 }
 function commitSwitch(key: string, value: boolean, read: (prefs: MonitorOutputPreferences) => boolean,
-  update: () => void, accepted: () => void, output = false): void {
+  update: MonitorEditorChange['update'], accepted: () => void, output = false, admit?: MonitorEditorChange['admit']): void {
   if (!active || loading.value || busy.value || read(prefs) === value) return;
   const epoch = feedbackEpoch;
-  update();
-  ++readEpoch;
-  failed.value = false;
-  liveEdits.request({ preferences: true, output, immediate: true, confirmation: {
+  liveChange(key, { update, matches: p => read(p) === value, admit }, { output, immediate: true, preview: false, confirmation: {
     key, afterOutput: output,
     accepted: saved => { if (active && epoch === feedbackEpoch && read(saved) === value) accepted(); },
   } });
@@ -302,20 +323,20 @@ function commitSwitch(key: string, value: boolean, read: (prefs: MonitorOutputPr
 const readDragLock = (value: MonitorOutputPreferences) => value.ymcc.dragLocked === true;
 function toggleDragLock(event: MouseEvent) {
   return feedbackOnSwitch(event, !readDragLock(prefs), () => readDragLock(prefs), (value, accepted) => {
-    commitSwitch('dragLocked', value, readDragLock, () => {
-      prefs.ymcc.dragLocked = value;
-      prefs.ymcc.dragRevision = Math.max((prefs.ymcc.dragRevision ?? 0) + 1, Date.now());
+    commitSwitch('dragLocked', value, readDragLock, p => {
+      p.ymcc.dragLocked = value;
+      p.ymcc.dragRevision = Math.max((p.ymcc.dragRevision ?? 0) + 1, Date.now());
     }, accepted);
   });
 }
 function enabled(value: boolean, accepted: () => void) {
-  commitSwitch('enabled', value, p => p.enabled, () => { prefs.enabled = value; }, accepted, true);
+  commitSwitch('enabled', value, p => p.enabled, p => { p.enabled = value; }, accepted, true);
 }
 function popupEnabled(value: boolean, accepted: () => void) {
-  commitSwitch('popupEnabled', value, p => p.popupEnabled, () => { prefs.popupEnabled = value; }, accepted);
+  commitSwitch('popupEnabled', value, p => p.popupEnabled, p => { p.popupEnabled = value; }, accepted);
 }
 function mouseStatusEnabled(value: boolean, accepted: () => void) {
-  commitSwitch('mouseStatusEnabled', value, p => p.mouseStatusEnabled, () => { prefs.mouseStatusEnabled = value; }, accepted);
+  commitSwitch('mouseStatusEnabled', value, p => p.mouseStatusEnabled, p => { p.mouseStatusEnabled = value; }, accepted);
 }
 function chooseFont(kind: 'font' | 'fpsFont', value: string | number, accepted: () => void) {
   if (kind === 'font') {
@@ -327,12 +348,17 @@ function chooseFont(kind: 'font' | 'fpsFont', value: string | number, accepted: 
   }
 }
 function toggleHardwareName(key: 'showCpuName' | 'showGpuName', value: boolean, accepted: () => void) {
-  commitSwitch(key, value, p => p.ymcc[key] === true, () => { prefs.ymcc[key] = value; }, accepted);
+  commitSwitch(key, value, p => p.ymcc[key] === true, p => { p.ymcc[key] = value; }, accepted);
 }
-function valueScale(id:HudMetricId,value:number,immediate=false){prefs.ymcc.valueScales={...prefs.ymcc.valueScales,[id]:value/100};persist(false,immediate);}
+function valueScale(id: HudMetricId, value: number, immediate = false) {
+  if (!active || busy.value || templateSwitching.value) return;
+  const scale=value/100;
+  liveChange(`scale:${id}`, { update: p => { p.ymcc.valueScales = {...p.ymcc.valueScales, [id]: scale}; },
+    matches: p => (p.ymcc.valueScales?.[id] ?? 1) === scale }, {immediate});
+}
 function hasNumericText(metric:typeof HUD_METRICS[number]){return metric.ready && metric.id!=='cpuCores' && metric.id!=='frametimeGraph' && !metric.id.endsWith('Bar') && metric.id!=='gpuBar';}
 function fpsEmphasis(value: boolean, accepted: () => void) {
-  commitSwitch('fpsEmphasis', value, p => p.ymcc.fpsEmphasis !== false, () => { prefs.ymcc.fpsEmphasis = value; }, accepted);
+  commitSwitch('fpsEmphasis', value, p => p.ymcc.fpsEmphasis !== false, p => { p.ymcc.fpsEmphasis = value; }, accepted);
 }
 const underlayInput = ref<HTMLInputElement | null>(null), underlayImporting = ref(false), underlayPicking = ref(false), underlayError = ref('');
 const underlayBusy = computed(() => underlayPicking.value || underlayImporting.value);
@@ -394,7 +420,7 @@ async function importUnderlayFile(file: File, request: UnderlayPicker) {
 const readHideUnavailable = (value: MonitorOutputPreferences) => value.ymcc.hideUnavailable === true;
 function toggleHideUnavailable(event: MouseEvent) {
   return feedbackOnSwitch(event, !readHideUnavailable(prefs), () => readHideUnavailable(prefs), (value, accepted) => {
-    commitSwitch('hideUnavailable', value, readHideUnavailable, () => { prefs.ymcc.hideUnavailable = value; }, accepted);
+    commitSwitch('hideUnavailable', value, readHideUnavailable, p => { p.ymcc.hideUnavailable = value; }, accepted);
   });
 }
 const dataPresetOptions = HUD_DATA_PRESETS;
@@ -457,39 +483,38 @@ function stopPresetEdits() {
 onMounted(observePresetEdits); onActivated(observePresetEdits);
 onDeactivated(stopPresetEdits); onUnmounted(stopPresetEdits);
 const resetPresetTitle = computed(() => '恢复'+editingTemplate.value+'模板默认配置：'+(editingTemplate.value==='A'?'简约、单行横版监控':'精简、轻量胶囊')+'、整体大小'+Math.round(HUD_DEFAULT_TEMPLATE_SCALES[editingTemplate.value]*100)+'%');
-async function resetTemplate(event:MouseEvent) {
+function resetTemplate(event:MouseEvent) {
   if(templateControlsDisabled.value)return;
-  const selected=editingTemplate.value, epoch=feedbackEpoch;
-  const power=captureKeyFeedbackPopupActivation(event), target=event.currentTarget as HTMLElement;
-  failed.value=false;
-  templateSwitching.value=true;
-  try {
-    await flushEdits();
-    if(!active || editingTemplate.value!==selected)return;
-    const reset=resetMonitorHudTemplate(normalizeMonitorOutput(prefs));
-    const revision=reset.ymccTemplateResets?.[selected];
-    Object.assign(prefs,reset);
-    persist(false,true,power ? {key:'ymccTemplateReset',accepted:saved=>{
-      if(active && epoch===feedbackEpoch && revision!==undefined && editingTemplate.value===selected &&
-         prefs.ymccTemplateResets?.[selected]===revision && saved.ymccTemplate===selected &&
-         saved.ymccTemplateResets?.[selected]===revision && target.getClientRects().length &&
-         getComputedStyle(target).visibility==='visible') sendKeyFeedback('DefaultOk',target,power);
-    }} : undefined);
-    await flushEdits();
-  } catch(error) {
-    if(active){status.value='重置失败：'+String(error instanceof Error?error.message:error);failed.value=true;}
-  } finally {templateSwitching.value=false;}
+  const selected=editingTemplate.value, context=monitorEditorContext(prefs);
+  const accepted=captureKeyFeedbackAction(event);
+  let revision: number | undefined;
+  return commitTemplate('resetTemplate',context,{
+    matches: p=>revision!==undefined && p.ymccTemplate===selected && p.ymccTemplateResets?.[selected]===revision,
+    update: p=>{Object.assign(p,resetMonitorHudTemplate(p));revision=p.ymccTemplateResets?.[selected];},
+  },accepted);
 }
 function field(id: HudMetricId, value: boolean, accepted: () => void) {
-  commitSwitch(`field:${id}`, value, p => p.ymcc.fields[id], () => {
-    prefs.ymcc.fields[id] = value;
-    prefs.ymcc.dataPresetFields[prefs.ymcc.dataPreset] = { ...prefs.ymcc.fields };
-  }, accepted);
+  const preset = prefs.ymcc.dataPreset;
+  commitSwitch(`field:${id}`, value, p => p.ymcc.fields[id], p => {
+    p.ymcc.fields[id] = value;
+    p.ymcc.dataPresetFields[preset] = { ...p.ymcc.fields };
+  }, accepted, false, p => p.ymcc.dataPreset === preset);
 }
-function appearance(key: keyof Omit<HudAppearance, 'layout'>, value: number, immediate = false) { if (!busy.value) { (prefs.ymcc[key] as number) = value; persist(false, immediate); } }
+function chooseFieldGroup(group: string, event: MouseEvent) {
+  if (!active || loading.value || busy.value || templateSwitching.value || group === activeFieldGroup.value) return;
+  const epoch = feedbackEpoch, accepted = captureKeyFeedbackAction(event, 'InnerTabs');
+  const matches = (p: MonitorOutputPreferences) => p.ymcc.fieldGroup === group;
+  liveChange('fieldGroup', {update: p => { p.ymcc.fieldGroup = group; }, matches}, {immediate: true, preview: false, confirmation: {
+    key: 'fieldGroup', accepted: saved => { if (active && epoch === feedbackEpoch && matches(saved)) accepted?.(); },
+  }});
+}
+function appearance(key: keyof Pick<HudAppearance, 'textScale'|'underlayOpacity'|'scale'|'saturation'|'opacity'|'radius'|'gap'>, value: number, immediate = false) {
+  if (!active || busy.value || templateSwitching.value) return;
+  liveChange(key, { update: p => { p.ymcc[key] = value; }, matches: p => p.ymcc[key] === value }, {immediate});
+}
 function rtssCommit(value: number, immediate = true) {
-  if (outputChoiceBusy.value) return;
-  prefs.rtssScale = value; ++readEpoch; failed.value = false; liveEdits.request({ preferences: true, rtss: true, immediate });
+  if (!active || outputChoiceBusy.value || templateSwitching.value) return;
+  liveChange('rtssScale', { update: p => { p.rtssScale = value; }, matches: p => p.rtssScale === value }, {rtss: true, immediate});
 }
 const offPlacementPreferences=onMonitorOutputPreferencesChanged(value=>{
  if((value.ymccTemplateRevision??0)>(prefs.ymccTemplateRevision??0))Object.assign(prefs,normalizeMonitorOutput(value));
@@ -519,7 +544,7 @@ onMounted(() => { window.addEventListener('gp:page-command',templatePictureNavig
 onActivated(() => { if (!active) { active = true; observeEditorViewport(); startSnapshotView(); void refresh(); } else void nextTick(scheduleEditorFit); });
 onDeactivated(() => { void liveEdits.flush(); active = false; ++readEpoch; ++feedbackEpoch; stopEditorViewport(); stopSnapshotView(); });
 onUnmounted(() => { window.removeEventListener('gp:page-command',templatePictureNavigation);stopEditorViewport();offPlacementPreferences(); offHudAvailability?.(); offHudAvailability = null; active = false; ++readEpoch; stopSnapshotView(); void liveEdits.dispose(); });
-async function flushEdits(){ invalidatePresetEdit(); await outputChoiceWork; await hudChoiceWork; await liveEdits.flush(); await saveQueue; if(failed.value)throw Error(status.value); }
+async function flushEdits(){ invalidatePresetEdit(); await outputChoiceWork; await hudChoiceWork; await templateWork; await liveEdits.flush(); if(failed.value)throw Error(status.value); }
 defineExpose({ flushEdits });
 </script>
 <template>
@@ -615,7 +640,7 @@ defineExpose({ flushEdits });
       <span class="monitor-field-total" :title="`${selectedMetrics.length} / ${HUD_METRICS.length} 已选`" :aria-label="`${selectedMetrics.length} / ${HUD_METRICS.length} 已选`">{{selectedMetrics.length}} / {{HUD_METRICS.length}}</span>
     </div></template><template #fields><section v-if="prefs.output === 'ymcc'" class="card fields-card">
       <div class="monitor-field-tabs" :style="{'--field-category-count':metricGroups.length}" role="tablist" aria-label="数据分区" aria-orientation="horizontal" :data-gp-pane="editorVariant==='a'?'field-categories':undefined">
-        <button v-for="(group, gi) in metricGroups" :key="group.name" type="button" class="monitor-field-tab" role="tab" :id="'monitor-field-tab-' + gi" :aria-controls="'monitor-field-panel-' + gi" :aria-selected="activeFieldGroup === group.name" tabindex="0" :data-gp-row="editorVariant==='a'?14:15+Math.floor(gi/FIELD_CATEGORY_COLUMNS)" :data-gp-col="editorVariant==='a'?gi:gi%FIELD_CATEGORY_COLUMNS" data-key-feedback-own-cue @click="feedbackOnChange($event, 'InnerTabs', group.name, () => activeFieldGroup, () => { activeFieldGroup = group.name; })">
+        <button v-for="(group, gi) in metricGroups" :key="group.name" type="button" class="monitor-field-tab" role="tab" :id="'monitor-field-tab-' + gi" :aria-controls="'monitor-field-panel-' + gi" :aria-selected="activeFieldGroup === group.name" tabindex="0" :data-gp-row="editorVariant==='a'?14:15+Math.floor(gi/FIELD_CATEGORY_COLUMNS)" :data-gp-col="editorVariant==='a'?gi:gi%FIELD_CATEGORY_COLUMNS" data-key-feedback-own-cue @click="chooseFieldGroup(group.name,$event)">
           <span>{{ groupLabel(group.name) }}</span><small>{{ group.metrics.filter(m => prefs.ymcc.fields[m.id]).length }} / {{ group.metrics.length }}</small>
         </button>
       </div>

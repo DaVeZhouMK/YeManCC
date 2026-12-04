@@ -65,7 +65,7 @@ const mocks = {
     export const onMonitorOutputPreferencesChanged=()=>()=>{},onMonitorHudAvailability=()=>()=>{};
     export const readMonitorOutputPreferences=async()=>structuredClone(f().monitorSaved);
     export const readMonitorOutputRuntime=async()=>({applied:'ymcc',backend:true,ymccAvailable:true});
-    export async function saveMonitorOutputPreferences(value){await f().effect('monitor-template');f().monitorSaved=structuredClone(value);return f().monitorSaved;}
+    export async function saveMonitorEditorChanges(changes){await f().effect('monitor-template');const saved=structuredClone(f().monitorSaved);for(const change of changes.values())change.update(saved);f().monitorSaved=saved;return {saved,changed:new Set(changes.keys())};}
     export async function saveMonitorHudChoice(){throw Error('Unexpected monitor appearance write');}
     export const monitorOutputCoordinator={async apply(){throw Error('Unexpected monitor output write')}};`,
   '@/bridge/monitorData': `export const subscribeMonitorSnapshot=()=>()=>{},subscribeMonitorTdpState=()=>()=>{};`,

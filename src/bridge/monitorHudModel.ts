@@ -255,6 +255,9 @@ export function monitorHudChoiceContext(prefs: MonitorOutputPreferences) {
   const bank = prefs.ymccTemplate ?? 'A';
   return `${prefs.output}:${bank}:${prefs.ymccTemplateRevision ?? 0}:${prefs.ymccTemplateResets?.[bank] ?? 0}`;
 }
+export function monitorEditorContext(value: MonitorOutputPreferences) {
+  return `${monitorHudChoiceContext(value)}:${value.ymccCarrier}`;
+}
 
 export class MonitorUnderlayChanged extends Error {
   constructor(readonly image: string) { super('监控背景图片已更改，请重新选择'); }

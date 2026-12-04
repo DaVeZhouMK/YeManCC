@@ -3872,6 +3872,32 @@ async function monitorEditorFeedback(page,input,expected){
   assert.deepEqual(await sounds(),[],'Failed reset must stay silent');
   assert.equal(await resetRevision(),savedReset);
 
+  await fields.focus();
+  await input('confirm');
+  const groupTabs=modal.locator('.monitor-field-tab');
+  const firstGroup=groupTabs.and(modal.locator('[aria-selected="true"]'));
+  await firstGroup.focus();await clear();
+  assert.deepEqual(await input('nav-right'),expected('BasicNav'));
+  const where=()=>page.evaluate(()=>document.activeElement?.id);
+  const secondId=await where();
+  assert.match(secondId,/^monitor-field-tab-/);
+  const second=modal.locator(`#${secondId}`);
+  assert.equal(await second.getAttribute('aria-selected'),'false');
+  const firstId=await firstGroup.getAttribute('id');
+  const originalGroup=modal.locator(`#${firstId}`);
+  await holdSave();assert.deepEqual(await input('confirm'),[]);await held();
+  assert.equal(await second.getAttribute('aria-selected'),'false','A waits for saved group');
+  await release(true);await second.and(modal.locator('[aria-selected="true"]')).waitFor();
+  assert.deepEqual(await sounds(),expected('InnerTabs'));
+  await clear();await holdSave();await originalGroup.tap();await held();
+  assert.deepEqual(await sounds(),[],'Touch waits for saved group');
+  await release(false);await modal.locator('.monitor-feedback--failed').waitFor({state:'attached'});
+  assert.equal(await second.getAttribute('aria-selected'),'true');
+  assert.deepEqual(await sounds(),[],'Failed group change stays silent');
+  await holdSave();await originalGroup.tap();await held();await release(true);
+  await originalGroup.and(modal.locator('[aria-selected="true"]')).waitFor();
+  assert.deepEqual(await sounds(),expected('InnerTabs'));
+
   for(const [ok,old] of [[false,false],[true,false],[true,true]]){
     if(!await modal.count())await open();
     await holdSave();

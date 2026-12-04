@@ -1,4 +1,5 @@
-import {applyMonitorHudChoice,normalizeMonitorOutput,switchMonitorHudTemplate,type MonitorHudChoice} from '@/bridge/monitorHudModel';
+import {applyMonitorHudChoice,monitorEditorContext,normalizeMonitorOutput,switchMonitorHudTemplate,type MonitorHudChoice} from '@/bridge/monitorHudModel';
+import type {MonitorEditorChange} from '@/bridge/monitorOutput';
 import {createMonitorOutputCoordinator} from '@/bridge/monitorOutputCoordinator';
 let preferences=normalizeMonitorOutput({enabled:true,output:'ymcc'});let applied='ymcc';const listeners=new Set<(p:any)=>void>();
 export const readMonitorOutputPreferences=async()=>structuredClone(preferences);
@@ -11,6 +12,18 @@ async function save(resolve:()=>any,record=preferences){
  preferences=normalizeMonitorOutput(resolve());for(const fn of listeners)fn(structuredClone(preferences));(window as any).__monitorPreview={preferences:structuredClone(preferences),applied};return structuredClone(preferences);
 }
 export const saveMonitorOutputPreferences=(raw:any)=>save(()=>raw,raw);
+export async function saveMonitorEditorChanges(changes: ReadonlyMap<string,MonitorEditorChange>) {
+ const draft=structuredClone(preferences);
+ const initial=monitorEditorContext(draft), changed=new Set<string>();
+ for(const change of changes.values()){
+  if(change.context!==initial || (change.admit && !change.admit(draft)))throw Error('monitor edit retired');
+ }
+ for(const [key,change] of changes){if(!change.matches(draft)){change.update(draft);changed.add(key);}}
+ if(!changed.size)return {saved:structuredClone(preferences),changed};
+ const saved=await save(()=>draft,draft);
+ if(monitorEditorContext(saved)!==monitorEditorContext(draft) || [...changes.values()].some(change=>!change.matches(saved)))throw Error('monitor receipt mismatch');
+ return {saved,changed};
+}
 export const saveMonitorHudChoice=(context:string,choice:MonitorHudChoice,admit?:()=>boolean)=>save(()=>{
  if(admit&&!admit())throw Error('monitor edit retired');
  return applyMonitorHudChoice(preferences,context,choice);

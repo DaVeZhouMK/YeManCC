@@ -8,7 +8,7 @@ import { steamSettings, type SteamMonitorState } from './steamSettings';
 import { rtssRunning, toggleRtss, readOverlayLayout, setOverlayLayout, readRtssZoom, monitorOn } from './yeman';
 import { createMonitorOutputCoordinator, type AppliedMonitorOutput, type OutputAck, type MonitorOutputCurrent } from './monitorOutputCoordinator';
 import { normalizeMonitorOutput, switchMonitorHudTemplate, type HudTemplateId, selectableMonitorOutput, type RtssMonitorTemplate, type MonitorOutputPreferences } from './monitorHudModel';
-import { applyMonitorHudChoice, matchesMonitorHudChoice, monitorHudChoiceContext, MonitorUnderlayChanged, type MonitorHudChoice } from './monitorHudModel';
+import { applyMonitorHudChoice, matchesMonitorHudChoice, monitorEditorContext, monitorHudChoiceContext, MonitorUnderlayChanged, type MonitorHudChoice } from './monitorHudModel';
 export interface YmccHudOutputAdapter {
   readonly global?:boolean;
   globalFor?(preferences:MonitorOutputPreferences):Promise<boolean>;
@@ -62,6 +62,48 @@ function mergeMonitorPreferences(previous:unknown,next:MonitorOutputPreferences)
   if(next.ymcc.dragX===undefined||next.ymcc.dragY===undefined){delete ymcc.dragX;delete ymcc.dragY;}
   return {...raw,...next,ymcc};
 }
+export interface MonitorEditorChange {
+  readonly context: string;
+  update(value: MonitorOutputPreferences): void;
+  matches(value: MonitorOutputPreferences): boolean;
+  admit?(value: MonitorOutputPreferences): boolean;
+}
+/** Apply only the controls that were edited, after acquiring the settings queue. */
+export async function saveMonitorEditorChanges(changes: ReadonlyMap<string, MonitorEditorChange>) {
+  let context: string | undefined;
+  const changed = new Set<string>();
+  class Unchanged extends Error { constructor(readonly saved: MonitorOutputPreferences) { super(); } }
+  let saved: MonitorOutputPreferences;
+  try {
+    saved = await updateSettingsWithReceipt(settings => {
+      const raw = settings.rtss.monitorOutput;
+      const current = selectableMonitorOutput(raw);
+      const initial = monitorEditorContext(current);
+      // Check every intent against the same preimage before editing any field.
+      for (const change of changes.values()) {
+        if (change.context !== initial || (change.admit && !change.admit(current))) {
+          throw Error('监控配置已更改，请重新操作');
+        }
+      }
+      for (const [key, change] of changes) {
+        if (!change.matches(current)) { change.update(current); changed.add(key); }
+      }
+      if (!changed.size) throw new Unchanged(current);
+      const requested = normalizeMonitorOutput(current);
+      context = monitorEditorContext(requested);
+      settings.rtss.monitorOutput = mergeMonitorPreferences(raw, requested);
+    }, settings => selectableMonitorOutput(settings.rtss.monitorOutput));
+  } catch (error) {
+    if (error instanceof Unchanged) return { saved: error.saved, changed };
+    throw error;
+  }
+  if (monitorEditorContext(saved) !== context || [...changes.values()].some(change => !change.matches(saved))) {
+    throw Error('监控设置保存回读不一致');
+  }
+  for (const listener of preferenceListeners) { try { listener(saved, { origin: 'ordinary' }); } catch {} }
+  return { saved, changed };
+}
+
 export async function saveMonitorOutputPreferences(prefs: MonitorOutputPreferences, options: BootPreferenceWrite = {}): Promise<MonitorOutputPreferences> {
   const submitted=captureBootPreferenceWrite(options);
   // Existing repository merges this nested display-only section. Frame limits,
