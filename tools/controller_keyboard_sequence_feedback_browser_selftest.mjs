@@ -1,0 +1,195 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { createRequire } from 'node:module';
+import { pathToFileURL } from 'node:url';
+import { buildEditorPreview } from './controller_shortcut_editor_preview.mjs';
+
+assert(process.argv[2], 'Specify a fresh output directory');
+const out = path.resolve(process.argv[2]);
+fs.mkdirSync(out);
+const runtime = process.env.YMCC_UI_BROWSER_MODULE_DIR || 'C:/Users/DaVe/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules';
+const { chromium } = createRequire(path.join(runtime, '_sequence-feedback.cjs'))('playwright');
+const initial = { version: 1, steps: [{ keys: [{ actionId: 'keyboard.letter', code: 'KeyA' }], holdMs: 80 }], mode: 'once', repeatCount: 1, intervalMs: 150 };
+const rule = { id: 'sequence-test', origin: 'custom', enabled: true, actionId: 'keyboard.letter', inputs: [{ source: 'controller', code: 'y' }], trigger: 'repeat', holdMs: 300, intervalMs: 180, params: { key: 'KeyA', keySequence: JSON.stringify(initial), future: 'preserve' } };
+const settingsPath = path.join(out, 'memory-settings.json');
+fs.writeFileSync(settingsPath, JSON.stringify({ input: { buttonMapping: { rules: { shortcutRulesInitialized: true, shortcutRules: [rule] } } }, gamepad: {}, quickApps: { apps: [] } }));
+const preview = path.join(out, 'editor');
+await buildEditorPreview({ settingsPath, out: preview, withGamepadEngine: true, recordingFeedback: true });
+const browser = await chromium.launch({ channel: 'msedge', headless: true });
+const checks = [], errors = [];
+let page, scenario;
+try {
+  page = await browser.newPage({ viewport: { width: 1280, height: 720 }, hasTouch: true });
+  page.setDefaultTimeout(5500);
+  page.on('pageerror', error => errors.push(String(error)));
+  const controller = action => page.evaluate(action => window.__editorPreview.controllerAction(action), action);
+  const snapshot = () => page.evaluate(() => {
+    const p = window.__editorPreview;
+    return { cues: p.recordingCues, writes: p.writes, syncs: p.nativeWrites, rule: structuredClone(p.settings.input.buttonMapping.rules.shortcutRules[0]) };
+  });
+  const cue = name => ({ cue: name, document: 'controller-recording-fixture', power: [7, 2, 10] });
+  const expectCues = async (...expected) => assert.deepEqual((await snapshot()).cues, expected.map(cue), scenario);
+  const resetCues = () => page.evaluate(() => { window.__editorPreview.recordingCues = []; });
+  const row = index => page.locator('.sequence-step').nth(index);
+  const action = (index, name) => row(index).getByRole('button', { name, exact: true });
+  const button = name => page.locator('.sequence-ending').getByRole('button', { name, exact: true });
+  const once = button('执行一次'), toggle = button('循环 · 再按停止');
+  const add = page.locator('.sequence-add-delay'), addKey = page.locator('.sequence-add-key');
+  const confirm = page.locator('.keyboard-combo-confirm'), keyboard = page.locator('.keyboard-output-dialog');
+  const apply = page.locator('[data-editor-action=apply]');
+  for (const height of [720, 800]) {
+    await page.setViewportSize({ width: 1280, height });
+    for (const input of ['touch', 'A']) {
+      await page.goto(pathToFileURL(path.join(preview, 'editor.html')).href);
+      await once.waitFor();
+      const saved = (await snapshot()).rule;
+      const draftOnly = async () => {
+        const s = await snapshot();
+        assert.equal(s.writes, 0);
+        assert.equal(s.syncs, 0);
+        assert.deepEqual(s.rule, saved);
+      };
+      async function step(label, target, expected, from, direction = 'nav-right') {
+        scenario = `${height}/${input}: ${label}`;
+        await resetCues();
+        if (input === 'touch') await target.tap();
+        else {
+          await (from || target).scrollIntoViewIfNeeded();
+          await (from || target).focus();
+          if (from) {
+            await controller(direction);
+            assert(await target.evaluate(el => document.activeElement === el), scenario + ' focus');
+            await expectCues('BasicNav');
+            await resetCues();
+          }
+          await controller('confirm');
+        }
+        await expectCues(...expected);
+        await draftOnly();
+        checks.push(scenario);
+      }
+      await step('add delay', add, ['DefaultOk'], addKey);
+      assert.equal(await page.locator('.sequence-step').count(), 2);
+      await step('down', action(0, '下移步骤'), ['DefaultOk'], action(0, '复制步骤'), 'nav-left');
+      assert.equal(await row(0).locator('.sequence-wait').count(), 1);
+      await step('up', action(1, '上移步骤'), ['DefaultOk'], action(1, '复制步骤'), 'nav-left');
+      assert.equal(await row(0).locator('.sequence-key').count(), 1);
+      assert(await action(0, '删除步骤').isDisabled(), 'last key step is protected');
+      await step('copy', action(0, '复制步骤'), ['DefaultOk'], action(0, '下移步骤'));
+      assert.equal(await page.locator('.sequence-step').count(), 3);
+      await step('equivalent reorder', action(0, '下移步骤'), [], action(0, '复制步骤'), 'nav-left');
+      await step('delete', action(0, '删除步骤'), ['DefaultOk'], action(0, '复制步骤'));
+      await step('same mode', once, [], toggle, 'nav-left');
+      await step('loop mode', toggle, ['DefaultOk'], once);
+      assert.equal(await toggle.getAttribute('aria-pressed'), 'true');
+      await step('same loop mode', toggle, []);
+      await step('open existing chord', row(0).locator('.sequence-key'), ['ShowModal']);
+      if (input === 'A') {
+        scenario = `${height}/${input}: directions reach combo confirmation`;
+        for (let i = 0; i < 5 && !(await confirm.evaluate(el => document.activeElement === el)); ++i) {
+          await resetCues();
+          await controller('nav-down');
+          await expectCues('BasicNav');
+        }
+        assert(await confirm.evaluate(el => document.activeElement === el), scenario);
+        checks.push(scenario);
+      }
+      await step('same chord', confirm, []);
+      await keyboard.waitFor({ state: 'detached' });
+      await step('open for real change', row(0).locator('.sequence-key'), ['ShowModal']);
+      scenario = `${height}/${input}: keyboard owns the covered sequence`;
+      await resetCues();
+      await add.evaluate(el => el.click());
+      assert.equal(await page.locator('.sequence-step').count(), 2);
+      await expectCues();
+      await draftOnly();
+      checks.push(scenario);
+      await step('choose B', page.locator('.keyboard-hit-layer [data-key-code="KeyB"]'), ['DefaultOk']);
+      await step('confirm changed chord', confirm, ['DefaultOk']);
+      await keyboard.waitFor({ state: 'detached' });
+      assert.match(await row(0).locator('.sequence-key').innerText(), /A \+ B/);
+      scenario = `${height}/${input}: trusted numeric change`;
+      await resetCues();
+      await row(1).locator('input').fill('2.5');
+      await row(1).locator('input').press('Tab');
+      await expectCues('DefaultOk');
+      await draftOnly();
+      checks.push(scenario);
+      scenario = `${height}/${input}: clearing the numeric text is not an edit`;
+      await resetCues();
+      await row(1).locator('input').fill('');
+      await row(1).locator('input').press('Tab');
+      assert.equal(await row(1).locator('input').inputValue(), '2.5');
+      await expectCues();
+      await draftOnly();
+      checks.push(scenario);
+      scenario = `${height}/${input}: save or conflicting field`;
+      await resetCues();
+      if (input === 'touch') {
+        await apply.tap();
+        await page.waitForFunction(() => window.__editorPreview.nativeWrites === 1);
+        await apply.waitFor({ state: 'visible' });
+        const s = await snapshot();
+        const seq = JSON.parse(s.rule.params.keySequence);
+        assert.equal(s.writes, 1);
+        assert.equal(s.rule.trigger, 'press');
+        assert.equal(s.rule.params.future, 'preserve');
+        assert.equal(seq.mode, 'toggle');
+        assert.equal(seq.steps[1].delayMs, 2500);
+        assert.deepEqual(seq.steps[0].keys.map(key => key.code), ['KeyA', 'KeyB']);
+      } else {
+        const remote = await page.evaluate(() => {
+          const p = window.__editorPreview, r = p.settings.input.buttonMapping.rules.shortcutRules[0];
+          const seq = JSON.parse(r.params.keySequence);
+          seq.intervalMs = 990;
+          r.params.keySequence = JSON.stringify(seq);
+          p.settings.input.revision++;
+          const save = p.save;
+          p.save = (...args) => { p.attempts = (p.attempts ?? 0) + 1; return save(...args); };
+          return structuredClone(r);
+        });
+        await apply.focus();
+        await controller('confirm');
+        await page.locator('.status-bubble').filter({ hasText: '其他页面修改' }).waitFor();
+        assert.equal(await page.evaluate(() => window.__editorPreview.attempts), 1);
+        assert.deepEqual(await snapshot(), { cues: [], writes: 0, syncs: 0, rule: remote });
+        assert.match(await row(0).locator('.sequence-key').innerText(), /A \+ B/);
+        assert(await apply.isEnabled(), 'unsaved sequence remains editable');
+      }
+      checks.push(scenario);
+      console.log(`PASS ${height}/${input}`);
+    }
+    scenario = `${height}: step limit`;
+    await page.goto(pathToFileURL(path.join(preview, 'editor.html')).href);
+    await once.waitFor();
+    await page.evaluate(async () => {
+      const p = window.__editorPreview;
+      const params = p.settings.input.buttonMapping.rules.shortcutRules[0].params;
+      const sequence = JSON.parse(params.keySequence);
+      for (let i = sequence.steps.length; i < 32; ++i) sequence.steps.push({ delayMs: 10 });
+      params.keySequence = JSON.stringify(sequence);
+      await p.setCatalog('none');
+    });
+    await row(31).waitFor();
+    assert(await add.isDisabled());
+    assert(await addKey.isDisabled());
+    assert(await action(0, '复制步骤').isDisabled());
+    const before = await snapshot();
+    for (const control of [add, addKey, action(0, '复制步骤')]) {
+      await control.evaluate(el => el.dispatchEvent(new MouseEvent('click', { bubbles: true })));
+    }
+    assert.equal(await page.locator('.sequence-step').count(), 32);
+    assert.equal(await keyboard.count(), 0);
+    assert.deepEqual(await snapshot(), before);
+    checks.push(scenario);
+  }
+  assert.deepEqual(errors, []);
+  fs.writeFileSync(path.join(out, 'ACCEPTANCE.json'), JSON.stringify({ pass: true, checks, resolutions: [720, 800], physicalInput: false, settingsIo: 'memory' }, null, 2));
+} catch (error) {
+  fs.writeFileSync(path.join(out, 'FAILURE.json'), JSON.stringify({ scenario, checks, errors, error: String(error) }, null, 2));
+  if (page) await page.screenshot({ path: path.join(out, 'failure.png') }).catch(() => {});
+  throw error;
+} finally {
+  await browser.close();
+}

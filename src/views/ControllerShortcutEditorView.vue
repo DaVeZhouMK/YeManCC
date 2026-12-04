@@ -15,7 +15,7 @@ import SegButton from '@/components/SegButton.vue';
 import ControllerActionControls from '@/components/ControllerActionControls.vue';
 import ControllerEditorGlobalActions from '@/components/ControllerEditorGlobalActions.vue';
 import ControllerComboInput from '@/components/ControllerComboInput.vue';
-import { keyboardSequenceFor, keyboardSequenceLabel, type KeyboardOutputKey } from '@/bridge/controllerKeyboardSequence';
+import { keyboardSequenceFor, keyboardSequenceLabel, parseKeyboardSequence, type KeyboardOutputKey } from '@/bridge/controllerKeyboardSequence';
 import ControllerOutputAction from '@/components/ControllerOutputAction.vue';
 import { useKeyboardPressFeedback } from '@/composables/useKeyboardPressFeedback';
 import ControllerKeyboardPreview from '@/components/ControllerKeyboardPreview.vue';
@@ -519,9 +519,19 @@ function outputLabel(rule: ControllerShortcutRule): string {
   }
   return action?.label || '未知动作';
 }
-function chooseKeyboardSequence(value:string):void {
-  updateParameter('keySequence',value);
-  if(activeRule.value?.trigger==='repeat'&&keyboardSequenceFor(activeRule.value).mode==='toggle')updateRule({trigger:'press'});
+function chooseKeyboardSequence(id: string, value: string, accept: (changed: boolean) => void): void {
+  const rule = activeRule.value;
+  if (!rule || rule.id !== id || !rule.actionId.startsWith('keyboard.') ||
+      busy.value || closing.value || recording.value || recordingBusy.value || editorDisposed) return;
+  const sequence = parseKeyboardSequence(value);
+  if (!sequence) return;
+  const repairTrigger = rule.trigger === 'repeat' && sequence.mode === 'toggle';
+  const changed = value !== JSON.stringify(keyboardSequenceFor(rule));
+  if (changed || repairTrigger) {
+    updateRule({ ...(changed ? { params: { ...rule.params, keySequence: value } } : {}),
+      ...(repairTrigger ? { trigger: 'press' as const } : {}) });
+  }
+  accept(changed || repairTrigger);
 }
 function chooseOutputCombo(keys: KeyboardOutputKey[]): void {
   if (!keys.length) return;

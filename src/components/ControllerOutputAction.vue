@@ -11,7 +11,7 @@ import { captureKeyFeedbackAction, captureKeyFeedbackGamepadPower, captureKeyFee
 const props=defineProps<{variant:'tiles'|'steps'|'library';rule:ControllerShortcutRule;disabled:boolean;unselected?:boolean;summaryLabel?:string}>();
 const root=ref<HTMLElement|null>(null);
 const picker=ref<HTMLElement|null>(null);
-const emit=defineEmits<{(event:'open',value:boolean):void;(event:'action',id:string,accepted:()=>void):void;(event:'key',actionId:string,code:string):void;(event:'combo',keys:KeyboardOutputKey[]):void;(event:'sequence',value:string):void}>();
+const emit=defineEmits<{(event:'open',value:boolean):void;(event:'action',id:string,accepted:()=>void):void;(event:'key',actionId:string,code:string):void;(event:'combo',keys:KeyboardOutputKey[]):void;(event:'sequence',id:string,value:string,accept:(changed:boolean)=>void):void}>();
 const keyboardOpen=ref(false);
 let keyboardFeedback:KeyFeedbackScope|null=null;
 let pickerBack:{power:KeyFeedbackScope|null; from:Element|null}|null=null;
@@ -142,7 +142,7 @@ function back(event:Event){
    </template>
   </div>
   <slot v-if="!opened||variant==='library'"/>
-  <ControllerKeyboardSequence v-if="isKeyboard&&!unselected" :key="rule.id" :rule="rule" :disabled="disabled" @update="emit('sequence',$event)" @open="emit('open',$event)"/><ControllerOutputKeyboard v-if="keyboardOpen" :action-id="rule.actionId" :code="String(rule.params.key||'')" :initial-keys="keyboardKeys" :open-feedback="keyboardFeedback" @combo="pickCombo" @select="pickKey" @close="keyboardOpen=false"/>
+  <ControllerKeyboardSequence v-if="isKeyboard&&!unselected" :key="rule.id" :rule="rule" :disabled="disabled" @update="(id,value,accept)=>emit('sequence',id,value,accept)" @open="emit('open',$event)"/><ControllerOutputKeyboard v-if="keyboardOpen" :action-id="rule.actionId" :code="String(rule.params.key||'')" :initial-keys="keyboardKeys" :open-feedback="keyboardFeedback" @combo="pickCombo" @select="pickKey" @close="keyboardOpen=false"/>
  </section>
 </template>
 <style scoped>

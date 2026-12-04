@@ -8,8 +8,8 @@ import { isControlAvailable, topGamepadModal } from '@/gamepad/controlScope';
 import { KEYBOARD_KEY_LAYOUT } from '@/bridge/keyboardKeyLayout';
 import { type KeyboardOutputKey, keyboardOutputKeyLabel } from '@/bridge/controllerKeyboardSequence';
 import { CONTROLLER_SHORTCUT_ACTIONS } from '@/bridge/controllerShortcutRules';
-import { captureKeyFeedbackActivationPower, captureKeyFeedbackGamepadPower, createPopupKeyFeedback, feedbackOnChange, sendKeyFeedback, type KeyFeedbackScope } from '@/bridge/keyFeedback';
-const props=defineProps<{actionId:string;code:string;fixedAction?:boolean;initialKeys?:KeyboardOutputKey[];chordOnly?:boolean;openFeedback?:KeyFeedbackScope|null;commitSelection?:(keys:KeyboardOutputKey[], power:KeyFeedbackScope|null)=>void|Promise<void>}>();
+import { captureKeyFeedbackActivationPower, captureKeyFeedbackGamepadPower, captureKeyFeedbackPopupActivation, createPopupKeyFeedback, feedbackOnChange, sendKeyFeedback, type KeyFeedbackScope } from '@/bridge/keyFeedback';
+const props=defineProps<{actionId:string;code:string;fixedAction?:boolean;initialKeys?:KeyboardOutputKey[];chordOnly?:boolean;openFeedback?:KeyFeedbackScope|null;commitSelection?:(keys:KeyboardOutputKey[], power:KeyFeedbackScope|null, target: HTMLElement)=>void|Promise<void>}>();
 const emit=defineEmits<{(event:'select',actionId:string,code:string):void;(event:'combo',keys:KeyboardOutputKey[]):void;(event:'close'):void}>();
 const root=ref<HTMLElement|null>(null),focused=ref(props.code||'KeyA'),symbols=ref(props.actionId==='keyboard.symbol');
 const comboMode=ref(!!props.chordOnly||(props.initialKeys?.length||0)>1), selectedKeys=ref<KeyboardOutputKey[]>(props.initialKeys?.map(k=>({...k}))||[]);
@@ -41,7 +41,7 @@ function confirmChoice(event: MouseEvent){
 }
 function finishSelection(keys: KeyboardOutputKey[], event: MouseEvent, legacy: () => void) {
   if (!props.commitSelection) { confirmChoice(event); legacy(); return; }
-  void props.commitSelection(keys, captureKeyFeedbackActivationPower(event));
+  void props.commitSelection(keys, captureKeyFeedbackPopupActivation(event), event.currentTarget as HTMLElement);
 }
 function confirmCombo(event: MouseEvent){if(canConfirm.value&&ownsControl(event)){const keys=selectedKeys.value.map(k=>({...k}));finishSelection(keys,event,()=>emit('combo',keys));}}
 const previous=document.activeElement instanceof HTMLElement?document.activeElement:null;
