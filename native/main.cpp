@@ -69803,7 +69803,6 @@ enum class DesktopMouseLaunchIntent { Unspecified, GameExecutable, SteamGame };
 
 static bool desktopMouseBeforeExecutableLaunch(const std::wstring& path,DesktopMouseLaunchIntent intent) {
     if(intent!=DesktopMouseLaunchIntent::SteamGame&&_wcsicmp(fspath::path(path).extension().c_str(),L".exe")!=0)return false;
-    if(mouseModeSelectedBackend()!="ymcc")return false;
     if(intent==DesktopMouseLaunchIntent::Unspecified){
         const auto name=sgBaseName(path);
         if(name.empty())return false;
@@ -69816,10 +69815,14 @@ static bool desktopMouseBeforeExecutableLaunch(const std::wstring& path,DesktopM
                         !nativeIsConfiguredGameExe(name,rules.configured)))return false;
         }
     }
+    // Track launches even under another provider: switching to YMCC must not
+    // grant a proof from before the launch. Only notify the desktop consumer.
     // A launch with rules in transition is not proof of an ordinary application.
     g_desktopMouseGameLaunches.fetch_add(1,std::memory_order_acq_rel);
-    desktopMouseBoundary();
-    g_mousePolicy.wake();
+    if(g_desktopMouseBackendSelected.load(std::memory_order_acquire)||g_desktopMouseFeeding.load(std::memory_order_acquire)){
+        desktopMouseBoundary();
+        g_mousePolicy.wake();
+    }
     return true;
 }
 
@@ -69834,7 +69837,7 @@ static void desktopMouseFinishExecutableLaunch(bool submitted) noexcept {
     }
     // Publish the proof cutoff before the last in-flight request releases the gate.
     g_desktopMouseGameLaunches.fetch_sub(1,std::memory_order_acq_rel);
-    g_mousePolicy.wake();
+    if(g_desktopMouseBackendSelected.load(std::memory_order_acquire))g_mousePolicy.wake();
 }
 
 static INT_PTR desktopMouseWithExecutableLaunch(const std::wstring& path,const std::function<INT_PTR()>& dispatch,

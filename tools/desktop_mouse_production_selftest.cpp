@@ -2158,15 +2158,17 @@ int main(){
     g_gameRulesSnapshot=launchRules;
     const auto launchBoundary=g_desktopMouseBoundary.load();
     const auto launchResult=[]() -> INT_PTR {return 33;};
+    const auto launchRefused=[]() -> INT_PTR {return 32;};
     for(const auto path:{L"C:\\tools\\ordinary.exe",L"C:\\games\\excluded.exe",L"C:\\games\\system-excluded.exe",L"C:\\games\\test-game.zip"})
         verify(desktopMouseWithExecutableLaunch(path,launchResult)==33&&g_desktopMouseBoundary==launchBoundary,
             "ordinary and excluded executable launches and non-executables keep the desktop session");
+    g_desktopMouseBackendSelected=false;
     for(const auto provider:{"joyxoff","steamdeck"}){
         backend=provider;
-        verify(desktopMouseWithExecutableLaunch(L"Test-Game.exe",launchResult)==33&&g_desktopMouseBoundary==launchBoundary,
+        verify(desktopMouseWithExecutableLaunch(L"Test-Game.exe",launchRefused)==32&&g_desktopMouseBoundary==launchBoundary,
             "non-YMCC provider is unaffected by the executable launch guard");
     }
-    backend="ymcc";
+    backend="ymcc";g_desktopMouseBackendSelected=true;
     const auto launchTestTick=modeledTick;
     armFocusCase(true);
     g_xinputPads[1].wButtons=0;read(2);desktopMousePump();
@@ -2235,12 +2237,13 @@ int main(){
             "the generic launch of an unlisted exe is not treated as confirmed game intent");
         verify(desktopMouseWithExecutableLaunch(L"unlisted-game.zip",launchResult,explicitGame)==33&&g_desktopMouseBoundary==before,
             "an explicit game hint on a non-exe does not acquire executable launch authority");
+        desktopMouseDisarm();g_desktopMouseBackendSelected=false;
         for(const auto provider:{"joyxoff","steamdeck"}){
             backend=provider;
-            verify(desktopMouseWithExecutableLaunch(picked,launchResult,explicitGame)==33&&g_desktopMouseBoundary==before,
+            verify(desktopMouseWithExecutableLaunch(picked,launchRefused,explicitGame)==32&&g_desktopMouseBoundary==before,
                 "an explicit game launch does not retire another provider");
         }
-        backend="ymcc";
+        backend="ymcc";g_desktopMouseBackendSelected=true;armFocusCase(true);
         verify(desktopMouseWithExecutableLaunch(picked,[&]()->INT_PTR{
             verify(g_desktopMouseGameLaunches==1&&!desktopMouseCurrent(),"a user-selected unlisted game fences desktop input before shell dispatch");
             return 32;
@@ -2266,25 +2269,27 @@ int main(){
             verify(desktopMouseShellOpenLaunchPath(target).empty(),"a non-file or embedded NUL cannot acquire executable classification");
         verify(desktopMouseShellOpenLaunchPath("file:///C:/My%20Games/Test-Game.Exe") == L"///C:/My Games/Test-Game.Exe",
             "file URL decoding is confined to executable classification");
+        desktopMouseDisarm();g_desktopMouseBackendSelected=false;
         for(const auto provider:{"joyxoff","steamdeck"}){
             backend=provider;
             for(const auto target:{L"steam://rungameid/440",L"steam://launch/440/Dialog"})
-                verify(desktopMouseWithSteamGameLaunch(target,launchResult)==33&&g_desktopMouseBoundary==before,
+                verify(desktopMouseWithSteamGameLaunch(target,launchRefused)==32&&g_desktopMouseBoundary==before,
                     "Steam game dispatch does not alter non-YMCC ownership");
         }
-        backend="ymcc";
+        backend="ymcc";g_desktopMouseBackendSelected=true;
         for(const auto parameters:{L"-silent",L"-applaunch",L"-applaunch 0",L"-applaunch 440x",L"-applaunch \"440 next\"",
                 L"-name \"-applaunch 440\"",L"--applaunch 440",L"-- -applaunch 440"})
             verify(desktopMouseWithSteamGameLaunch(L"C:\\Steam\\Steam.exe",launchResult,parameters)==33&&g_desktopMouseBoundary==before,
                 "ordinary or malformed Steam arguments do not retire desktop routing");
         verify(desktopMouseWithSteamGameLaunch(L"steam://open/library",launchResult,L"-applaunch 440")==33&&g_desktopMouseBoundary==before,
             "an ordinary Steam URI does not inherit Steam executable argument handling");
+        g_desktopMouseBackendSelected=false;
         for(const auto provider:{"joyxoff","steamdeck"}){
             backend=provider;
-            verify(desktopMouseWithSteamGameLaunch(L"Steam.exe",launchResult,L"-applaunch 440")==33&&g_desktopMouseBoundary==before,
+            verify(desktopMouseWithSteamGameLaunch(L"Steam.exe",launchRefused,L"-applaunch 440")==32&&g_desktopMouseBoundary==before,
                 "Steam command-line game launch does not alter non-YMCC ownership");
         }
-        backend="ymcc";
+        backend="ymcc";g_desktopMouseBackendSelected=true;
         armFocusCase(true);
         verify(desktopMouseCurrent(),"desktop owns the route before the Steam CLI request");
         const auto cliCutoff=g_desktopMouseGameProofAfterLaunch.load();
@@ -2343,6 +2348,29 @@ int main(){
             "accepted CLI launch retires pre-launch observations after Shell returns");
         armFocusCase(true);
         verify(!desktopMouseCurrent(),"a previously fresh empty proof cannot re-arm after the CLI launch");
+    }
+    for(const auto provider:{"joyxoff","steamdeck"}){
+        auto preLaunch=noGame;afterLaunch(preLaunch);desktopMouseDisarm();
+        backend=provider;g_desktopMouseBackendSelected=false;
+        const auto before=g_desktopMouseBoundary.load(),cutoff=g_desktopMouseGameProofAfterLaunch.load();
+        const auto launchPolicyWakes=g_mousePolicy.wakes,launchPolicySamples=g_mousePolicy.samples;
+        verify(desktopMouseWithSteamGameLaunch(L"steam://rungameid/440",[&]()->INT_PTR{
+            verify(g_desktopMouseGameLaunches==1&&!desktopMouseGameClear(&preLaunch,modeledTick,g_gameRulesEpoch,
+                g_desktopMousePower.generation,ymcc::gameInventory::invalidation),
+                "an in-flight launch started under another provider invalidates the proof a new YMCC selection would use");
+            verify(g_mousePolicy.wakes==launchPolicyWakes&&g_mousePolicy.samples==launchPolicySamples&&g_desktopMouseBoundary==before,
+                "tracking a game launch does not wake or retire the other provider");
+            return 32;
+        })==32&&g_desktopMouseGameLaunches==0&&g_desktopMouseGameProofAfterLaunch==cutoff&&g_mousePolicy.wakes==launchPolicyWakes,
+            "a refused launch under another provider releases the hold without publishing a new cutoff or waking policy");
+        verify(desktopMouseWithExecutableLaunch(L"Test-Game.exe",launchResult)==33&&
+            g_desktopMouseGameProofAfterLaunch==modeledTick+launchInterval&&g_desktopMouseBoundary==before&&
+            g_mousePolicy.wakes==launchPolicyWakes&&g_mousePolicy.samples==launchPolicySamples,
+            "a successful launch under another provider records a cutoff without changing that provider");
+        backend="ymcc";g_desktopMouseBackendSelected=true;armFocusCase(true);
+        verify(!desktopMouseCurrent(),"switching to YMCC after launch acceptance cannot use the pre-launch proof");
+        afterLaunch(preLaunch);
+        verify(desktopMouseCurrent(),"the new YMCC provider can use a later empty proof after the shared startup interval");
     }
     desktopMouseDisarm();
     g_desktopMouseGameProofAfterLaunch=0;
