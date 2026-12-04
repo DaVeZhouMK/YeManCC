@@ -3303,6 +3303,7 @@ type LegacySleepGuardFields = Partial<SleepGuardStatus> & {
 };
 export async function sleepGuardGet(): Promise<SleepGuardStatus> {
   const r = await invoke<LegacySleepGuardFields>('sleepGuard.get');
+  if (!r || typeof r.enabled !== 'boolean') throw new Error('睡眠保护状态未确认');
   return {
     enabled: !!r.enabled,
     mode: r.mode === 'custom' ? 'custom' : 'off',
@@ -3318,7 +3319,8 @@ export async function sleepGuardGet(): Promise<SleepGuardStatus> {
 export async function sleepGuardSetConfig(cfg: Partial<SleepGuardStatus>, options: BootPreferenceWrite = {}): Promise<void> {
   if ('steamOverlayOffFix' in cfg) throw new Error('旧 Steam 叠加关闭方案已弃用，不再提供设置入口。');
   const submitted=captureBootPreferenceWrite(options);
-  await invoke('sleepGuard.setConfig', { ...cfg, ...(submitted.origin ? { origin: submitted.origin } : {}), ...(submitted.bootContext ? { bootContext:submitted.bootContext } : {}) });
+  const receipt = await invoke<unknown>('sleepGuard.setConfig', { ...cfg, ...(submitted.origin ? { origin: submitted.origin } : {}), ...(submitted.bootContext ? { bootContext:submitted.bootContext } : {}) });
+  if (receipt !== true) throw new Error('未确认睡眠保护设置已保存');
 }
 export interface SleepFactEvent {
   time: string;

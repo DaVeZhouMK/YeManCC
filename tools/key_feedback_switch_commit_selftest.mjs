@@ -15,6 +15,7 @@ const runtime = process.env.YMCC_UI_BROWSER_MODULE_DIR || 'C:/Users/DaVe/.cache/
 const { chromium } = createRequire(path.join(runtime, '_feedback-switch.cjs'))('playwright');
 assert(process.argv[2], 'Supply a fresh evidence path');
 const staticWakeFeedbackOnly = process.argv.includes('--static-wake-feedback-only');
+const sleepProtectionOnly = process.argv.includes('--sleep-protection-only');
 const fanFeedbackOnly = process.argv.includes('--fan-feedback-only');
 const outputFeedbackOnly = process.argv.includes('--output-feedback-only');
 const dropdownOwnerCase = process.argv.find(arg => arg.startsWith('--dropdown-owner='))?.slice('--dropdown-owner='.length);
@@ -56,6 +57,8 @@ const steamRows = [n=>n.tag==='SteamWallpaperPlaybackToggle', ...['pause-on-batt
 const yemanSource=fs.readFileSync(path.join(root,'src/bridge/yeman.ts'),'utf8');
 const staticWakeBridge=yemanSource.slice(yemanSource.indexOf('export interface StaticWakeOperation'),yemanSource.indexOf('export interface SleepPowerPlanOptimizationResult'));
 assert(staticWakeBridge.includes('checkedStaticWakeStatus'));
+const sleepGuardBridge=yemanSource.slice(yemanSource.indexOf('export type SleepGuardMode'),yemanSource.indexOf('export interface SleepFactEvent'));
+assert(sleepGuardBridge.includes('sleepGuard.setConfig'));
 const components = new Set(['@/components/BootModesPanel.vue', '@/components/SteamMonitorSettings.vue']);
 const mocks = {
   '@/bridge/monitorOutput': `const f=()=>window.fixture;
@@ -121,20 +124,21 @@ const mocks = {
       if(!options?.onFanSuspending)return ()=>{};
       window.fixture.publishFanPower=callback;return ()=>{delete window.fixture.publishFanPower;};
     }
-    export const isSharedFanSuspendSuperseded=()=>false,
+    export const isSharedFanSuspendSuperseded=()=>false,isUiPowerReady=p=>p?.ready===true,
+    sharedPowerOperationKey=p=>p?.ready?[p.gen,p.serial,p.sequence].join(':'):undefined,
     getSharedPowerLifecycle=()=>window.fixture.power,isSharedPowerLifecycleAdmitted=p=>p?.ready===true,requestSharedPowerLifecycleReconcile=()=>{};`,
   'sleep-power': `export const getSharedPowerLifecycle=()=>window.fixture.power;
     export const sharedPowerOperationKey=p=>p?.ready?[p.gen,p.serial,p.sequence].join(':'):undefined;
     export function onSharedPowerLifecycle(fn){fn(getSharedPowerLifecycle());return window.fixture.listen('fixture:power',()=>fn(getSharedPowerLifecycle()));}
     export const requestSharedPowerLifecycleReadyConfirmation=()=>()=>{};`,
   'sleep-settings': `import {invoke} from 'sleep-ipc';
+    import {captureBootPreferenceWrite} from '@/bridge/bootModeGlobalPreferences';
     const f=()=>window.fixture;
     const getSharedPowerLifecycle=()=>({...f().power,generation:f().power.gen,observedNotificationSequence:f().power.sequence});
     const isSharedPowerLifecycleAdmitted=state=>state.ready;
     ${staticWakeBridge}
     export const PW={YEMAN:'fixture'},captureSleepPowerWrite=()=>({powerAdmission:captureStaticWakeAdmission()});
-    export const sleepGuardGet=async()=>({mode:'custom',pauseGameOnSleep:true,retryOnEntryFailure:true,retryOnSleepTimeout:true,retryOnNonUserWake:false,wakePasswordEnabled:false});
-    export async function sleepGuardSetConfig(patch){await f().effect('sleep-guard');f().sleepChanges.push(patch);}
+    ${sleepGuardBridge}
     export const getPowerBtnIdx=async ac=>{const value=f().sleepButtons[ac?'ac':'dc'];if(f().buttonReadHold)await new Promise(resolve=>f().buttonReadReady.push(resolve));return value;};
     export async function setPowerBtnIdx(ac,value){await f().effect('power-button');if(f().mismatch)return {saved:false};f().sleepButtons[ac?'ac':'dc']=value;return {saved:true,applied:false};}
     export const getActiveScheme=async()=>PW.YEMAN,reactivateCurrentScheme=async()=>{};
@@ -169,6 +173,21 @@ const mocks = {
   'sleep-ipc': `export const isNativeRuntime=true;
     export const on=(event,fn)=>window.fixture.listen('ipc:'+event,e=>fn(e.detail));
     export async function invoke(cmd,args){const f=window.fixture;
+      if(cmd==='sleepGuard.get'){
+        f.guardReads++;
+        const state=f.invalidGuardRead?{ok:false}:{...f.guardState};
+        if(f.holdGuardRead){f.holdGuardRead=false;await new Promise(resolve=>f.releaseGuardRead=resolve);}
+        return state;
+      }
+      if(cmd==='sleepGuard.setConfig'){
+        f.sleepChanges.push(args);
+        await f.effect('sleep-guard');
+        if(f.guardReply==='denied')return false;
+        if(f.guardReply==='malformed')return {ok:false};
+        Object.assign(f.guardState,args);
+        if(f.guardReply==='committed-timeout')throw Error('fixture timeout after commit');
+        return true;
+      }
       if(cmd==='sleep.staticWake.get'){
         const {requestId}=args;
         if(!requestId)return {...f.staticWakeStatus};
@@ -276,6 +295,8 @@ f.completeStaticWake=(outcome='accepted')=>{
   return {ok,status:{...f.staticWakeStatus,operation:f.staticWakeOperation}};
 };
 f.hibernateEnabled=true; f.sleepChanges=[];
+f.guardReads=0;f.guardState={enabled:true,mode:'custom',pauseGameOnSleep:true,retryOnEntryFailure:true,
+  retryOnSleepTimeout:true,retryOnNonUserWake:false,wakePasswordEnabled:false};
 f.hibernateSize=50;f.hibernateSizeReads=0;f.hibernateSizeWrites=[];
 f.sleepButtons={ac:2,dc:2};f.buttonReadReady=[];
 f.sleepTimeouts={acScreen:0,dcScreen:0,acSleep:0,dcSleep:0,acHibernate:0,dcHibernate:0};
@@ -410,6 +431,7 @@ try {
   const button = name => page.getByRole('switch', { name, exact:true });
   const sounds = () => page.evaluate(() => window.fixture.sounds);
   async function check(name, pageName, run) {
+    if (sleepProtectionOnly && pageName !== 'sleep-guard&protectionFeedback=1') return;
     if (staticWakeFeedbackOnly && !pageName.startsWith('sleep-guard&staticWake=')) return;
     if (fanFeedbackOnly && !/^fan(?:&|$)/.test(pageName)) return;
     if (outputFeedbackOnly && !/^output(?:&|$)/.test(pageName)) return;
@@ -737,7 +759,7 @@ try {
       }
     });
   }
-  await check('Sleep protection changes confirm once and never replay the setting', 'sleep-guard', async () => {
+  await check('Sleep protection changes confirm once and never replay the setting', 'sleep-guard&protectionFeedback=1', async () => {
     await page.evaluate(()=>window.fixture.startGamepad());
     let from=page.locator('[data-settings-section="protection"]');
     for(const [label,port,cue] of [['睡眠暂停游戏','sleep-guard','ToggleOff'],['唤醒需要密码','wake-password','ToggleOn'],
@@ -755,6 +777,70 @@ try {
       {mode:'custom',pauseGameOnSleep:false},{mode:'custom',retryOnEntryFailure:false},
       {mode:'custom',retryOnSleepTimeout:false},{mode:'custom',retryOnNonUserWake:true},
     ]);
+  });
+  for (const height of [720,800]) {
+    await check('Sleep guard ignores an unsuccessful receipt and reconciles only its own state at 1280×'+height, 'sleep-guard&protectionFeedback=1', async () => {
+      await page.setViewportSize({width:1280,height});
+      const control=button('睡眠暂停游戏');
+      await enabled(control);
+      const before=await page.evaluate(()=>window.fixture.guardReads);
+      for(const [reply,value] of [['denied','true'],['malformed','true'],['committed-timeout','false']]){
+        await set({guardReply:reply,hold:'sleep-guard',release:null});
+        await clearCues();await control.tap();await waitHeld();
+        assert.deepEqual(await sounds(),[]);
+        await release();await enabled(control);
+        assert.equal(await control.getAttribute('aria-checked'),value,reply);
+        assert.deepEqual(await sounds(),[],'Rejected or lost receipts do not confirm');
+      }
+      assert.equal(await page.evaluate(()=>window.fixture.guardReads),before+3);
+      assert.deepEqual(await page.evaluate(()=>window.fixture.calls),['sleep-guard','sleep-guard','sleep-guard']);
+    });
+    await check('A stale sleep guard read cannot undo an acknowledged switch at 1280×'+height, 'sleep-guard&protectionFeedback=1', async () => {
+      await page.setViewportSize({width:1280,height});
+      await page.evaluate(()=>window.fixture.startGamepad());
+      const control=button('睡眠暂停游戏');
+      await enabled(control);
+      await page.evaluate(()=>{const f=window.fixture;f.holdGuardRead=true;f.refreshPage();});
+      await page.waitForFunction(()=>typeof window.fixture.releaseGuardRead==='function');
+      await control.focus();await pad('confirm');await expected('ToggleOff');
+      await page.evaluate(async()=>{window.fixture.releaseGuardRead();await new Promise(requestAnimationFrame);});
+      assert.equal(await control.getAttribute('aria-checked'),'false');
+      assert.deepEqual(await page.evaluate(()=>window.fixture.sleepChanges),[{mode:'custom',pauseGameOnSleep:false}]);
+      assert.equal(await page.evaluate(()=>window.fixture.guardReads),2,'The successful save needs no extra read');
+    });
+    await check('Old sleep protection controls cannot borrow a new section or power scope at 1280×'+height, 'sleep-guard&protectionFeedback=1', async () => {
+      await page.setViewportSize({width:1280,height});
+      const toggle=button('睡眠暂停游戏');
+      const plan=button('睡眠电源修复');
+      const tab=id=>page.locator(`[data-settings-section="${id}"]`);
+      await enabled(toggle);
+      for(const [control,port] of [[toggle,'sleep-guard'],[plan,'sleep-plan']]){
+        await set({hold:port,release:null});
+        await clearCues();await control.tap();await waitHeld();
+        await tab('power').tap();await tab('protection').tap();
+        await clearCues();await release();await enabled(control);
+        assert.equal(await control.getAttribute('aria-checked'),'false');
+        assert.deepEqual(await sounds(),[],'The same visible switch does not reacquire a retired action');
+      }
+      await set({hold:'sleep-guard',release:null});await toggle.tap();await waitHeld();
+      await page.evaluate(()=>window.fixture.sleepPower(true,8,11));
+      await clearCues();await release();await enabled(toggle);
+      assert.equal(await toggle.getAttribute('aria-checked'),'true');
+      assert.deepEqual(await sounds(),[]);
+      assert.deepEqual(await page.evaluate(()=>window.fixture.calls),['sleep-guard','sleep-plan','sleep-guard']);
+    });
+  }
+  await check('A malformed recovery snapshot does not enable guard toggles with guessed defaults', 'sleep-guard&protectionFeedback=1', async () => {
+    const control=button('睡眠暂停游戏');await enabled(control);
+    await set({guardReply:'committed-timeout',invalidGuardRead:true});
+    await clearCues();await control.tap();
+    await page.getByText('睡眠保护设置结果未确认',{exact:true}).waitFor();
+    assert.equal(await control.isEnabled(),false);
+    assert.deepEqual(await sounds(),[]);
+    await page.evaluate(()=>{window.fixture.invalidGuardRead=false;window.fixture.refreshPage();});
+    await enabled(control);
+    assert.equal(await control.getAttribute('aria-checked'),'false');
+    assert.deepEqual(await sounds(),[]);
   });
   for (const height of [720,800]) {
     await check('Eight sleep plan choices use direction and one confirmed write cue at 1280×'+height, 'sleep-guard', async () => {

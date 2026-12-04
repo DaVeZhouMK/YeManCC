@@ -59,6 +59,9 @@ const cfg = reactive<Pick<SleepGuardStatus, SleepGuardOption>>({
   retryOnSleepTimeout: true,
   retryOnNonUserWake: false,
 });
+const sleepGuardReady = ref(false);
+let sleepGuardReadRevision = 0;
+let sleepGuardWriting = false;
 
 // 电源按钮：0=睡眠, 1=休眠, 2=不操作, 3=关闭屏幕
 const acBtnIdx = ref<PowerBtnIdx | null>(null);
@@ -258,6 +261,7 @@ onBeforeUnmount(() => {
   ++staticWakeRevision;
   ++sleepPlanRevision;
   ++staticWakePreferenceRevision;
+  ++sleepGuardReadRevision;
 });
 
 onMounted(() => {
@@ -314,6 +318,7 @@ async function refreshSleepTimeouts() {
 
 async function onWakePassword(enabled: boolean, accepted: () => void) {
   if (busy.value) return;
+  const feedbackEpoch = staticWakeFeedbackEpoch;
   const previous = wakePasswordOn.value;
   ++wakePasswordRevision; // An older sleep-config refresh must not override ACK.
   busy.value = true;
@@ -330,7 +335,7 @@ async function onWakePassword(enabled: boolean, accepted: () => void) {
       return;
     }
     wakePasswordOn.value = state.enabled;
-    accepted();
+    if (ownsSleepProtectionFeedback(feedbackEpoch)) accepted();
     if (state.reactivationError) msg.value = '电源方案已保存，但未能重新应用（错误 ' + state.reactivationError + '）。';
     else if (state.preferenceSaved === false) msg.value = '电源计划已设置，但开关状态记忆保存失败；下次打开可能显示默认值。';
   } catch (e) {
@@ -385,23 +390,32 @@ async function refreshStaticWakePreference() {
   }
 }
 
+async function refreshSleepGuardConfig(recoveringWrite = false) {
+  if (!staticWakeViewActive || (sleepGuardWriting && !recoveringWrite)) return;
+  const revision = ++sleepGuardReadRevision;
+  const wakeRevision = wakePasswordRevision;
+  try {
+    const s = await sleepGuardGet();
+    if (!staticWakeViewActive || revision !== sleepGuardReadRevision) return;
+    cfg.pauseGameOnSleep = s.pauseGameOnSleep;
+    cfg.retryOnEntryFailure = s.retryOnEntryFailure;
+    cfg.retryOnSleepTimeout = s.retryOnSleepTimeout;
+    cfg.retryOnNonUserWake = s.retryOnNonUserWake;
+    sleepGuardReady.value = true;
+    if (!recoveringWrite && wakeRevision === wakePasswordRevision && !busy.value)
+      wakePasswordOn.value = s.wakePasswordEnabled === true;
+  } catch {
+    /* 检测不到保持现状，绝不假定关闭 */
+  }
+}
+
 async function refresh() {
   // 与整页其他检测解耦：AC/DC、电源方案或内存 IPC 异常不能拖死系统休眠开关。
   const hibernateRefresh = refreshHibernateState();
   void refreshStaticWakeStatus();
   void refreshStaticWakePreference();
   const planRevision = sleepPlanRevision;
-  const wakeRevision = wakePasswordRevision;
-  try {
-    const s = await sleepGuardGet();
-    cfg.pauseGameOnSleep = s.pauseGameOnSleep;
-    cfg.retryOnEntryFailure = s.retryOnEntryFailure;
-    cfg.retryOnSleepTimeout = s.retryOnSleepTimeout;
-    cfg.retryOnNonUserWake = s.retryOnNonUserWake;
-    if (wakeRevision === wakePasswordRevision && !busy.value) wakePasswordOn.value = s.wakePasswordEnabled === true;
-  } catch {
-    /* 检测不到保持现状，绝不假定关闭 */
-  }
+  await refreshSleepGuardConfig();
   try {
     const enabled = await getSleepPowerPlanOptimizationEnabled();
     if (staticWakeViewActive && planRevision === sleepPlanRevision) sleepPowerPlanOptimizationEnabled.value = enabled;
@@ -456,17 +470,30 @@ async function onSleepTimeout(field: 'screen' | 'sleep' | 'hibernate', ac: boole
   accepted?.();
 }
 
+function ownsSleepProtectionFeedback(epoch: number) {
+  return staticWakeViewActive && staticWakeFeedbackEpoch === epoch && isUiVisible();
+}
+
 async function setSleepGuardOption(option: SleepGuardOption, value: boolean, accepted: () => void) {
-  if (busy.value) return;
+  if (!staticWakeViewActive || busy.value || !sleepGuardReady.value || cfg[option] === value) return;
+  const epoch = staticWakeFeedbackEpoch;
+  ++sleepGuardReadRevision;
+  sleepGuardWriting = true;
   busy.value = true;
+  msg.value = '';
   try {
     await sleepGuardSetConfig({ mode: 'custom', [option]: value });
+    if (!staticWakeViewActive) return;
     cfg[option] = value;
-    accepted();
+    if (ownsSleepProtectionFeedback(epoch)) accepted();
   } catch {
-    msg.value = '设置保存失败';
-    await refresh();
+    if (staticWakeViewActive) {
+      msg.value = '睡眠保护设置结果未确认';
+      sleepGuardReady.value = false;
+      await refreshSleepGuardConfig(true);
+    }
   } finally {
+    sleepGuardWriting = false;
     busy.value = false;
   }
 }
@@ -537,6 +564,7 @@ async function onStaticWakeRestore(event: MouseEvent) {
 
 async function onStaticWakeAutoScan(v: boolean, accepted: () => void) {
   if (!staticWakeViewActive || busy.value || staticWakePreferenceLoading.value || staticWakePendingRequest.value) return;
+  const epoch = staticWakeFeedbackEpoch;
   const admission = v ? null : captureStaticWakeAdmission();
   ++staticWakePreferenceRevision;
   busy.value = true;
@@ -545,7 +573,7 @@ async function onStaticWakeAutoScan(v: boolean, accepted: () => void) {
     ++staticWakePreferenceRevision; // Retire reads begun during the save before a long restore.
     if (staticWakeViewActive) {
       staticWakeAutoScanEnabled.value = v;
-      accepted();
+      if (ownsSleepProtectionFeedback(epoch)) accepted();
       staticWakeError.value = '';
       msg.value = '';
     }
@@ -565,13 +593,14 @@ async function onStaticWakeAutoScan(v: boolean, accepted: () => void) {
 
 async function onSleepPowerPlanOptimization(v: boolean, accepted: () => void) {
   if (!staticWakeViewActive || busy.value || staticWakePendingRequest.value) return;
+  const epoch = staticWakeFeedbackEpoch;
   ++sleepPlanRevision;
   busy.value = true;
   try {
     await setSleepPowerPlanOptimizationEnabled(v);
     if (staticWakeViewActive) {
       sleepPowerPlanOptimizationEnabled.value = v;
-      accepted();
+      if (ownsSleepProtectionFeedback(epoch)) accepted();
       msg.value = '';
     }
     // Power-plan repair is independent of the automatic wake-source switch.
@@ -784,7 +813,7 @@ refresh();
     <template #protection>
      <div class="sleep-group">
       <div class="sleep-group-head"><h3><InlineIcon name="gamepad"/>游戏恢复</h3><span>入睡暂停，唤醒恢复</span></div>
-      <Toggle :model-value="cfg.pauseGameOnSleep" label="睡眠暂停游戏" description="唤醒后恢复原游戏" :disabled="busy" :commit="(value,accepted)=>setSleepGuardOption('pauseGameOnSleep', value,accepted)" />
+      <Toggle :model-value="cfg.pauseGameOnSleep" label="睡眠暂停游戏" description="唤醒后恢复原游戏" :disabled="busy||!sleepGuardReady" :commit="(value,accepted)=>setSleepGuardOption('pauseGameOnSleep', value,accepted)" />
      </div>
      <div class="sleep-group">
       <div class="sleep-group-head"><h3><InlineIcon name="sleep"/>系统保护</h3><span>按需开启</span></div>
@@ -795,9 +824,9 @@ refresh();
        <div v-if="staticWakeNeedsRestore||staticWakePendingRequest?.action==='restore'" class="sleep-static-action"><button :disabled="busy||staticWakeLoading||!!staticWakePendingRequest" data-key-feedback-own-cue @click="onStaticWakeRestore">{{staticWakeAction==='restore'?'恢复中…':'重试恢复'}}</button></div>
        <p id="sleep-static-wake-status" role="status" aria-label="静态唤醒屏蔽状态" :title="staticWakeSummary">{{staticWakeSummary}}</p>
       </div>
-      <Toggle :model-value="cfg.retryOnEntryFailure" label="入睡失败重试" description="明确入睡失败时重试，电源键唤醒优先" :disabled="busy" :commit="(value,accepted)=>setSleepGuardOption('retryOnEntryFailure', value,accepted)" />
-      <Toggle :model-value="cfg.retryOnSleepTimeout" label="睡眠超时" description="电源键睡眠满240秒仍在运行时重试，唤醒优先" :disabled="busy" :commit="(value,accepted)=>setSleepGuardOption('retryOnSleepTimeout', value,accepted)" />
-      <Toggle :model-value="cfg.retryOnNonUserWake" label="供电变动唤醒重睡" description="电源变动唤醒后重睡，电源键唤醒优先" :disabled="busy" :commit="(value,accepted)=>setSleepGuardOption('retryOnNonUserWake', value,accepted)" />
+      <Toggle :model-value="cfg.retryOnEntryFailure" label="入睡失败重试" description="明确入睡失败时重试，电源键唤醒优先" :disabled="busy||!sleepGuardReady" :commit="(value,accepted)=>setSleepGuardOption('retryOnEntryFailure', value,accepted)" />
+      <Toggle :model-value="cfg.retryOnSleepTimeout" label="睡眠超时" description="电源键睡眠满240秒仍在运行时重试，唤醒优先" :disabled="busy||!sleepGuardReady" :commit="(value,accepted)=>setSleepGuardOption('retryOnSleepTimeout', value,accepted)" />
+      <Toggle :model-value="cfg.retryOnNonUserWake" label="供电变动唤醒重睡" description="电源变动唤醒后重睡，电源键唤醒优先" :disabled="busy||!sleepGuardReady" :commit="(value,accepted)=>setSleepGuardOption('retryOnNonUserWake', value,accepted)" />
      </div>
     </template>
     <template #power>

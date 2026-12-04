@@ -1017,7 +1017,8 @@ await test('sleep guard timeout config preserves shared defaults and partial sav
  const api=new Function('invoke','captureBootPreferenceWrite',js+';return {sleepGuardGet,sleepGuardSetConfig};')(async(cmd,value)=>{calls.push({cmd,value});return reply;},bootPreferences.exports.captureBootPreferenceWrite);
  const compat=await api.sleepGuardGet();assert.equal(compat.retryOnSleepTimeout,true);assert.equal(compat.retryOnEntryFailure,false);assert.equal(compat.retryOnNonUserWake,true);
  reply={...reply,retryOnSleepTimeout:true,retryOnNonUserWake:false};assert.equal((await api.sleepGuardGet()).retryOnSleepTimeout,true);assert.equal((await api.sleepGuardGet()).retryOnNonUserWake,false);
- await api.sleepGuardSetConfig({retryOnSleepTimeout:true});assert.deepEqual(calls.at(-1),{cmd:'sleepGuard.setConfig',value:{retryOnSleepTimeout:true}});
+ reply=true;await api.sleepGuardSetConfig({retryOnSleepTimeout:true});assert.deepEqual(calls.at(-1),{cmd:'sleepGuard.setConfig',value:{retryOnSleepTimeout:true}});
+ for(const invalidReceipt of [false,null,{ok:false}]){reply=invalidReceipt;await assert.rejects(api.sleepGuardSetConfig({retryOnSleepTimeout:false}),/未确认睡眠保护/);}
  for(const enabled of [false,true]){
   p.reset();p.settings.sleep={mode:'custom',pauseGameOnSleep:false,retryOnEntryFailure:false,retryOnNonUserWake:false,retryOnSleepTimeout:enabled};
   const doc=await fresh();assert.equal(doc.global.sleep,undefined);
