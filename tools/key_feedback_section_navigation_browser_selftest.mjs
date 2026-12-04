@@ -1496,7 +1496,45 @@ async function customTouchActions(page,input,expected,power){
 
   await add.focus();assert.deepEqual(await input('confirm'),expected('ShowModal'));
   const combo=keyboard.getByRole('button',{name:'单个按键',exact:true});
-  await combo.tap();
+  const single=keyboard.getByRole('button',{name:'组合键',exact:true});
+  await combo.focus();
+  await page.evaluate(()=>{
+    const cover=document.createElement('section');
+    cover.setAttribute('data-gp-modal','test-cover');
+    cover.style.cssText='position:fixed;inset:0;z-index:99999';
+    document.body.append(cover);
+    window.addEventListener('ipc:gamepad-back',event=>{
+      event.preventDefault();
+      cover.remove();
+    },{once:true});
+  });
+  assert.deepEqual(await input('confirm'),[],'A cannot confirm a covered keyboard mode');
+  assert.equal(await combo.getAttribute('aria-pressed'),'false');
+  await combo.evaluate(el=>el.click());
+  assert.equal(await combo.getAttribute('aria-pressed'),'false','A delivered click must not change a covered keyboard');
+  assert.deepEqual(await input('back'),[],'B belongs to the covering modal, not the old keyboard');
+  assert.equal(await page.locator('[data-gp-modal="test-cover"]').count(),0);
+  await keyboard.waitFor();
+  await keyboard.getByRole('button',{name:/符号层/}).focus();
+  assert.deepEqual(await input('nav-left'),expected('BasicNav'));
+  assert.equal(await active(combo),true);
+  assert.deepEqual(await input('confirm'),expected('DefaultOk'));
+  assert.equal(await single.getAttribute('aria-pressed'),'true');
+  await clear();await single.tap();
+  assert.equal(await combo.getAttribute('aria-pressed'),'false');
+  assert.deepEqual(await sounds(),expected('DefaultOk'),'Touch and A share one keyboard mode cue');
+  await combo.focus();
+  assert.deepEqual(await input('confirm',[2,2,9]),[],'Old input cannot borrow the current cue');
+  assert.equal(await single.getAttribute('aria-pressed'),'true');
+  await clear();await single.evaluate(el=>el.click());
+  assert.equal(await combo.getAttribute('aria-pressed'),'false');
+  assert.deepEqual(await sounds(),[],'An untrusted click cannot make a mode cue');
+  await page.evaluate(()=>window.__sectionFeedback.setSound(false));
+  await combo.focus();
+  assert.deepEqual(await input('confirm'),[],'Muting sound must not disable the mode control');
+  assert.equal(await single.getAttribute('aria-pressed'),'true');
+  assert.equal((await read()).writes,before+4,'Mode changes are drafts, not another configuration write');
+  await page.evaluate(()=>window.__sectionFeedback.setSound(true));
   await clear();await keyboard.locator('button[data-key-code="KeyS"]').tap();
   assert.deepEqual(await sounds(),expected('DefaultOk'),'Selecting one chord key is a draft edit');
   assert.equal((await read()).writes,before+4);
