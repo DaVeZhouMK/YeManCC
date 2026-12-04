@@ -87484,26 +87484,42 @@ static std::wstring music_config_path() {
     return std::wstring{L"C:\\SOFT\\YeMan\\PowerControl\\music_player.json"};
 }
 
-static json music_config_read() {
-    const auto unified = ymSettingsSection("music");
-    if (!unified.empty()) return unified;
+static json music_legacy_config_read() {
     std::ifstream f(music_config_path(), std::ios::binary);
     if (!f) return json::object();
     try { json cfg; f >> cfg; return cfg.is_object() ? cfg : json::object(); }
     catch (...) { return json::object(); }
 }
 
-static void music_config_write(const json& cfg) {
+static json music_config_read() {
+    const auto unified = ymSettingsSection("music");
+    return unified.empty() ? music_legacy_config_read() : unified;
+}
+
+static json music_config_write(const char* field, json value) {
     std::error_code ec;
     fspath::create_directories(fspath::path(music_config_path()).parent_path(), ec);
-    if (!ymSettingsPatchSection("music", cfg))
+    SettingsFileGuard guard;
+    const auto raw = ymSettingsReadRaw(YM_SETTINGS_FILE);
+    const auto all = ymSettingsReadUnlocked();
+    bool restoringBackup = false;
+    if (!ymSettingsHasCompatibleWriteBase(raw, all, &restoringBackup))
         throw std::runtime_error("Failed to write music config");
+    const auto section = all.find("music");
+    auto current = section != all.end() && section->is_object() && !section->empty() ? *section : music_legacy_config_read();
+    current[field] = std::move(value);
+    if (!ymSettingsPatchSectionUnlocked("music", json::object(), raw, all, current, restoringBackup))
+        throw std::runtime_error("Failed to write music config");
+    return current;
+}
+
+static std::string music_mode_from_config(const json& cfg) {
+    const std::string m = cfg.value("mode", std::string("sequential"));
+    return m == "random" ? "random" : "sequential";
 }
 
 static std::string music_mode_from_config() {
-    const json cfg = music_config_read();
-    const std::string m = cfg.value("mode", std::string("sequential"));
-    return m == "random" ? "random" : "sequential";
+    return music_mode_from_config(music_config_read());
 }
 
 // 读取已持久化的音乐目录（仅当真实存在且为目录时返回）
@@ -87559,11 +87575,14 @@ static std::wstring music_active_folder() {
 }
 
 // 读取已持久化的音量（缺省 0.8；与 music_player.json 的 folder 同文件存储）
-static double music_volume_from_config() {
-    const json cfg = music_config_read();
+static double music_volume_from_config(const json& cfg) {
     double v = cfg.value("volume", 0.8);
     if (!(v >= 0.0 && v <= 1.0)) v = 0.8;
     return v;
+}
+
+static double music_volume_from_config() {
+    return music_volume_from_config(music_config_read());
 }
 
 // 启动期在导航前恢复映射（当前页即生效，无需刷新）
@@ -87604,9 +87623,7 @@ static void reg_music() {
             throw std::runtime_error("Invalid music folder");
         if (folder.size() > static_cast<size_t>(MAX_PATH))
             throw std::runtime_error("Music folder path too long");
-        json cfg = music_config_read();
-        cfg["folder"] = W2U(folder);
-        music_config_write(cfg);
+        const auto cfg = music_config_write("folder", W2U(folder));
         ComPtr<ICoreWebView2_3> v3;
         if (SUCCEEDED(g_view->QueryInterface(IID_PPV_ARGS(&v3)))) {
             v3->SetVirtualHostNameToFolderMapping(
@@ -87618,30 +87635,26 @@ static void reg_music() {
             {"folder", W2U(folder)},
             {"baseUrl", "https://music-assets.invalid/"},
             {"reloadRecommended", true},
-            {"volume", music_volume_from_config()},
-            {"mode", music_mode_from_config()}
+            {"volume", music_volume_from_config(cfg)},
+            {"mode", music_mode_from_config(cfg)}
         };
     });
     ipc_on("music.clearFolder", [](const json&) -> json {
         std::lock_guard<std::mutex> lock(g_musicMtx);
-        json cfg = music_config_read();
-        cfg["folder"] = "";
-        music_config_write(cfg);
+        const auto cfg = music_config_write("folder", "");
         ComPtr<ICoreWebView2_3> v3;
         if (SUCCEEDED(g_view->QueryInterface(IID_PPV_ARGS(&v3)))) {
             v3->ClearVirtualHostNameToFolderMapping(MUSIC_HOST);
         }
         return {{"enabled", false}, {"folder", ""}, {"baseUrl", ""}, {"reloadRecommended", false},
-                {"volume", music_volume_from_config()}, {"mode", music_mode_from_config()}};
+                {"volume", music_volume_from_config(cfg)}, {"mode", music_mode_from_config(cfg)}};
     });
     // 音量独立持久化：即使未配置文件夹也可记忆；写盘时保留 folder
     ipc_on("music.setVolume", [](const json& a) -> json {
         std::lock_guard<std::mutex> lock(g_musicMtx);
         double v = a.value("volume", 0.8);
         if (!(v >= 0.0 && v <= 1.0)) v = 0.8;
-        json cfg = music_config_read();
-        cfg["volume"] = v;
-        music_config_write(cfg);
+        music_config_write("volume", v);
         return {{"volume", v}};
     });
     ipc_on("music.setMode", [](const json& a) -> json {
@@ -87649,9 +87662,7 @@ static void reg_music() {
         const std::string m = a.value("mode", std::string("sequential"));
         if (m != "sequential" && m != "random")
             throw std::runtime_error("Invalid music mode");
-        json cfg = music_config_read();
-        cfg["mode"] = m;
-        music_config_write(cfg);
+        music_config_write("mode", m);
         return {{"mode", m}};
     });
 }
