@@ -528,6 +528,7 @@ static std::pair<unsigned,unsigned> nativeDesktopMouseIsolationRegression() {
         lease=MsiNativeForegroundLease{};g_msiNativeForegroundCyclePending=false;
         g_nativeDesktopMouseRequest.store({});g_nativeDesktopMouseRefreshed.store({});
         g_msiNativeForegroundEdge=1;g_msiNativeForegroundRetry={};
+        g_desktopReturnRetryDue=0;
         g_msiNativeForegroundPowerHold=false;g_msiNativeForegroundObserverActive=true;
         g_msiNativeForegroundDesiredUi=false;g_inputHostVirtualIntentWriters=0;
         g_msiNativeForegroundWatchGameSources=false;g_msiNativeForegroundVirtualYieldPending=false;
@@ -738,6 +739,108 @@ static std::pair<unsigned,unsigned> nativeDesktopMouseIsolationRegression() {
     check("shared power hold can still force exact physical configuration return",
         sleepClaim && sleepDonor->input==-1 && !lease.active && hidden==baseline && writes==inverseWrites &&
         refreshes==forward && !nativeDesktopMouseClaimOutput());
+    reset();const auto offDonor=request(route);msiNativeForegroundHandleWork();observeAfterRefresh(offDonor,2);
+    const bool offClaim=nativeDesktopMouseClaimOutput();
+    const auto originalSnapshot=io.snapshot;
+    ULONGLONG returnTick=10000;
+    unsigned returnQueries=0;
+    io.clock=[&]{return returnTick;};
+    g_mousePolicyMode=0;
+    io.snapshot=[&](HidHideVisibilitySnapshot& s){
+        if(++returnQueries==1)return false;
+        return originalSnapshot(s);
+    };
+    nativeDesktopMouseReturn(true);msiNativeForegroundHandleWork();
+    check("Off keeps the exact owner after the first visibility query fails",
+        offClaim && offDonor->input==-1 && lease.active && lease.restorePending && !lease.configurationReturned &&
+        hidden==isolated && returnQueries==1 && refreshes==forward);
+    const auto queuedBeforeReturnRetry=nativeJobs;
+    returnTick+=999;msiNativeForegroundMaintenance();
+    check("return backoff does not read HidHide or queue early",nativeJobs==queuedBeforeReturnRetry && returnQueries==1);
+    ++returnTick;msiNativeForegroundMaintenance();
+    check("Off returns the exact source after a transient failure with no new input or focus event",
+        nativeJobs==queuedBeforeReturnRetry && returnQueries>=4 && !lease.active && hidden==baseline &&
+        writes==inverseWrites && refreshes==both && virtualJobs.empty());
+    io.snapshot=originalSnapshot;
+
+    reset();returnTick=10000;returnQueries=0;request(route);msiNativeForegroundHandleWork();
+    g_mousePolicyMode=0;
+    io.snapshot=[&](HidHideVisibilitySnapshot&){++returnQueries;return false;};
+    nativeDesktopMouseReturn(true);msiNativeForegroundHandleWork();
+    const auto jobsBeforeExhaustion=nativeJobs;
+    for(const auto delay:{1000,2000,4000,8000}){returnTick+=delay;msiNativeForegroundMaintenance();}
+    check("persistent failure consumes four retries and retains only the old return obligation",
+        returnQueries==5 && lease.desktopReturnRetryAttempts==4 && !g_desktopReturnRetryDue && lease.active &&
+        lease.restorePending && !lease.configurationReturned && hidden==isolated && writes==exactWrites &&
+        refreshes==forward && nativeJobs==jobsBeforeExhaustion && virtualJobs.empty());
+    ++g_msiNativeForegroundEdge;msiNativeForegroundHandleWork();
+    returnTick+=30000;msiNativeForegroundMaintenance();
+    check("a later ordinary attempt does not rearm an exhausted lease",
+        returnQueries==6 && !g_desktopReturnRetryDue && lease.active && hidden==isolated);
+    io.snapshot=originalSnapshot;
+
+    reset();returnTick=10000;returnQueries=0;request(route);msiNativeForegroundHandleWork();
+    io.snapshot=[&](HidHideVisibilitySnapshot& s){
+        if(++returnQueries<=2)return false;
+        return originalSnapshot(s);
+    };
+    nativeDesktopMouseReturn(true);msiNativeForegroundHandleWork();
+    const auto nextAfterFailure=request(route);msiNativeForegroundHandleWork();
+    const auto jobsBeforeSuccessor=nativeJobs;
+    returnTick+=1000;msiNativeForegroundMaintenance();
+    check("retry settles only the old owner and reoffers an independently pending successor",
+        nextAfterFailure->input==0 && !nextAfterFailure->refreshedAt && !lease.active && hidden==baseline &&
+        discovered==1 && nativeJobs==jobsBeforeSuccessor+1 && writes==inverseWrites && refreshes==both);
+    msiNativeForegroundHandleWork();
+    check("only the ordinary successor dispatch starts the next hide",lease.desktopMouse==nextAfterFailure &&
+        discovered==2 && hidden==isolated && !g_desktopReturnRetryDue);
+    io.snapshot=originalSnapshot;
+
+    reset();returnTick=10000;returnQueries=0;xusbResult=1;request(route);msiNativeForegroundHandleWork();
+    g_mousePolicyMode=0;
+    io.snapshot=[&](HidHideVisibilitySnapshot& s){
+        if(++returnQueries==1)return false;
+        return originalSnapshot(s);
+    };
+    nativeDesktopMouseReturn(true);msiNativeForegroundHandleWork();
+    returnTick+=1000;msiNativeForegroundMaintenance();
+    check("retry returns config while a live forward helper keeps exclusive refresh ownership",
+        hidden==baseline && lease.configurationReturned && lease.active && g_msiNativeForegroundCyclePending &&
+        writes==inverseWrites && refreshes==forward && !g_desktopReturnRetryDue);
+    pollResult=0;msiNativeForegroundMaintenance();msiNativeForegroundHandleWork();
+    check("only the terminal helper permits a single inverse series",!lease.active && hidden==baseline &&
+        writes==inverseWrites && refreshes==both && !g_msiNativeForegroundCyclePending);
+    io.snapshot=originalSnapshot;
+
+    reset();returnTick=10000;returnQueries=0;request(route);msiNativeForegroundHandleWork();
+    g_mousePolicyMode=0;
+    io.snapshot=[&](HidHideVisibilitySnapshot& s){
+        if(++returnQueries==1)return false;
+        return originalSnapshot(s);
+    };
+    nativeDesktopMouseReturn(true);msiNativeForegroundHandleWork();
+    g_powerLifecycle=PowerLifecycle::Suspended;returnTick+=1000;msiNativeForegroundMaintenance();
+    g_powerLifecycle=PowerLifecycle::Ready;++g_powerGeneration;
+    g_inputHostExitFence=true;msiNativeForegroundMaintenance();
+    check("background retry performs no IO during suspend or after the exit fence rises",
+        returnQueries==1 && lease.active && hidden==isolated && writes==exactWrites && refreshes==forward);
+    g_inputHostExitFence=false;msiNativeForegroundMaintenance();
+    check("a safe later power generation can return old config without refreshing devices",
+        returnQueries>=4 && !lease.active && hidden==baseline && writes==inverseWrites && refreshes==forward);
+    io.snapshot=originalSnapshot;
+
+    reset();returnTick=10000;returnQueries=0;request(route);msiNativeForegroundHandleWork();
+    g_mousePolicyMode=0;
+    io.snapshot=[&](HidHideVisibilitySnapshot&){++returnQueries;return false;};
+    nativeDesktopMouseReturn(true);msiNativeForegroundHandleWork();
+    g_powerLifecycle=PowerLifecycle::Suspended;returnTick+=30000;msiNativeForegroundMaintenance();
+    g_powerLifecycle=PowerLifecycle::Ready;msiNativeForegroundMaintenance();
+    msiNativeForegroundHandleWork();returnTick+=1000;msiNativeForegroundMaintenance();
+    check("an expired original deadline is not renewed even if no retry could run",
+        returnQueries==2 && !g_desktopReturnRetryDue && lease.active && hidden==isolated && writes==exactWrites);
+    io.snapshot=originalSnapshot;
+    io.clock=[] {return GetTickCount64();};
+
     unsigned exitPolls=0;
     bool exitPolledBeforeConfig=false,signalExitHandle=true;
     auto asyncExitRefresh=[&](const auto& target,const auto& where,bool xusb){

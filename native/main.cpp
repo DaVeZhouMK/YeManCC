@@ -52941,7 +52941,7 @@ static void inputHostRunQueuedLifecycleWork() {
     msiTerminalReturnMaintenance(GetTickCount64()); // legacy/deferred transport fixture path
     msiForceGamepadMaintenance(); // event-only MSI policy/mode work; idle does not read hardware
     msiVisibilityObserverWakeMaintenance(); // MSI diagnostic-only child poll; existing owner, no new timer
-    msiNativeForegroundMaintenance(); // MSI-only pending handles/power edge; idle returns without I/O
+    msiNativeForegroundMaintenance(); // native isolation handles, power edges and desktop return; no idle I/O
     // Read-only, nonblocking child poll on the existing worker; no new timer/thread.
     gamepadDriverSetupRequestRead();
     // Preparation warnings do not hold the queued intent; actual backend admission still applies.
