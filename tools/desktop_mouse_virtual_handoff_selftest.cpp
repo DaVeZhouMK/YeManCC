@@ -55,10 +55,13 @@ struct HidHideVisibilitySnapshot {
     std::vector<std::wstring> applications{L"YMCC.exe",L"JoyXoff.exe"},hidden{L"HID",L"XUSB"};
 };
 static HidHideVisibilitySnapshot observedConfig;
-static bool snapshotOk=true,ownerCurrent=true,retireDuringSnapshot=false;
+static bool snapshotOk=true,ownerCurrent=true,retireDuringSnapshot=false,topologyComplete=true;
 static unsigned configReads=0,restoreCalls=0;
 static std::string restoreReason,newLeaf;
-static std::string nativeDesktopMouseNewLeafLocked(){return newLeaf;}
+static std::optional<std::string> nativeDesktopMouseNewLeafLocked(){
+    if(!topologyComplete)return std::nullopt;
+    return newLeaf;
+}
 static bool nativeDesktopMouseRequestCurrent(const NativeDesktopMouseRequest&){return ownerCurrent;}
 static bool nativeDesktopMouseRequestMatches(const NativeDesktopMouseRequest&){return true;}
 static bool msiNativeForegroundLeaseCurrent(){return ownerCurrent;}
@@ -216,6 +219,43 @@ static void testRenewalRouting(bool joy){
     need(!canRetainDuringDesktopProofRenewal(Mode::Auto,next,boundary),"sleep cancels age grace");
     need(!canRetainDuringDesktopProofRenewal(Mode::On,next,waiting(next)),"manual-on does not borrow Auto grace");
 }
+static void testAutoForeground(bool joy){
+    Runtime worker;
+    Context base;base.desktopOnly=!joy;base.exclusiveDesktop=true;base.exclusiveInput=2;
+    base.window=1;base.pid=2;base.created=3;base.desktopFocusEpoch=1;
+    base.identityKnown=base.classificationKnown=base.desktop=true;
+    auto pending=base;pending.window=2;pending.desktopFocusEpoch=2;pending.foregroundPending=true;
+    pending.identityKnown=pending.classificationKnown=pending.desktop=false;
+    auto ordinary=base;ordinary.window=2;ordinary.desktopFocusEpoch=2;
+    Context shared=base;
+    std::mutex lock;
+    std::atomic<unsigned> starts{0},stops{0},pendingReads{0},rebinds{0};
+    const auto set=[&](const Context& value){{std::lock_guard hold(lock);shared=value;}worker.wake();};
+    const auto receipt=[&](bool on){return json{{"ok",true},{"controlAllowed",true},{"stateKnown",true},{"on",on},
+        {"backend",joy?"joyxoff":"ymcc"}};};
+    Deps deps;
+    deps.observe=[&]{std::lock_guard hold(lock);if(shared.foregroundPending)++pendingReads;return shared;};
+    deps.apply=[&](bool on,const auto&){if(on)++starts;else ++stops;return receipt(on);};
+    deps.release=[&]{++stops;return receipt(false);};
+    deps.retainConfirmedState=[&](const json&){std::lock_guard hold(lock);return joy||shared.window==1||rebinds.load()!=0;};
+    deps.desktopFocus=[&](const Context& c,const auto& current){
+        if(!current()||c.window!=2)return FocusRebind::Rejected;
+        ++rebinds;return FocusRebind::Rebound;
+    };
+    worker.start(std::move(deps),Mode::Auto);
+    need(until([&]{return worker.state().value("on",false);}),"desktop starts before async focus race");
+    set(pending);need(until([&]{return pendingReads.load()!=0;}),"async identity pending was observed");
+    set(ordinary);
+    need(until([&]{return worker.state().value("foregroundWindow",std::string{})=="2";})&&
+        starts==1&&stops==0&&rebinds==(joy?0u:1u),"ordinary async focus retains either backend without new provider IO");
+    const auto next=pendingReads.load()+1;
+    set(pending);need(until([&]{return pendingReads.load()>=next;}),"second unresolved candidate was observed");
+    auto game=ordinary;game.foregroundPending=true;game.gameRunning=true;
+    set(game);
+    need(until([&]{return worker.state().value("scene",std::string{})=="game";})&&starts==1&&stops==1,
+        "confirmed game overrides pending foreground immediately for either backend");
+    worker.stop();
+}
 static Context observation(bool steam){
     Context value;
     const auto view=g_desktopMouseTakeover.view();
@@ -254,6 +294,7 @@ static void testRefreshReadback(){
     reset();observedConfig.valid=false;reject("desktop-refresh-visibility-unverified",1);
     reset();ownerCurrent=false;reject("desktop-refresh-owner-retired",0);
     reset();retireDuringSnapshot=true;reject("desktop-refresh-owner-retired",1);
+    reset();topologyComplete=false;reject("desktop-refresh-topology-unverified",1);topologyComplete=true;
     request=reset();request->topologyDirty=true;newLeaf="HID-new";reject("desktop-refresh-new-game-interface",1);
     need(!request->topologyDirty&&g_msiNativeForegroundLease.gameSourceCandidate==newLeaf,
         "refresh consumes the device notice and records the uncovered interface");
@@ -304,5 +345,6 @@ static void testRelease(bool joy,bool steam){
 int main(){try{
     testRelease(false,false);testRelease(true,true);testRefreshReadback();testLightChoice();
     testDesktopProofDeadline();testRenewalRouting(false);testRenewalRouting(true);
+    testAutoForeground(false);testAutoForeground(true);
     std::cout<<json{{"status","PASS"},{"checks",checks},{"hardware","NOT_TOUCHED"}}.dump()<<'\n';return 0;
 }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}}
