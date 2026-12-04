@@ -1734,6 +1734,49 @@ try{
   check(r.ok&&r.entry.playback.start===5&&r.entry.bindingRevision===r.native.bindingRevision+4&&native.playback.start===5&&!r.pending&&!r.busy,'late receipt left queued playback on a stale revision');
   check(r.requests.length===1&&r.calls.filter(x=>x.command==='mediaEdit'&&x.args.action==='playback').length===1,'queued playback was duplicated while rebasing the receipt');
  });
+ await run('queued playback cannot rebase over an external playback change',async()=>{
+  await beginWallpaperWriteFenceProbe();
+  await page.evaluate(()=>{
+   const p=wallpaperWriteFenceProbe;reverseChoose(5);
+   const fresh={...p.native,bindingRevision:p.native.bindingRevision+3,wallpaperMode:'dynamic',playback:{start:20,end:80,fit:'contain',startMode:'from-start'}};
+   __LIBRARY_H5_FIXTURE__.snapshot.gameMedia.entries[p.base.key]=structuredClone(fresh);
+   const next=structuredClone(snapshot);next.gameMedia.entries[p.base.key]=fresh;applyLibrarySnapshot(next,{deferRender:true});p.finish();
+  });
+  const r=await wallpaperWriteFenceResult();const stored=await page.evaluate(()=>__LIBRARY_H5_FIXTURE__.snapshot.gameMedia.entries['steam-570']);
+  progressMetrics.push({case:'queued-playback-external-conflict',r,stored});
+  check(r.ok&&!r.pending&&!r.busy&&r.calls.filter(x=>x.args.action==='playback').length===0,'conflicting queued value was submitted against the external revision');
+  check(r.entry.playback.start===20&&stored.playback.start===20&&stored.playback.fit==='contain'&&stored.playback.startMode==='from-start','external playback values were not preserved');
+ });
+ await run('playback receipt must echo exact values and the next revision',async()=>{
+  const rows=[];
+  for(const mismatch of ['values','revision','same revision already different']){
+   if(rows.length)await reset();await beginWallpaperModeReceiptProbe('playback');
+   await page.evaluate(mismatch=>{
+    const p=wallpaperModeReceiptProbe,realInvoke=invoke;
+    invoke=async(command,args={},timeout=0)=>{
+     if(command!=='mediaEdit'||args.action!=='playback')return realInvoke(command,args,timeout);
+     p.requests.push({args:structuredClone(args)});
+     const changed={...p.base,bindingRevision:p.base.bindingRevision+1,playback:{start:args.start,end:args.end,fit:args.fit}};
+     if(mismatch==='values')return {...changed,playback:{...changed.playback,end:90}};
+     if(mismatch==='revision')return {...changed,bindingRevision:p.base.bindingRevision};
+     snapshot.gameMedia.entries[p.base.key]={...changed,playback:{...changed.playback,start:20}};return changed;
+    };
+    p.result=updateSharedWallpaper('playback',{start:5,end:35,fit:'cover'});
+   },mismatch);
+   const row=await page.evaluate(async()=>{const p=wallpaperModeReceiptProbe;return {ok:await p.result,requests:p.requests.length,next:snapshot.gameMedia.entries[p.base.key].playback};});
+   rows.push({mismatch,...row});
+  }
+  progressMetrics.push({case:'playback-receipt-exact',rows});
+  check(rows.every(row=>!row.ok&&row.requests===1&&row.next.start===(row.mismatch==='same revision already different'?20:8)),'a mismatched playback receipt confirmed or overwrote the current values');
+ });
+ await run('rejected playback does not replay its dependent queued draft',async()=>{
+  await beginWallpaperModeReceiptProbe('playback');
+  await page.evaluate(()=>{reverseChoose(15);reverseChoose(5);wallpaperModeReceiptProbe.requests[0].reject(Error('media-edit-conflict'));});
+  await page.waitForFunction(()=>!sharedWallpaperBusy||wallpaperModeReceiptProbe.requests.length>1);
+  const r=await wallpaperModeReceiptResult();
+  progressMetrics.push({case:'playback-dependency-rejected',r});
+  check(!r.busy&&!r.pending&&r.requests.length===1&&r.entry.playback.start===8,'a selection based on the rejected playback was replayed');
+ });
  await run('first wallpaper edit can register a new entry before settling its receipt',async()=>{
   const r=await page.evaluate(async()=>{const key='steam-570';delete snapshot.gameMedia.entries[key];selectedActionGame.gameMedia=null;const ok=await updateSharedWallpaper('mode',{mode:'static'});return {ok,entry:snapshot.gameMedia.entries[key],selected:selectedActionGame.gameMedia,busy:sharedWallpaperBusy,creates:reverseIO.calls.filter(x=>x.command==='mediaCreate').length,writes:reverseIO.calls.filter(x=>x.command==='mediaEdit').length};});progressMetrics.push({case:'write-first-registration',r});
   check(r.ok&&r.entry.key==='steam-570'&&r.entry.wallpaperMode==='static'&&r.selected.key===r.entry.key&&r.creates===1&&r.writes===1&&!r.busy,'receipt guard prevented a legitimate first media registration');

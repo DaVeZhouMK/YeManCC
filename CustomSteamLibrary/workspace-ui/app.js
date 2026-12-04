@@ -1429,7 +1429,7 @@ function syncOpenEditorMedia(){
   // Only media advances. Keep the existing draft, its unsaved fields and focus.
   game.gameMedia=next;editorArtworkRenderPending=true;
   const queued=sharedWallpaperPendingPlayback.get(key),owner=queued?.owner;
-  if(owner&&owner.executable===executable&&owner.dataRoot===editDraft.mediaDataRoot&&owner.entry?.key===next.key&&Number(owner.entry.appId||0)===Number(next.appId||0))owner.entry=next;
+  if(owner&&owner.executable===executable&&owner.dataRoot===editDraft.mediaDataRoot)advanceWallpaperPlayback(queued,next);
 }
 function applyLibrarySnapshot(next, options = {}) {
   if (!next || typeof next !== 'object') return;
@@ -5425,6 +5425,27 @@ function stopSharedWallpaperPreview(){const video=document.querySelector('#artwo
 const WALLPAPER_DEFAULT_PLAYBACK={start:8,end:38,fit:'cover'};
 const sharedWallpaperPendingPlayback=new Map();
 let sharedWallpaperActivePlayback=null;
+function sameWallpaperPlayback(a,b){
+  return Boolean(a&&b&&Number.isFinite(a.start)&&Number.isFinite(a.end)&&a.start===b.start&&a.end===b.end&&
+    (a.fit==='cover'||a.fit==='contain')&&a.fit===b.fit&&(a.startMode??'random')===(b.startMode??'random')&&
+    (a.startMode===undefined||a.startMode==='random'||a.startMode==='from-start')&&b.startMode!==null);
+}
+function sameWallpaperWriteOwner(a,b){
+  return a&&b&&a.key===b.key&&a.executable===b.executable&&a.dataRoot===b.dataRoot;
+}
+function sameWallpaperPlaybackBinding(a,b){
+  return a?.key&&a.key===b?.key&&!b.deleted&&a.appId===b.appId;
+}
+function advanceWallpaperPlayback(pending,entry,accepted){
+  const before=pending.owner.entry;
+  if(!sameWallpaperPlaybackBinding(before,entry)||!Number.isSafeInteger(before.bindingRevision)||
+    !Number.isSafeInteger(entry.bindingRevision)||entry.bindingRevision<before.bindingRevision)return false;
+  const ownPredecessor=accepted&&pending.predecessor===accepted&&
+    sameWallpaperPlayback(entry.playback,accepted.playback);
+  if(!ownPredecessor&&!sameWallpaperPlayback(before.playback??WALLPAPER_DEFAULT_PLAYBACK,entry.playback??WALLPAPER_DEFAULT_PLAYBACK))return false;
+  pending.owner.entry=entry;
+  return true;
+}
 // Old hosts return a durable media receipt without mapped preview URLs.
 // Reuse a preview only when its exact immutable asset descriptor is unchanged.
 function retainSharedWallpaperPreviews(owner,receipt){
@@ -5441,8 +5462,11 @@ function captureSharedWallpaperWrite(game=selectedActionGame){
   return {key:keyFor(game),executable:normalizedUiPath(game.primaryExecutable||''),dataRoot:normalizedUiPath(snapshot.dataRoot),target:{...sharedWallpaperTarget(game)},entry:game.gameMedia?{...game.gameMedia}:null};
 }
 function pendingSharedWallpaperPlayback(game=selectedActionGame){
-  const key=keyFor(game||{});
-  return sharedWallpaperPendingPlayback.get(key)?.playback||(sharedWallpaperActivePlayback?.owner.key===key?sharedWallpaperActivePlayback.playback:null);
+  if(!game||!sharedWallpaperActivePlayback&&!sharedWallpaperPendingPlayback.size)return null;
+  const key=keyFor(game),executable=normalizedUiPath(game.primaryExecutable||''),dataRoot=normalizedUiPath(snapshot.dataRoot);
+  const current=pending=>pending?.owner.key===key&&pending.owner.executable===executable&&pending.owner.dataRoot===dataRoot;
+  const queued=sharedWallpaperPendingPlayback.get(key);
+  return current(queued)?queued.playback:current(sharedWallpaperActivePlayback)?sharedWallpaperActivePlayback.playback:null;
 }
 function presentSharedWallpaperEditor(previewOnly=false){
   if(!libraryRenderAllowed()){editorArtworkRenderPending=true;return;}
@@ -5465,7 +5489,8 @@ function settleSharedWallpaperWrite(owner,receipt,submitted,previewOnly=false){
 }
 function applySharedWallpaperWrite(owner,entry,previewOnly=false){
   owner.entry=entry;
-  const queued=sharedWallpaperPendingPlayback.get(owner.key);if(queued)queued.owner.entry=entry;
+  const queued=sharedWallpaperPendingPlayback.get(owner.key);
+  if(sameWallpaperWriteOwner(queued?.owner,owner))advanceWallpaperPlayback(queued,entry);
   if(selectedActionGame&&keyFor(selectedActionGame)===owner.key&&normalizedUiPath(selectedActionGame.primaryExecutable||'')===owner.executable&&(!selectedActionGame.gameMedia?.key||selectedActionGame.gameMedia.key===entry.key)){selectedActionGame.gameMedia=entry;presentSharedWallpaperEditor(previewOnly);}
 }
 function wallpaperEffectiveRange(video,playback){
@@ -5555,7 +5580,11 @@ function queueSharedWallpaperPlayback(){
   const skip=document.getElementById('shared-wallpaper-skip');
   const start=skip.disabled?Number(previous.start)||0:Number(skip.value),length=Number(document.getElementById('shared-wallpaper-length').value);
   const startMode=document.getElementById('shared-wallpaper-start-mode').value;
-  sharedWallpaperPendingPlayback.set(owner.key,{owner,playback:{start,end:length?start+length:0,fit:previous.fit||'cover',startMode}});
+  const playback={start,end:length?start+length:0,fit:previous.fit||'cover',startMode};
+  if(sameWallpaperPlayback(previous,playback))return;
+  const active=sharedWallpaperActivePlayback;
+  const predecessor=sameWallpaperWriteOwner(active?.owner,owner)?active:null;
+  sharedWallpaperPendingPlayback.set(owner.key,{owner,playback,predecessor});
   presentSharedWallpaperEditor();
   void flushSharedWallpaperPlayback();
 }
@@ -5564,8 +5593,23 @@ async function flushSharedWallpaperPlayback(){
   const [key,pending]=sharedWallpaperPendingPlayback.entries().next().value;sharedWallpaperPendingPlayback.delete(key);
   sharedWallpaperActivePlayback=pending;
   let saved=false;
-  try{saved=await updateSharedWallpaper('playback',pending.playback,pending.owner);}
+  try{
+    const {owner,predecessor,playback}=pending;
+    const live=owner.entry?.key?snapshot.gameMedia?.entries?.[owner.entry.key]:null;
+    if(owner.dataRoot!==normalizedUiPath(snapshot.dataRoot)||predecessor&&!predecessor.saved||
+      owner.entry?.key&&(!live||!advanceWallpaperPlayback(pending,live,predecessor)))return;
+    if(sameWallpaperPlayback((live||owner.entry)?.playback??WALLPAPER_DEFAULT_PLAYBACK,playback)) {saved=true;return;}
+    saved=await updateSharedWallpaper('playback',playback,owner);
+  }
   finally{
+    pending.saved=saved;
+    // Later selections may contain optimistic values from this write. Do not
+    // replay them after its rejection or silently accept a third-party edit.
+    const queued=sharedWallpaperPendingPlayback.get(key);
+    if(queued?.predecessor===pending){
+      if(saved&&advanceWallpaperPlayback(queued,pending.owner.entry,pending))queued.predecessor=null;
+      else sharedWallpaperPendingPlayback.delete(key);
+    }
     sharedWallpaperActivePlayback=null;
     if(!saved&&!sharedWallpaperPendingPlayback.has(key)&&selectedActionGame&&keyFor(selectedActionGame)===key&&normalizedUiPath(selectedActionGame.primaryExecutable||'')===pending.owner.executable&&normalizedUiPath(snapshot.dataRoot)===pending.owner.dataRoot){
       showSharedWallpaperPlaybackFeedback('播放设置未保存，已恢复原设置。');
@@ -5580,7 +5624,19 @@ async function updateSharedWallpaper(action,extra={},owner=captureSharedWallpape
   try{
     const entry=owner.entry||await invoke('mediaCreate',owner.target);
     const next=await invoke('mediaEdit',{...entry,...extra,action});
-    if(settleSharedWallpaperWrite(owner,next,entry))renderCardOperationLibrary('shared-wallpaper-update-presentation');return true;
+    if(action==='playback'){
+      const expected={...extra,startMode:extra.startMode??entry.playback?.startMode};
+      const live=snapshot.gameMedia?.entries?.[entry.key];
+      if(!sameWallpaperPlaybackBinding(entry,next)||!Number.isSafeInteger(entry.bindingRevision)||
+        !Number.isSafeInteger(next.bindingRevision)||next.bindingRevision!==entry.bindingRevision+1||
+        !sameWallpaperPlayback(expected,next.playback)||live?.bindingRevision===next.bindingRevision&&
+        !sameWallpaperPlayback(expected,live.playback))throw new Error('播放设置未返回匹配的保存结果。');
+    }
+    const settled=settleSharedWallpaperWrite(owner,next,entry);
+    if(settled)renderCardOperationLibrary('shared-wallpaper-update-presentation');
+    // A newer observed state may be useful for rendering, but is not the
+    // receipt of this playback edit and cannot authorize a dependent write.
+    return action!=='playback'||settled&&owner.entry.bindingRevision===next.bindingRevision&&sameWallpaperPlayback(next.playback,owner.entry.playback);
   }catch(error){showError(error,libraryNotice);return false;}
   finally{
     // The optimistic mode belongs only to this submitted choice. Both an
