@@ -44,9 +44,9 @@ function extOf(name: string): string {
 }
 
 function sortNames(names: string[]): string[] {
-  return names
-    .slice()
-    .sort((a, b) => a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' }));
+  if (names.length < 2) return names.slice();
+  const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
+  return names.slice().sort(collator.compare);
 }
 
 function currentUrl(): string {
