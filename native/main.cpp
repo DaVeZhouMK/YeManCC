@@ -70266,11 +70266,16 @@ static int desktopMouseDispatch(const ymcc::desktopMouse::Event& e,const ymcc::d
         gui.hwndCapture&&!menuMode&&g_desktopMouseMapper.pointerButtonHeld()?activeCapturedTaskbar(gui):nullptr;
     // Activation, capture and menu ownership can arrive in either order,
     // before or after button-up. Only carry an existing gesture inside that taskbar.
-    const bool uncapturedHandoff=!gui.hwndCapture&&!gui.hwndMenuOwner&&!menuMode&&!(gui.flags&GUI_INMOVESIZE);
+    const auto taskbarMenuOwnerMatches=[](HWND owner,HWND root,DWORD thread){
+        return !owner||(GetAncestor(owner,GA_ROOT)==root&&GetWindowThreadProcessId(owner,nullptr)==thread);
+    };
+    const bool uncapturedHandoff=!gui.hwndCapture&&!menuMode&&!(gui.flags&GUI_INMOVESIZE);
     const HWND activeTaskbarHandoff=move&&c.explorer&&!c.pointerOnly&&!activeMatches&&gui.hwndActive&&
         uncapturedHandoff&&g_desktopMouseMapper.pointerContinuation()?
         desktopMouseShellChromeRoot(gui.hwndActive,true):nullptr;
-    const auto handoffThread=activeTaskbarHandoff?GetWindowThreadProcessId(gui.hwndActive,nullptr):0;
+    const auto activeTaskbarThread=activeTaskbarHandoff?GetWindowThreadProcessId(gui.hwndActive,nullptr):0;
+    const auto handoffThread=activeTaskbarThread&&taskbarMenuOwnerMatches(gui.hwndMenuOwner,activeTaskbarHandoff,activeTaskbarThread)?
+        activeTaskbarThread:0;
     if(!activeMatches&&!taskbarMenuActive&&!explorerGap&&!startMenuGap&&!activeTaskbarCapture&&!handoffThread)
         return deny(RouteFact::ActiveWindow);
     // The active taskbar menu is not a general capture grant, even if
@@ -70394,9 +70399,10 @@ static int desktopMouseDispatch(const ymcc::desktopMouse::Event& e,const ymcc::d
            (trackedMenu&&(current.hwndMenuOwner!=gui.hwndMenuOwner||
              !(current.flags&menuFlags)))||
            (activeTaskbarCapture&&((current.flags&menuFlags)||activeCapturedTaskbar(current)!=activeTaskbarCapture))||
-           (handoffThread&&(current.hwndMenuOwner||(current.flags&(menuFlags|GUI_INMOVESIZE))||
+           (handoffThread&&((current.flags&(menuFlags|GUI_INMOVESIZE))||
              desktopMouseShellChromeRoot(current.hwndActive,true)!=activeTaskbarHandoff||
-             GetWindowThreadProcessId(current.hwndActive,nullptr)!=handoffThread)))
+             GetWindowThreadProcessId(current.hwndActive,nullptr)!=handoffThread||
+             !taskbarMenuOwnerMatches(current.hwndMenuOwner,activeTaskbarHandoff,handoffThread))))
             return deny(RouteFact::GuiChangedAtHit);
         if(foregroundPopupGap&&(!desktopMousePopup(current.hwndCapture,menuThread,c.pid)||
            GetWindowThreadProcessId(current.hwndMenuOwner,nullptr)!=menuThread||

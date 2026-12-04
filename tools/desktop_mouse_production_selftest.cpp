@@ -619,6 +619,10 @@ int main(){
             hitAtStart=hwnd(51);onceAtHit=[]{capture=hwnd(99);};
             verify(step()&&moves==priorMoves+1&&onlyPositioning(),
                 "an uncaptured held handoff rejects foreign capture acquired during hit testing");
+            capture=nullptr;menuOwner=hwnd(51);
+            verify(step()&&moves==priorMoves+2&&onlyPositioning(),
+                "held A or X keeps positioning when the active taskbar publishes its menu owner before its menu flags");
+            menuOwner=nullptr;
             activePopup=capture=nullptr;cursor=priorCursor;
         }
         const auto beforeCapturedGap=moves, beforeCapturedGapWake=cursorWakeAttempts;
@@ -666,11 +670,22 @@ int main(){
             activePopup=hwnd(51);revokeAtHit=true;
             verify(step()&&moves==beforeHandoff+1&&onlyPositioning(),"uncaptured taskbar handoff cannot outlive the desktop lease");
             observedWindow=10;revokeAtHit=false;
+            menuOwner=hwnd(62);
+            verify(step()&&moves==beforeHandoff+1,"a menu owner on another GUI thread cannot qualify the handoff");
+            menuOwner=hwnd(52);
+            verify(step()&&moves==beforeHandoff+1,"a different taskbar cannot lend its menu owner to the handoff");
+            menuOwner=hwnd(51);onceAtHit=[]{menuOwner=hwnd(99);};
+            verify(step()&&moves==beforeHandoff+1,"a foreign menu owner arriving during hit testing stops the handoff");
+            menuOwner=nullptr;onceAtHit=[]{menuOwner=hwnd(51);};
+            verify(step()&&moves==beforeHandoff+2&&onlyPositioning(),
+                "a late matching menu owner without menu flags does not interrupt released A or X positioning");
+            verify(!desktopMouseDispatch(click,frame)&&!desktopMouseDispatch(scroll,frame)&&onlyPositioning(),
+                "an early menu owner does not authorize clicks or scroll");
             frame.pad.sThumbLX=0;
             verify(step(),"centering ends the old pointer gesture");
             frame.pad.sThumbLX=32767;
-            verify(step()&&moves==beforeHandoff+1,"an ambiguous taskbar handoff cannot start a new pointer gesture");
-            activePopup=nullptr;cursor=beforeCursor;
+            verify(step()&&moves==beforeHandoff+2,"an early menu owner cannot start a new pointer gesture");
+            activePopup=menuOwner=nullptr;cursor=beforeCursor;
         }
         activeMissing=false;capture=hwnd(55);menuOwner=hwnd(51);guiFlags=GUI_INMENUMODE|GUI_POPUPMENUMODE;
         const auto afterRelease=moves,afterReleasePackets=cursorWakeAttempts;
