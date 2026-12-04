@@ -12,6 +12,7 @@ import Toggle from '@/components/Toggle.vue';
 import SteamWallpaperPlaybackToggle from '@/components/SteamWallpaperPlaybackToggle.vue';
 import Dropdown from '@/components/Dropdown.vue';
 import { captureKeyFeedbackPopupActivation, sendKeyFeedback } from '@/bridge/keyFeedback';
+import { topGamepadModal } from '@/gamepad/controlScope';
 import {getUiSetting,setUiSettings} from '@/bridge/uiSettings';
 import {getSettingsRecoveryState} from '@/bridge/settingsRepository';
 import {sharedGameMedia,steamWallpaperEnabled,setSteamWallpaperEnabled} from '@/bridge/sharedGameMedia';
@@ -597,7 +598,20 @@ function refresh() {
   void flushAddonRefresh();
 }
 
-async function launch() {
+function captureSteamButtonFeedback(event: MouseEvent) {
+  const origin = captureKeyFeedbackPopupActivation(event);
+  if (!origin) return;
+  const target = event.currentTarget as HTMLElement;
+  const epoch = steamSectionFeedbackEpoch;
+  return () => {
+    if (epoch !== steamSectionFeedbackEpoch || !steamActive || !isUiVisible() ||
+        !target.isConnected || !target.getClientRects().length || getComputedStyle(target).visibility !== 'visible') return;
+    const modal = topGamepadModal(document);
+    if (!modal || modal.contains(target)) sendKeyFeedback('DefaultOk', target, origin);
+  };
+}
+
+async function launch(accepted?: () => void) {
   if (busy.value) return;
   stopSteamConfirmation();
   const intent = ++steamPowerIntent;
@@ -606,9 +620,10 @@ async function launch() {
   steamPowerPending = true; busy.value = true; steamPendingTarget.value = 'running';
   try {
     if (intent !== steamPowerIntent || !steamActive || !isUiVisible()) return;
-    await launchSteam({ userInitiated: true,
+    const dispatched = await launchSteam({ userInitiated: true,
       isCurrent: () => intent === steamPowerIntent && steamActive && isUiVisible() });
     if (intent !== steamPowerIntent || !steamActive || !isUiVisible()) return;
+    if (dispatched) accepted?.();
     // Command return is not proof Steam is running; this is a finite confirmation window.
     // Confirmation only reports the actual mode. Never send another mode command
     // later: the user may already have chosen desktop outside YMCC.
@@ -716,7 +731,7 @@ async function removeCustomAddon(addon: SteamCustomAddon) {
   }
 }
 
-async function switchSteamMode() {
+async function switchSteamMode(accepted?: () => void) {
   if (busy.value) return;
   stopSteamConfirmation();
   const original = steamUiState.value;
@@ -739,7 +754,8 @@ async function switchSteamMode() {
     // Preserve the clicked direction even if Steam changed externally while
     // reading. An already-completed target is a no-op, never an inverse toggle.
     if (state.mode === target) return;
-    await steamUi.switchMode(state, target, { userInitiated: true });
+    await steamUi.switchMode(state, target, { userInitiated: true,
+      onSubmitted: () => { if (intent === steamPowerIntent) accepted?.(); } });
     if (intent !== steamPowerIntent || !steamActive || !isUiVisible()) return;
     steamPendingTarget.value = target;
     busy.value = false;
@@ -752,12 +768,15 @@ async function switchSteamMode() {
     if (intent === steamPowerIntent && !steamChecking.value) finishSteamPower(intent);
   }
 }
-async function onSteamStateClick() {
+async function onSteamStateClick(event: MouseEvent) {
   if (busy.value || steamChecking.value) return;
+  const accepted = captureSteamButtonFeedback(event);
   const original = steamUiState.value;
   // Desktop/stopped/unknown keep their existing read-only status action.
   if (!steamRunKnown.value || !running.value || original?.mode !== 'bigpicture') {
-    await refreshSteamState();
+    const intent = steamPowerIntent;
+    const state = await refreshSteamState();
+    if (state?.known && intent === steamPowerIntent) accepted?.();
     return;
   }
   const intent = ++steamPowerIntent;
@@ -771,7 +790,8 @@ async function onSteamStateClick() {
       showNotice('Steam 运行状态或会话已改变，请按当前状态重试。'); return;
     }
     if (state.mode !== 'bigpicture') { showNotice('Steam 已不在大屏模式，已更新当前状态。'); return; }
-    await steamUi.showBigPicture(state, { userInitiated: true });
+    await steamUi.showBigPicture(state, { userInitiated: true,
+      onSubmitted: () => { if (intent === steamPowerIntent) accepted?.(); } });
   } catch (error) {
     if (intent === steamPowerIntent) showNotice('显示 Steam 大屏失败：' + (error as Error).message);
   } finally {
@@ -798,10 +818,11 @@ function steamActionText() {
   return '重新识别Steam模式';
 }
 // Stopped: explicit native launch. Running: explicit UI mode change only.
-async function toggleSteamPower() {
+async function toggleSteamPower(event: MouseEvent) {
   if (busy.value) return;
-  if (running.value) await switchSteamMode();
-  else await launch();
+  const accepted = captureSteamButtonFeedback(event);
+  if (running.value) await switchSteamMode(accepted);
+  else await launch(accepted);
 }
 
 async function refreshCustomLibrarySummary() {
@@ -947,6 +968,7 @@ onBeforeUnmount(() => {
         <button
           type="button"
           class="state-card steam-state-card"
+          data-key-feedback-own-cue
           data-gp-row="0"
           data-gp-col="0"
           :class="{ clickable: !busy && !steamChecking }"
@@ -966,6 +988,7 @@ onBeforeUnmount(() => {
         <button
           type="button"
           class="steam-power-button"
+          data-key-feedback-own-cue
           data-gp-row="0"
           data-gp-col="1"
           :disabled="busy"

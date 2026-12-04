@@ -790,6 +790,16 @@ export async function invoke(cmd:string,args:any={}){
   if(f?.deckyRepairHold)await new Promise<void>(resolve=>{f.releaseDeckyRepair=()=>{f.releaseDeckyRepair=null;resolve();};});
   return receipt;
  }
+ const steamSession=fixture()?.steamSessionFeedback;
+ if(steamSession?.hold===cmd&&(cmd!=='steam.uiState'||args.force===true)){
+  steamSession.hold=null;
+  steamSession.calls.push({cmd,...structuredClone(args)});
+  return new Promise(resolve=>{steamSession.release=(reply:any,state?:any)=>{
+   delete steamSession.release;
+   if(state)fixture().steamUiState=state;
+   resolve(reply);
+  };});
+ }
  if(cmd==='steam.ui.launch')return {ok:true,dispatched:true};
  if(fixture()?.wallpaperManualFeedback){
   const port=fixture().wallpaperManualFeedback;

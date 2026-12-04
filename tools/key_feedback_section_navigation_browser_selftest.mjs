@@ -2485,6 +2485,75 @@ async function monitorEditorFeedback(page,input,expected){
   await modal.waitFor({state:'detached'});
   assert.deepEqual(await sounds(),[],'Unmount never manufactures a closing cue');
 }
+async function steamSessionFeedback(page,input,expected){
+  const status=page.locator('.steam-state-card');
+  const powerButton=page.locator('.steam-power-button');
+  const active=button=>button.evaluate(el=>el===document.activeElement);
+  const sounds=()=>page.evaluate(()=>window.__sectionFeedback.sounds.slice());
+  const clear=()=>page.evaluate(()=>{window.__sectionFeedback.sounds.length=0;});
+  const hold=cmd=>page.evaluate(cmd=>{window.__fixture.steamSessionFeedback.hold=cmd;},cmd);
+  const held=()=>page.waitForFunction(()=>window.__fixture.steamSessionFeedback.release);
+  const release=(reply,state)=>page.evaluate(({reply,state})=>window.__fixture.steamSessionFeedback.release(reply,state),{reply,state});
+  const calls=()=>page.evaluate(()=>window.__fixture.steamSessionFeedback.calls.slice());
+  const settle=()=>page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
+  const desktop={known:true,running:true,mode:'desktop',pid:100,birth:'456',reason:''};
+  const stopped={known:true,running:false,mode:'stopped',pid:0,birth:'0',reason:''};
+  const bigpicture={...desktop,mode:'bigpicture'};
+  await status.locator('.sc-text').filter({hasText:'大屏Steam运行中'}).waitFor();
+  await page.evaluate(()=>{window.__fixture.steamSessionFeedback={calls:[]};});
+  await status.focus();
+  assert.deepEqual(await input('nav-right'),expected('BasicNav'));
+  assert.equal(await active(powerButton),true);
+  assert.deepEqual(await input('nav-left'),expected('BasicNav'));
+  assert.equal(await active(status),true);
+  await hold('steam.ui.showBigPicture');
+  assert.deepEqual(await input('confirm'),[],'A must not confirm before the Big Picture command receipt');
+  await held();
+  assert.deepEqual((await calls()).at(-1),{cmd:'steam.ui.showBigPicture',pid:100,birth:'456',userInitiated:true});
+  await release({ok:false,requestedMode:'bigpicture',commandSubmitted:true,reason:'steam-session-changed'});
+  await settle();assert.deepEqual(await sounds(),[]);
+
+  await hold('steam.ui.showBigPicture');await status.tap();await held();
+  assert.deepEqual(await sounds(),[]);
+  await release({ok:true,requestedMode:'bigpicture'});await settle();
+  assert.deepEqual(await sounds(),expected('DefaultOk'));
+
+  await hold('steam.ui.showBigPicture');await status.focus();assert.deepEqual(await input('confirm'),[]);await held();
+  await page.locator('[data-settings-section="integration"]').tap();
+  await page.locator('[data-settings-section="library"]').tap();await clear();
+  await release({ok:true,requestedMode:'bigpicture'});await settle();
+  assert.deepEqual(await sounds(),[],'A stale section cannot confirm a valid submission');
+
+  await hold('steam.uiMode.set');await powerButton.focus();assert.deepEqual(await input('confirm'),[]);await held();
+  assert.deepEqual((await calls()).at(-1),{cmd:'steam.uiMode.set',mode:'desktop',pid:100,birth:'456',userInitiated:true});
+  await release({ok:true,requestedMode:'desktop'},desktop);await settle();
+  assert.deepEqual(await sounds(),expected('DefaultOk'));
+  await status.locator('.sc-text').filter({hasText:'桌面Steam运行中'}).waitFor();
+
+  await hold('steam.uiState');await powerButton.focus();assert.deepEqual(await input('confirm'),[]);await held();
+  const before=(await calls()).length;
+  await release(bigpicture,bigpicture);await settle();
+  assert.deepEqual(await sounds(),[],'An independently completed mode change is not an action confirmation');
+  assert.equal((await calls()).length,before);
+  await status.locator('.sc-text').filter({hasText:'大屏Steam运行中'}).waitFor();
+
+  await hold('steam.uiMode.set');await powerButton.focus();assert.deepEqual(await input('confirm'),[]);await held();
+  await release({ok:true,requestedMode:'bigpicture'},desktop);await settle();
+  assert.deepEqual(await sounds(),[],'A mismatched action receipt does not sound even if the observation later matches');
+  await status.locator('.sc-text').filter({hasText:'桌面Steam运行中'}).waitFor();
+
+  await hold('steam.uiState');await status.focus();assert.deepEqual(await input('confirm'),[]);await held();
+  await release(stopped,stopped);await settle();
+  assert.deepEqual(await sounds(),expected('DefaultOk'),'An explicitly requested known status refresh confirms its own read');
+
+  await hold('steam.ui.launch');await powerButton.focus();assert.deepEqual(await input('confirm'),[]);await held();
+  await release({ok:true,alreadyRunning:true,dispatched:false});await settle();
+  assert.deepEqual(await sounds(),[],'Already running is not a new launch');
+  await hold('steam.ui.launch');await powerButton.tap();await held();
+  assert.deepEqual(await sounds(),[]);
+  await release({ok:true,alreadyRunning:false,dispatched:true},desktop);await settle();
+  assert.deepEqual(await sounds(),expected('DefaultOk'),'One confirmation for the accepted dispatch, not for later observation');
+}
 async function steamRepairFeedback(page,input,expected){
   const integration=page.locator('[data-settings-section="integration"]');
   const library=page.locator('[data-settings-section="library"]');
@@ -3872,7 +3941,7 @@ async function wallpaperPositionFeedback(page,input,expected){
 }
 try{
   browser=await chromium.launch({headless:true,executablePath:process.env.YMCC_UI_BROWSER_EXE||'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'});
-  for(const height of [720,800])for(const [route,mode] of [['/fan'],['/sleep'],['/settings'],['/settings','wallpaper-position'],['/settings','wallpaper-selection'],['/settings','theme-covered'],['/button-mapping'],['/button-mapping','shortcuts'],['/button-mapping','calibration'],['/touch-mouse'],['/gyro-motion'],['/schedule','dedicated'],['/schedule','top'],['/schedule','profile-create'],['/schedule','rules'],['/schedule','rules-edit'],['/schedule','simulation'],['/schedule','choices'],['/schedule','choices-conflicts'],['/schedule','choices-ccd'],['/rtss'],['/radial'],['/steam'],['/steam','wallpaper'],['/quick','scanner'],['/quick','trainer-feedback'],['/quick','game-speed'],['/quick','game-refresh'],['/quick','game-menu'],['/quick','game-controls'],['/quick','shell-handoff'],['/quick','opti'],['/quick','lossless'],['/quick','music'],['/quick','music-volume'],['/quick','launch-menu'],['/quick','display-topology']]){
+  for(const height of [720,800])for(const [route,mode] of [['/fan'],['/sleep'],['/settings'],['/settings','wallpaper-position'],['/settings','wallpaper-selection'],['/settings','theme-covered'],['/button-mapping'],['/button-mapping','shortcuts'],['/button-mapping','calibration'],['/touch-mouse'],['/gyro-motion'],['/schedule','dedicated'],['/schedule','top'],['/schedule','profile-create'],['/schedule','rules'],['/schedule','rules-edit'],['/schedule','simulation'],['/schedule','choices'],['/schedule','choices-conflicts'],['/schedule','choices-ccd'],['/rtss'],['/radial'],['/steam'],['/steam','wallpaper'],['/steam','session-actions'],['/quick','scanner'],['/quick','trainer-feedback'],['/quick','game-speed'],['/quick','game-refresh'],['/quick','game-menu'],['/quick','game-controls'],['/quick','shell-handoff'],['/quick','opti'],['/quick','lossless'],['/quick','music'],['/quick','music-volume'],['/quick','launch-menu'],['/quick','display-topology']]){
     if(routeFilter&&route!==routeFilter)continue;
     if(modeFilter&&mode!==modeFilter)continue;
     const name=`${route}${mode?' '+mode:''} 1280x${height}`;
@@ -3943,7 +4012,7 @@ try{
       if(route==='/fan'||route==='/sleep'||route==='/rtss'||route==='/radial'||route==='/settings'||route==='/steam'||mode==='shortcuts'||mode==='calibration'){
         if(route==='/fan')await fanCurveFeedback(page,input,expected);
         else if(route==='/sleep')await sleepControlFeedback(page,input,expected);
-        else if(route==='/steam')await (mode==='wallpaper'?steamWallpaperManualFeedback:steamRepairFeedback)(page,input,expected);
+        else if(route==='/steam')await (mode==='session-actions'?steamSessionFeedback:mode==='wallpaper'?steamWallpaperManualFeedback:steamRepairFeedback)(page,input,expected);
         else if(mode==='calibration')await calibrationFeedback(page,input,expected);
         else if(mode==='wallpaper-position')await wallpaperPositionFeedback(page,input,expected);
         else if(mode==='wallpaper-selection')await wallpaperSelectionFeedback(page,input,expected);
