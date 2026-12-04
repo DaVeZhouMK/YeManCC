@@ -7,7 +7,7 @@ import {screenTouchpadDefaults,validateScreenTouchpadPatch,screenTouchpadProfile
 import {customTouchDefaults,validCustomTouch,type CustomTouchState} from '@/bridge/customTouch';
 import { calibrationFeedbackCommand } from './calibrationFeedbackFixture';
 type CommitCustomTouch=(result?:Pick<CustomTouchState,'ok'|'reason'>,publish?:boolean)=>CustomTouchState;
-const customTouchMemory={config:customTouchDefaults(),editing:false,writes:[] as any[],failNext:false,
+const customTouchMemory={config:customTouchDefaults(),editing:false,writes:[] as any[],editRequests:[] as any[],failNext:false,failEdit:false,
  nextSet:undefined as ((commit:CommitCustomTouch)=>Promise<CustomTouchState>)|undefined,
  finish(positions:Record<string,Record<string,{x:number;y:number}>>={},save=true){if(save){this.config.positions=structuredClone(positions);this.writes.push(structuredClone(this.config));}this.editing=false;emitNativeEvent('customTouch.updated',customTouchRead());}};
 function customTouchRead():CustomTouchState{return {ok:true,scope:'global',config:structuredClone(customTouchMemory.config),editing:customTouchMemory.editing,outputReady:true,settingsSaved:false};}
@@ -231,7 +231,11 @@ export async function invoke(cmd:string,args:any={}){
   const nextSet=customTouchMemory.nextSet;customTouchMemory.nextSet=undefined;
   return nextSet?nextSet(commit):commit();
  }
- if(cmd==='customTouch.edit'){customTouchMemory.editing=args.action==='begin';const value=customTouchRead();emitNativeEvent('customTouch.updated',value);return value;}
+ if(cmd==='customTouch.edit'){
+  customTouchMemory.editRequests.push(structuredClone(args));
+  if(customTouchMemory.failEdit)return {...customTouchRead(),ok:false,reason:'custom-touch-editor-unavailable'};
+  customTouchMemory.editing=args.action==='begin';const value=customTouchRead();emitNativeEvent('customTouch.updated',value);return value;
+ }
  if(cmd==='lossless.watch')return true;
  if(cmd==='lossless.detect')return {known:true,running:losslessSeed&&losslessMemory.running,readable:false,pid:losslessMemory.running?731:0,processCreated:losslessMemory.stamp,path:losslessExe,button:'',status:'',reason:'UIA unavailable',configRevision:0};
  if(losslessSeed){

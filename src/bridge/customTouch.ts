@@ -1,6 +1,7 @@
 import {invoke,isNativeRuntime} from './ipc';
 import {CONTROLLER_SHORTCUT_ACTIONS} from './controllerShortcutRules';
 import type {KeyboardOutputKey} from './controllerKeyboardSequence';
+import type {keyFeedbackNativeActivation} from './keyFeedback';
 export interface CustomTouchKey {id:string;label:string;keys:KeyboardOutputKey[]}
 export interface CustomTouchConfig {version:1;enabled:boolean;gamepad:boolean;template:'steamdeck'|'ps5'|'xbox';buttonScale:number;stickScale:number;keys:CustomTouchKey[];positions:Record<string,Record<string,{x:number;y:number}>>}
 export interface CustomTouchState {ok:boolean;scope:'global';config:CustomTouchConfig;editing:boolean;outputReady:boolean;settingsSaved:boolean;reason?:string;error?:number}
@@ -22,7 +23,7 @@ export function customTouchSet(config:CustomTouchConfig,expected:CustomTouchConf
   if(JSON.stringify(preview)!==JSON.stringify(expected)||previewEditing)return Promise.reject(new Error('配置已变化，请重新打开页面'));
   preview=structuredClone(config);return Promise.resolve({...memoryState(),settingsSaved:true});
 }
-export function customTouchEdit(action:'begin'|'cancel'):Promise<CustomTouchState>{
-  if(isNativeRuntime)return invoke('customTouch.edit',{action});
+export function customTouchEdit(action:'begin'|'cancel',activation?:ReturnType<typeof keyFeedbackNativeActivation>):Promise<CustomTouchState>{
+  if(isNativeRuntime)return invoke('customTouch.edit',activation?{action,activation}:{action});
   previewEditing=action==='begin';return Promise.resolve(memoryState());
 }

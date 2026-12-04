@@ -6,7 +6,7 @@ import {customTouchDefaults,customTouchGet,customTouchSet,customTouchEdit,type C
 import {keyboardOutputKeyLabel,type KeyboardOutputKey} from '@/bridge/controllerKeyboardSequence';
 import {focusGamepadElement} from '@/gamepad/focus';
 import {on} from '@/bridge/ipc';
-import {captureKeyFeedbackActivationPower,captureKeyFeedbackPopupActivation,sendKeyFeedback,type KeyFeedbackScope} from '@/bridge/keyFeedback';
+import {captureKeyFeedbackActivationPower,captureKeyFeedbackPopupActivation,keyFeedbackNativeActivation,sendKeyFeedback,type KeyFeedbackScope} from '@/bridge/keyFeedback';
 import {isControlAvailable,topGamepadModal} from '@/gamepad/controlScope';
 import {isUiVisible} from '@/bridge/uiLifecycle';
 const root=ref<HTMLElement|null>(null),config=ref(customTouchDefaults()),stored=ref(customTouchDefaults());
@@ -101,7 +101,7 @@ async function resetPositions(event:MouseEvent){
   const origin=captureKeyFeedbackActivationPower(event);
   await confirmSaved(await update({positions:{}}),config=>Object.keys(config.positions).length===0,target,origin);
 }
-async function adjust(){if(disabled.value)return;busy.value=true;error.value='';try{const state=await customTouchEdit('begin');if(!state.ok)error.value='无法进入位置调整，请重试';else accept(state);}catch{error.value='无法进入位置调整，请重试';}finally{busy.value=false;}}
+async function adjust(event:MouseEvent){if(disabled.value||!ownsFeedback(event.currentTarget as HTMLElement))return;const activation=keyFeedbackNativeActivation(event);busy.value=true;error.value='';try{const state=await customTouchEdit('begin',activation);if(!state.ok)error.value='无法进入位置调整，请重试';else accept(state);}catch{error.value='无法进入位置调整，请重试';}finally{busy.value=false;}}
 let unsubscribe:(()=>void)|undefined;
 onMounted(()=>{unsubscribe=on<CustomTouchState>('customTouch.updated',state=>{if(state?.scope==='global'){published=state;accept(state);}});void load();});
 onBeforeUnmount(()=>{alive=false;++request;unsubscribe?.();if(editing.value)void customTouchEdit('cancel').catch(()=>{});});
@@ -114,7 +114,7 @@ onBeforeUnmount(()=>{alive=false;++request;unsubscribe?.();if(editing.value)void
       <div class="custom-key-list"><div v-for="(key,index) in config.keys" :key="key.id" class="custom-key-row"><span>按键 {{index+1}}</span><button type="button" class="btn custom-key-pick" :data-touch-key="key.id" :disabled="disabled||!config.enabled" data-key-feedback-own-cue @click="edit(key,$event)"><span>{{key.label}}</span><AppIcon name="keyboard"/></button><button type="button" class="btn custom-key-remove" :disabled="disabled||!config.enabled" :aria-label="'删除按键 '+(index+1)" data-key-feedback-own-cue @click="remove(key.id,$event)">×</button></div></div>
     </section>
     <section class="card custom-gamepad-card"><Toggle :model-value="config.gamepad" :disabled="disabled" label="触摸手柄按键" :commit="(value,accepted)=>commitSwitch('gamepad',value,accepted)"/><div class="custom-template-row"><span id="custom-touch-template-label">按键模板</span><div class="custom-template-tabs" role="group" aria-labelledby="custom-touch-template-label"><button v-for="option in templates" :key="option.value" type="button" :disabled="disabled" :aria-label="option.name" :aria-pressed="config.template===option.value" :data-touch-template="option.value" data-key-feedback-own-cue @click="commitTemplate(option.value,$event)">{{option.label}}</button></div></div><div class="custom-size-sliders"><Slider v-model="config.buttonScale" label="按键大小" :min="50" :max="150" :step="5" :accelerate="false" unit="%" :disabled="disabled" @commit="value=>update({buttonScale:value})"/><Slider v-model="config.stickScale" label="左右摇杆大小" :min="50" :max="150" :step="5" :accelerate="false" unit="%" :disabled="disabled||!config.gamepad" @commit="value=>update({stickScale:value})"/></div></section>
-    <section class="card custom-layout-card"><div class="custom-layout-actions"><button type="button" class="btn custom-layout-open" :disabled="disabled" @click="adjust">调整触控位置</button><button type="button" class="btn" data-reset-layout :disabled="disabled" data-key-feedback-own-cue @click="resetPositions">重置默认位置</button></div></section>
+    <section class="card custom-layout-card"><div class="custom-layout-actions"><button type="button" class="btn custom-layout-open" :disabled="disabled" data-key-feedback-own-cue @click="adjust">调整触控位置</button><button type="button" class="btn" data-reset-layout :disabled="disabled" data-key-feedback-own-cue @click="resetPositions">重置默认位置</button></div></section>
     <p v-if="error" class="custom-touch-error" role="alert">{{error}}</p>
     <ControllerOutputKeyboard v-if="picker" :action-id="picker.key.keys[0].actionId" :code="picker.key.keys[0].code" :initial-keys="picker.key.keys" :open-feedback="openFeedback" :commit-selection="chooseKeys" @close="picker=null"/>
   </div>

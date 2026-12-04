@@ -1503,6 +1503,23 @@ async function customTouchActions(page,input,expected,power){
   assert.deepEqual((await read()).config.keys.at(-1).keys.map(key=>key.code),['Insert','KeyS']);
   await release();await ready();assert.deepEqual(await sounds(),expected('DefaultOk'));
   assert.equal((await read()).writes,before+5);
+
+  const adjust=page.getByRole('button',{name:'调整触控位置'});
+  const requests=()=>page.evaluate(()=>structuredClone(window.__customTouchMemory.editRequests));
+  await reset.focus();assert.deepEqual(await input('nav-left'),expected('BasicNav'));assert.equal(await active(adjust),true);
+  await page.evaluate(()=>{window.__customTouchMemory.failEdit=true;});
+  assert.deepEqual(await input('confirm'),[],'The WebView never confirms the native editor prematurely');
+  await ready();assert.deepEqual(await requests(),[{action:'begin',activation:{document:'section-feedback',power}}]);
+  assert.match(await page.getByRole('alert').textContent(),/无法进入位置调整/);
+  assert.deepEqual(await input('confirm',[2,2,9]),[]);
+  assert.deepEqual((await requests()).at(-1),{action:'begin'},'Old input cannot borrow the current activation');
+  await page.evaluate(()=>{window.__customTouchMemory.failEdit=false;});
+  await clear();await adjust.tap();
+  assert.deepEqual((await requests()).at(-1),{action:'begin',activation:{document:'section-feedback',power}});
+  assert.deepEqual(await sounds(),[],'The existing native output owns the accepted handoff');
+  assert.equal(await adjust.isDisabled(),true);
+  await page.evaluate(()=>window.__customTouchMemory.finish({},false));await ready();
+  assert.equal((await read()).writes,before+5);
 }
 let browser;
 async function shortcutEditorFeedback(page,input,expected){

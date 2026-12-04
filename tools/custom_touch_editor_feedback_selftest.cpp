@@ -1,0 +1,134 @@
+// Real editor HWND and Win32 message dispatch on a private desktop. The save,
+// power and existing audio output ports are observed without device access.
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include "screen_touchpad_owner.h"
+#include <fstream>
+#include <thread>
+
+namespace ct = ymcc::customtouch;
+namespace pads = ymcc::screenpads;
+using ct::Json;
+using Power = ymcc::sleeppower::SharedPowerV1;
+static Power power;
+static Json cases=Json::array(), durable;
+static std::vector<std::wstring> cues;
+static std::vector<bool> ownerShows;
+static int writes=0;
+static bool passed=true, conflict=false;
+
+static void check(const char* name,bool ok){cases.push_back({{"name",name},{"ok",ok}});passed&=ok;}
+static bool heard(std::initializer_list<std::wstring> expected){
+    const bool matches=cues==std::vector<std::wstring>(expected);cues.clear();return matches;
+}
+static void pump(){MSG m;while(PeekMessageW(&m,nullptr,0,0,PM_REMOVE))DispatchMessageW(&m);}
+static HWND sample(int x,int y){return CreateWindowExW(0,L"STATIC",L"",WS_POPUP|WS_VISIBLE,x,y,60,60,nullptr,nullptr,pads::instance,nullptr);}
+static void key(WPARAM value){SendMessageW(ct::toolbar,WM_KEYDOWN,value,0);}
+static void pulse(WORD buttons,ULONGLONG now){ct::editorButtons(buttons,0,0,now);pump();ct::editorButtons(0,0,0,now+1);}
+static std::wstring inputDesktop(){
+    const HDESK h=OpenInputDesktop(0,FALSE,DESKTOP_READOBJECTS);wchar_t name[256]{};DWORD size=0;
+    if(h){GetUserObjectInformationW(h,UOI_NAME,name,sizeof(name),&size);CloseDesktop(h);}return name;
+}
+static void run(HDESK desktop){
+    if(!SetThreadDesktop(desktop)){check("private-desktop-assigned",false);return;}
+    pads::instance=GetModuleHandleW(nullptr);
+    const HWND owner=sample(60,60), summon=sample(200,200), rear=sample(300,220);
+    check("fixture-windows",owner&&summon&&rear);
+    if(!owner||!summon||!rear){if(owner)DestroyWindow(owner);if(summon)DestroyWindow(summon);if(rear)DestroyWindow(rear);return;}
+    pads::owner=owner;pads::buttonWindows[0]=summon;pads::buttonWindows[3]=rear;
+    ct::monitor={0,0,1280,800};ct::live=true;ct::config=durable=ct::defaults();
+    power.generation=7;power.suspendSerial=2;power.observedNotificationSequence=11;power.publicationRevision=12;
+    power.flags=ymcc::sleeppower::kKnown|ymcc::sleeppower::kHardwareAllowed;
+    ct::capturePower=[](Power& value){value=power;return ymcc::sleeppower::powerAdmitted(value);};
+    ct::powerCurrent=[](const Power& value){return ymcc::sleeppower::samePowerRevocation(value,power);};
+    ct::editorFeedback=[](std::wstring_view cue,const Power& value){
+        if(ymcc::sleeppower::samePowerRevocation(value,power))cues.emplace_back(cue);
+    };
+    ct::showOwner=[](bool show){ownerShows.push_back(show);};
+    ct::save=[](const Json& requested,const Json& expected){
+        ++writes;if(conflict||expected!=durable)return false;durable=requested;return true;
+    };
+    Power stale=power;--stale.observedNotificationSequence;
+    check("stale-open-admits-business-without-sound",ct::begin(&stale)&&heard({}));
+    const auto retired=ct::editorTicket;
+    check("programmatic-cancel-silent",ct::finish(false)&&heard({})&&writes==0);
+    check("open-exactly-once-after-visible",ct::begin(&power)&&IsWindowVisible(ct::toolbar)&&heard({L"ShowModal"}));
+    SendMessageW(ct::toolbar,ct::kEditorMessage,7,static_cast<LPARAM>(retired));
+    check("old-editor-ticket-no-action",heard({})&&ct::config==durable);
+    pulse(0x1000,20);
+    check("opening-held-A-cannot-save",ct::editing.load()&&heard({})&&writes==0);
+    pulse(0x0100,30);
+    check("LB-finds-visible-target",ct::selected=="summon-y"&&heard({L"BasicNav"}));
+    pulse(0x0200,40);
+    check("RB-includes-visible-rear-button",ct::selected=="native-rear-1"&&heard({L"BasicNav"}));
+    key(VK_RIGHT);
+    RECT r{};GetWindowRect(rear,&r);
+    check("key-right-moves-and-sounds-once",r.left==303&&heard({L"BasicNav"})&&writes==0);
+    SetWindowPos(rear,nullptr,1220,220,0,0,SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE);
+    const auto moved=ct::config;
+    key(VK_RIGHT);
+    check("clamped-direction-does-not-write-draft-or-sound",ct::config==moved&&heard({}));
+    SendMessageW(ct::toolbar,WM_COMMAND,MAKEWPARAM(3,BN_CLICKED),reinterpret_cast<LPARAM>(GetDlgItem(ct::toolbar,1)));
+    check("foreign-control-cannot-reset",ct::config==moved&&heard({}));
+    SendMessageW(GetDlgItem(ct::toolbar,3),BM_CLICK,0,0);
+    check("real-reset-button-only-changes-draft",ct::config["positions"].empty()&&heard({L"DefaultOk"})&&writes==0);
+    SendMessageW(GetDlgItem(ct::toolbar,3),BM_CLICK,0,0);
+    check("repeated-reset-silent",heard({})&&writes==0);
+    ct::layoutPointer(summon,"summon-y",WM_POINTERDOWN,1,4,4,false);
+    ct::layoutPointer(summon,"summon-y",WM_POINTERUPDATE,1,20,20,false);
+    check("touch-drag-sounds-only-at-release",heard({}));
+    const auto dragging=ct::config;
+    pulse(0x8,65);
+    check("handheld-direction-does-not-steal-drag",ct::config==dragging&&heard({}));
+    key(VK_RETURN);key('R');
+    check("save-and-reset-do-not-steal-drag",ct::editing.load()&&ct::config==dragging&&writes==0&&heard({}));
+    ct::layoutPointer(summon,"summon-y",WM_POINTERUP,1,4,4,false);
+    check("touch-release-sounds-once",heard({L"BasicNav"})&&writes==0);
+    ct::layoutPointer(rear,"native-rear-1",WM_POINTERDOWN,2,4,4,false);
+    ct::layoutPointer(rear,"native-rear-1",WM_POINTERUP,2,4,4,true);
+    check("touch-cancel-no-cue",heard({}));
+    conflict=true;
+    key(VK_RETURN);
+    check("save-conflict-keeps-editor-and-stays-silent",ct::editing.load()&&heard({})&&writes==1&&durable["positions"].empty());
+    conflict=false;
+    pulse(0x1000,90);
+    check("confirmed-save-exits-on-one-sound",!ct::editing.load()&&heard({L"DefaultOk"})&&writes==2&&durable==ct::config);
+    check("fresh-open",ct::begin(&power)&&heard({L"ShowModal"}));
+    SendMessageW(GetDlgItem(ct::toolbar,1),BM_CLICK,0,0);
+    check("unchanged-save-closes-without-writing",!ct::editing.load()&&heard({L"HideModal"})&&writes==2);
+    check("fresh-open-for-cancel",ct::begin(&power)&&heard({L"ShowModal"}));
+    key('R');
+    check("reset-before-cancel",heard({L"DefaultOk"}));
+    pulse(0,100);pulse(0x2000,101);
+    check("gamepad-B-restores-original-draft",!ct::editing.load()&&ct::config==durable&&heard({L"HideModal"})&&writes==2);
+    check("fresh-open-for-revocation",ct::begin(&power)&&heard({L"ShowModal"}));
+    key('R');check("reset-before-revocation",heard({L"DefaultOk"}));
+    ct::editorButtons(0,0,0,120);ct::editorButtons(0x1000,0,0,121);
+    ++power.observedNotificationSequence;++power.publicationRevision;
+    pump();key(VK_RETURN);
+    check("queued-gamepad-and-keyboard-after-revocation-cannot-save",ct::editing.load()&&heard({})&&writes==2);
+    pads::ownerOnSuspend();
+    check("power-retirement-discards-draft-without-restoring-window",!ct::editing.load()&&!ct::toolbar&&ct::config==durable&&heard({})&&writes==2&&!ownerShows.back());
+    check("fresh-scope-can-begin-and-close",ct::begin(&power)&&heard({L"ShowModal"}));
+    SendMessageW(ct::toolbar,WM_CLOSE,0,0);
+    check("explicit-native-close-only-dismisses",!ct::editing.load()&&heard({L"HideModal"})&&writes==2);
+    ct::finish(false,false);ct::live=false;
+    pads::owner=nullptr;pads::buttonWindows[0]=pads::buttonWindows[3]=nullptr;
+    DestroyWindow(rear);DestroyWindow(summon);DestroyWindow(owner);
+}
+
+int wmain(int argc,wchar_t** argv){
+    if(argc!=2)return 2;
+    const auto before=inputDesktop();
+    const auto name=L"YMCC_CustomTouchFeedback_"+std::to_wstring(GetCurrentProcessId());
+    HDESK desktop=CreateDesktopW(name.c_str(),nullptr,nullptr,0,GENERIC_ALL,nullptr);
+    if(!desktop)return 3;
+    std::thread worker(run,desktop);worker.join();
+    check("private-desktop-closed",CloseDesktop(desktop)!=FALSE);
+    check("active-input-desktop-unchanged",!before.empty()&&before==inputDesktop());
+    std::ofstream report(std::filesystem::path(argv[1]),std::ios::binary);
+    report<<Json{{"ok",passed},{"cases",cases},{"checks",cases.size()},{"realWin32Windows",true},
+        {"physicalInputs",false},{"realAudio",false},{"realSleep",false},{"realSettingsWrites",false}}.dump(2);
+    return passed?0:1;
+}

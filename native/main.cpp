@@ -79103,6 +79103,7 @@ static void keyFeedbackRequest(std::wstring_view cue,const ymcc::sleeppower::Sha
     if(!g_exitRequested.load(std::memory_order_acquire)) keyFeedbackOwner().request(cue,power);
 }
 static std::uint64_t g_keyFeedbackWindowEpoch=1; // UI thread only; distinct from overlay sessions and window recall.
+static bool g_customTouchEditorWindowTransfer=false; // UI thread, only during the synchronous owner transfer.
 static bool keyFeedbackPresentationMatches(const json& data) {
     // The original WebView is reparented to the carrier; its ordinary HWND stays hidden.
     const bool mainVisible=g_hwnd && gameOverlayMainPresented(g_hwnd);
@@ -87470,7 +87471,16 @@ static void reg_shell_app() {
     });
     ipc_on("customTouch.edit", [](const json& args) -> json {
         using namespace ymcc::customtouch;const auto action=args.value("action",std::string());
-        if(action=="begin"){setEditorTheme(ymSettingsSection("ui").value("theme",std::string("blue-black")));if(!begin())return {{"ok",false},{"reason","custom-touch-editor-unavailable"}};}
+        if(action=="begin"){
+            const auto activation=args.find("activation");
+            ymcc::sleeppower::SharedPowerV1 power;
+            const bool feedback=g_keyFeedbackSoundEnabled.load(std::memory_order_acquire)&&!g_keyFeedbackDocument.empty()&&
+                activation!=args.end()&&activation->is_object()&&activation->contains("document")&&
+                (*activation)["document"]==g_keyFeedbackDocument&&keyFeedbackPresentationMatches(*activation)&&
+                captureSharedPowerLifecycle(power)&&ymcc::keyfeedback::matchesPower(*activation,power);
+            setEditorTheme(ymSettingsSection("ui").value("theme",std::string("blue-black")));
+            if(!begin(feedback?&power:nullptr))return {{"ok",false},{"reason","custom-touch-editor-unavailable"}};
+        }
         else if(action=="cancel")finish(false);else return {{"ok",false},{"reason","invalid-custom-touch-editor-action"}};
         return state();
     });
@@ -108225,7 +108235,8 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         const bool visible = h == g_hwnd && IsWindowVisible(h) && !IsIconic(h);
         ymcc::sleeppower::SharedPowerV1 power;
         const bool edge = h == g_hwnd && std::exchange(presented,visible)!=visible && !g_gameOverlaySurface;
-        const bool admitted = edge && g_webviewReady && !g_webviewRecoveryInProgress && captureSharedPowerLifecycle(power);
+        const bool admitted = edge && !g_customTouchEditorWindowTransfer && g_webviewReady &&
+            !g_webviewRecoveryInProgress && captureSharedPowerLifecycle(power);
         const auto result = DefWindowProcW(h, m, w, l);
         if (edge && visible == (IsWindowVisible(h) && !IsIconic(h))) keyFeedbackOrdinaryWindowChanged(visible,power,admitted);
         return result;
@@ -116798,11 +116809,22 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, LPWSTR, int ns) {
             return ymSettingsWriteSection("customTouch",json::object(),[&](json& section,json& all){
                 // prepare receives a new output section; compare the locked durable document.
                 json current;if(!ymcc::customtouch::parse(all.value("customTouch",json::object()),ymcc::customtouch::defaults(),current)||current!=expected)return false;
+                if(ymcc::customtouch::editing.load()&&!ymcc::customtouch::editorPowerCurrent())return false;
                 section=next;return true;
             });
         };
         ymcc::customtouch::changed=[]{if(!g_exitRequested.load())ipc_emit("customTouch.updated",ymcc::customtouch::state());};
-        ymcc::customtouch::showOwner=[](bool show){if(g_exitRequested.load())return;if(show){showWindowAnimated(g_hwnd,SW_RESTORE,true);refocusWebView();}else ShowWindow(g_hwnd,SW_MINIMIZE);};
+        ymcc::customtouch::editorFeedback=[](std::wstring_view cue,const ymcc::sleeppower::SharedPowerV1& power){
+            if(g_keyFeedbackSoundEnabled.load(std::memory_order_acquire))keyFeedbackRequest(cue,power);
+        };
+        ymcc::customtouch::showOwner=[](bool show){
+            if(g_exitRequested.load())return;
+            struct Transfer {
+                const bool previous=std::exchange(g_customTouchEditorWindowTransfer,true);
+                ~Transfer(){g_customTouchEditorWindowTransfer=previous;}
+            } transfer;
+            if(show){showWindowAnimated(g_hwnd,SW_RESTORE,true);refocusWebView();}else ShowWindow(g_hwnd,SW_MINIMIZE);
+        };
         ymcc::customtouch::initialize(ymSettingsSection("customTouch"));
     }
     if (!g_fxSoundRecovery.start(fxSoundRecoveryEnabled(), [](const ymcc::fxsound::Attempt& result) {

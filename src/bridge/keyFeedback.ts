@@ -162,6 +162,16 @@ export function captureKeyFeedbackActivationPower(event?: MouseEvent | KeyboardE
 const silentFeedbackTarget = '[hidden], [inert], [aria-hidden="true"], [data-key-feedback-silent]';
 const silentNavigationTarget = '[hidden], [inert], [aria-hidden="true"], [data-key-feedback-silent]:not([data-key-feedback-silent="navigation-only"])';
 
+// The Native editor takes over presentation, so pass the activation, not a sound event.
+export function keyFeedbackNativeActivation(event: MouseEvent) {
+  const scope = captureKeyFeedbackActivationPower(event);
+  const target = event.currentTarget;
+  if (!scope || !(target instanceof Element) || target.closest(silentFeedbackTarget)) return undefined;
+  const [generation, suspendSerial, notificationSequence, overlay, , epoch] = scope;
+  return { document: feedbackDocument, power: [generation, suspendSerial, notificationSequence],
+    ...(overlay ? { overlay } : epoch ? { windowEpoch: epoch } : {}) };
+}
+
 export function sendKeyFeedback(cue: KeyFeedbackCue, target?: Element | null, origin?: KeyFeedbackScope | null): void {
   if (!soundAllowed || document.visibilityState === 'hidden' ||
       (target && (!target.isConnected || target.closest(cue === 'BasicNav' ? silentNavigationTarget : silentFeedbackTarget)))) return;
