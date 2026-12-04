@@ -59,7 +59,7 @@ constexpr std::array cues{
     Cue{23,L"CloseSideMenu",L"deck_ui_side_menu_fly_out.wav",CueIngress::Page},
     Cue{24,L"BasicNav",L"deck_ui_misc_10.wav",CueIngress::Page},
     Cue{25,L"FailedNav",L"deck_ui_bumper_end_02.wav",CueIngress::Page},
-    Cue{20,L"InnerTabs",L"deck_ui_tile_scroll.wav",CueIngress::Page}
+    Cue{20,L"InnerTabs",L"deck_ui_misc_08.wav",CueIngress::Page}
 };
 constexpr unsigned channels = 2, rate = 44100, frameBytes = 4;
 constexpr size_t maxAssetBytes = 384 * 1024;

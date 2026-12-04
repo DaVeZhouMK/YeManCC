@@ -16,7 +16,7 @@ $files = @(
     'deck_ui_slider_up.wav', 'deck_ui_slider_down.wav', 'deck_ui_tab_transition_01.wav',
     'deck_ui_default_activation.wav', 'deck_ui_side_menu_fly_in.wav',
     'deck_ui_side_menu_fly_out.wav', 'deck_ui_misc_10.wav', 'deck_ui_bumper_end_02.wav',
-    'deck_ui_tile_scroll.wav'
+    'deck_ui_misc_08.wav'
 )
 $destination = Join-Path $ProgramDirectory 'sounds/key-feedback'
 $missing = [System.Collections.Generic.List[string]]::new()
