@@ -351,7 +351,9 @@ const OutputPage=()=>outputMounted.value?h(OutputAction,{rule:outputRule,variant
 const wallpaperPosition=ref({x:98,y:50});
 const Wallpaper=()=>h('div',{style:'width:200px'},[h(BackgroundPreview,{opacity:.6,blur:0,theme:'dark',position:wallpaperPosition.value,
   mediaUrl:'data:image/svg+xml,'+encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="50" height="50"><rect width="50" height="50" fill="blue"/></svg>'),
-  'onUpdate:position':value=>wallpaperPosition.value=value,onChange:value=>f.actions.push(value)})]);
+  'onUpdate:position':value=>wallpaperPosition.value=value,onChange:(value,accepted)=>{
+    f.actions.push(value);accepted?.();
+  }})]);
 const LongName=()=>h('div',{style:'width:140px'},[h(OverflowGameName,{name:'A very long game name '.repeat(9)})]);
 const Form=()=>h('div',[
   h('input',{id:'range',type:'range',min:0,max:1,value:0}),
