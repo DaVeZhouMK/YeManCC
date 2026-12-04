@@ -13,6 +13,8 @@ enum class RouteFact : std::uint8_t {
     CursorUnknown, CursorHidden, CursorSuppressed, CursorVisible,
     WakeRouteChanged, WakeNotSubmitted, WakeRejected, WakeSubmitted,
     FeedSafety, FeedDeckProof, FeedFocus, FeedRelease, FeedGameProof, FeedSilence, FeedOverflow, MapperReset,
+    ProducerQueuedFrames, ProducerQueuedPointerFrames, ConsumerFrames, ConsumerPointerFrames,
+    ConsumerLeaseRejected, MoveDispatch, PositionSubmitted, PositionNoop,
     Count
 };
 
@@ -22,19 +24,27 @@ class RouteFacts {
         "guiChangedAtHit", "contextRevoked", "staleFrame", "sourceChanged", "positionRejected",
         "cursorUnknown", "cursorHidden", "cursorSuppressed", "cursorVisible",
         "wakeRouteChanged", "wakeNotSubmitted", "wakeRejected", "wakeSubmitted",
-        "feedSafety", "feedDeckProof", "feedFocus", "feedRelease", "feedGameProof", "feedSilence", "feedOverflow", "mapperReset"
+        "feedSafety", "feedDeckProof", "feedFocus", "feedRelease", "feedGameProof", "feedSilence", "feedOverflow", "mapperReset",
+        "producerQueuedFrames", "producerQueuedPointerFrames", "consumerFrames", "consumerPointerFrames",
+        "consumerLeaseRejected", "moveDispatch", "positionSubmitted", "positionNoop"
     };
     static_assert(names.size()==static_cast<std::size_t>(RouteFact::Count));
     std::array<std::atomic<std::uint32_t>,names.size()> counts_{};
-public:
-    static constexpr auto limit=std::numeric_limits<std::uint32_t>::max();
-
-    // One policy-worker writer, with live non-destructive reads from log export.
-    void record(RouteFact fact) noexcept {
+    void increment(RouteFact fact) noexcept {
         auto& count=counts_[static_cast<std::size_t>(fact)];
         const auto previous=count.load(std::memory_order_relaxed);
         if(previous!=limit)count.store(previous+1,std::memory_order_relaxed);
     }
+public:
+    static constexpr auto limit=std::numeric_limits<std::uint32_t>::max();
+
+    // Disjoint counters: the serialized reader records inbox pushes; the
+    // policy worker records consumption and dispatch. Exports are live reads.
+    void recordProducerQueue(bool pointing) noexcept {
+        increment(RouteFact::ProducerQueuedFrames);
+        if(pointing)increment(RouteFact::ProducerQueuedPointerFrames);
+    }
+    void record(RouteFact fact) noexcept {increment(fact);}
 
     template<class Json> Json snapshot() const {
         auto out=Json::object();
@@ -44,7 +54,7 @@ public:
 
     template<class Json> Json exportSnapshot(std::uint32_t pid,const Json& birth,
                                              bool detailEnabled,std::uint64_t tick) const {
-        return {{"schemaVersion",1},{"writerPid",pid},{"writerProcessCreation100ns",birth},
+        return {{"schemaVersion",2},{"writerPid",pid},{"writerProcessCreation100ns",birth},
             {"scope","current-process;opt-in-detail-periods;route-observations-not-device-or-visibility-proof"},
             {"detailEnabledAtSnapshot",detailEnabled},{"capturedAtTickMs",tick},{"counterLimit",limit},
             {"snapshotAtomicAcrossCounters",false},{"snapshotAtomicWithLogFiles",false},{"counts",snapshot<Json>()}};

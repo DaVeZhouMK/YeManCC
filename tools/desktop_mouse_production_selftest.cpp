@@ -169,6 +169,7 @@ static RECT modeledClip{-500,0,101,101};
 static bool guiReady=true,activeMissing=false,hasMonitor=true,advancingCursor=false,revokeAtHit=false,remapAtHit=false;
 static std::function<void()> onceAtHit,onceAtWake,onceAtCursorInfo,onceAtMetrics;
 static unsigned moves=0,cursorReads=0,guiReads=0;
+static bool positionSucceeds=true;
 static constexpr DWORD unsafePid=42,shellPid=43;
 static HWND shellWindow=hwnd(50),shellChildRoot=hwnd(51);
 static DWORD modelWindowOwner(HWND window,DWORD* out){
@@ -204,7 +205,7 @@ static HWND modelHit(POINT point){
     if(auto callback=std::exchange(onceAtHit,{}))callback();
     return hitAtStart&&point.x==cursor.x&&point.y==cursor.y?*hitAtStart:hit;
 }
-static BOOL modelSetCursor(int x,int y){cursor={x,y};++moves;return TRUE;}
+static BOOL modelSetCursor(int x,int y){if(!positionSucceeds)return FALSE;cursor={x,y};++moves;return TRUE;}
 static unsigned cursorWakePackets=0,cursorWakeAttempts=0;
 static bool cursorWakeSucceeds=true;
 static int modelMetrics(int field){
@@ -349,14 +350,28 @@ int main(){
         remapAtHit=false;--g_xinputSlotIdentityEpoch;
         activeMissing=true;onceAtHit=[]{capture=hwnd(99);};
         verify(!dispatch(move)&&fact("guiChangedAtHit")==1,"late recapture is distinguishable from initial capture");
-        activeMissing=false;capture=nullptr;g_domainLogEnabled[1]=false;
+        activeMissing=false;capture=nullptr;
+        const auto point=cursor;
+        const auto positions=moves;
+        const auto attempts=fact("moveDispatch");
+        positionSucceeds=false;
+        verify(!dispatch(move)&&fact("positionRejected")==1&&fact("positionSubmitted")==0,
+            "Windows positioning refusal is not a successful submission");
+        positionSucceeds=true;
+        verify(dispatch(move)&&fact("positionSubmitted")==1&&fact("moveDispatch")==attempts+2,
+            "normal positioning success is counted independently of movement dispatch");
+        cursor={modeledClip.right-1,modeledClip.bottom-1};
+        verify(dispatch(move)&&moves==positions+1&&fact("positionNoop")==1&&fact("positionSubmitted")==1,
+            "clipped no-op movement never counts as a Windows submission");
+        cursor=point;moves=positions;
+        g_domainLogEnabled[1]=false;
         const auto retained=routeFacts();
         guiReady=false;
         verify(!dispatch(move)&&routeFacts()==retained,"closing detail stops collection without clearing prior evidence");
         guiReady=true;
         const auto receipt=g_desktopMouseRouteFacts.exportSnapshot<json>(101, "134395000000000001", false, modeledTick);
         const auto parsed=json::parse(receipt.dump());
-        verify(parsed.at("writerPid")==101&&parsed.at("writerProcessCreation100ns")=="134395000000000001"&&
+        verify(parsed.at("schemaVersion")==2&&parsed.at("writerPid")==101&&parsed.at("writerProcessCreation100ns")=="134395000000000001"&&
             parsed.at("capturedAtTickMs")==modeledTick&&parsed.at("counts")==retained&&
             parsed.at("detailEnabledAtSnapshot")==false&&parsed.at("snapshotAtomicWithLogFiles")==false,
             "serialized diagnostic binds counters and opt-in state to an exact process lifetime");
@@ -1059,8 +1074,12 @@ int main(){
         }
         frame.tick=modeledTick;
         const auto wakes=cursorWakeAttempts;
+        const auto positions=moves;
+        onceAtMetrics=[]{++g_desktopMouseCursorEpoch;};
+        verify(desktopMouseDispatch(move,frame)==1&&!onceAtMetrics&&cursorWakeAttempts==wakes&&moves==positions+1,
+            "a visibility-only race cancels wake injection without dropping checked pointer movement");
         verify(desktopMouseDispatch(move,frame)==1&&cursorWakeAttempts==wakes+1,
-            "revocations before submission do not spend the next valid wake attempt");
+            "revocations and a visibility-only race do not spend the next valid wake attempt");
         cursorFlags=CURSOR_SHOWING;++g_desktopMouseCursorEpoch;modeledTick=xboxFrame.tick;
         verify(deckProof(DeckState::Clear,modeledTick),"restore qualification after late wake routing cases");
     }
@@ -1228,6 +1247,42 @@ int main(){
         ++g_desktopMouseFeedSession;
         g_desktopMouseFeeding.store(true);
     };
+    {
+        const auto savedTick=modeledTick;
+        armFocusCase(false);
+        const auto source=Source{71,1,Xbox,81,21,desktopMouseXboxSampleBinding(1,81,21)};
+        const auto feed=g_desktopMouseFeedSession.load();
+        auto offer=[&](const XINPUT_GAMEPAD& pad){desktopMousePhysicalFrame(pad,source,true,modeledTick,feed);};
+        XINPUT_GAMEPAD pad{};
+        const auto off=routeFacts();
+        offer(pad);desktopMousePump();
+        verify(routeFacts()==off,"sampler and mapper counters are off by default even when handing off a frame");
+        g_domainLogEnabled[1]=true;
+        const auto queued=fact("producerQueuedFrames"),consumed=fact("consumerFrames");
+        const auto queuedPointer=fact("producerQueuedPointerFrames"),consumedPointer=fact("consumerPointerFrames");
+        const auto positions=fact("positionSubmitted");
+        pad.sThumbLX=32767;
+        modeledTick+=16;offer(pad);
+        modeledTick+=16;offer(pad);
+        modeledTick+=16;offer(pad);
+        verify(fact("producerQueuedFrames")==queued+3&&fact("producerQueuedPointerFrames")==queuedPointer+3&&
+            fact("consumerFrames")==consumed,"queued pointer frames are visible before the policy worker consumes them");
+        desktopMousePump();
+        verify(fact("consumerFrames")==consumed+2&&fact("consumerPointerFrames")==consumedPointer+2&&
+            fact("positionSubmitted")==positions+2,"coalesced samples, fresh mapper arrivals and Windows submissions stay distinct");
+        pad={};pad.sThumbRX=32767;
+        modeledTick+=16;offer(pad);desktopMousePump();
+        verify(fact("consumerFrames")==consumed+3&&fact("producerQueuedFrames")==queued+4&&
+            fact("producerQueuedPointerFrames")==queuedPointer+3&&fact("consumerPointerFrames")==consumedPointer+2,
+            "scroll-only frames are not classified as pointer deflection");
+        const auto rejected=fact("consumerLeaseRejected");
+        const Frame retired{pad,source,modeledTick,g_desktopMouseContext.desktopBoundary-1,true};
+        g_desktopMouseInbox.push(retired,true);desktopMousePump();
+        verify(fact("consumerLeaseRejected")==rejected+1&&fact("consumerFrames")==consumed+3,
+            "retired inbox entries are counted separately and never passed to the mapper");
+        g_domainLogEnabled[1]=false;
+        desktopMouseDisarm();modeledTick=savedTick;
+    }
     {
         const auto normal=g_desktopMouseActiveProfile;
         const auto setRight=[&](int mode){

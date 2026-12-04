@@ -69,14 +69,16 @@ inline bool outside(SHORT x,SHORT y,int deadzone){
     return static_cast<std::int64_t>(x)*x+static_cast<std::int64_t>(y)*y>static_cast<std::int64_t>(d)*d;
 }
 struct StickInterest {
-    std::uint8_t deadzone=22,enabled=3;
+    std::uint8_t deadzone=22,modes=7; // low two bits: enabled; next two: pointer
     unsigned activeMask(const XINPUT_GAMEPAD& p) const noexcept {
-        return ((enabled&1u)&&outside(p.sThumbLX,p.sThumbLY,deadzone)?1u:0u)|
-            ((enabled&2u)&&outside(p.sThumbRX,p.sThumbRY,deadzone)?2u:0u);
+        return ((modes&1u)&&outside(p.sThumbLX,p.sThumbLY,deadzone)?1u:0u)|
+            ((modes&2u)&&outside(p.sThumbRX,p.sThumbRY,deadzone)?2u:0u);
     }
+    bool pointing(unsigned active) const noexcept {return ((modes>>2)&active)!=0;}
 };
 inline constexpr StickInterest stickInterest(const Profile& p) noexcept {
-    return {static_cast<std::uint8_t>(p.deadzone),static_cast<std::uint8_t>((p.left!=Disabled?1u:0u)|(p.right!=Disabled?2u:0u))};
+    return {static_cast<std::uint8_t>(p.deadzone),static_cast<std::uint8_t>((p.left!=Disabled?1u:0u)|(p.right!=Disabled?2u:0u)|
+        (p.left==Pointer?4u:0u)|(p.right==Pointer?8u:0u))};
 }
 enum SourceKind : unsigned { Xbox=1, MsiDinput=2 };
 struct Source {
@@ -118,7 +120,7 @@ public:
 
 struct SampleCadence {
     static constexpr std::uint64_t analogIntervalUs=15000;
-    struct Admission {bool edge=false,queue=false,active=false;};
+    struct Admission {bool edge=false,queue=false,active=false;unsigned activeSticks=0;};
     template<class MotionClock>
     Admission inspect(Frame& f,std::uint64_t session,StickInterest interest,MotionClock readMotion) const noexcept {
         const auto buttons=f.live?digital(f.pad):0;
@@ -128,7 +130,7 @@ struct SampleCadence {
         // Every delivered live frame shares the same clock; unchanged neutral/buttons need no timestamp.
         f.motionUs=f.live&&(edge||sticks)?readMotion():0;
         const auto time=f.motionTime();
-        return {edge,edge||(sticks&&time>=tick_&&time-tick_>=analogIntervalUs),buttons!=0||sticks!=0};
+        return {edge,edge||(sticks&&time>=tick_&&time-tick_>=analogIntervalUs),buttons!=0||sticks!=0,sticks};
     }
     void accepted(const Frame& f,std::uint64_t session,StickInterest interest) noexcept {
         session_=session;lease_=f.lease;tick_=f.motionTime();source_=f.source;sourceSerial_=f.sourceSerial;live_=f.live;

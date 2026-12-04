@@ -69661,6 +69661,8 @@ static void desktopMousePhysicalFrame(const XINPUT_GAMEPAD& pad,ymcc::desktopMou
            g_desktopMouseFeedSession.load(std::memory_order_relaxed)!=session)return;
         wake=g_desktopMouseInbox.push(frame,admission.edge);
     }
+    if(g_domainLogEnabled[1].load(std::memory_order_relaxed))
+        g_desktopMouseRouteFacts.recordProducerQueue(interest.pointing(admission.activeSticks));
     cadence.accepted(frame,session,interest);
     if(wake)g_mousePolicy.desktopSampleReady();
 }
@@ -70190,10 +70192,11 @@ static int desktopMouseDispatch(const ymcc::desktopMouse::Event& e,const ymcc::d
     using namespace ymcc::desktopMouse;
     // Always settle downs already submitted by this mapper, even after revocation.
     if(e.kind==Event::Up)return desktopMouseSend(e);
-    const auto& c=g_desktopMouseContext;
-    if(!c.desktop||!c.pid)return 0;
     const bool move=e.kind==Event::Move;
     const auto deny=[move](RouteFact fact){if(move)desktopMouseRecordRouteFact(fact);return 0;};
+    if(move)desktopMouseRecordRouteFact(RouteFact::MoveDispatch);
+    const auto& c=g_desktopMouseContext;
+    if(!c.desktop||!c.pid)return deny(RouteFact::ContextRevoked);
     const bool wheel=e.kind==Event::Wheel;
     const bool pointer=move||wheel||(e.kind==Event::Down&&e.action>=LeftClick&&e.action<=MiddleClick);
     if(c.pointerOnly&&!pointer)return 0;
@@ -70384,9 +70387,12 @@ static int desktopMouseDispatch(const ymcc::desktopMouse::Event& e,const ymcc::d
             const auto submitAt=GetTickCount64();
             if(!frame.fresh(submitAt))return deny(RouteFact::StaleFrame);
             if(!desktopMouseSourceCurrent(frame))return deny(RouteFact::SourceChanged);
-            if(cursorEpoch!=g_desktopMouseCursorEpoch.load(std::memory_order_acquire))return deny(RouteFact::WakeRouteChanged);
-            nextWakeAt=submitAt+125;
-            if(input){
+            // A visibility event invalidates the injection only. The live
+            // hit, GUI, desktop and source checks above still authorize positioning.
+            if(cursorEpoch!=g_desktopMouseCursorEpoch.load(std::memory_order_acquire)){
+                desktopMouseRecordRouteFact(RouteFact::WakeNotSubmitted);
+            }else if(input){
+                nextWakeAt=submitAt+125;
                 // Even a successful submission needs a fresh visibility read before retry.
                 if(--cursorObservation->wakeRemaining)cursorObservation->confirmAt=nextWakeAt;
                 if(SendInput(1,&*input,sizeof(INPUT))==1){desktopMouseRecordRouteFact(RouteFact::WakeSubmitted);return 1;}
@@ -70396,11 +70402,14 @@ static int desktopMouseDispatch(const ymcc::desktopMouse::Event& e,const ymcc::d
                 if(!frame.fresh(GetTickCount64()))return deny(RouteFact::StaleFrame);
                 if(!desktopMouseSourceCurrent(frame))return deny(RouteFact::SourceChanged);
             }else{
+                nextWakeAt=submitAt+125;
                 desktopMouseRecordRouteFact(RouteFact::WakeNotSubmitted);
             }
         }
-        if(target.x==start.x&&target.y==start.y)return 1;
-        return SetCursorPos(target.x,target.y)?1:deny(RouteFact::PositionRejected);
+        if(target.x==start.x&&target.y==start.y){desktopMouseRecordRouteFact(RouteFact::PositionNoop);return 1;}
+        if(!SetCursorPos(target.x,target.y))return deny(RouteFact::PositionRejected);
+        desktopMouseRecordRouteFact(RouteFact::PositionSubmitted);
+        return 1;
     }
     return desktopMouseSend(e);
 }
@@ -70481,7 +70490,10 @@ static void desktopMousePump() {
     const auto interest=stickInterest(p);
     for(size_t i=0;i<batch.size;++i){
         const auto& frame=batch.frames[i];
-        if(frame.lease!=c.desktopBoundary||frame.tick<g_desktopMouseArmedAt.load(std::memory_order_relaxed))continue;
+        if(frame.lease!=c.desktopBoundary||frame.tick<g_desktopMouseArmedAt.load(std::memory_order_relaxed)){
+            desktopMouseRecordRouteFact(RouteFact::ConsumerLeaseRejected);
+            continue;
+        }
         const auto now=GetTickCount64();
         const bool sourceCurrent=desktopMouseSourceCurrent(frame);
         if(!sourceCurrent||!frame.fresh(now)){
@@ -70501,7 +70513,14 @@ static void desktopMousePump() {
             if(resume)g_desktopMouseMapper.resumePointer(*pointer,started);
             continue;
         }
-        g_desktopMouseInputActive=frame.live&&(digital(frame.pad)||interest.activeMask(frame.pad));
+        const bool detail=g_domainLogEnabled[1].load(std::memory_order_relaxed);
+        const bool buttons=frame.live&&digital(frame.pad);
+        const auto sticks=frame.live&&(!buttons||detail)?interest.activeMask(frame.pad):0;
+        g_desktopMouseInputActive=buttons||sticks;
+        if(detail){
+            g_desktopMouseRouteFacts.record(RouteFact::ConsumerFrames);
+            if(interest.pointing(sticks))g_desktopMouseRouteFacts.record(RouteFact::ConsumerPointerFrames);
+        }
         if(!g_desktopMouseInputActive)desktopMouseSetCursorDemand(false);
         if(!g_desktopMouseMapper.frame(frame,p,c.pointerOnly,[&](const Event& e){return desktopMouseDispatch(e,frame);})){
             desktopMouseRecordRouteFact(RouteFact::MapperReset);
