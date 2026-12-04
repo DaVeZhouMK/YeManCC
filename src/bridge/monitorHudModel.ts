@@ -246,8 +246,9 @@ export interface MonitorOutputPreferences {
   ymcc: HudAppearance & { fields: HudMetricToggles; dataPresetVersion: 1; dataPreset: HudDataPresetId; dataPresetFields: Record<HudDataPresetId, HudMetricToggles>; fieldGroup: string }; rtssScale: number; rtssTemplate: RtssMonitorTemplate;
 }
 export type MonitorHudChoiceKey = keyof Pick<HudAppearance,
-  'visibility' | 'crosshair' | 'layout' | 'font' | 'fpsFont' | 'underlayPreset' | 'underlayImage'>;
+  'visibility' | 'crosshair' | 'layout' | 'font' | 'fpsFont' | 'underlayPreset'>;
 export type MonitorHudChoice = { [K in MonitorHudChoiceKey]-?: { key: K; value: NonNullable<HudAppearance[K]> } }[MonitorHudChoiceKey]
+  | { key: 'underlayImage'; from: string; value: string }
   | { key: 'dataPreset'; from: HudDataPresetId; value: HudDataPresetId };
 
 export function monitorHudChoiceContext(prefs: MonitorOutputPreferences) {
@@ -255,10 +256,17 @@ export function monitorHudChoiceContext(prefs: MonitorOutputPreferences) {
   return `${prefs.output}:${bank}:${prefs.ymccTemplateRevision ?? 0}:${prefs.ymccTemplateResets?.[bank] ?? 0}`;
 }
 
+export class MonitorUnderlayChanged extends Error {
+  constructor(readonly image: string) { super('监控背景图片已更改，请重新选择'); }
+}
+
 export function applyMonitorHudChoice(current: MonitorOutputPreferences, context: string, choice: MonitorHudChoice) {
   if (current.output !== 'ymcc' || monitorHudChoiceContext(current) !== context ||
       (choice.key === 'underlayImage' && current.ymcc.underlayPreset !== 'custom')) {
     throw Error('监控模板或图片模式已更改，请重新选择');
+  }
+  if (choice.key === 'underlayImage' && ((current.ymcc.underlayImage ?? '') !== choice.from || choice.value === choice.from)) {
+    throw new MonitorUnderlayChanged(current.ymcc.underlayImage ?? '');
   }
   if (choice.key === 'dataPreset') {
     const {ymcc} = current;

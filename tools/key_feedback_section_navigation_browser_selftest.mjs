@@ -3738,15 +3738,76 @@ async function monitorEditorFeedback(page,input,expected){
   assert.equal(await page.evaluate(()=>window.__monitorPreview.preferences.ymcc.underlay),'none');
   assert.deepEqual(await sounds(),expected('DefaultOk'),'Only the custom mode was accepted');
   const browse=modal.getByRole('button',{name:'选择图片',exact:true});
-  await page.evaluate(()=>{
+  const imageState=()=>page.evaluate(()=>({image:window.__monitorPreview.preferences.ymcc.underlayImage,
+    writes:window.__monitorWriteFixture.writes.length,opens:window.__fixture.monitorUnderlayPicker.opens}));
+  const pickerImage=color=>page.evaluate(color=>{
+    if (!color) { window.__fixture.monitorUnderlayPicker.png='';return; }
     const canvas=document.createElement('canvas');canvas.width=8;canvas.height=8;
-    const ctx=canvas.getContext('2d');ctx.fillStyle='red';ctx.fillRect(0,0,8,8);
+    const ctx=canvas.getContext('2d');ctx.fillStyle=color;ctx.fillRect(0,0,8,8);
     window.__fixture.monitorUnderlayPicker.png=canvas.toDataURL('image/png').split(',')[1];
-  });
-  await holdSave();await browse.tap();await held();await clear();await release(true);
+  },color);
+  await pickerImage('red');
+  await picture.focus();
+  assert.deepEqual(await input('nav-right'),expected('BasicNav'));
+  assert.equal(await active(browse),true,'Right reaches the explicit picture picker');
+  await holdSave();
+  assert.deepEqual(await input('confirm'),[],'A must not confirm before the image is saved');
+  await held();assert.deepEqual(await sounds(),[]);await release(true);
   await page.waitForFunction(()=>window.__monitorPreview.preferences.ymcc.underlay==='custom');
-  assert.equal(await page.evaluate(()=>window.__fixture.monitorUnderlayPicker.opens),2);
-  assert.deepEqual(await sounds(),[],'Import must not replay the dropdown acceptance');
+  await browse.waitFor();
+  const red=await imageState();
+  assert.equal(red.opens,2);
+  assert.deepEqual(await sounds(),expected('DefaultOk'),'Explicit A confirms only its own import');
+
+  const importTouch=async(color,reply)=>{
+    await pickerImage(color);await clear();await holdSave();await browse.tap();await held();
+    assert.deepEqual(await sounds(),[],'Touch also waits for its own receipt');
+    if(reply==='mismatch')await page.evaluate(()=>{window.__monitorWriteFixture.mismatch=true;});
+    await release(reply!=='reject');await browse.waitFor();
+  };
+  await importTouch('green','saved');
+  const green=await imageState();
+  assert.notEqual(green.image,red.image);assert.equal(green.writes,red.writes+1);
+  assert.deepEqual(await sounds(),expected('DefaultOk'),'Touch uses the same single confirmation');
+  for(const color of ['green',null]){
+    const before=await imageState();
+    await pickerImage(color);await clear();await browse.tap();await browse.waitFor();
+    assert.deepEqual(await imageState(),{...before,opens:before.opens+1},'Duplicate and cancel must not write');
+    assert.deepEqual(await sounds(),[]);
+  }
+  await importTouch('white','reject');assert.deepEqual(await sounds(),[]);
+  assert.equal((await imageState()).image,green.image);
+  await importTouch('white','mismatch');assert.deepEqual(await sounds(),[]);
+  assert.equal((await imageState()).image,green.image);
+
+  await pickerImage('white');await clear();await holdSave();await browse.tap();await held();
+  await page.evaluate(image=>{const p=structuredClone(window.__monitorPreview.preferences);
+    p.ymcc.underlayImage=image;return window.__monitorSetPreferences(p);
+  },red.image);
+  await release(true);await browse.waitFor();
+  assert.equal((await imageState()).image,red.image,'A queued import cannot overwrite a newer saved picture');
+  assert.deepEqual(await sounds(),[],'Same-field conflict cannot confirm');
+
+  await pickerImage('white');await clear();await holdSave();await browse.tap();await held();
+  await page.evaluate(()=>{const cover=document.createElement('div');cover.id='monitor-underlay-cover';cover.dataset.gpModal='';cover.style='position:fixed;inset:0;z-index:99999';document.body.append(cover);});
+  await release(true);await browse.waitFor();
+  assert.notEqual((await imageState()).image,red.image,'A committed import may still take effect when covered');
+  assert.deepEqual(await sounds(),[],'The covered editor cannot confirm late');
+  await page.locator('#monitor-underlay-cover').evaluate(el=>el.remove());
+
+  // A background mode change with its own auto-opened file must not confirm twice.
+  await picture.focus();assert.deepEqual(await input('confirm'),expected('DefaultOk'));
+  await clear();
+  await list.getByRole('option',{name:'不使用',exact:true}).tap();
+  await page.waitForFunction(()=>window.__monitorPreview.preferences.ymcc.underlayPreset==='none');
+  assert.deepEqual(await sounds(),expected('DefaultOk'));
+  await pickerImage('blue');await picture.focus();assert.deepEqual(await input('confirm'),expected('DefaultOk'));
+  const beforeMode=await imageState();
+  await clear();await list.getByRole('option',{name:'自定义图片',exact:true}).tap();
+  await page.waitForFunction(image=>window.__monitorPreview.preferences.ymcc.underlayImage!==image,beforeMode.image);
+  await browse.waitFor();
+  assert.equal((await imageState()).writes,beforeMode.writes+2);
+  assert.deepEqual(await sounds(),expected('DefaultOk'),'The mode owns the only cue for the combined path');
   await page.evaluate(()=>{delete window.__fixture.monitorUnderlayPicker;});
   await fit.focus();
   assert.deepEqual(await input('confirm'),[],'The selected preview mode is a no-op');

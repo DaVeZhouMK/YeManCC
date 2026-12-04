@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { captureKeyFeedbackActivationPower, captureKeyFeedbackPopupActivation, feedbackOnChange, feedbackOnSwitch, sendKeyFeedback, type KeyFeedbackScope } from '@/bridge/keyFeedback';
+import { captureKeyFeedbackAction, captureKeyFeedbackActivationPower, captureKeyFeedbackPopupActivation, feedbackOnChange, feedbackOnSwitch, sendKeyFeedback, type KeyFeedbackScope } from '@/bridge/keyFeedback';
 // [AI:USER:MONITOR] “显示监控”控制显示，“弹出提示”独立；切自定义/RTSS→使用选中的输出，切页不等于关闭监控。
 // 编辑→修改当前模板；返回→回到监控页。缺数据如实显示未知/无数据，不能把预览、期望转速或TDP上限当实测。
 // 输出恢复与失败状态按实际结果呈现；具体协调读 bridge/monitorOutputCoordinator.ts，UI/手柄共性见 [AI:UI:*]。
@@ -22,7 +22,7 @@ import { focusGamepadElement } from '@/gamepad/focus';
 import { isControlAvailable, topGamepadModal } from '@/gamepad/controlScope';
 import { HUD_DEFAULT_TEMPLATE_SCALES, HUD_TEXT_SCALE_MAX, HUD_TEMPLATES, switchMonitorHudTemplate, resetMonitorHudTemplate, type HudTemplateId, HUD_CROSSHAIRS, HUD_VISIBILITIES, HUD_UNDERLAY_PRESETS, HUD_DATA_PRESETS, hudDataPresetFields, type HudDataPresetId, hudMetricControlLabel, HUD_METRICS, HUD_LAYOUTS, HUD_FONTS, HUD_FPS_FONTS, isHorizontalHudLayout, isVerticalHudLayout, selectableMonitorOutput, monitorOutputChoice, RTSS_MONITOR_TEMPLATES, MONITOR_OUTPUTS, makeHudFixture, hudFromUniformSnapshot, normalizeMonitorOutput, type HudMetricId, type HudAppearance, type HudData } from '@/bridge/monitorHudModel';
 import { readMonitorOutputPreferences, saveMonitorOutputPreferences, saveMonitorHudChoice, onMonitorOutputPreferencesChanged, readMonitorOutputRuntime, monitorOutputCoordinator, onMonitorHudAvailability } from '@/bridge/monitorOutput';
-import { monitorHudChoiceContext, matchesMonitorHudChoice, type MonitorHudChoice } from '@/bridge/monitorHudModel';
+import { monitorHudChoiceContext, matchesMonitorHudChoice, MonitorUnderlayChanged, type MonitorHudChoice } from '@/bridge/monitorHudModel';
 import { setRtssZoom } from '@/bridge/yeman';
 import { subscribeMonitorSnapshot, subscribeMonitorTdpState, type MonitorSnapshotView, type TdpRuntimeSnapshot } from '@/bridge/monitorData';
 import type { AppliedMonitorOutput } from '@/bridge/monitorOutputCoordinator';
@@ -242,6 +242,10 @@ function commitHudChoice(choice: MonitorHudChoice, accepted?: () => void, admit?
       }
     } catch (error) {
       if (active && epoch === feedbackEpoch && (!admit || admit())) {
+        if (error instanceof MonitorUnderlayChanged && choice.key === 'underlayImage' && monitorHudChoiceContext(prefs) === context &&
+            prefs.ymcc.underlayPreset === 'custom' && (prefs.ymcc.underlayImage ?? '') === choice.from) {
+          Object.assign(prefs, normalizeMonitorOutput({...prefs, ymcc: {...prefs.ymcc, underlayImage: error.image}}));
+        }
         status.value = '保存失败：' + (error instanceof Error ? error.message : String(error));
         failed.value = true;
       }
@@ -332,11 +336,12 @@ function fpsEmphasis(value: boolean, accepted: () => void) {
 }
 const underlayInput = ref<HTMLInputElement | null>(null), underlayImporting = ref(false), underlayPicking = ref(false), underlayError = ref('');
 const underlayBusy = computed(() => underlayPicking.value || underlayImporting.value);
-type UnderlayPicker = { context: string; epoch: number; modeSaved?: Promise<boolean> };
+type UnderlayPicker = { context: string; epoch: number; from: string; modeSaved?: Promise<boolean>; accepted?: () => void };
 let browserUnderlayPicker: UnderlayPicker | undefined;
-function openUnderlayPicker() {
+function openUnderlayPicker(event: MouseEvent) {
   if (loading.value || busy.value || underlayBusy.value) return;
-  void showUnderlayPicker({context: monitorHudChoiceContext(prefs), epoch: feedbackEpoch});
+  void showUnderlayPicker({context: monitorHudChoiceContext(prefs), epoch: feedbackEpoch,
+    from: prefs.ymcc.underlayImage ?? '', accepted: captureKeyFeedbackAction(event)});
 }
 async function showUnderlayPicker(request: UnderlayPicker) {
   // Native A uses a programmatic click, without browser user activation.
@@ -352,16 +357,22 @@ async function showUnderlayPicker(request: UnderlayPicker) {
 function chooseUnderlay(value: string | number, accepted: () => void) {
   const preset = HUD_UNDERLAY_PRESETS.find(item => item.value === value)?.value;
   if (!preset || underlayBusy.value) return;
-  const modeSaved = commitHudChoice({key: 'underlayPreset', value: preset}, accepted);
+  const autoPick = preset === 'custom';
+  const modeSaved = commitHudChoice({key: 'underlayPreset', value: preset}, autoPick ? undefined : accepted);
   if (!modeSaved) return;
   underlayError.value = '';
   // Keep the browser's original user activation. The returned file still needs
   // the accepted custom mode, in the same template, before it can be imported.
-  if (preset === 'custom') void showUnderlayPicker({context: monitorHudChoiceContext(prefs), epoch: feedbackEpoch, modeSaved});
+  if (autoPick) {
+    const picking = showUnderlayPicker({context: monitorHudChoiceContext(prefs), epoch: feedbackEpoch,
+      from: prefs.ymcc.underlayImage ?? '', modeSaved});
+    // The picker temporarily disables the dropdown that owns the mode cue.
+    void Promise.all([modeSaved, picking]).then(([saved]) => { if (saved) accepted(); });
+  }
 }
 async function importUnderlay(event: Event) {
   const input = event.target as HTMLInputElement, file = input.files?.[0]; input.value = '';
-  const request = browserUnderlayPicker ?? {context: monitorHudChoiceContext(prefs), epoch: feedbackEpoch};
+  const request = browserUnderlayPicker ?? {context: monitorHudChoiceContext(prefs), epoch: feedbackEpoch, from: prefs.ymcc.underlayImage ?? ''};
   browserUnderlayPicker = undefined;
   if (file) await importUnderlayFile(file, request);
 }
@@ -373,8 +384,9 @@ async function importUnderlayFile(file: File, request: UnderlayPicker) {
     const current = () => active && request.epoch === feedbackEpoch && monitorHudChoiceContext(prefs) === request.context && prefs.ymcc.underlayPreset === 'custom';
     if (!current()) return;
     const image = await prepareHudUnderlayFile(file);
+    if (image === request.from) return;
     await hudChoiceWork;
-    if (current()) await commitHudChoice({key: 'underlayImage', value: image});
+    if (current()) await commitHudChoice({key: 'underlayImage', from: request.from, value: image}, request.accepted, current);
   }
   catch (error) { underlayError.value = error instanceof Error ? error.message : '图片导入失败'; }
   finally { underlayImporting.value = false; }
@@ -580,7 +592,7 @@ defineExpose({ flushEdits });
     </section></div></template><template #appearance><section class="card appearance-card">
           <h3 class="card-title">{{ editingTemplate }}模板 外观</h3>
           <div class="monitor-select-grid">
-            <div class="monitor-image-underlay monitor-image-underlay--top"><span class="monitor-underlay-label">图片背景</span><div class="monitor-underlay-actions"><Dropdown :model-value="prefs.ymcc.underlayPreset ?? 'none'" :options="HUD_UNDERLAY_PRESETS" aria-label="图片背景" width="100%" color="accent" :disabled="loading || busy || underlayBusy" :gp-row="2" :gp-col="0" :commit="chooseUnderlay" /><button v-if="prefs.ymcc.underlayPreset === 'custom'" type="button" class="action-btn" :disabled="loading || busy || underlayBusy" data-gp-row="2" data-gp-col="1" @click="openUnderlayPicker">{{ underlayPicking ? '选择中…' : underlayImporting ? '导入中…' : '选择图片' }}</button></div><span v-if="underlayError" class="monitor-underlay-error" role="alert">{{ underlayError }}</span></div>
+            <div class="monitor-image-underlay monitor-image-underlay--top"><span class="monitor-underlay-label">图片背景</span><div class="monitor-underlay-actions"><Dropdown :model-value="prefs.ymcc.underlayPreset ?? 'none'" :options="HUD_UNDERLAY_PRESETS" aria-label="图片背景" width="100%" color="accent" :disabled="loading || busy || underlayBusy" :gp-row="2" :gp-col="0" :commit="chooseUnderlay" /><button v-if="prefs.ymcc.underlayPreset === 'custom'" type="button" class="action-btn" :disabled="loading || busy || underlayBusy" data-gp-row="2" data-gp-col="1" data-key-feedback-own-cue @click="openUnderlayPicker">{{ underlayPicking ? '选择中…' : underlayImporting ? '导入中…' : '选择图片' }}</button></div><span v-if="underlayError" class="monitor-underlay-error" role="alert">{{ underlayError }}</span></div>
             <label><span>监控样式</span><Dropdown :model-value="prefs.ymcc.layout" :options="HUD_LAYOUTS" aria-label="监控样式" width="100%" color="accent" :disabled="loading || busy" :gp-row="2" :gp-col="2" :commit="chooseHudLayout" /></label>
           </div>
           <div class="monitor-fps-emphasis" v-if="prefs.output === 'ymcc'"><Toggle :model-value="prefs.ymcc.fpsEmphasis !== false" label="FPS 突出显示" :disabled="loading || busy" :gp-row="4" :gp-col="0" :commit="fpsEmphasis" /></div>
