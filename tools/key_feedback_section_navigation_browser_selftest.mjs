@@ -4885,6 +4885,51 @@ async function reachByDirection(page,input,expected,anchor,target,directions){
   }
   assert.fail('Direction did not reach '+await target.textContent());
 }
+async function shortcutPagerFeedback(page,input,expected){
+  const card=page.locator('.shortcuts-card'), rules=card.locator('.shortcut-toggle');
+  const next=card.getByRole('button',{name:/下一页/}), previous=card.getByRole('button',{name:/上一页/});
+  const label=card.locator('.shortcut-pager span'), first=rules.first();
+  const clear=()=>page.evaluate(()=>{window.__sectionFeedback.sounds.length=0;});
+  const sounds=()=>page.evaluate(()=>window.__sectionFeedback.sounds.slice());
+  const snapshot=()=>page.evaluate(()=>window.__shortcutFixture.read().input);
+  const landed=async number=>{
+    assert.match(await label.innerText(),new RegExp(`第 ${number}/2 页`));
+    assert.ok(await first.evaluate(el=>el===document.activeElement),'First control receives actual focus after page change');
+  };
+  await next.waitFor();
+  const before=await snapshot();
+  assert.equal(await previous.isDisabled(),true);
+  await reachByDirection(page,input,expected,rules.last(),next,['down','down']);
+  assert.deepEqual(await input('confirm'),expected('DefaultOk'));
+  await landed(2);
+  assert.equal(await next.isDisabled(),true);
+  await clear();await next.evaluate(el=>el.click());assert.deepEqual(await sounds(),[]);
+
+  await reachByDirection(page,input,expected,first,previous,['down','down']);
+  assert.deepEqual(await input('confirm'),expected('DefaultOk'));
+  await landed(1);
+  assert.deepEqual(await input('back'),expected('BasicNav'));
+  assert.ok(await page.locator('[data-controller-section=controller]').evaluate(el=>el===document.activeElement));
+
+  await clear();await next.tap();await landed(2);assert.deepEqual(await sounds(),expected('DefaultOk'));
+  await clear();await previous.tap();await landed(1);assert.deepEqual(await sounds(),expected('DefaultOk'));
+  await next.focus();assert.deepEqual(await input('confirm',[2,2,9]),[]);await landed(2);
+  await page.evaluate(()=>{window.__sectionFeedback.setSound(false);});
+  await clear();await previous.tap();await landed(1);assert.deepEqual(await sounds(),[]);
+  await page.evaluate(()=>{window.__sectionFeedback.setSound(true);});
+
+  await next.focus();
+  await page.evaluate(()=>{
+    const cover=document.createElement('div');cover.id='shortcut-pager-cover';cover.dataset.gpModal='';
+    cover.style.cssText='position:fixed;inset:0;z-index:99999';document.body.append(cover);
+  });
+  assert.deepEqual(await input('confirm'),[]);
+  await next.evaluate(el=>el.click());
+  assert.match(await label.innerText(),/第 1\/2 页/);
+  assert.deepEqual(await sounds(),[]);
+  await page.locator('#shortcut-pager-cover').evaluate(el=>el.remove());
+  assert.deepEqual(await snapshot(),before,'Pagination cannot change shortcut settings');
+}
 async function explicitReadsFeedback(page,input,expected){
   const clear=()=>page.evaluate(()=>{window.__sectionFeedback.sounds.length=0;});
   const sounds=()=>page.evaluate(()=>window.__sectionFeedback.sounds.slice());
@@ -5366,7 +5411,7 @@ async function wallpaperPositionFeedback(page,input,expected){
 try{
   browser=await chromium.launch({headless:true,executablePath:process.env.YMCC_UI_BROWSER_EXE||'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'});
   const settingsSwitchCases=[['/settings','diagnostic-preferences'],['/settings','switch-receipts'],['/settings','appearance-preferences'],['/settings','appearance-tuning']];
-  for(const height of [720,800])for(const [route,mode] of [['/fan'],['/sleep'],['/settings'],...settingsSwitchCases,['/settings','update-actions'],['/settings','device-actions'],['/settings','undervolt-actions'],['/settings','wallpaper-position'],['/settings','wallpaper-selection'],['/settings','theme-covered'],['/button-mapping'],['/button-mapping','shortcuts'],['/button-mapping','calibration'],['/button-mapping','manual-vibration'],['/button-mapping','lighting-tuning'],['/touch-mouse'],['/touch-mouse','custom-touch-ranges'],['/gyro-motion'],['/gyro-motion','ranges'],['/schedule','dedicated'],['/schedule','undervolt-actions'],['/schedule','top'],['/schedule','profile-create'],['/schedule','rules'],['/schedule','rules-edit'],['/schedule','simulation'],['/schedule','choices'],['/schedule','choices-conflicts'],['/schedule','choices-ccd'],['/rtss'],['/radial'],['/steam'],['/steam','wallpaper'],['/steam','session-actions'],['/steam','library-handoff'],['/steam','linked-launch'],['/steam','linked-config'],['/quick','scanner'],['/quick','trainer-feedback'],['/quick','game-speed'],['/quick','game-refresh'],['/quick','game-menu'],['/quick','game-controls'],['/quick','shell-handoff'],['/quick','opti'],['/quick','lossless'],['/quick','music'],['/quick','explicit-reads'],['/quick','music-volume'],['/quick','launch-menu'],['/quick','display-topology']]){
+  for(const height of [720,800])for(const [route,mode] of [['/fan'],['/sleep'],['/settings'],...settingsSwitchCases,['/settings','update-actions'],['/settings','device-actions'],['/settings','undervolt-actions'],['/settings','wallpaper-position'],['/settings','wallpaper-selection'],['/settings','theme-covered'],['/button-mapping'],['/button-mapping','shortcuts'],['/button-mapping','shortcut-pager'],['/button-mapping','calibration'],['/button-mapping','manual-vibration'],['/button-mapping','lighting-tuning'],['/touch-mouse'],['/touch-mouse','custom-touch-ranges'],['/gyro-motion'],['/gyro-motion','ranges'],['/schedule','dedicated'],['/schedule','undervolt-actions'],['/schedule','top'],['/schedule','profile-create'],['/schedule','rules'],['/schedule','rules-edit'],['/schedule','simulation'],['/schedule','choices'],['/schedule','choices-conflicts'],['/schedule','choices-ccd'],['/rtss'],['/radial'],['/steam'],['/steam','wallpaper'],['/steam','session-actions'],['/steam','library-handoff'],['/steam','linked-launch'],['/steam','linked-config'],['/quick','scanner'],['/quick','trainer-feedback'],['/quick','game-speed'],['/quick','game-refresh'],['/quick','game-menu'],['/quick','game-controls'],['/quick','shell-handoff'],['/quick','opti'],['/quick','lossless'],['/quick','music'],['/quick','explicit-reads'],['/quick','music-volume'],['/quick','launch-menu'],['/quick','display-topology']]){
     if(routeFilter&&route!==routeFilter)continue;
     if(modeFilter&&mode!==modeFilter)continue;
     if(mode==='library-handoff'&&modeFilter!==mode)continue;
@@ -5424,7 +5469,8 @@ try{
         }});
       });
       if(route==='/touch-mouse')params.set('steamMouseSeed','standard');
-      if(mode==='shortcuts'){params.set('shortcutSeed','empty');params.set('shortcutFeedback','1');}
+      if(mode==='shortcuts'||mode==='shortcut-pager'){params.set('shortcutSeed','empty');params.set('shortcutFeedback','1');}
+      if(mode==='shortcut-pager')params.set('shortcutPager','1');
       if(mode==='scanner'){params.set('trainerMenu','scanner-close');params.set('controllerScope','global');}
       if(mode==='trainer-feedback'){params.set('trainerMenu','launch-uncertain');params.set('controllerScope','global');}
       if(mode==='lossless'){params.set('trainerMenu','lossless-xbox');params.set('controllerScope','global');}
@@ -5470,8 +5516,8 @@ try{
         return f.sounds.slice();
       },{action,stamp,keyFeedbackConfirm,uiSeq:++seq});
       const expected=cue=>[{cue,document:'section-feedback',power}];
-      if(mode==='explicit-reads'){
-        await explicitReadsFeedback(page,input,expected);
+      if(mode==='explicit-reads'||mode==='shortcut-pager'){
+        await (mode==='explicit-reads'?explicitReadsFeedback:shortcutPagerFeedback)(page,input,expected);
         assert.deepEqual(errors,[]);
         assert.deepEqual(await page.evaluate(()=>window.__previewErrors),[]);
         cases.push(name);

@@ -81,6 +81,10 @@ if(shortcutFeedback){
  const settings=JSON.parse(files.get(shortcutSettingsPath)!);
  settings.input.revision=1;
  settings.input.buttonMapping.rules={schemaVersion:2,shortcutRulesInitialized:true,shortcutRules:[{id:'feedback-rule',origin:'custom',enabled:true,actionId:'display.brightnessAdjust',inputs:[{source:'controller',code:'start'}],trigger:'press',holdMs:500,doubleWindowMs:500,intervalMs:150,params:{linearAcceleration:true}}]};
+ if(new URLSearchParams(location.search).has('shortcutPager')){
+  const rules=settings.input.buttonMapping.rules.shortcutRules;
+  for(let i=0;i<9;i++)rules.push({id:'pager-rule-'+i,origin:'custom',enabled:true,actionId:'keyboard.numeric',inputs:[{source:'controller',code:'a'}],trigger:'press',holdMs:500,doubleWindowMs:500,intervalMs:150,params:{key:'Digit'+i}});
+ }
  files.set(shortcutSettingsPath,JSON.stringify(settings));
 }
 

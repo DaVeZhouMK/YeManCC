@@ -168,13 +168,18 @@ async function toggleRule(rule: ControllerShortcutRule): Promise<void> {
   } finally { busy.value = false; }
 }
 /** 翻页后把焦点交给本页第一行，保证手柄连续操作不被丢焦点打断。 */
-async function changePage(delta: number): Promise<void> {
+async function changePage(delta: number, event: MouseEvent): Promise<void> {
+  const trigger = event.currentTarget as HTMLButtonElement;
+  if (busy.value || props.disabled || !props.previewActive || !isControlAvailable(trigger) || topGamepadModal(document)) return;
   const next = Math.min(Math.max(0, page.value + delta), totalPages.value - 1);
   if (next === page.value) return;
+  const confirm = captureKeyFeedbackAction(event);
   previewFocus.reset();
   page.value = next;
   await nextTick();
-  focusGamepadElement(gridEl.value?.querySelector<HTMLElement>('.shortcut-toggle') ?? null);
+  if (page.value !== next || !props.previewActive || !trigger.isConnected || topGamepadModal(document)) return;
+  const first = gridEl.value?.querySelector<HTMLElement>('.shortcut-toggle');
+  if (first && isControlAvailable(first) && focusGamepadElement(first)) confirm?.();
 }
 function onRulesUpdated(): void {
   if (!busy.value) void load().catch(() => undefined);
@@ -277,9 +282,9 @@ onBeforeUnmount(() => {
       </button>
     </div>
     <div v-if="totalPages > 1" class="shortcut-pager">
-      <button type="button" :disabled="busy || page === 0" @click="changePage(-1)">‹ 上一页</button>
+      <button type="button" :disabled="disabled || busy || page === 0" data-key-feedback-own-cue @click="changePage(-1, $event)">‹ 上一页</button>
       <span>第 {{ page + 1 }}/{{ totalPages }} 页 · 共 {{ rules.length }} 条</span>
-      <button type="button" :disabled="busy || page >= totalPages - 1" @click="changePage(1)">下一页 ›</button>
+      <button type="button" :disabled="disabled || busy || page >= totalPages - 1" data-key-feedback-own-cue @click="changePage(1, $event)">下一页 ›</button>
     </div>
     </template>
     <MouseModeSettings v-if="mouseSettingsOnly" :steam-deck-active="steamDeckActive" :disabled="disabled || mouseBackendBusy"><template #backend="{busy:settingsBusy}">
