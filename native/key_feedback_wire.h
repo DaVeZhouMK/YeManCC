@@ -23,8 +23,13 @@ inline std::wstring_view radialActionCue(const nlohmann::json& payload) {
 // The startup snapshot can fill an unknown baseline, never replace the writer.
 struct VibrationPolicy {
     static constexpr int defaultBase = 70;
-    void committedBase(const nlohmann::json& value) {
-        if (const int valid = parseBase(value); valid >= 0) base_ = valid;
+    bool committedBase(const nlohmann::json& value, std::uint64_t order) {
+        if (order <= baseCommitOrder_) return false;
+        const int valid = parseBase(value);
+        if (valid < 0) return false;
+        baseCommitOrder_ = order;
+        base_ = valid;
+        return true;
     }
     void settings(const nlohmann::json& value) {
         if (base_ < 0) {
@@ -51,6 +56,7 @@ private:
     }
     int base_ = -1;
     int scale_ = 0;
+    std::uint64_t baseCommitOrder_ = 0;
 };
 
 inline Event eventKind(const nlohmann::json& request) {

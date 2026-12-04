@@ -23,6 +23,7 @@ const { content } = compileScript(descriptor, { id: 'feedback-recovery', inlineT
 const componentModule = makeModule(content);
 const feedbackModule = makeModule(readSource('src/bridge/keyFeedback.ts'));
 const ipcModule = makeModule(read('src/bridge/ipc.ts'));
+const controlScopeModule = makeModule(read('src/gamepad/controlScope.ts'));
 const main = readSource('src/main.ts');
 const startupSource = main.slice(main.indexOf('async function signalInitialRenderReady()'), main.indexOf('void signalInitialRenderReady();'));
 const startup = new Function('deps', `with(deps) { ${transform(startupSource)}; return signalInitialRenderReady; }`);
@@ -36,6 +37,11 @@ assert.match(native, /currentPayload\(req, bound \? g_keyFeedbackDocument : std:
 assert.match(native, /g_keyFeedbackSettingsOrder\.offer\(\*policy, bound,/);
 assert.match(native, /g_keyFeedbackSettingsOrder\.bind\(policy != receipt\.end\(\) \? &\*policy : nullptr,/);
 assert.match(native, /g_keyFeedbackDocument\.clear\(\);\s+g_keyFeedbackSettingsOrder\.retire\(\);/);
+const commit = native.slice(native.indexOf('static bool ymSettingsWriteDocument('), native.indexOf('// Explicit-read metadata validation;'));
+assert.match(commit, /SettingsFileGuard guard;\s+const bool ok = ymSettingsWriteDocumentUnlocked\([\s\S]*?\);[\s\S]*?\*feedbackCommitOrder = ok \? \+\+commitOrder : 0;/);
+const consumer = native.slice(native.indexOf('const auto settingsWrite ='), native.indexOf('ipc_on("settings.write",'));
+assert.match(consumer, /ymSettingsWriteDocument\([\s\S]*?&feedbackCommitOrder\);[\s\S]*?keyFeedbackUpdateBase\(\*strength, feedbackCommitOrder\);/);
+assert.match(native, /g_keyFeedbackVibration\.committedBase\(value, commitOrder\)/);
 
 const documentId = '9007199254741001';
 const policy = { sound: true, volume: 40, soundIntensity: 1, vibration: true, intensity: 1 };
@@ -112,7 +118,8 @@ function fixture({ boot = 'fallback', degraded = false, dropReady = false, holdS
     return module.exports;
   };
   const ipc = load(ipcModule);
-  const feedback = load(feedbackModule, { vue, './ipc': ipc, './powerLifecycleState': {}, '@/gamepad/activationEvidence': {} });
+  const feedback = load(feedbackModule, { vue, './ipc': ipc, './powerLifecycleState': {}, '@/gamepad/activationEvidence': {},
+    '@/gamepad/controlScope': load(controlScopeModule) });
   const repo = {
     getSettingsRecoveryState: () => ({ status }),
     [baseline ? 'readSettingsSection' : 'readKeyFeedbackConfig']: () => {

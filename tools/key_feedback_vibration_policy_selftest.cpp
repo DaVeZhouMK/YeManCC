@@ -2,6 +2,12 @@
 #include <cassert>
 #include <cstdio>
 
+template<class Policy>
+void applyBaseCommit(Policy& policy, const nlohmann::json& value, std::uint64_t order) {
+    if constexpr (requires { policy.committedBase(value, order); }) policy.committedBase(value, order);
+    else policy.committedBase(value); // Unordered baseline for the same receipt replay.
+}
+
 int main() {
     using ymcc::keyfeedback::SettingsOrder;
     using ymcc::keyfeedback::VibrationPolicy;
@@ -18,11 +24,11 @@ int main() {
     assert(base.strength() == 30);
     base.settings(enable(2));
     assert(base.strength() == 56);
-    base.committedBase(0);
+    applyBaseCommit(base, 0, 1);
     assert(base.strength() == 0);
     base.settings({{"vibration",true},{"intensity",2},{"baseVibration",77}});
     assert(base.strength() == 0);
-    base.committedBase(90);
+    applyBaseCommit(base, 90, 2);
     assert(base.strength() == 100);
     base.retireDocument();
     assert(base.strength() == 0);
@@ -39,6 +45,22 @@ int main() {
     fresh.settings({{"vibration",true},{"intensity",1},{"baseVibration",0}});
     assert(fresh.strength() == 0);
     std::puts("KEY_FEEDBACK_VIBRATION_POLICY_PASS (14 checks; no hardware)");
+
+    VibrationPolicy reordered;
+    reordered.settings(enable(1));
+    applyBaseCommit(reordered, 32, 2);
+    applyBaseCommit(reordered, 88, 1);
+    assert(reordered.strength() == 32);
+    applyBaseCommit(reordered, 0, 3);
+    applyBaseCommit(reordered, 32, 2);
+    assert(reordered.strength() == 0);
+    reordered.retireDocument();
+    reordered.settings({{"vibration",true},{"intensity",2},{"baseVibration",43}});
+    applyBaseCommit(reordered, 88, 3);
+    assert(reordered.strength() == 0); // Duplicate receipts cannot resurrect output after a rebind.
+    applyBaseCommit(reordered, 40, 4);
+    assert(reordered.strength() == 52);
+    std::puts("KEY_FEEDBACK_VIBRATION_BASE_ORDER_PASS (4 checks; no hardware)");
 
     const auto policy = [](std::uint64_t revision, bool sound, int volume) {
         return json{{"revision",revision},{"sound",sound},{"volume",volume},

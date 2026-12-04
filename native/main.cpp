@@ -4503,10 +4503,15 @@ static bool ymSettingsWriteDocument(const std::string& content,
                                     BY_HANDLE_FILE_INFORMATION* installed = nullptr,
                                     bool* quickAppListConflict = nullptr,
                                     ymcc::settingsBaseline::FanPresetWrite fanPresetWrite = {},
-                                    bool* fanPresetConflict = nullptr) {
+                                    bool* fanPresetConflict = nullptr,
+                                    std::uint64_t* feedbackCommitOrder = nullptr) {
     SettingsFileGuard guard;
-    return ymSettingsWriteDocumentUnlocked(content, staleInputDroppedRev, baseline, committed, initialize,
+    const bool ok = ymSettingsWriteDocumentUnlocked(content, staleInputDroppedRev, baseline, committed, initialize,
                                            expectedInputRevision, inputRevisionConflict, startProtectionBlocked, guardBootMode, inputRuntimeCurrent, installed, quickAppListConflict, fanPresetWrite, fanPresetConflict);
+    // Runtime publication occurs outside this lock and may finish out of order.
+    static std::uint64_t commitOrder = 0; // Protected by SettingsFileGuard.
+    if (feedbackCommitOrder) *feedbackCommitOrder = ok ? ++commitOrder : 0;
+    return ok;
 }
 // Explicit-read metadata validation; no polling, parsing or disk reads when
 // size/creation/last-write stamp is unchanged. Guard covers stamp + content.
@@ -79134,10 +79139,9 @@ static void keyFeedbackRefreshStrengthLocked() {
         gamepadSerialRetireKeyFeedbackEpoch();
     }
 }
-static void keyFeedbackUpdateBase(const json& value) {
+static void keyFeedbackUpdateBase(const json& value, std::uint64_t commitOrder) {
     std::lock_guard lock(g_keyFeedbackVibrationMutex);
-    g_keyFeedbackVibration.committedBase(value);
-    keyFeedbackRefreshStrengthLocked();
+    if (g_keyFeedbackVibration.committedBase(value, commitOrder)) keyFeedbackRefreshStrengthLocked();
 }
 static void keyFeedbackRetireVibrationDocument() {
     std::lock_guard lock(g_keyFeedbackVibrationMutex);
@@ -83391,9 +83395,10 @@ static void reg_fs() {
         BY_HANDLE_FILE_INFORMATION installed{};
         bool quickAppListConflict = false;
         bool fanPresetConflict = false;
+        std::uint64_t feedbackCommitOrder = 0;
         auto result = ymSettingsWriteDocument(a.value("content", std::string{}), &staleDroppedRev, baseline,
             &committed, a.value("initialize", false), expectedInputRevision, &inputRevisionConflict, &startProtectionBlocked,a.value("guardBootMode",false),inputRuntimeCurrent,baseline ? &installed : nullptr,
-            guardQuickAppList ? &quickAppListConflict : nullptr, fanPresetWrite, guardFanPreset ? &fanPresetConflict : nullptr);
+            guardQuickAppList ? &quickAppListConflict : nullptr, fanPresetWrite, guardFanPreset ? &fanPresetConflict : nullptr, &feedbackCommitOrder);
         if (quickAppListConflict) return {{"ok",false},{"reason","quick-app-list-conflict"},{"content",""}};
         if (fanPresetConflict) return {{"ok",false},{"reason","fan-preset-conflict"},{"content",""}};
         msiTargetIntentDocumentWrite(a,committed,result,inputRevisionConflict,staleDroppedRev,expectedInputRevision);
@@ -83421,7 +83426,7 @@ static void reg_fs() {
                 const auto feedback=gamepad->find("feedback");
                 if(feedback==gamepad->end()||!feedback->is_object())return;
                 const auto strength=feedback->find("vibrationStrength");
-                if(strength!=feedback->end())keyFeedbackUpdateBase(*strength);
+                if(strength!=feedback->end())keyFeedbackUpdateBase(*strength, feedbackCommitOrder);
             });
             ymcc::settingsBaseline::attemptRefresh(refreshWarnings,"steam-wallpaper",[&] {
                 steamWallpaperForegroundPreference();
