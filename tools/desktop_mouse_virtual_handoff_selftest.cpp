@@ -56,6 +56,8 @@ struct HidHideVisibilitySnapshot {
 };
 static HidHideVisibilitySnapshot observedConfig;
 static bool snapshotOk=true,ownerCurrent=true,retireDuringSnapshot=false,topologyComplete=true,sourceFailed=false;
+static unsigned lateNotices=0;
+static bool removePathAfterRead=false;
 static unsigned configReads=0,restoreCalls=0;
 static std::string restoreReason,newLeaf;
 static std::optional<std::string> nativeDesktopMouseNewLeafLocked(){
@@ -66,7 +68,11 @@ static bool nativeDesktopMouseRequestCurrent(const NativeDesktopMouseRequest&){r
 static bool nativeDesktopMouseRequestMatches(const NativeDesktopMouseRequest&){return true;}
 static bool msiNativeForegroundLeaseCurrent(){return ownerCurrent;}
 static bool msiNativeForegroundSnapshot(HidHideVisibilitySnapshot& out){
-    ++configReads;out=observedConfig;if(retireDuringSnapshot)ownerCurrent=false;return snapshotOk;
+    ++configReads;out=observedConfig;
+    if(lateNotices){--lateNotices;g_msiNativeForegroundLease.desktopMouse->topologyDirty=true;}
+    if(removePathAfterRead){removePathAfterRead=false;observedConfig.hidden={L"HID"};}
+    if(retireDuringSnapshot)ownerCurrent=false;
+    return snapshotOk;
 }
 static void msiNativeForegroundReceipt(const char*,const char*){}
 static bool msiNativeForegroundRestoreLocked(const char* reason,bool=false,bool failed=false){
@@ -296,7 +302,8 @@ static void testRefreshReadback(){
         if(joy)request->reader=L"JoyXoff.exe";
         g_msiNativeForegroundLease={request,{"HID","XUSB"},{}};
         g_nativeDesktopMouseRefreshed.store({});
-        observedConfig={};snapshotOk=ownerCurrent=true;retireDuringSnapshot=false;
+        observedConfig={};snapshotOk=ownerCurrent=true;retireDuringSnapshot=removePathAfterRead=false;
+        lateNotices=0;
         restoreCalls=configReads=0;restoreReason.clear();newLeaf.clear();
         return request;
     };
@@ -324,6 +331,17 @@ static void testRefreshReadback(){
     request=reset();request->topologyDirty=true;newLeaf="HID-new";reject("desktop-refresh-new-game-interface",1);
     need(!request->topologyDirty&&g_msiNativeForegroundLease.gameSourceCandidate==newLeaf,
         "refresh consumes the device notice and records the uncovered interface");
+    for(const bool joy:{false,true}){
+        request=reset(joy);request->topologyDirty=true;lateNotices=1;removePathAfterRead=true;
+        reject("desktop-refresh-path-not-hidden",2);
+        request=reset(joy);lateNotices=1;
+        need(nativeDesktopMouseCompleteRefreshLocked()&&configReads==2&&!request->topologyDirty&&
+             g_nativeDesktopMouseRefreshed.load()==request&&!restoreCalls,
+             "one late device notice is rechecked before either provider receives a refresh fence");
+        request=reset(joy);lateNotices=3;reject("desktop-refresh-topology-unstable",2);
+        need(lateNotices==1&&request->topologyDirty,"continuous device events cannot extend startup rechecks");
+    }
+    lateNotices=0;
 }
 static void testLiveFilterReadback(){
     const auto setup=[](bool joy=true){

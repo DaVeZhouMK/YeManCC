@@ -2385,8 +2385,8 @@ static const char* nativeDesktopMouseVisibilityFailureLocked(const NativeDesktop
     return nullptr;
 }
 // The helper can finish asynchronously after the pre-refresh configuration
-// read. Revalidate once on the lifecycle owner, before the sampler can admit
-// a frame. A failed readback returns the existing lease, never opens a reader.
+// read. Revalidate on the lifecycle owner before the sampler can admit a frame.
+// A notice during this proof gets one fresh read, not an unbounded retry.
 static bool nativeDesktopMouseCompleteRefreshLocked() {
     auto& lease=g_msiNativeForegroundLease;
     const auto request=lease.desktopMouse;
@@ -2394,15 +2394,22 @@ static bool nativeDesktopMouseCompleteRefreshLocked() {
     const auto current=[&]{return request->input.load(std::memory_order_acquire)==0 &&
         nativeDesktopMouseRequestCurrent(*request) && nativeDesktopMouseRequestMatches(*request) &&
         msiNativeForegroundLeaseCurrent();};
-    const char* failure=current()?nativeDesktopMouseVisibilityFailureLocked(*request,true):"desktop-refresh-owner-retired";
-    if(!failure){
+    const char* failure=nullptr;
+    for(unsigned pass=0;pass<2;++pass){
+        if(!current()){failure="desktop-refresh-owner-retired";break;}
+        // Spend only notices older than this snapshot. Clearing after the
+        // snapshot could erase the sole wake for a concurrent filter change.
         request->topologyDirty.exchange(false,std::memory_order_acq_rel);
+        failure=nativeDesktopMouseVisibilityFailureLocked(*request,true);
+        if(failure)break;
         auto leaf=nativeDesktopMouseNewLeafLocked();
         if(!leaf)failure="desktop-refresh-topology-unverified";
         else if(!leaf->empty()){
             lease.gameSourceCandidate=std::move(*leaf);
             failure="desktop-refresh-new-game-interface";
         }
+        if(failure || !request->topologyDirty.load(std::memory_order_acquire))break;
+        if(pass==1)failure="desktop-refresh-topology-unstable";
     }
     if(!failure && !current())failure="desktop-refresh-owner-retired";
     if(failure){
