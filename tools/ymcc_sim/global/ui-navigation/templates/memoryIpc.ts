@@ -648,7 +648,7 @@ export async function invoke(cmd:string,args:any={}){
   }
   return {stamp:String(stamp),unchanged:false,content:files.get(args.path)||JSON.stringify({input:{buttonMapping:{rules:{schemaVersion:2,shortcutRules:fixture().navigationShortcuts||[]}},outputTarget:{persona:'steamdeck',buttonMappingEnabled:true,gyroEnabled:true},gyroMotion:{enabled:true}},rtss:{monitorOutput:{enabled:true,output:'ymcc'}}})};
  }
- if(cmd==='settings.write'){
+ if(cmd==='settings.write'||cmd==='settings.controllerLighting.write'){
   const lighting=fixture()?.lightingTuning;
   if(lighting){
    const proposed=JSON.parse(args.content).gamepad?.feedback?.lighting;
@@ -659,6 +659,14 @@ export async function invoke(cmd:string,args:any={}){
     lighting.writes.push(delta);
     const reply=lighting.hold ? await new Promise<string>(resolve=>{lighting.hold=false;lighting.release=(reply:string)=>{delete lighting.release;resolve(reply);};}) : 'accepted';
     if(reply==='reject')return {ok:false,content:''};
+    if(cmd==='settings.controllerLighting.write'){
+     const content=files.get(args.path)!;
+     const current=JSON.parse(content).gamepad.feedback.lighting;
+     const field=args.scope;
+     if(current[field]!==previous[field]||current.ownership==='oem'||current.enabled!==true||
+         (field==='speed'?current.mode!==previous.mode:current.off===true))
+      return {ok:false,reason:'controller-lighting-conflict',content};
+    }
     if(reply!=='mismatch')lighting.editDisk(delta);
     return {ok:true,content:files.get(args.path)};
    }

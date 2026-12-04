@@ -104,6 +104,8 @@ export const settingsStore = {
     invoke<{ ok: boolean; content: string; stamp?: string; reason?: string; startProtection?: VirtualStartProtectionState }>('settings.quickApps.write', { path, content, baseline }),
   writeFanPreset: (path: string, content: string, baseline: Record<string, any>, scope: 'select' | 'edit') =>
     invoke<{ ok: boolean; content: string; stamp?: string; reason?: string; startProtection?: VirtualStartProtectionState }>('settings.fanPreset.write', { path, content, baseline, scope }),
+  writeControllerLighting: (path: string, content: string, baseline: Record<string, any>, scope: 'brightness' | 'speed') =>
+    invoke<{ ok: boolean; content: string; stamp?: string; reason?: string }>('settings.controllerLighting.write', { path, content, baseline, scope }),
 };
 
 export interface WakePasswordState {

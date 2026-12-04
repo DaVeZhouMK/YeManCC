@@ -1055,6 +1055,10 @@ class InputSettingsCommitConflict extends Error {
   constructor(readonly document: UnifiedSettings) { super('输入配置在提交前已变更'); }
 }
 
+class ControllerLightingChanged extends Error {
+  constructor(readonly document: UnifiedSettings) { super('灯光配置在提交前已变更'); }
+}
+
 /** Verify the requested delta against the actual receipt, allowing unrelated
  * native/concurrent fields to advance. Input CAS has its stricter hash check. */
 function settingsDeltaCommitted(baseline: unknown, submitted: unknown, committed: unknown, root = true): boolean {
@@ -1105,6 +1109,7 @@ async function writeSettings(
   notifyInputChange = true,
   guardQuickApps = false,
   fanPresetWrite?: 'select' | 'edit',
+  controllerLightingWrite?: 'brightness' | 'speed',
 ): Promise<UnifiedSettings> {
   assertSettingsGeneration(generation);
   if (!settingsLocationResolved || (!validatedRead && recoveryState.status === 'runtime-fallback' &&
@@ -1114,7 +1119,8 @@ async function writeSettings(
   try {
     validatedRead?.();
     const content = JSON.stringify(next, null, 2);
-    const request = fanPresetWrite ? settingsStore.writeFanPreset(path, content, baseline, fanPresetWrite)
+    const request = controllerLightingWrite ? settingsStore.writeControllerLighting(path, content, baseline, controllerLightingWrite)
+      : fanPresetWrite ? settingsStore.writeFanPreset(path, content, baseline, fanPresetWrite)
       : guardQuickApps ? settingsStore.writeQuickApps(path, content, baseline) : settingsStore.write(path, content, {
       baseline, initialize, ...(expectedInputRevision === undefined ? {} : { expectedInputRevision }),
       ...(guardBootMode ? { guardBootMode: true } : {}),
@@ -1123,6 +1129,17 @@ async function writeSettings(
     const result = await boundedSettingsIO(request, '统一配置写入');
     assertSettingsGeneration(generation);
     validatedRead?.();
+    if (controllerLightingWrite) {
+      if (!isObject(result) || typeof result.ok !== 'boolean' || typeof result.content !== 'string')
+        throw new Error('灯光配置写入回执无效');
+      if (!result.ok && result.reason === 'controller-lighting-conflict') {
+        const current: unknown = JSON.parse(result.content);
+        if (!isObject(current)) throw new Error('灯光冲突回执无效');
+        assertCompatibleSchema(current);
+        verifiedVersion = null;
+        throw new ControllerLightingChanged(normalize(current));
+      }
+    }
     if (guardQuickApps) {
       if (!isObject(result) || typeof result.ok !== 'boolean' || typeof result.content !== 'string') {
         throw new Error('应用列表写入回执无效');
@@ -1160,7 +1177,9 @@ async function writeSettings(
     }
     verifiedVersion = null;
     assertCompatibleSchema(committed);
-    const confirmedDelta = fanPresetWrite
+    const confirmedDelta = controllerLightingWrite
+      ? committed.gamepad?.feedback?.lighting?.[controllerLightingWrite] === next.gamepad.feedback.lighting[controllerLightingWrite]
+      : fanPresetWrite
       ? isObject(committed.fan) && committed.fan.preset === next.fan.preset &&
         equalSettingsDocuments(next.fan.nodes, committed.fan.nodes) &&
         (fanPresetWrite === 'select' || equalSettingsDocuments(next.fan.nodes, committed.fan.presetCurves?.[next.fan.preset]))
@@ -1181,7 +1200,7 @@ async function writeSettings(
   } catch (error) {
     assertSettingsGeneration(generation);
     validatedRead?.();
-    if (!(error instanceof FanPresetChanged) && !(error instanceof QuickAppListChanged) && !(error instanceof InputSettingsCommitConflict) && !(error instanceof VirtualStartProtectionActive) && !(error instanceof InputRuntimePowerSuperseded)) {
+    if (!(error instanceof ControllerLightingChanged) && !(error instanceof FanPresetChanged) && !(error instanceof QuickAppListChanged) && !(error instanceof InputSettingsCommitConflict) && !(error instanceof VirtualStartProtectionActive) && !(error instanceof InputRuntimePowerSuperseded)) {
       recoveryState = { status: 'runtime-fallback', reason: 'write-failed',
         source: cache ? 'cache' : 'defaults', persisted: recoveryState.persisted,
         message: String((error as Error)?.message || error) };
@@ -1301,7 +1320,14 @@ export async function saveControllerLightingTuning(field: 'brightness' | 'speed'
     }
     const next = normalize(current);
     next.gamepad.feedback.lighting[field] = value;
-    const committed = await writeSettings(next, current, generation, SETTINGS_FILE);
+    let committed: UnifiedSettings;
+    try {
+      committed = await writeSettings(next, current, generation, SETTINGS_FILE, false, undefined, undefined, false, undefined, true, false, undefined, field);
+    } catch (error) {
+      if (!(error instanceof ControllerLightingChanged)) throw error;
+      cache = error.document;
+      return { confirmed: false, lighting: snapshotSettingsData(cache.gamepad.feedback.lighting) };
+    }
     cache = committed;
     const actual = committed.gamepad.feedback.lighting;
     return { confirmed: actual[field] === value && actual.ownership !== 'oem' && actual.enabled === true &&

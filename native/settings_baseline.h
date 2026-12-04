@@ -2,6 +2,7 @@
 #include "json.hpp"
 #include <cmath>
 #include <limits>
+#include <string_view>
 
 // Constants are checked against PowerControl/settings-baseline.json at build time.
 namespace ymcc::settingsBaseline {
@@ -71,6 +72,48 @@ inline const Json* quickAppList(const Json& document) {
     if (section == document.end() || !section->is_object()) return nullptr;
     const auto list = section->find("apps");
     return list == section->end() ? nullptr : &*list;
+}
+// The caller holds the settings write lock. Start from the disk document so
+// neither a racing sibling nor another field in the submitted snapshot is replayed.
+inline bool mergeControllerLightingWrite(const Json& disk, const Json& baseline, Json& next, const char* field) {
+    const auto member = [](const Json& parent, const char* key) -> const Json& {
+        static const Json missing;
+        if (!parent.is_object()) return missing;
+        const auto found = parent.find(key);
+        return found == parent.end() ? missing : *found;
+    };
+    const auto lighting = [&](const Json& root) -> const Json& {
+        return member(member(member(root, "gamepad"), "feedback"), "lighting");
+    };
+    const auto& current = lighting(disk);
+    const auto& before = lighting(baseline);
+    const auto& proposed = member(lighting(next), field);
+    if (!current.is_object() || !before.is_object() || !integer(proposed) || proposed < 0 || proposed > 100 ||
+        member(current, "enabled") != true || member(before, "enabled") != true) return false;
+    const auto allowsYmcc = [&](const Json& light) {
+        const auto it = light.find("ownership");
+        return it == light.end() || *it == "ymcc";
+    };
+    if (!allowsYmcc(current) || !allowsYmcc(before)) return false;
+    const bool brightness = std::string_view(field) == "brightness";
+    if (brightness) {
+        const auto lit = [](const Json& light) {
+            const auto it = light.find("off");
+            return it == light.end() || *it == false;
+        };
+        if (!lit(current) || !lit(before)) return false;
+    } else {
+        if (std::string_view(field) != "speed") return false;
+        const auto& mode = member(current, "mode");
+        if (mode != member(before, "mode") || (mode != "breathing" && mode != "rainbow" && mode != "wheel" && mode != "gradient")) return false;
+    }
+    const Json fallback = brightness ? 65 : 55;
+    const auto live = current.find(field), expected = before.find(field);
+    if ((live == current.end() ? fallback : *live) != (expected == before.end() ? fallback : *expected)) return false;
+    auto value = proposed;
+    next = disk;
+    next["gamepad"]["feedback"]["lighting"][field] = std::move(value);
+    return true;
 }
 // A preset write may change the active pair and, for edits only, one curve.
 enum class FanPresetWrite { None, Select, Edit };

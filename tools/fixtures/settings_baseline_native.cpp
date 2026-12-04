@@ -526,6 +526,32 @@ static void fanPresetConcurrentWriters(const json& initial, const fspath::path& 
  need(ymSettingsReadRaw(YM_SETTINGS_BACKUP_FILE)==original,"fan loser rotated backup");
 }
 
+static void lightingConcurrentWriters(const json& initial, const fspath::path& owned) {
+ const auto need=[](bool ok,const char* why){if(!ok)throw std::runtime_error(why);};
+ need(fspath::create_directory(owned),"lighting IO root must not exist");
+ YM_SETTINGS_FILE=(owned/L"yeman-settings.json").wstring();YM_SETTINGS_BACKUP_FILE=YM_SETTINGS_FILE+L".bak";
+ const auto original=initial.dump();
+ {std::ofstream output(YM_SETTINGS_FILE,std::ios::binary);output<<original;need(output.good(),"lighting seed failed");}
+ struct Reply{bool saved=false,conflict=false;json document;};
+ const auto write=[&](int value){
+  auto next=initial;next["gamepad"]["feedback"]["lighting"]["brightness"]=value;Reply r;
+  r.saved=ymSettingsWriteDocument(next.dump(),nullptr,&initial,&r.document,false,-1,nullptr,nullptr,false,{},nullptr,nullptr,
+                                  {},nullptr,nullptr,"brightness",&r.conflict);
+  return r;
+ };
+ auto one=std::async(std::launch::async,write,40);auto two=std::async(std::launch::async,write,80);
+ const auto a=one.get(),b=two.get();
+ need(a.saved!=b.saved&&a.conflict==b.saved&&b.conflict==a.saved,"lighting race needs exactly one winner");
+ const auto& winner=a.saved?a.document:b.document;
+ need(a.document==winner&&b.document==winner&&json::parse(ymSettingsReadRaw(YM_SETTINGS_FILE))==winner,"lighting loser did not return winner or disturbed disk");
+ need(ymSettingsReadRaw(YM_SETTINGS_BACKUP_FILE)==original,"lighting loser rotated backup");
+ for(const auto& entry:fspath::directory_iterator(owned)){
+  need(entry.is_regular_file(),"unexpected child in owned lighting IO root");
+  need(fspath::remove(entry.path()),"lighting file cleanup failed");
+ }
+ need(fspath::remove(owned),"lighting IO root cleanup failed");
+}
+
 // One original consumer block, shared by the default IO route and exact scope.
 static json runCleanupHistory(const json& defaults, const fspath::path& root, const std::string& selected = {}) {
  int assertions=0;json cases=json::array();
@@ -1509,7 +1535,7 @@ static void appendNativeLifecycleLog(const char* name,const json& row){
 }
 static bool sgStaticScanEnabled(const json&){return false;}
 static void sgStaticScanPreference(bool){effect("sleep");}
-[[maybe_unused]] static void keyFeedbackUpdateBase(const json&){effect("key-feedback-base");}
+[[maybe_unused]] static void keyFeedbackUpdateBase(const json&,std::uint64_t=0){effect("key-feedback-base");}
 // External wallpaper owner is an inert port in this settings-only consumer.
 static void steamWallpaperForegroundPreference(bool=false){effect("wallpaper-preference");}
 static void steamControllerCursorConfigure(const json&){effect("steam-controller-cursor");}
@@ -1521,12 +1547,13 @@ static json inputShortcutRuntimeSnapshot(){effect("shortcut-snapshot");return js
 static void ipc_emit(const char*,const json&){effect("shortcut-event");}
 static int g_hwnd=1;
 static BOOL PostMessageW(int,UINT,WPARAM,LPARAM){effect("gesture");return TRUE;}
-static std::function<json(const json&)> writeHandler,resetHandler,quickAppsWriteHandler,fanPresetWriteHandler;
+static std::function<json(const json&)> writeHandler,resetHandler,quickAppsWriteHandler,fanPresetWriteHandler,lightingWriteHandler;
 static void ipc_on(const char* name,std::function<json(const json&)> handler){
  const std::string command(name);
  if(command=="settings.reset")resetHandler=std::move(handler);
  else if(command=="settings.quickApps.write")quickAppsWriteHandler=std::move(handler);
  else if(command=="settings.fanPreset.write")fanPresetWriteHandler=std::move(handler);
+ else if(command=="settings.controllerLighting.write")lightingWriteHandler=std::move(handler);
  else if(command=="settings.write")writeHandler=std::move(handler);
  else throw std::runtime_error("unexpected settings registration");
 }
@@ -1574,6 +1601,46 @@ static int runFanPresetScope(int argc,char** argv) {
   std::cout<<json{{"status","PASS"},{"scope","fan-preset"},{"fanHandlerCases",5},{"fanRealIoWriters",2},{"installedSettingsWritten",false}}.dump()<<'\n';
   return 0;
  }catch(const std::exception& error){std::cerr<<"FAIL fan-preset "<<error.what()<<'\n';return 1;}
+}
+
+static int runControllerLightingScope(int argc,char** argv) {
+ if(argc!=4)return 2;
+ try {
+  std::ifstream input(argv[1]);json before;input>>before;need(!input.fail(),"defaults unavailable");
+  const auto lighting=[](json& root)->json&{return root["gamepad"]["feedback"]["lighting"];};
+  lighting(before)={{"ownership","ymcc"},{"enabled",true},{"off",false},{"mode","breathing"},{"brightness",65},{"speed",55},{"color","#111111"}};
+  registerWriteHandler();need(static_cast<bool>(lightingWriteHandler),"guarded lighting IPC command absent");
+  auto next=before;lighting(next)["brightness"]=76;lighting(next)["speed"]=81;lighting(next)["enabled"]=false;next["ui"]["unrelated"]=true;
+  const auto args=[&](const char* scope){return json{{"path",W2U(YM_SETTINGS_FILE)},{"baseline",before},{"content",next.dump()},{"scope",scope}};};
+  int cases=0;
+  const auto rejects=[&](const json& peer,const char* field,const json& patch=json::object()){
+   auto request=args(field);request.update(patch);
+   seed(peer);files[YM_SETTINGS_BACKUP_FILE]=before.dump();effectCalls.clear();const auto prior=files;
+   const auto reply=lightingWriteHandler(request);
+   need(!reply.value("ok",true),"lighting conflict or invalid scope succeeded");
+   if(patch.empty())need(reply.value("reason","")=="controller-lighting-conflict"&&json::parse(reply["content"].get<std::string>())==peer,"conflict cannot restore current document");
+   need(files==prior&&writes==0&&admitted==0&&effectCalls.empty(),"refusal changed bytes or ran refreshes");
+   ++cases;
+  };
+  const auto conflict=[&](const char* field,const char* key,const json& value){auto peer=before;lighting(peer)[key]=value;rejects(peer,field);};
+  conflict("brightness","brightness",48);conflict("speed","speed",93);conflict("brightness","off",true);
+  conflict("speed","mode","rainbow");conflict("speed","enabled",false);conflict("brightness","ownership","oem");
+  rejects(before,"elsewhere",{{"initialize",true}});
+  auto bad=next;lighting(bad)["speed"]=101;rejects(before,"speed",{{"content",bad.dump()}});
+  for(const auto* field:{"brightness","speed"}){
+   auto peer=before;lighting(peer)["color"]="#222222";lighting(peer)["future"]=42;
+   peer["gamepad"]["feedback"]["vibrationStrength"]=93;
+   lighting(peer).erase(field); // Omitted historical defaults match the normalized baseline.
+   seed(peer);effectCalls.clear();
+   const auto reply=lightingWriteHandler(args(field));
+   lighting(peer)[field]=lighting(next)[field];
+   need(reply.value("ok",false)&&disk()==peer&&json::parse(reply["content"].get<std::string>())==peer,"lighting must commit only its field to the current document");
+   ++cases;
+  }
+  settingsIoFixture::lightingConcurrentWriters(before,std::filesystem::absolute(argv[3]));
+  std::cout<<json{{"status","PASS"},{"scope","controller-lighting"},{"handlerCases",cases},{"realIoWriters",2},{"installedSettingsWritten",false}}.dump()<<'\n';
+  return 0;
+ }catch(const std::exception& error){std::cerr<<"FAIL controller-lighting "<<error.what()<<'\n';return 1;}
 }
 
 static int runQuickAppListScope(int argc,char** argv) {
@@ -2167,6 +2234,7 @@ int main(int argc,char** argv){
 #else
  if(argc>=3&&std::string(argv[2])=="--quick-app-list")return memoryFixture::runQuickAppListScope(argc,argv);
  if(argc>=3&&std::string(argv[2])=="--fan-preset")return memoryFixture::runFanPresetScope(argc,argv);
+ if(argc>=3&&std::string(argv[2])=="--controller-lighting")return memoryFixture::runControllerLightingScope(argc,argv);
  if(argc>=3&&std::string(argv[2])=="--cleanup-history")return settingsIoFixture::runCleanupHistoryScope(argc,argv);
  if(argc>=3&&std::string(argv[2])=="--upgrade-boundaries")return settingsIoFixture::runUpgradeBoundaries(argc,argv);
  try{SettingsCleanupFrontendFixture frontend;const int code=memoryFixture::run(argc,argv);frontend.close();return code;}

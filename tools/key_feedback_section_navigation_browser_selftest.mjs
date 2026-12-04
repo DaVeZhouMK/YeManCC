@@ -95,6 +95,12 @@ async function lightingTuningFeedback(page,input,expected){
   assert.deepEqual(await state(),{writes:[{speed:72}],applies:[]});
   assert.deepEqual(await sounds(),expected('DefaultOk'),'Unconfirmed receipt cannot add accepted feedback');
 
+  await clear();await step(speed);await hold();assert.deepEqual(await input('confirm'),expected('DefaultOk'));await held();
+  await page.evaluate(()=>window.__fixture.lightingTuning.editDisk({speed:78}));
+  await reply('accepted');await page.waitForFunction(()=>!document.querySelector('input[aria-label="速度"]').disabled);
+  assert.deepEqual({speed:await speed.inputValue(),...await state()},{speed:'78',writes:[{speed:72}],applies:[]},'A late same-field edit must win without retry or LED output');
+  assert.deepEqual(await sounds(),expected('DefaultOk'),'The conflict must not add a cue');
+
   await clear();await step(brightness);await hold();await input('confirm');await held();
   await page.evaluate(()=>window.__fixture.lightingTuning.editDisk({color:'#f4d89d',speed:75}));
   await reply('accepted');await waitApplied();
