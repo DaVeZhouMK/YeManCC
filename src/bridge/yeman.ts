@@ -4185,6 +4185,7 @@ export async function launchSteam(options?: { userInitiated: true; isCurrent?:()
     checkpoint();
     const result = await invoke<{ok:boolean;reason?:string;dispatched?:boolean;alreadyRunning?:boolean}>('steam.ui.launch', selectedExecutable === undefined ? { userInitiated: true } : { userInitiated: true, selectedExecutable }, { timeoutMs: 10000 });
     if (result?.ok !== true) throw new Error('Steam 启动未发出：' + (result?.reason || '原生组件未确认，请更新 YMCC'));
+    return result.dispatched===true&&result.alreadyRunning===false;
   } finally { steamLaunchInFlight = false; }
 }
 
@@ -4199,4 +4200,3 @@ export async function launchSteamAddon(executable:string, options?:{userInitiate
     return await shell.execute(executable, []);
   }
 }
-    return result.dispatched===true&&result.alreadyRunning===false;
