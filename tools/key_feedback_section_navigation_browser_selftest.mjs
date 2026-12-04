@@ -450,6 +450,101 @@ async function diagnosticControlsFeedback(page,input,expected){
   await gate.focus();assert.deepEqual(await input('back'),expected('BasicNav'));
   assert.equal(await active(diagnostics),true);
 }
+async function settingsUpdateActionsFeedback(page,input,expected){
+  const tab=page.locator('[data-settings-section="updates"]');
+  const other=page.locator('[data-settings-section="appearance"]');
+  const check=page.locator('.update-check-btn');
+  const clear=page.locator('.update-cache-clear-btn');
+  const install=page.locator('.update-install-btn');
+  const uninstall=page.getByRole('button',{name:'卸载 YeManCC…',exact:true});
+  const link=page.locator('.support-settings-card button').first();
+  const manifest={version:'99.0.0',sha256:'A'.repeat(64)};
+  const cache={ok:true,busy:false,bytesFreed:4096,message:'fixture cache cleared'};
+  const sounds=()=>page.evaluate(()=>window.__sectionFeedback.sounds.slice());
+  const clearSounds=()=>page.evaluate(()=>{window.__sectionFeedback.sounds.length=0;});
+  const calls=()=>page.evaluate(()=>window.__fixture.updateActionsFeedback.calls);
+  const tick=()=>page.evaluate(async()=>{await new Promise(requestAnimationFrame);await new Promise(requestAnimationFrame);});
+  let mostRecent;
+  const finish=async (reply,cue,cmd=mostRecent)=>{
+    await page.evaluate(({cmd,reply})=>window.__fixture.updateActionsFeedback.pending[cmd](reply),{cmd,reply});
+    await tick();
+    assert.deepEqual(await sounds(),cue?expected(cue):[]);
+  };
+  const start=async (button,command,touch=false)=>{
+    const count=(await calls()).length;
+    if(touch){await clearSounds();await button.tap();assert.deepEqual(await sounds(),[]);}
+    else {await button.focus();assert.deepEqual(await input('confirm'),[],`${command} must wait for its own receipt`);}
+    await page.waitForFunction(cmd=>window.__fixture.updateActionsFeedback.pending[cmd],command);
+    const observed=await calls();
+    assert.equal(observed.length,count+1);
+    assert.equal(observed.at(-1).cmd,command);
+    mostRecent=command;
+  };
+  const reach=async (button,dir='nav-down')=>{
+    const trace=[];
+    for(let count=0;count<16;count++){
+      if(await button.evaluate(el=>document.activeElement===el))return;
+      const cue=await input(dir);
+      trace.push(await page.evaluate(()=>document.activeElement?.outerHTML.slice(0,170)));
+      assert.deepEqual(cue,expected('BasicNav'),`${dir}: ${trace.join(' -> ')}`);
+    }
+    assert.fail(`Direction could not reach ${button}: ${trace.join(' -> ')}`);
+  };
+  await tab.focus();assert.deepEqual(await input('confirm'),expected('InnerTabs'));
+  await reach(check);
+  await reach(clear);
+  await reach(uninstall);
+  await reach(link);
+  await reach(uninstall,'nav-up');
+
+  await start(check,'app.checkUpdate');
+  assert.equal((await calls()).at(-1).args.background,false);
+  await finish(manifest,'DefaultOk');
+  await start(check,'app.checkUpdate',true);await finish({version:'malformed'});
+  await start(check,'app.checkUpdate');
+  await other.focus();assert.deepEqual(await input('confirm'),expected('InnerTabs'));
+  await tab.focus();assert.deepEqual(await input('confirm'),expected('InnerTabs'));
+  await clearSounds();await finish(manifest);
+
+  await page.evaluate(()=>Object.assign(window.__updater.updateSnapshot,{phase:'downloaded',stage:'install'}));
+  await check.focus();assert.deepEqual(await input('nav-down'),expected('BasicNav'));
+  assert.equal(await install.evaluate(el=>document.activeElement===el),true);
+  await start(install,'app.installUpdate');
+  assert.equal((await calls()).at(-1).args.version,manifest.version);
+  await finish('MODULE_MAINTENANCE_BUSY: fixture install denied');
+  await start(install,'app.installUpdate');await finish({accepted:true});
+  await page.evaluate(()=>Object.assign(window.__updater.updateSnapshot,{phase:'downloaded',stage:'install'}));
+  await start(install,'app.installUpdate',true);await finish(true,'DefaultOk');
+  await page.evaluate(()=>Object.assign(window.__updater.updateSnapshot,{phase:'idle',stage:'download'}));
+
+  await start(clear,'app.clearUpdateCache');
+  const clearCount=(await calls()).length;
+  assert.equal(await clear.isDisabled(),true);
+  await clear.evaluate(el=>el.click());assert.equal((await calls()).length,clearCount);
+  await finish(cache,'DefaultOk');
+  await start(clear,'app.clearUpdateCache',true);await finish({...cache,ok:false,bytesFreed:512});
+  await start(clear,'app.clearUpdateCache');await finish({...cache,busy:true,bytesFreed:0});
+  await start(clear,'app.clearUpdateCache',true);await finish({...cache,bytesFreed:0},'DefaultOk');
+  await start(clear,'app.clearUpdateCache');
+  await page.evaluate(()=>{const modal=document.createElement('div');modal.id='update-cover';modal.dataset.gpModal='';modal.style.cssText='position:fixed;inset:0;z-index:9999'; document.body.append(modal);});
+  await finish(cache);await page.locator('#update-cover').evaluate(el=>el.remove());
+
+  await start(check,'app.checkUpdate');
+  await start(clear,'app.clearUpdateCache');
+  await finish(cache,'DefaultOk');
+  await clearSounds();await finish(manifest,undefined,'app.checkUpdate');
+  assert.equal(await page.evaluate(()=>window.__updater.updateInfo.value),null,'Retired check cannot restore the cleared update target');
+
+  await start(link,'shell.open');await finish(false);
+  await start(link,'shell.open',true);await finish(true,'DefaultOk');
+  await start(uninstall,'app.openUninstall');await finish(false);
+  await start(uninstall,'app.openUninstall',true);await finish(true,'DefaultOk');
+  await clearSounds();await link.evaluate(el=>el.click());
+  await page.waitForFunction(()=>window.__fixture.updateActionsFeedback.pending['shell.open']);
+  mostRecent='shell.open';
+  await finish(true); // DOM click is not an activation proof.
+}
+
 async function settingsControlsFeedback(page,input,expected){
   await themeSelectionFeedback(page,input,expected);
   const appearance=page.locator('[data-settings-section="appearance"]');
@@ -4219,7 +4314,7 @@ async function wallpaperPositionFeedback(page,input,expected){
 }
 try{
   browser=await chromium.launch({headless:true,executablePath:process.env.YMCC_UI_BROWSER_EXE||'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'});
-  for(const height of [720,800])for(const [route,mode] of [['/fan'],['/sleep'],['/settings'],['/settings','wallpaper-position'],['/settings','wallpaper-selection'],['/settings','theme-covered'],['/button-mapping'],['/button-mapping','shortcuts'],['/button-mapping','calibration'],['/touch-mouse'],['/gyro-motion'],['/schedule','dedicated'],['/schedule','top'],['/schedule','profile-create'],['/schedule','rules'],['/schedule','rules-edit'],['/schedule','simulation'],['/schedule','choices'],['/schedule','choices-conflicts'],['/schedule','choices-ccd'],['/rtss'],['/radial'],['/steam'],['/steam','wallpaper'],['/steam','session-actions'],['/steam','library-handoff'],['/steam','linked-launch'],['/steam','linked-config'],['/quick','scanner'],['/quick','trainer-feedback'],['/quick','game-speed'],['/quick','game-refresh'],['/quick','game-menu'],['/quick','game-controls'],['/quick','shell-handoff'],['/quick','opti'],['/quick','lossless'],['/quick','music'],['/quick','music-volume'],['/quick','launch-menu'],['/quick','display-topology']]){
+  for(const height of [720,800])for(const [route,mode] of [['/fan'],['/sleep'],['/settings'],['/settings','update-actions'],['/settings','wallpaper-position'],['/settings','wallpaper-selection'],['/settings','theme-covered'],['/button-mapping'],['/button-mapping','shortcuts'],['/button-mapping','calibration'],['/touch-mouse'],['/gyro-motion'],['/schedule','dedicated'],['/schedule','top'],['/schedule','profile-create'],['/schedule','rules'],['/schedule','rules-edit'],['/schedule','simulation'],['/schedule','choices'],['/schedule','choices-conflicts'],['/schedule','choices-ccd'],['/rtss'],['/radial'],['/steam'],['/steam','wallpaper'],['/steam','session-actions'],['/steam','library-handoff'],['/steam','linked-launch'],['/steam','linked-config'],['/quick','scanner'],['/quick','trainer-feedback'],['/quick','game-speed'],['/quick','game-refresh'],['/quick','game-menu'],['/quick','game-controls'],['/quick','shell-handoff'],['/quick','opti'],['/quick','lossless'],['/quick','music'],['/quick','music-volume'],['/quick','launch-menu'],['/quick','display-topology']]){
     if(routeFilter&&route!==routeFilter)continue;
     if(modeFilter&&mode!==modeFilter)continue;
     if(mode==='library-handoff'&&modeFilter!==mode)continue;
@@ -4232,6 +4327,12 @@ try{
       const controller=route==='/button-mapping';
       const params=new URLSearchParams({route,nativeWidth:'1',sectionFeedback:'1',controllerScope:mode&&mode!=='simulation'?'dedicated':'global'});
       if(route==='/settings')params.set('settingsFeedback','1');
+      if(mode==='update-actions')await page.addInitScript(()=>{
+        let fixture;
+        Object.defineProperty(window,'__fixture',{configurable:true,get:()=>fixture,set:value=>{
+          fixture=value;fixture.updateActionsFeedback={calls:[],pending:{}};
+        }});
+      });
       if(mode==='wallpaper-selection')await page.addInitScript(()=>{
         let fixture;
         Object.defineProperty(window,'__fixture',{configurable:true,get:()=>fixture,set:value=>{
@@ -4311,6 +4412,7 @@ try{
         else if(route==='/steam'&&mode==='library-handoff')await steamLibraryHandoffFeedback(page,input,expected);
         else if(route==='/steam')await (mode==='linked-launch'?steamLinkedLaunchFeedback:mode==='session-actions'?steamSessionFeedback:mode==='wallpaper'?steamWallpaperManualFeedback:steamRepairFeedback)(page,input,expected);
         else if(mode==='calibration')await calibrationFeedback(page,input,expected);
+        else if(mode==='update-actions')await settingsUpdateActionsFeedback(page,input,expected);
         else if(mode==='wallpaper-position')await wallpaperPositionFeedback(page,input,expected);
         else if(mode==='wallpaper-selection')await wallpaperSelectionFeedback(page,input,expected);
         else if(mode==='theme-covered')await themeSelectionFeedback(page,input,expected,true);

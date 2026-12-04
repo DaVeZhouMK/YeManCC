@@ -639,6 +639,33 @@ const appVersion = APP_VERSION;
 const updateBusy = computed(() => updateCacheState.busy || ['checking', 'downloading', 'validating', 'installing'].includes(updateSnapshot.phase));
 const updateCacheBlocked = computed(() => updateCacheState.busy || updateSnapshot.phase === 'installing' ||
   (!updateSnapshot.background && ['downloading', 'validating'].includes(updateSnapshot.phase)));
+function updateActionFeedback(event: MouseEvent, anchor?: HTMLElement | null): () => void {
+  const power = captureKeyFeedbackPopupActivation(event);
+  const origin = event.currentTarget as HTMLElement;
+  const target = anchor ?? origin;
+  const epoch = settingsFeedbackEpoch;
+  const modal = power ? topGamepadModal(document) : null;
+  let pending = !!power && (!modal || modal.contains(origin));
+  return () => {
+    if (!pending) return;
+    pending = false;
+    if (settingsActive.value && settingsSection.value === 'updates' && epoch === settingsFeedbackEpoch &&
+        target.isConnected && target.getClientRects().length && getComputedStyle(target).visibility === 'visible' &&
+        topGamepadModal(document) === modal) sendKeyFeedback('DefaultOk', target, power);
+  };
+}
+async function onCheckUpdate(event: MouseEvent) {
+  const accepted = updateActionFeedback(event);
+  if (await checkForUpdate(appVersion) === true) accepted();
+}
+async function onClearUpdateCache(event: MouseEvent) {
+  const accepted = updateActionFeedback(event);
+  if (await clearUpdateCache() === true) accepted();
+}
+function onInstallUpdate(event: MouseEvent) {
+  // The install button is removed while progress is shown; the card still owns the request.
+  return downloadAndInstall(updateActionFeedback(event, (event.currentTarget as HTMLElement).closest<HTMLElement>('.update-card')));
+}
 const updateProgressPercent = computed(() => {
   const n = Number(updateSnapshot.percent);
   return Number.isFinite(n) ? Math.max(0, Math.min(100, n)) : 0;
@@ -998,17 +1025,21 @@ const feedbackGroups = [
 const feedbackLinkError = ref('');
 let feedbackLinkRequest = 0;
 
-async function openFeedbackLink(url: string, failureMessage: string) {
+async function openFeedbackLink(event: MouseEvent, url: string, failureMessage: string) {
+  const accepted = updateActionFeedback(event);
   const request = ++feedbackLinkRequest;
   feedbackLinkError.value = '';
   try {
-    if (await shell.open(url)) return;
+    if (await shell.open(url) === true) {
+      if (request === feedbackLinkRequest) accepted();
+      return;
+    }
   } catch { /* Show the failure in place without opening a dialog. */ }
   if (request === feedbackLinkRequest) feedbackLinkError.value = failureMessage;
 }
 
-function openFeedbackGroup(group: (typeof feedbackGroups)[number]) {
-  return openFeedbackLink(group.url, `无法打开 QQ 群邀请链接，可在 QQ 中搜索群号 ${group.id}。`);
+function openFeedbackGroup(event: MouseEvent, group: (typeof feedbackGroups)[number]) {
+  return openFeedbackLink(event, group.url, `无法打开 QQ 群邀请链接，可在 QQ 中搜索群号 ${group.id}。`);
 }
 
 function syncAppearanceSettings(): void {
@@ -1022,12 +1053,14 @@ function syncAppearanceSettings(): void {
 const maintenanceAvailable = ref(false);
 const maintenanceOpening = ref(false);
 const maintenanceError = ref('');
-async function openUninstall() {
+async function openUninstall(event: MouseEvent) {
   if (maintenanceOpening.value) return;
+  const accepted = updateActionFeedback(event);
   maintenanceOpening.value = true;
   maintenanceError.value = '';
   try {
-    if (!await invoke<boolean>('app.openUninstall')) maintenanceError.value = '无法打开卸载程序，请从 Windows「已安装的应用」重试。';
+    if (await invoke<boolean>('app.openUninstall') === true) accepted();
+    else maintenanceError.value = '无法打开卸载程序，请从 Windows「已安装的应用」重试。';
   } catch {
     maintenanceError.value = '无法打开卸载程序，请从 Windows「已安装的应用」重试。';
   } finally {
@@ -1172,14 +1205,14 @@ const bugReportSettings = BUG_REPORTING_AVAILABLE ? defineAsyncComponent(() => i
       <div class="update-version-summary"><div><span>当前版本</span><strong>v{{appVersion}}</strong></div><span class="update-state-pill" :class="{ready:['latest','completed'].includes(updateSnapshot.phase)}">{{updateStatusText}}</span></div>
       <p v-if="updateSnapshot.phase === 'interrupted' && updateSnapshot.stage === 'install' && updateSnapshot.error" class="muted body upd-notes update-recovery-error" role="status">{{ updateSnapshot.error }}</p>
       <div class="update-main-row">
-        <button class="action-btn outline update-check-btn" :disabled="updateBusy" @click="checkForUpdate(appVersion)">
+        <button class="action-btn outline update-check-btn" :disabled="updateBusy" data-key-feedback-own-cue @click="onCheckUpdate">
           <InlineIcon name="refresh" /> {{ updateSnapshot.phase === 'checking' ? '检查中' : '检查更新' }}
         </button>
       </div>
       <div v-if="(['available', 'failed', 'interrupted'].includes(updateSnapshot.phase) || updateSnapshot.phase === 'downloaded') && updateInfo" class="update-available">
         <div class="update-available-head">
           <span>可更新至 <b class="ac-name">v{{ updateInfo.version }}</b></span>
-          <button class="action-btn outline update-install-btn" :disabled="updateBusy" @click="downloadAndInstall">
+          <button class="action-btn outline update-install-btn" :disabled="updateBusy" data-key-feedback-own-cue @click="onInstallUpdate">
             {{ updateSnapshot.phase === 'downloaded' ? '安装并重启' : updateSnapshot.stage === 'install' ? '重试安装' : updateSnapshot.phase === 'available' ? '下载并安装' : '继续下载' }}
           </button>
         </div>
@@ -1199,7 +1232,7 @@ const bugReportSettings = BUG_REPORTING_AVAILABLE ? defineAsyncComponent(() => i
       </div>
  <div class="update-background-option"><Toggle :model-value="updatePredownloadState.enabled" label="自动后台预下载" :disabled="updateCacheState.busy || !updatePredownloadState.available || updatePredownloadState.busy" :commit="onUpdatePredownloadChange"/><span class="update-feature-state">{{updatePredownloadState.available?(updatePredownloadState.message || (updatePredownloadState.enabled?'已启用':'未启用')):'待接入'}}</span></div>
       <div class="update-cache-maintenance">
-        <button class="action-btn outline update-cache-clear-btn" :disabled="updateCacheBlocked" @click="clearUpdateCache">
+        <button class="action-btn outline update-cache-clear-btn" :disabled="updateCacheBlocked" data-key-feedback-own-cue @click="onClearUpdateCache">
           {{ updateCacheState.busy ? '正在清理更新缓存…' : '清理更新缓存' }}
         </button>
         <span class="update-feature-state" role="status">{{ updateCacheState.message || '删除已下载的更新包和断点缓存；开启自动预下载时，约 10 分钟后再检查' }}<template v-if="updateCacheState.bytesFreed > 0">（已删除 {{ formatBytes(updateCacheState.bytesFreed) }}）</template></span>
@@ -1207,23 +1240,23 @@ const bugReportSettings = BUG_REPORTING_AVAILABLE ? defineAsyncComponent(() => i
     </section>
 <section v-if="maintenanceAvailable" class="card" aria-label="安装维护">
       <h3 class="card-title"><InlineIcon name="tools" /> 安装维护</h3>
-      <button class="action-btn outline" type="button" :disabled="maintenanceOpening" @click="openUninstall">卸载 YeManCC…</button>
+      <button class="action-btn outline" type="button" :disabled="maintenanceOpening" data-key-feedback-own-cue @click="openUninstall">卸载 YeManCC…</button>
       <p v-if="maintenanceError" class="muted body" role="status">{{ maintenanceError }}</p>
     </section>
 <section class="card support-settings-card">
       <h3 class="card-title"><InlineIcon name="globe" /> 野蛮系统支持</h3>
-      <button class="action-btn outline" type="button" @click="openFeedbackLink('https://link3.cc/yeman', '无法打开野蛮系统主页。')"><InlineIcon name="home" /> 野蛮系统主页 ↗</button>
-      <button class="action-btn outline" type="button" @click="openFeedbackLink('https://github.com/DaVeZhouMK/YeManCC', '无法打开 GitHub 项目页。')"><InlineIcon name="link" /> github免费开源地址 ↗</button>
-      <button class="action-btn outline" type="button" @click="openFeedbackLink(manualDownloadUrl, '无法打开百度网盘下载页。')"><InlineIcon name="package" /> 百度网盘手动下载 <span aria-hidden="true">↗</span></button>
+      <button class="action-btn outline" type="button" data-key-feedback-own-cue @click="openFeedbackLink($event, 'https://link3.cc/yeman', '无法打开野蛮系统主页。')"><InlineIcon name="home" /> 野蛮系统主页 ↗</button>
+      <button class="action-btn outline" type="button" data-key-feedback-own-cue @click="openFeedbackLink($event, 'https://github.com/DaVeZhouMK/YeManCC', '无法打开 GitHub 项目页。')"><InlineIcon name="link" /> github免费开源地址 ↗</button>
+      <button class="action-btn outline" type="button" data-key-feedback-own-cue @click="openFeedbackLink($event, manualDownloadUrl, '无法打开百度网盘下载页。')"><InlineIcon name="package" /> 百度网盘手动下载 <span aria-hidden="true">↗</span></button>
       <div class="feedback-link-group" role="group" aria-labelledby="feedback-qq-title">
         <h4 id="feedback-qq-title" class="feedback-link-title">问题和反馈QQ群</h4>
-        <button v-for="group in feedbackGroups" :key="group.id" class="action-btn outline feedback-qq-btn" type="button" @click="openFeedbackGroup(group)">
+        <button v-for="group in feedbackGroups" :key="group.id" class="action-btn outline feedback-qq-btn" type="button" data-key-feedback-own-cue @click="openFeedbackGroup($event, group)">
           <span>{{ group.name }}</span><span class="feedback-qq-number">{{ group.id }}</span><span aria-hidden="true">↗</span>
         </button>
       </div>
       <div class="feedback-link-group" role="group" aria-labelledby="feedback-ai-title">
         <h4 id="feedback-ai-title" class="feedback-link-title">项目AI支持[中转网址]</h4>
-        <button class="action-btn outline" type="button" @click="openFeedbackLink(projectAiUrl, '无法打开项目 AI 支持网站。')"><InlineIcon name="link" /> blameupstream.com <span aria-hidden="true">↗</span></button>
+        <button class="action-btn outline" type="button" data-key-feedback-own-cue @click="openFeedbackLink($event, projectAiUrl, '无法打开项目 AI 支持网站。')"><InlineIcon name="link" /> blameupstream.com <span aria-hidden="true">↗</span></button>
       </div>
       <p v-if="feedbackLinkError" class="muted body feedback-link-error" role="status">{{ feedbackLinkError }}</p>
     </section></div></template>

@@ -457,7 +457,7 @@ export async function refreshAdoptedUpdate(admissionCurrent?: () => boolean, sig
   }
 }
 
-export async function downloadAndInstall(): Promise<void> {
+export async function downloadAndInstall(accepted?: () => void): Promise<void> {
   if (updateSnapshot.installerActive === true) {
     await refreshAdoptedUpdate();
     if (updateSnapshot.installerActive === true) return;
@@ -466,12 +466,16 @@ export async function downloadAndInstall(): Promise<void> {
   const retryable = ['available', 'failed', 'interrupted'].includes(updateSnapshot.phase);
   if (updateCacheState.busy || !info || installRequested || (!retryable && updateSnapshot.phase !== 'downloaded' && !downloadTask)) return;
   installRequested = true;
+  const installSelected = async (operationId: string, target: UpdateInfo) => {
+    const receipt = await installUpdate(operationId, target.version, target.sha256);
+    if (receipt === true && activeOperation === operationId && updateSnapshot.operationId === operationId && updateInfo.value === target) accepted?.();
+  };
   try {
     const retryInstall = !downloadTask && updateSnapshot.stage === 'install';
     if (retryInstall) {
       const operationId = makeOperationId(); activeOperation = operationId; updateSnapshot.operationId = operationId;
       updateSnapshot.phase = 'installing'; updateSnapshot.message = '正在安装并重启程序';
-      try { await installUpdate(operationId, info.version, info.sha256); return; }
+      try { await installSelected(operationId, info); return; }
       catch (error) {
         const detail = error instanceof Error ? error.message : String(error);
         // A module owner is not a missing/corrupt cache. Preserve the verified
@@ -486,7 +490,7 @@ export async function downloadAndInstall(): Promise<void> {
     const operationId = makeOperationId(); activeOperation = operationId; updateSnapshot.operationId = operationId;
     updateSnapshot.phase = 'installing'; updateSnapshot.stage = 'install';
     updateSnapshot.message = '正在安装并重启程序';
-    await installUpdate(operationId, readyInfo.version, readyInfo.sha256);
+    await installSelected(operationId, readyInfo);
   } catch (error) {
     updateSnapshot.phase = 'failed';
     updateSnapshot.error = '更新失败：' + (error instanceof Error ? error.message : String(error));
@@ -533,7 +537,8 @@ export async function clearUpdateCache(): Promise<boolean> {
     activeOperation = makeOperationId();
     const receipt = await invoke<{ok:boolean;busy:boolean;bytesFreed:number;message:string}>(
       'app.clearUpdateCache', {operationId:activeOperation}, {timeoutMs:45000});
-    if (!receipt || typeof receipt.ok !== 'boolean' || !Number.isFinite(receipt.bytesFreed) || receipt.bytesFreed < 0)
+    if (!receipt || typeof receipt.ok !== 'boolean' || typeof receipt.busy !== 'boolean' || (receipt.ok && receipt.busy) ||
+        !Number.isFinite(receipt.bytesFreed) || receipt.bytesFreed < 0)
       throw Error('清理结果未获确认，请稍后重试');
     updateCacheState.bytesFreed = receipt.bytesFreed;
     if (!receipt.busy) {

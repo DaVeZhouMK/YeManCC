@@ -393,6 +393,18 @@ export async function invoke(cmd:string,args:any={}){
   throw Error('Unexpected charging memory operation '+cmd);
  }
  if(cmd==='app.updateState')return {phase:'idle',downloadActive:false};
+ const updateActions=fixture()?.updateActionsFeedback;
+ if(updateActions&&cmd==='app.maintenanceAvailable')return true;
+ if(updateActions&&['app.checkUpdate','app.clearUpdateCache','app.installUpdate','app.openUninstall','shell.open'].includes(cmd)){
+  updateActions.calls.push({cmd,args:structuredClone(args)});
+  return await new Promise((resolve,reject)=>{
+   if(updateActions.pending[cmd])throw Error('Duplicate updater fixture request');
+   updateActions.pending[cmd]=(reply:unknown)=>{
+    delete updateActions.pending[cmd];
+    if(typeof reply==='string')reject(Error(reply));else resolve(reply);
+   };
+  });
+ }
  if(cmd==='app.retireUpdateDownload')return {retired:true,active:false,activeOperation:'',background:false};
  if(cmd==='app.clearUpdateCache'){
   updateCacheFixture.clears++;
