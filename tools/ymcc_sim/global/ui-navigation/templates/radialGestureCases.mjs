@@ -28,6 +28,23 @@ export async function radialGestureCases({browser,url,height,actionCase,task}){
    await direction(1,1);await direction(1,1,'hold',600);await direction(1,1,'release');
    await direction(0,1);await direction(0,1,'release');assert.deepEqual(await page.evaluate(()=>window.__radialUsage.events),[{id:'thisPc',value:undefined}]);
   });
+  await actionCase('Same-frame D-pad and A confirm only the newly selected target',height,async()=>{
+   const chord=(x,y)=>pad({action:'direction',phase:'down',x,y,heldMs:0,confirm:true});
+   const events=()=>page.evaluate(()=>window.__radialUsage.events);
+   await fresh();await direction(0,-1);await chord(1,0);
+   assert.deepEqual(await cues(),['BasicNav','BasicNav']);assert.deepEqual(await events(),[{id:'ymcc',value:undefined}]);
+   await direction(1,0,'release');assert.equal(await count(),1);
+   await fresh();await chord(1,1);assert.deepEqual(await cues(),['BasicNav','ShowModal']);assert.equal(await count(),0);
+   await chord(-1,-1);await direction(-1,-1,'release');
+   assert.deepEqual(await cues(),['BasicNav','ShowModal','HideModal']);assert.equal(await count(),0);
+   await chord(1,1);await chord(0,1);await direction(0,1,'release');
+   assert.deepEqual(await cues(),['BasicNav','ShowModal','HideModal','ShowModal','BasicNav']);
+   assert.deepEqual(await events(),[{id:'thisPc',value:undefined}]);
+   await fresh();await direction(1,0);await chord(0,0);await direction(1,0,'release');
+   assert.deepEqual(await cues(),['BasicNav']);assert.equal(await count(),0);
+   await fresh();await chord(0,-1);await chord(1,0);await direction(1,0,'release');
+   assert.deepEqual(await cues(),['BasicNav','ShowModal']);assert.deepEqual(await events(),[{id:'tdp',value:15}]);
+  });
   await actionCase('Analog hold extends submenu and partial inward movement restores first level',height,async()=>{
    await fresh();await pad({lx:1,ly:-1});assert.equal(await page.locator('.wheel-child').count(),0);
    await page.waitForTimeout(630);await pad({lx:1,ly:-1});assert.equal(await page.locator('.wheel-child').count(),3);

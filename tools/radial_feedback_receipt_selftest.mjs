@@ -24,6 +24,14 @@ function windowShowHandler(){
 }
 const showHandler=windowShowHandler();
 fs.writeFileSync(path.join(out,'window_show.inc'),showHandler+'\n');
+const overlay=path.join(root,'native/radial_overlay.h');
+function nativePadHandler(){
+ const matches=[...fs.readFileSync(overlay,'utf8').matchAll(/^ void pad\([\s\S]*?^ \}\r?$/gm)];
+ assert.equal(matches.length,1,'Expected a unique Overlay::pad definition');
+ return matches[0][0];
+}
+const padHandler=nativePadHandler();
+fs.writeFileSync(path.join(out,'radial_pad.inc'),padHandler+'\n');
 const compiler=path.join(out,'build.cmd'),exe=path.join(out,'receipt.exe');
 fs.writeFileSync(compiler,calibrationToolchainPreamble(setup)+[
  `cl /nologo /EHsc /std:c++20 /utf-8 /O2 /MT /DNOMINMAX /DUNICODE /D_UNICODE /I"${out}" /I"${path.join(root,'deps/json')}" /I"${path.join(root,'deps/webview2/build/native/include')}" "${source}" /Fe:"${exe}" /Fo:"${path.join(out,'receipt.obj')}" /sourceDependencies "${path.join(out,'dependencies.json')}" /link user32.lib gdi32.lib ole32.lib shell32.lib`,
@@ -41,5 +49,6 @@ const result=run(exe,[],'run.log',20000);
 assert.match(result,/^RADIAL_FEEDBACK_RECEIPT_OK \d+$/);
 assert(Object.entries(sources).every(([file,hash])=>sha(file)===hash),'Selected sources changed');
 assert.equal(windowShowHandler(),showHandler,'Selected window.show handler changed');
-fs.writeFileSync(path.join(out,'results.json'),JSON.stringify({pass:true,result,sources,windowShowHandler:{file:nativeMain,sha256:createHash('sha256').update(showHandler).digest('hex')},executableSha256:sha(exe),scope:'Native Overlay and exact window.show handler with modeled presentation ports; no WebView, hardware, audio device, Shell or installed YMCC'},null,2));
+assert.equal(nativePadHandler(),padHandler,'Selected Overlay::pad definition changed');
+fs.writeFileSync(path.join(out,'results.json'),JSON.stringify({pass:true,result,sources,windowShowHandler:{file:nativeMain,sha256:createHash('sha256').update(showHandler).digest('hex')},padHandler:{file:overlay,sha256:createHash('sha256').update(padHandler).digest('hex')},executableSha256:sha(exe),scope:'Native Overlay; exact Overlay::pad with recorded outgoing packets and exact window.show with modeled presentation; no WebView, hardware, audio device, Shell or installed YMCC'},null,2));
 console.log(result);

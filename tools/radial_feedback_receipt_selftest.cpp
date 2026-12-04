@@ -17,6 +17,17 @@ struct OverlayTestAccess {
  }
  static void expire(Overlay& o){o.current->feedbackExpiresAt=o.unixMilliseconds()-1;}
  static void dismiss(Overlay& o){o.current->closing=true;}
+ struct PadFixture {
+  using State=Overlay::State;
+  std::shared_ptr<State> current=std::make_shared<State>();
+  std::vector<Json> packets;
+  PadFixture(){current->ready=true;}
+  void send(const std::shared_ptr<State>&,std::string_view event,const Json& data){
+   if(event!="radial.gamepad")throw std::runtime_error("unexpected pad event");
+   packets.push_back(data);
+  }
+#include "radial_pad.inc"
+ };
 };
 }
 
@@ -76,6 +87,31 @@ int main(){
  const auto check=[&](bool ok,const char* label){if(!ok)throw std::runtime_error(label);++checks;};
  const auto result=[](std::string id,Json ok=true){return Json{{"requestId",std::move(id)},{"ok",std::move(ok)},{"feedbackProof","windows-accepted"}};};
  try{
+  using Pad=OverlayTestAccess::PadFixture;
+  constexpr WORD right=XINPUT_GAMEPAD_DPAD_RIGHT,left=XINPUT_GAMEPAD_DPAD_LEFT,up=XINPUT_GAMEPAD_DPAD_UP;
+  constexpr WORD a=XINPUT_GAMEPAD_A,b=XINPUT_GAMEPAD_B;
+  const auto direction=[](int x,int y,bool confirm){return Json{{"action","direction"},{"phase","down"},{"x",x},{"y",y},{"heldMs",0},{"confirm",confirm}};};
+  {
+   Pad pad;pad.pad(0,0,0,0,0,100);pad.pad(0,0,right|a,0,0,110);
+   check(pad.packets==std::vector<Json>{direction(1,0,true)},"Fresh D-pad plus A must send the choice and confirm together");
+   pad.pad(0,0,right,0,0,270);pad.pad(0,0,0,0,0,280);
+   check(pad.packets.size()==1,"Holding and releasing a confirmed direction cannot execute again");
+  }
+  {
+   Pad pad;pad.pad(0,0,0,0,0,100);pad.pad(0,0,right,0,0,110);
+   pad.pad(0,0,up|a,0,0,120);
+   check(pad.packets.size()==3&&pad.packets[1]==Json{{"action","direction-cancel"}}&&pad.packets[2]==direction(0,-1,true),"New direction retires the prior release candidate before A");
+  }
+  {
+   Pad pad;pad.pad(0,0,0,0,0,100);pad.pad(0,0,right,0,0,110);pad.pad(0,0,a,0,0,120);
+   check(pad.packets.size()==3&&pad.packets[1]==Json{{"action","direction-cancel"}}&&pad.packets[2]==Json{{"action","accept"}},"A on a simultaneous release confirms the selected item only once");
+  }
+  {
+   Pad pad;pad.pad(0,0,0,0,0,100);pad.pad(0,0,right|left|a,0,0,110);
+   check(pad.packets.empty(),"Opposing D-pad keys plus A have no target and cannot confirm the old selection");
+   pad.pad(0,0,0,0,0,120);pad.pad(0,0,right|a|b,0,0,130);
+   check(pad.packets==std::vector<Json>{Json{{"action","back"}}},"B still wins over a same-frame direction and A");
+  }
   OverlayTestAccess::start(o,1,"first",false);
   OverlayTestAccess::arm(o,"unshown");
   check(o.result(1,"first",result("unshown"))&&cues==0,"Not presented");

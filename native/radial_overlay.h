@@ -236,6 +236,10 @@ public:
   if(pressed&XINPUT_GAMEPAD_B){cancelDirection();action("back");return;}
   constexpr WORD mask=XINPUT_GAMEPAD_DPAD_LEFT|XINPUT_GAMEPAD_DPAD_RIGHT|XINPUT_GAMEPAD_DPAD_UP|XINPUT_GAMEPAD_DPAD_DOWN;
   const WORD navigation=pressed&mask,direction=buttons&mask;
+  const bool accept=(pressed&XINPUT_GAMEPAD_A)!=0;
+  const auto axes=[](WORD active){return std::pair{
+   ((active&XINPUT_GAMEPAD_DPAD_RIGHT)?1:0)-((active&XINPUT_GAMEPAD_DPAD_LEFT)?1:0),
+   ((active&XINPUT_GAMEPAD_DPAD_DOWN)?1:0)-((active&XINPUT_GAMEPAD_DPAD_UP)?1:0)};};
   if(navigation){s->control=State::Control::Navigation;s->claimX=lx;s->claimY=ly;s->stickWasNeutral=magnitude<.26f;}
   else if(s->control!=State::Control::Stick){
    if(magnitude<.26f)s->stickWasNeutral=true;
@@ -244,14 +248,11 @@ public:
   const bool due=now>=s->lastPad&&now-s->lastPad>=100;
   if(pressed&(XINPUT_GAMEPAD_LEFT_SHOULDER|XINPUT_GAMEPAD_RIGHT_SHOULDER)){cancelDirection();if(pressed&XINPUT_GAMEPAD_LEFT_SHOULDER)action("page-prev");if(pressed&XINPUT_GAMEPAD_RIGHT_SHOULDER)action("page-next");}
   // Apply selection before A. Neutral analog cancels only its own selection.
-  if(!navigation&&s->control==State::Control::Stick&&(due||(pressed&XINPUT_GAMEPAD_A)||(oldMagnitude>=.26f&&magnitude<.26f))&&(changed||magnitude>=.26f))send(s,"radial.gamepad",{{"lx",lx},{"ly",ly}});
-  if(pressed&XINPUT_GAMEPAD_A)cancelDirection();
-  if(pressed&XINPUT_GAMEPAD_A){} // Explicit A supersedes a simultaneous direction release.
+  if(!navigation&&s->control==State::Control::Stick&&(due||accept||(oldMagnitude>=.26f&&magnitude<.26f))&&(changed||magnitude>=.26f))send(s,"radial.gamepad",{{"lx",lx},{"ly",ly}});
+  if(accept)cancelDirection(); // Explicit A supersedes a simultaneous direction release.
   else if(s->control!=State::Control::Navigation)cancelDirection();
   else if(direction!=s->direction||due){
-   const WORD active=direction?direction:s->direction;
-   const int x=((active&XINPUT_GAMEPAD_DPAD_RIGHT)?1:0)-((active&XINPUT_GAMEPAD_DPAD_LEFT)?1:0);
-   const int y=((active&XINPUT_GAMEPAD_DPAD_DOWN)?1:0)-((active&XINPUT_GAMEPAD_DPAD_UP)?1:0);
+   const auto [x,y]=axes(direction?direction:s->direction);
    if(x==0&&y==0){cancelDirection();}
    else if(direction!=s->direction){
     if(!direction){if(s->direction)send(s,"radial.gamepad",{{"action","direction"},{"phase","release"},{"x",x},{"y",y},{"heldMs",now>=s->directionStarted?now-s->directionStarted:0}});s->direction=0;}
@@ -259,7 +260,15 @@ public:
    }else if(direction)send(s,"radial.gamepad",{{"action","direction"},{"phase","hold"},{"x",x},{"y",y},{"heldMs",now>=s->directionStarted?now-s->directionStarted:0}});
   }
   if(due){if(lt>100)action("value-down");if(rt>100)action("value-up");s->lastPad=now;}
-  if(pressed&XINPUT_GAMEPAD_A){cancelDirection();action("accept");}
+  if(accept){
+   if(!navigation)action("accept");
+   else{
+    // A owns this frame. The renderer resolves the new direction and cannot
+    // confirm an old selection if the direction returns inward or has no target.
+    const auto [x,y]=axes(direction);
+    if(x||y)send(s,"radial.gamepad",{{"action","direction"},{"phase","down"},{"x",x},{"y",y},{"heldMs",0},{"confirm",true}});
+   }
+  }
  }
 
  bool dismiss(int id,const std::string& nonce,bool userInitiated=false){

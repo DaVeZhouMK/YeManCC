@@ -184,13 +184,23 @@ function stick(lx:number,ly:number){
 function navigationFeedback(previous:string|null){
   if(selection.leaf&&selection.leaf!==previous)emit('keyFeedback','BasicNav');
 }
-function gamepad(input:{lx?:number;ly?:number;action?:string;x?:number;y?:number;phase?:string;heldMs?:number}){
+function gamepad(input:{lx?:number;ly?:number;action?:string;x?:number;y?:number;phase?:string;heldMs?:number;confirm?:boolean}){
   if(props.edit||activePointer.value!==null||(props.pending&&input.action!=='back'))return;
   if(input.action==='direction-cancel'){cancelDirection();return;}
   if(input.action==='direction'){
     const previous=selection.leaf,wasChild=childMode.value;
-    inputSource.value='gamepad';direction(input);
-    if(input.phase==='down'&&!(wasChild&&!childMode.value))navigationFeedback(previous);
+    inputSource.value='gamepad';
+    const bundled=input.confirm===true;
+    if(bundled){
+      cancelDirection();
+      const {x,y}=input;
+      if(input.phase!=='down'||typeof x!=='number'||typeof y!=='number'||!Number.isFinite(x)||!Number.isFinite(y)||(!x&&!y))return;
+      if(dial.value){confirm();return;}
+    }
+    direction(input);
+    const returned=wasChild&&!childMode.value;
+    if(input.phase==='down'&&!returned)navigationFeedback(previous);
+    if(bundled){if(!returned&&selection.leaf)confirm();else cancelDirection();}
     return;
   }
   if(input.action==='back'){back();return;}if(input.action==='accept'){confirm();return;}
