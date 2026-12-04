@@ -76,7 +76,6 @@ function activate(id=selection.leaf, confirmed=false){
     if(!props.tdp?.available)return;dial.value=id;draft.value=props.tdp.value;selection.parent=s.index;emit('keyFeedback','ShowModal');return;
   }
   emit('execute',id);
-  if(confirmed&&(s.item.action==='ymcc.show'||s.item.action.startsWith('page.')))emit('keyFeedback','DefaultOk');
 }
 function move(x:number,y:number){if(props.pending||props.edit)return;
   if(dial.value&&activeParent.value&&dialSpec.value){const spec=dialSpec.value,v=sliderValue(x,y,spec.min,spec.max,sliderContact);if(v!==null)setDraft(v);return;}

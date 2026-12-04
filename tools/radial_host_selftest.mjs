@@ -47,7 +47,7 @@ const modules={
   updateActive:()=>{},updateDuty:()=>{},power:async signal=>{const held=f.powerRead;if(held){f.powerRead=null;held.entered=true;held.signal=signal;await held.promise;}return s.nativePower()},featureAllowed:alive,uiBusy:()=>false,currentDisplay:()=>f.display,display:value=>f.display=value,nextRevision:()=>String(++f.revision)});`,
  '@/bridge/deckyFanDisplay':`export const onFanMirrorDisplay=()=>()=>{};export const onFanMirrorUiGate=()=>()=>{};`,
  '@/bridge/ipc':`const s=globalThis.__radialHostFixture;export const isNativeRuntime=true;export function on(k,cb){if(!s.handlers.has(k))s.handlers.set(k,new Set());s.handlers.get(k).add(cb);return()=>s.handlers.get(k).delete(cb)}export const invoke=(cmd,a={},options={})=>s.invoke(cmd,a,options);`,
- '@/bridge/api':`const s=globalThis.__radialHostFixture;export const powerLifecycle={get:async(_timeout,signal)=>{const held=s.powerRead;if(held&&!(held.skip>0&&held.skip--)){s.powerRead=null;held.entered=true;held.signal=signal;return held.promise;}return s.nativePower();}};export const shell={execute:async(...a)=>{s.windows.push(a);return true},open:async(...a)=>{s.windows.push(a);return true},taskView:async()=>{s.windows.push('taskView');return true}};export const windowApi={show:async()=>{s.windows.push('ymcc');return true}};`,
+ '@/bridge/api':`const s=globalThis.__radialHostFixture;export const powerLifecycle={get:async(_timeout,signal)=>{const held=s.powerRead;if(held&&!(held.skip>0&&held.skip--)){s.powerRead=null;held.entered=true;held.signal=signal;return held.promise;}return s.nativePower();}};const shellResult=async action=>{s.windows.push(action);const reply=s.nextShellReply;s.nextShellReply=undefined;return reply===undefined?true:reply;};export const shell={execute:async(...a)=>shellResult(a),open:async(...a)=>shellResult(a),taskView:async()=>shellResult('taskView')};export const windowApi={show:async()=>{s.windows.push('ymcc');return true}};`,
  'radial-preference-repository':`const s=globalThis.__radialHostFixture;export const getSettingsGeneration=()=>s.generation;export const assertSettingsGeneration=value=>{if(value!==s.generation)throw Error('settings generation changed')};export const readSettingsSection=async key=>structuredClone(s.sections[key]);export const saveSettingsSection=async(key,patch,generation=s.generation)=>{assertSettingsGeneration(generation);s.sections[key]={...s.sections[key],...structuredClone(patch)}};`,
  '@/bridge/settingsRepository':`export const getSettingsGeneration=()=>globalThis.__radialHostFixture.generation;`,
  '@/bridge/yeman':`const s=globalThis.__radialHostFixture;export const getTdpExecutionCapability=async()=>{const value={ready:s.capable,minPL1:5,maxPL1:30},held=s.capabilityRead;if(held){s.capabilityRead=null;held.entered=true;await held.promise;}return value};`,
@@ -494,15 +494,32 @@ try{
  owner=await summon('fullscreen');check(state.created.at(-1).args.source==='fullscreen'&&state.created.at(-1).args.x===42);
  nativePowerTransition(false);emit('power.suspending',{});await until(()=>state.closed.some(c=>c.wheelId===owner.wheelId));nativePowerTransition(true);
  owner=await summon('fullscreen-raw');check(state.created.at(-1).args.source==='fullscreen-raw');
- result=await intent('thisPc');check(result.outcome.ok);await until(()=>state.windows.length===1);assert.deepEqual(state.windows[0],['explorer.exe',['shell:MyComputerFolder']]);checks++;
- owner=await summon();result=await intent('ymcc');check(result.outcome.ok);await until(()=>state.windows.includes('ymcc'));
- owner=await summon();result=await intent('settings');check(result.outcome.ok);await until(()=>state.windows.includes('/settings'));
+ result=await intent('thisPc');check(result.outcome.ok&&result.outcome.feedbackProof==='windows-accepted');await until(()=>state.closed.some(c=>c.wheelId===owner.wheelId));assert.deepEqual(state.windows[0],['explorer.exe',['shell:MyComputerFolder']]);checks++;
+ owner=await summon();state.nextShellReply=false;result=await intent('browserDirect');check(!result.outcome.ok&&!result.outcome.feedbackProof&&!state.closed.some(c=>c.wheelId===owner.wheelId));
+ for(const boundary of ['expired','settings','close','suspend']){
+   let release;state.nextShellReply=new Promise(resolve=>{release=resolve;});
+   const issuedAt=Date.now(),requestId='shell-'+boundary,expiresAt=issuedAt+(boundary==='expired'?250:5000);
+   emit('radial.intent',{...owner,intent:{requestId,itemId:'browserDirect',revision:state.model.revision,issuedAt,expiresAt}});
+   await until(()=>!state.nextShellReply);
+   check(!state.results.some(row=>row.result.requestId===requestId));
+   if(boundary==='expired')await new Promise(resolve=>setTimeout(resolve,Math.max(1,expiresAt-Date.now()+1)));
+   if(boundary==='settings'){state.model.revision++;window.dispatchEvent(new Event('ymcc:radial-settings-changed'));}
+   if(boundary==='close')emit('radial.closed',owner);
+   if(boundary==='suspend')nativePowerTransition(false);
+   release(true);await sleepFlush();
+   const receipt=state.results.find(row=>row.result.requestId===requestId)?.result;
+   check(boundary==='expired'?receipt?.ok===false&&!receipt.feedbackProof:receipt===undefined);
+   if(boundary==='suspend')nativePowerTransition(true);
+   if(boundary!=='expired')owner=await summon();
+ }
+ result=await intent('ymcc');check(result.outcome.ok&&!result.outcome.feedbackProof);await until(()=>state.windows.includes('ymcc'));
+ owner=await summon();result=await intent('settings');check(result.outcome.ok&&!result.outcome.feedbackProof);await until(()=>state.windows.includes('/settings'));
  owner=await summon();
  const performanceFrame=()=>state.results.filter(r=>r.wheelId===owner.wheelId&&r.result.performance).at(-1)?.result.performance??state.calls.filter(c=>c.cmd==='radial.frame'&&c.args.wheelId===owner.wheelId).at(-1)?.args.frame.performance;
  const beforeControls=state.writes.length;
  result=await intent('pages',{control:'tdp',value:16,controlRevision:'stale'});check(!result.outcome.ok&&state.writes.length===beforeControls);
  let source=performanceFrame();check(source.enabled&&source.controls.some(c=>c.key==='bias'));
- result=await intent('pages',{control:'mode',value:'manual',controlRevision:source.sourceRevision});check(result.outcome.ok&&result.outcome.saved&&!result.outcome.applied);check(result.outcome.performance.mode==='manual'&&state.writes.at(-1).patch.mode==='manual');
+ result=await intent('pages',{control:'mode',value:'manual',controlRevision:source.sourceRevision});check(result.outcome.ok&&result.outcome.saved&&!result.outcome.applied&&!result.outcome.feedbackProof);check(result.outcome.performance.mode==='manual'&&state.writes.at(-1).patch.mode==='manual');
  source=performanceFrame();result=await intent('pages',{control:'frequencyMHz',value:2300,controlRevision:source.sourceRevision});check(result.outcome.ok&&state.writes.at(-1).patch.manual.frequencyMHz===2300);
  const confirmedCount=state.writes.length;emit('radial.intent',{...owner,intent:result.body});await new Promise(r=>setTimeout(r,5));check(state.writes.length===confirmedCount);
  source=performanceFrame();result=await intent('pages',{control:'coreMode',value:'bigOnly',controlRevision:source.sourceRevision});check(!result.outcome.ok&&state.writes.length===confirmedCount);

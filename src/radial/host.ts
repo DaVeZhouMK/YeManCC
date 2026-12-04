@@ -230,7 +230,10 @@ export function startRadialHost(router:Router){
       if(item.action==='windows.thisPc')ok=await shell.execute('explorer.exe',['shell:MyComputerFolder']);
       else if(item.action==='windows.browser')ok=await shell.open('https://www.bing.com/');
       else if(item.action==='windows.taskView')ok=await shell.taskView();
-      if(!ok)throw new Error('Windows 未确认接受操作。');await result(true,'已发送到 Windows');await close();
+      if(ok!==true)throw new Error('Windows 未确认接受操作。');
+      // Shell may finish after B, reconfiguration or a power notification.
+      if(!actionAdmitted())throw powerChanged();
+      if(await result(true,'已发送到 Windows',{feedbackProof:'windows-accepted'})===true&&actionAdmitted())await close();
     }catch(e){if(session===s)await result(false,(e as Error).message,{fan:s.fan,input:s.input,utilities:s.utilities}).catch(()=>undefined);}
     finally{s.pending=false;if(session===s)refreshRetiredAction?.();}
   }
@@ -251,7 +254,7 @@ export function startRadialHost(router:Router){
     else if(session&&notificationChanged){const old=session.powerRead;session.powerRead=new AbortController();old.abort();}
   },{observeSuspendSerial:true,observeNotificationSequence:true}),onPowerSourceNotification('immediate',()=>{void close();})];
   const offPad=on<{connected?:boolean}>('gamepad.state',data=>{if(data.connected===false&&session)void close();});
-  const settingsChanged=()=>{void configure().catch(e=>console.warn('[radial]',e));};window.addEventListener('ymcc:radial-settings-changed',settingsChanged);
+  const settingsChanged=()=>{void close();void configure().catch(e=>console.warn('[radial]',e));};window.addEventListener('ymcc:radial-settings-changed',settingsChanged);
   if(isNativeRuntime)void configure().catch(e=>console.warn('[radial]',e));
   return {stop(){if(ended)return;ended=true;utilityActions.stop();offUtility();inputActions.stop();offInput();fanActions.stop();offFanDisplay();offFanGate();offSummon();offIntent();offClosed();offPower.forEach(off=>off());offPad();stopHeartbeat();window.removeEventListener('ymcc:radial-settings-changed',settingsChanged);void close();}};
 }

@@ -17,7 +17,6 @@ inline std::wstring_view radialActionCue(const nlohmann::json& payload) {
     if(cue=="SliderDown") return L"SliderDown";
     if(cue=="ShowModal") return L"ShowModal";
     if(cue=="HideModal") return L"HideModal";
-    if(cue=="DefaultOk") return L"DefaultOk";
     return {};
 }
 

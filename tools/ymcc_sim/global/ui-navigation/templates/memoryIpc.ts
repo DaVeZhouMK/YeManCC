@@ -326,6 +326,7 @@ export async function invoke(cmd:string,args:any={}){
  if(cmd==='logs.domainGetEnabled')return {gyro:!!fixture().loggingEnabled,virtual:!!fixture().loggingEnabled};
  if(cmd==='logs.domainSetEnabled'){
   await holdSettingsFeedback();
+ if(cmd==='radial.request')return fixture().radialRequestRefused?{ok:false,reason:'轮盘呼出被拒绝'}:{ok:true};
   if(settingsFeedback?.logGateReply==='fail')return {ok:false,reason:'fixture-log-gate-denied'};
   if(settingsFeedback?.logGateReply!=='mismatch')fixture().loggingEnabled=args.enabled;
   const enabled=!!fixture().loggingEnabled;

@@ -7,6 +7,8 @@
 #include "key_feedback_wire.h"
 #include <Xinput.h>
 #include <atomic>
+#include <chrono>
+#include <cstdint>
 #include <string_view>
 namespace ymcc::radial {
 using Json=nlohmann::json;
@@ -31,6 +33,7 @@ class Overlay {
   Overlay* owner=nullptr;HWND window=nullptr,inputWindow=nullptr;int id=0;std::string nonce,url;
   bool ready=false,closed=false,closing=false,neutral=false;ULONGLONG deadline=0,lastPad=0;WORD previous=0;
   bool feedbackPresented=false,feedbackRegions=false,feedbackOpened=false;unsigned feedbackPage=0;
+  std::string feedbackRequest;std::int64_t feedbackExpiresAt=0;
   TouchFeedback touchFeedback;WORD direction=0;ULONGLONG directionStarted=0;
   enum class Control {Stick,Navigation,Pointer};Control control=Control::Stick;
   float previousX=0,previousY=0,claimX=0,claimY=0;bool stickWasNeutral=true;Json payload;RECT rect{};double scale=1;
@@ -46,6 +49,18 @@ class Overlay {
      IsWindowVisible(s->window)&&IsWindowVisible(s->inputWindow)){
    s->feedbackOpened=true;if(config.keyFeedback)config.keyFeedback(L"OpenSideMenu");
   }
+ }
+ static std::int64_t unixMilliseconds(){
+  return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+ }
+ static void rememberFeedbackRequest(State& s,const Json& intent){
+  if(!s.feedbackOpened)return;
+  const auto id=intent.find("requestId"),expiry=intent.find("expiresAt");
+  if(id==intent.end()||!id->is_string()||expiry==intent.end()||!expiry->is_number_integer())return;
+  const auto& request=id->get_ref<const std::string&>();const auto expires=expiry->get<std::int64_t>();
+  const auto now=unixMilliseconds();
+  if(request.empty()||request.size()>100||expires<=now||expires>now+5500)return;
+  s.feedbackRequest=request;s.feedbackExpiresAt=expires;
  }
  static LRESULT CALLBACK inputProc(HWND h,UINT m,WPARAM w,LPARAM l){
   if(m==WM_MOUSEACTIVATE)return MA_NOACTIVATE;if(m==WM_POINTERACTIVATE)return PA_NOACTIVATE;
@@ -100,6 +115,7 @@ class Overlay {
    else if(cmd=="radial.regions"){region(s,a.at("polygons"));response["result"]=true;}
    else if(cmd=="radial.intent"){
     const auto intent=a.value("intent",Json::object());if(!intent.is_object()||intent.dump().size()>2048)throw std::runtime_error("Invalid wheel intent");
+    rememberFeedbackRequest(*s,intent);
     if(config.notify)config.notify("radial.intent",{{"wheelId",s->id},{"nonce",s->nonce},{"intent",intent}});response["result"]=true;
    }else if(cmd=="radial.feedback"){if(config.haptic&&s->payload.value("feedback",false)&&!s->touchFeedback.contacting())config.haptic(true,true);response["result"]=true;}
    else if(cmd=="radial.close"){response["result"]=dismiss(s->id,s->nonce,a.value("userInitiated",false));}
@@ -163,7 +179,18 @@ public:
  }
  bool update(int id,const std::string& nonce,const Json& payload){auto s=current;if(!s||s->id!=id||s->nonce!=nonce)return false;const auto origin=s->payload.value("transitionOrigin",Json::object()),transition=s->payload.value("transition",Json::object());if(s->closing)return false;s->payload=payload;s->payload["transitionOrigin"]=origin;s->payload["transition"]=transition;if(s->ready)send(s,"radial.frame",s->payload);return true;}
  bool renew(int id,const std::string& nonce){auto s=current;if(!s||s->id!=id||s->nonce!=nonce)return false;s->deadline=GetTickCount64()+7000;return true;}
- bool result(int id,const std::string& nonce,const Json& result){auto s=current;if(!s||s->id!=id||s->nonce!=nonce)return false;send(s,"radial.result",result);return true;}
+ bool result(int id,const std::string& nonce,const Json& result){
+  auto s=current;if(!s||s->id!=id||s->nonce!=nonce||s->closing)return false;
+  const auto request=result.find("requestId");
+  if(!s->feedbackRequest.empty()&&request!=result.end()&&*request==s->feedbackRequest){
+   s->feedbackRequest.clear();
+   // Only the main Host can report acceptance. Pending/saved/display-only results consume the ticket silently.
+   const auto proof=result.find("feedbackProof"),ok=result.find("ok");
+   if(ok!=result.end()&&*ok==true&&proof!=result.end()&&*proof=="windows-accepted"&&
+      unixMilliseconds()<s->feedbackExpiresAt&&config.keyFeedback)config.keyFeedback(L"DefaultOk");
+  }
+  send(s,"radial.result",result);return true;
+ }
  void pad(float lx,float ly,WORD buttons,BYTE lt,BYTE rt,ULONGLONG now){auto s=current;if(!s||!s->ready||s->closing)return;
   const auto magnitude=std::hypot(lx,ly),oldMagnitude=std::hypot(s->previousX,s->previousY);
   const bool changed=lx!=s->previousX||ly!=s->previousY;

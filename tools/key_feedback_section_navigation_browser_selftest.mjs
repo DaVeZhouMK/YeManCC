@@ -1629,6 +1629,22 @@ async function radialEditorFeedback(page,input,expected){
   const sounds=()=>page.evaluate(()=>window.__sectionFeedback.sounds.slice());
   const clear=()=>page.evaluate(()=>{window.__sectionFeedback.sounds.length=0;});
   const active=el=>el.evaluate(node=>node===document.activeElement);
+  const preview=page.locator('[data-radial-preview]');
+  const requests=()=>page.evaluate(()=>window.__previewCalls.filter(row=>row.cmd==='radial.request').map(row=>row.args));
+  await page.getByRole('button',{name:/录制呼出按键/}).focus();
+  assert.deepEqual(await input('nav-right'),expected('BasicNav'));
+  assert.equal(await active(preview),true);
+  assert.deepEqual(await input('confirm'),[],'An admitted settings summon is not proof of display');
+  await page.waitForFunction(()=>window.__previewCalls.some(row=>row.cmd==='radial.request'));
+  await page.evaluate(()=>{window.__fixture.radialRequestRefused=true;});
+  await clear();
+  await preview.tap();
+  await page.getByRole('status').filter({hasText:'轮盘呼出被拒绝'}).waitFor();
+  assert.deepEqual(await sounds(),[],'A refused settings summon does not click');
+  await preview.focus();
+  await preview.press('Enter');
+  assert.deepEqual(await requests(),Array(3).fill({source:'settings'}));
+  assert.deepEqual(await sounds(),[],'Keyboard activation is owned by actual Native presentation too');
   const open=async()=>{
     await entry.focus();
     assert.deepEqual(await input('confirm'),expected('ShowModal'));
