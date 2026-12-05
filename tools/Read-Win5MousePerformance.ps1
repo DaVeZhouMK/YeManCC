@@ -67,6 +67,47 @@ function Read-Event($Zip,[string[]]$Names,[string]$Name) {
     }
 }
 
+function Read-IsolationLifecycle($Rows) {
+    $phases=@('before-hide','hide-wait','desktop-refresh-late-interface','config-cycle-accepted','before-return','config-returned')
+    $selected=@($Rows | Where-Object {
+        $_.family -ceq 'gpd' -and $_.desktopMouse -eq $true -and $_.desktopMouseBackend -ceq 'ymcc' -and
+        (Is-UInt $_.edge) -and $_.edge -gt 0 -and (Is-UInt $_.producerPowerGeneration) -and
+        $_.producerPowerGeneration -gt 0 -and $_.powerGeneration -eq $_.producerPowerGeneration -and $_.phase -cin $phases
+    })
+    $episodes=@(foreach($group in ($selected | Group-Object edge,producerPowerGeneration)){
+        $times=@{}
+        foreach($phase in ($group.Group | Group-Object phase)){
+            if($phase.Count -ne 1){continue}
+            $row=$phase.Group[0]
+            if(($row.phase -ceq 'config-cycle-accepted' -and $row.cycleAccepted -ne $true) -or
+               ($row.phase -ceq 'config-returned' -and $row.configurationReturned -ne $true)){continue}
+            $value=[datetime]::MinValue
+            if([datetime]::TryParseExact([string]$row.time,'yyyy-MM-ddTHH:mm:ss.fff',
+                [Globalization.CultureInfo]::InvariantCulture,[Globalization.DateTimeStyles]::None,[ref]$value)){
+                $times[$row.phase]=$value
+            }
+        }
+        $hide=$times['before-hide'];$proof=$times['config-cycle-accepted']
+        $wait=$times['hide-wait'];$late=$times['desktop-refresh-late-interface']
+        $returnBegin=$times['before-return'];$returnEnd=$times['config-returned']
+        $hasHide=$hide -and $proof -and $hide -le $proof
+        $hasReturn=$returnBegin -and $returnEnd -and $returnBegin -le $returnEnd
+        if(!$hasHide -and !$hasReturn){continue}
+        $hasWait=$hasHide -and $wait -and $hide -le $wait -and $wait -le $proof
+        $hasLate=$hasHide -and $late -and $hide -le $late -and $late -le $proof
+        if($hasWait -and $hasLate -and $late -lt $wait){$hasWait=$hasLate=$false}
+        [ordered]@{edge=$group.Group[0].edge;powerGeneration=$group.Group[0].producerPowerGeneration;
+            hideToProofMs=if($hasHide){($proof-$hide).TotalMilliseconds};
+            hideToRefreshWaitMs=if($hasWait){($wait-$hide).TotalMilliseconds};
+            refreshWaitToLateInterfaceMs=if($hasWait -and $hasLate){($late-$wait).TotalMilliseconds};
+            lateInterfaceToProofMs=if($hasLate){($proof-$late).TotalMilliseconds};
+            returnToConfigurationMs=if($hasReturn){($returnEnd-$returnBegin).TotalMilliseconds}}
+    })
+    [ordered]@{status=if($episodes.Count){'OBSERVED'}else{'NO_MATCHED_PHASES'};
+        scope='Same-writer YMCC desktop isolation, same edge and power generation. Wall-clock log distances only; not helper runtime, cursor output, or physical return.';
+        episodes=$episodes}
+}
+
 if(($CpuStartTick -or $CpuEndTick) -and $CpuEndTick -le $CpuStartTick){throw 'Invalid CPU tick interval.'}
 $package=[IO.Compression.ZipFile]::OpenRead((Get-Item -LiteralPath $PackageZip).FullName)
 try {
@@ -99,7 +140,9 @@ try {
         $writer -eq $op.writerPid -and ($null -eq $Row.pid -or $Row.pid -eq $writer) -and
             [string]$Row.writerProcessCreation100ns -ceq [string]$op.writerProcessCreation100ns
     }
-    $cycles=@(Read-Event $log @('native-lifecycle.log.1','native-lifecycle.log') 'mouse-mode-context' | Where-Object { Same-Writer $_ })
+    $lifecycleNames=@('native-lifecycle.log.1','native-lifecycle.log')
+    $cycles=@(Read-Event $log $lifecycleNames 'mouse-mode-context' | Where-Object { Same-Writer $_ })
+    $leaseRows=@(Read-Event $log $lifecycleNames 'native-foreground-isolation' | Where-Object { Same-Writer $_ })
     $elapsed=[Collections.Generic.List[object]]::new()
     $start=$null;$last=0L;$unpaired=0
     foreach($row in $cycles){
@@ -142,6 +185,7 @@ try {
         writerPid=$op.writerPid;writerProcessCreation100ns=[string]$op.writerProcessCreation100ns;exportOperation=$op.id;
         acquisition=[ordered]@{scope='Auto: first observed pending row to first exclusive provider claimed row. Wall-clock log timing, not a gesture, complete isolation, or first mouse output.';
             completed=$elapsed.Count;unpairedPending=$unpaired;minMs=$summary.Minimum;maxMs=$summary.Maximum;meanMs=$summary.Average;episodes=$elapsed};
+        isolationLifecycle=(Read-IsolationLifecycle $leaseRows);
         firstMouseOutput=(Read-FirstMove $availability.desktopMouseRouteEvidence $op $exportTick);
         cpu=[ordered]@{scope='Whole Native process only. Selected diagnostic intervals; not mouse-only, coverage outside samples unknown.';
             selectedStartTick=$CpuStartTick;selectedEndTick=$limit;samples=$count;excluded=$discarded;coveredMs=$wall;

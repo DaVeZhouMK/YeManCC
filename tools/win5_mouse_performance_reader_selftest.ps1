@@ -38,18 +38,25 @@ function Cost-Window([int]$Begin,[int]$End,[int]$Cpu,[string]$Birth=$birth) {
         schemaVersion=1;cpuCounterSource='GetProcessTimes';cpuCounterUnit='100ns';cpuRateAvailable=$true;cpuStatus='observed';pid=800;
         processCreation100ns=$Birth;intervalBeginTick=$Begin;sampleTick=$End;intervalMs=($End-$Begin);kernelDelta100ns=0;userDelta100ns=$Cpu}}
 }
-function New-Log([string]$Name,[string]$Build,[switch]$Overlap,[switch]$NoSamples,[hashtable]$Route) {
+function Lease-Phase([string]$Phase,[string]$At,[int]$Edge=41,[int]$Power=7) {
+    @{event='native-foreground-isolation';pid=800;writerProcessCreation100ns=$birth;family='gpd';desktopMouse=$true;
+        desktopMouseBackend='ymcc';edge=$Edge;producerPowerGeneration=$Power;powerGeneration=$Power;
+        phase=$Phase;time="2026-12-06T01:04:$At";cycleAccepted=($Phase -ceq 'config-cycle-accepted');
+        configurationReturned=($Phase -ceq 'config-returned')}
+}
+function New-Log([string]$Name,[string]$Build,[switch]$Overlap,[switch]$NoSamples,[hashtable]$Route,$Lease=@()) {
     $cost=@((Cost-Window 1000 2000 100000),(Cost-Window 2000 3500 300000),(Cost-Window 3500 4000 100000 '123'),(Cost-Window 4500 5500 999999))
     if($Overlap){$cost+=Cost-Window 3499 4499 100000}
     if($NoSamples){$cost=@()}
     $availability=@{runningNativeBuild=@{schemaVersion=1;markerKnown=$true;writerPid=800;writerProcessCreation100ns=$birth;
         compiledMarker="YMCC-NATIVE-BUILD:v1:$Build"}}
     if($Route){$availability.desktopMouseRouteEvidence=$Route}
+    $older=@((Mouse-Context 1 1 0);(Mouse-Context 8 1 2 7 '123');$Lease | Select-Object -First 1)
+    $current=@((Mouse-Context 2 2 2),(Mouse-Context 3 3 0),(Mouse-Context 4 4 2 8),
+        (Mouse-Context 5 5 0 8),(Mouse-Context 7 7 2 8),(Mouse-Context 8 8 0 8))+@($Lease | Select-Object -Skip 1)
     Write-Zip $Name @{
         'YeManCC-export-manifest.txt'=$manifest;'log-export-availability.json'=($availability | ConvertTo-Json -Depth 7 -Compress);
-        'native-lifecycle.log.1'=(To-Jsonl @((Mouse-Context 1 1 0),(Mouse-Context 8 1 2 7 '123')));
-        'native-lifecycle.log'=(To-Jsonl @((Mouse-Context 2 2 2),(Mouse-Context 3 3 0),(Mouse-Context 4 4 2 8),
-            (Mouse-Context 5 5 0 8),(Mouse-Context 7 7 2 8),(Mouse-Context 8 8 0 8)));
+        'native-lifecycle.log.1'=(To-Jsonl $older);'native-lifecycle.log'=(To-Jsonl $current);
         'virtual-gamepad.log'=(To-Jsonl $cost)
     }
 }
@@ -59,11 +66,34 @@ $r=& $reader -LogZip $good -PackageZip $package | ConvertFrom-Json
 Check ($r.status -ceq 'MATCHED_BUILD_LOG' -and $r.nativeBuildId -ceq $build) 'package bytes, marker and writer matched'
 Check ($r.acquisition.completed -eq 1 -and $r.acquisition.unpairedPending -eq 3 -and $r.acquisition.meanMs -eq 1000) 'rotated pair, foreign writer, power change, gap, open pending'
 Check ($r.firstMouseOutput -ceq 'NOT_IN_ARCHIVE') 'enable receipt is not first cursor output'
+Check ($r.isolationLifecycle.status -ceq 'NO_MATCHED_PHASES') 'no lease evidence is not a zero duration'
 Check ($r.cpu.samples -eq 2 -and $r.cpu.coveredMs -eq 2500 -and $r.cpu.msPerSec -eq 16) 'wall-weighted CPU ignores foreign process and post-export interval'
 $r=& $reader -LogZip $good -PackageZip $package -CpuStartTick 1500 -CpuEndTick 4000 | ConvertFrom-Json
 Check ($r.cpu.samples -eq 1 -and $r.cpu.coveredMs -eq 1500 -and $r.cpu.msPerSec -eq 20) 'operator window uses only complete intervals'
 $r=& $reader -LogZip (New-Log 'no-samples.zip' $build -NoSamples) -PackageZip $package | ConvertFrom-Json
 Check ($r.cpu.samples -eq 0 -and $null -eq $r.cpu.msPerSec) 'no sample does not become zero CPU'
+$lease=@(
+    (Lease-Phase 'before-hide' '10.100'),(Lease-Phase 'hide-wait' '10.350'),
+    (Lease-Phase 'desktop-refresh-late-interface' '11.250'),(Lease-Phase 'config-cycle-accepted' '11.480'),
+    (Lease-Phase 'before-return' '20.500'),(Lease-Phase 'config-returned' '21.050')
+)
+$foreign=Lease-Phase 'hide-wait' '10.300';$foreign.writerProcessCreation100ns='123'
+$nonMouse=Lease-Phase 'hide-wait' '10.301';$nonMouse.desktopMouse=$false
+$r=& $reader -LogZip (New-Log 'lease-stages.zip' $build -Lease ($lease+@($foreign,$nonMouse))) -PackageZip $package | ConvertFrom-Json
+$stage=$r.isolationLifecycle.episodes[0]
+Check ($r.isolationLifecycle.status -ceq 'OBSERVED' -and $r.isolationLifecycle.episodes.Count -eq 1 -and
+    $stage.edge -eq 41 -and $stage.powerGeneration -eq 7 -and $stage.hideToProofMs -eq 1380 -and
+    $stage.hideToRefreshWaitMs -eq 250 -and $stage.refreshWaitToLateInterfaceMs -eq 900 -and
+    $stage.lateInterfaceToProofMs -eq 230 -and $stage.returnToConfigurationMs -eq 550) 'same-writer same-edge lifecycle and rotated boundaries'
+$duplicate=Lease-Phase 'desktop-refresh-late-interface' '11.260'
+$r=& $reader -LogZip (New-Log 'lease-duplicate.zip' $build -Lease ($lease+@($duplicate))) -PackageZip $package | ConvertFrom-Json
+$stage=$r.isolationLifecycle.episodes[0]
+Check ($stage.hideToProofMs -eq 1380 -and $null -eq $stage.refreshWaitToLateInterfaceMs -and
+    $null -eq $stage.lateInterfaceToProofMs -and $stage.returnToConfigurationMs -eq 550) 'ambiguous optional phase does not infer a substage or poison independent timing'
+$r=& $reader -LogZip (New-Log 'lease-changed-power.zip' $build -Lease @($lease[0],(Lease-Phase 'config-cycle-accepted' '11.480' 41 8))) -PackageZip $package | ConvertFrom-Json
+Check ($r.isolationLifecycle.status -ceq 'NO_MATCHED_PHASES' -and !$r.isolationLifecycle.episodes.Count) 'do not bridge power generations'
+$r=& $reader -LogZip (New-Log 'lease-backward-time.zip' $build -Lease @($lease[0],(Lease-Phase 'config-cycle-accepted' '10.000'))) -PackageZip $package | ConvertFrom-Json
+Check ($r.isolationLifecycle.status -ceq 'NO_MATCHED_PHASES') 'reversed clock cannot yield a duration'
 $move=@{requestTickMs=3300;refreshProvedTickMs=4800;feedArmedTickMs=4900;frameTickMs=5010;submittedTickMs=5020;api='SendInput'}
 function New-Route($Rows=@(),[int]$Writer=800,[int]$Capture=5100) {
     @{schemaVersion=2;writerPid=$Writer;writerProcessCreation100ns=$birth;capturedAtTickMs=$Capture;
