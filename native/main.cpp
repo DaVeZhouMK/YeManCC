@@ -70787,12 +70787,16 @@ static bool desktopMouseCanBridgeFocus(ULONGLONG now) {
 }
 
 // Runs only on the policy worker, including readbacks during provider apply.
-// Retire output on a settled negative verdict before provider IO or cleanup.
+// Focus-based game/platform stops belong to the fenced provider action.
+// Observing them must not reset an active feed if focus returns before apply.
 static void desktopMouseObserveFocusVerdict(const ymcc::mousePolicy::Context& c) {
     const auto mode=g_mousePolicy.current();
     if(!c.desktopFocusEpoch||!g_desktopMouseFeeding.load(std::memory_order_acquire)||
        !desktopMouseFocusCurrent(c)||c.desktopBoundary!=g_desktopMouseBoundary.load(std::memory_order_acquire))return;
-    if(!ymcc::mousePolicy::decide(mode,c).on){desktopMouseDisarm();return;}
+    if(!ymcc::mousePolicy::decide(mode,c).on){
+        if(!ymcc::mousePolicy::hasConfirmedFocusRelease(mode,c))desktopMouseDisarm();
+        return;
+    }
     const auto& previous=g_desktopMouseContext;
     if(c.identityKnown&&c.desktopSafety==previous.desktopSafety&&c.desktopDeckToken==previous.desktopDeckToken&&
        (c.desktopFocusEpoch!=previous.desktopFocusEpoch||c.window!=previous.window||!previous.identityKnown)){

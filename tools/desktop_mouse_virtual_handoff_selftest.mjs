@@ -105,6 +105,7 @@ assert.match(extract(main,'mousePolicyForegroundEvent').code,/else g_mousePolicy
 const identity=main.match(/^struct DesktopMouseFocusIdentity \{[\s\S]*?^\};/m)?.[0];
 assert.ok(identity);
 const identityConsumer=extract(main,'desktopMouseObserveIdentity').code;
+const focusVerdict=extract(main,'desktopMouseObserveFocusVerdict').code;
 const gamePublisher=['mousePolicyWakeConfirmedGame','nativeValveStoreObservation'].map(name=>extract(main,name).code).join('\n');
 assert.match(observe,/const bool async=enabled&&/);
 assert.match(observe,/!automatic&&async&&context\.identityKnown&&!context\.ymcc&&desktopMouseFocusCurrent\(context\)/);
@@ -126,6 +127,7 @@ for(const [variant,flags] of [['Checked','/Od /RTC1 /MDd'],['Optimized','/O2 /MD
   fs.writeFileSync(path.join(dir,'desktop_mouse_stale_enable.inc'),withdrawal);
   fs.writeFileSync(path.join(dir,'desktop_mouse_focus_identity_type.inc'),identity);
   fs.writeFileSync(path.join(dir,'desktop_mouse_focus_identity_consumer.inc'),identityConsumer);
+  fs.writeFileSync(path.join(dir,'desktop_mouse_focus_verdict.inc'),focusVerdict);
   fs.writeFileSync(path.join(dir,'desktop_mouse_foreground_consumer.inc'),observe);
   fs.writeFileSync(path.join(dir,'desktop_mouse_game_publisher.inc'),gamePublisher);
   fs.writeFileSync(path.join(dir,'desktop_mouse_presentation_consumer.inc'),presentation);

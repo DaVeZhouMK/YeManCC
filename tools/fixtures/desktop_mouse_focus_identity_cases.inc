@@ -99,7 +99,10 @@ static struct {
     DeckState state(ULONGLONG,std::uint64_t,std::uint64_t* token)const{*token=1;return DeckState::Clear;}
 } g_desktopMouseDeckProof;
 static void desktopMouseRefreshDeckProof(const SharedPowerV1&){}
-static void desktopMouseObserveFocusVerdict(const Context&){}
+static Context g_desktopMouseContext;
+static std::optional<ULONGLONG> g_desktopMousePendingFocusSince;
+static bool desktopMouseDisarm(){g_desktopMouseFeeding=false;return ::desktopMouseDisarm();}
+#include "desktop_mouse_focus_verdict.inc"
 static bool desktopMouseGameClear(const GameObservation*,ULONGLONG,std::uint64_t,std::uint64_t,std::uint64_t){return false;}
 static bool desktopMouseStartMenuSurface(const std::wstring&,bool){return false;}
 static void desktopMouseRefreshGameProof(const Context&,const GameObservation*,bool,const SharedPowerV1&){}
@@ -119,10 +122,14 @@ static std::atomic<int> g_mousePolicyMode{1};
 static bool desktopMouseGameProofRenewed(const GameObservation&,const GameObservation*)noexcept{return false;}
 #include "desktop_mouse_game_publisher.inc"
 
-static void testLateGamePublicationWithoutFocusEvent(bool builtIn){
+static void testLateGamePublicationWithoutFocusEvent(bool builtIn,bool leaveBeforeStop=false){
     std::mutex stateMx;
     std::atomic<unsigned> starts{0},stops{0},observed{0};
     std::atomic<bool> on{false};
+    std::atomic<bool> stopEntered{false},feedAtStop{false};
+    const auto returnsBefore=observedReturns.load();
+    const auto claim=std::make_shared<NativeDesktopMouseRequest>();
+    claim->input=NativeDesktopMouseRequest::kOutputClaimed;
     Runtime runtime;
     g_mousePolicy={Mode::Auto,0,0,&runtime};
     g_desktopMouseBackendSelected=builtIn;g_desktopMouseFocusIdentity.store({});g_gameValveObservation.store({});
@@ -144,8 +151,21 @@ static void testLateGamePublicationWithoutFocusEvent(bool builtIn){
     Deps deps;
     deps.observe=[&]{std::lock_guard hold(stateMx);auto context=mouseModeObserveForeground();++observed;return context;};
     deps.apply=[&](bool enable,const auto& valid){
+        if(!enable&&on&&leaveBeforeStop&&!stopEntered.exchange(true)){
+            feedAtStop=g_desktopMouseFeeding&&ymccEmitting&&ymccHeld;
+            focus(true);
+        }
         const bool current=valid();
-        if(current&&on.exchange(enable)!=enable)++(enable?starts:stops);
+        if(current&&on.exchange(enable)!=enable){
+            ++(enable?starts:stops);
+            if(builtIn&&enable){
+                g_desktopMouseFeeding=ymccEmitting=ymccHeld=true;
+                g_nativeDesktopMouseRequest=claim;
+            }else if(builtIn){
+                g_desktopMouseFeeding=false;
+                desktopMouseStopAndReturn(true);
+            }
+        }
         return Json{{"ok",current},{"stateKnown",true},{"on",on.load()},{"controlAllowed",true},
             {"backend",builtIn?"ymcc":"joyxoff"},{"provider","ymcc"}};
     };
@@ -186,15 +206,31 @@ static void testLateGamePublicationWithoutFocusEvent(bool builtIn){
     }
     need(until(hasJob)&&on&&!stops,"the provider remains active while the late game receives its fresh identity read");
     finish();
+    if(leaveBeforeStop){
+        need(until([&]{return stopEntered.load()&&hasJob();}),"a confirmed game stop loses focus at the provider action check");
+        finish();
+        need(until([&]{return runtime.state().value("on",false)&&
+            runtime.state().value("policyReason",std::string{})=="desktop_foreground";}),"Explorer is allowed again");
+        runtime.stop();g_mousePolicy.runtime=nullptr;
+        need(feedAtStop&&g_desktopMouseFeeding&&ymccEmitting&&ymccHeld&&starts==1&&!stops,
+            "reading a confirmed game must not disarm the running mapper before the fenced stop");
+        need(g_nativeDesktopMouseRequest.load()==claim&&claim->input==NativeDesktopMouseRequest::kOutputClaimed&&
+            observedReturns==returnsBefore,"a rejected game stop leaves the same physical claim and does not queue return");
+        g_nativeDesktopMouseRequest={};g_desktopMouseFeeding=ymccEmitting=ymccHeld=false;
+        return;
+    }
     need(until([&]{return runtime.state().value("policyReason",std::string{})=="game_foreground";})&&
         g_desktopMouseFocusEpoch.load()==originalFocus&&stops==1&&!on,
         "the confirmed game stops the active route exactly once on the original foreground");
+    if(builtIn)need(!g_desktopMouseFeeding&&!ymccEmitting&&!ymccHeld&&observedReturns==returnsBefore+1,
+        "a stable game stops output and submits physical return once");
     focus(true);
     need(until(hasJob),"return to Explorer dispatches its own identity read");
     finish();
     need(until([&]{return runtime.state().value("on",false);})&&starts==2&&stops==1&&g_gameValveObservation.load()==publication,
         "Explorer resumes the route without retiring the running game observation");
     runtime.stop();g_mousePolicy.runtime=nullptr;
+    if(builtIn){g_nativeDesktopMouseRequest={};g_desktopMouseFeeding=ymccEmitting=ymccHeld=false;}
 }
 
 static void testBackgroundGameRoundTrip(){
@@ -355,6 +391,7 @@ static void test(){
         "late Auto completion does not invalidate an already qualified On decision");
     testBackgroundGameRoundTrip();
     testLateGamePublicationWithoutFocusEvent(false);
+    testLateGamePublicationWithoutFocusEvent(true,true);
     testLateGamePublicationWithoutFocusEvent(true);
 }
 }
