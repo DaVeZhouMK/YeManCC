@@ -538,6 +538,21 @@ static unsigned desktopMouseLeaseChecks() {
         request->route=L"fixture-xusb-route";request->mode=1;request->started=g_gpdPreHostFixtureTick;
         request->power=currentPowerGeneration();request->suspend=g_sharedPowerSuspendSerial.load();
         request->focus=g_desktopMouseFocusEpoch.load();request->boundary=g_desktopMouseSafety.load();
+        if(end==End::ProviderReturn){
+            // Even a cold request arriving at the lifecycle owner cannot hide
+            // the physical pad before an Auto identity result is published.
+            g_desktopMouseFocusIdentity.store({});
+            nativeDesktopMouseSetRequest(request);runOne();
+            need("unresolved cold Auto performs no HidHide writes or device refresh",
+                !lease.active && !request->visibilityStarted && !visibilityWrites && forward.empty() && returned.empty());
+            nativeDesktopMouseSetRequest({});
+        }
+        auto identity=std::make_shared<DesktopMouseFocusIdentity>();
+        identity->epoch=request->focus;identity->boundary=g_desktopMouseBoundary.load();
+        identity->window=reinterpret_cast<HWND>(std::uintptr_t{1});identity->pid=41;
+        identity->desktopOnly=true;identity->mode=ymcc::mousePolicy::Mode::Auto;
+        identity->context.identityKnown=true;
+        g_desktopMouseFocusIdentity.store(std::move(identity));
         nativeDesktopMouseSetRequest(request);runOne();
         need("one lease hides initial HID and XUSB and waits for its original XUSB helper",
             lease.desktopMouse==request && lease.active && g_msiNativeForegroundCyclePending &&
@@ -627,6 +642,7 @@ static unsigned desktopMouseLeaseChecks() {
             std::count(returned.begin(),returned.end(),root)==(end==End::Suspend?0:1));
         g_msiNativeForegroundTestIo={};g_msiForegroundTestIo={};
     }
+    g_desktopMouseFocusIdentity.store({});
     return checks;
 }
 

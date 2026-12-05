@@ -261,6 +261,10 @@ static bool focusLightNoGameQualified(std::uint64_t){return qualified;}
 static unsigned queued=0;
 static void msiNativeForegroundQueue(){++queued;}
 using DWORD=unsigned long;
+using HWND=void*;
+#include "desktop_mouse_focus_identity_type.inc"
+static std::atomic<std::shared_ptr<const DesktopMouseFocusIdentity>> g_desktopMouseFocusIdentity;
+static std::atomic<std::uint64_t> g_desktopMouseBoundary{1};
 static std::uint64_t currentPowerGeneration(){return 2;}
 static std::atomic<unsigned> g_xinputSlotIdentityEpoch{4},g_xinputTopologyEpoch{3};
 static std::atomic<DWORD> g_xinputSlotReprobeMask{0};
@@ -427,12 +431,25 @@ static void testColdAutoFocus(){
             need(!testNativeDesktopMouseRequestMatches(request),"an explicit JoyXoff reader cannot acquire isolation");
             continue;
         }
+        const auto publishIdentity=[&](bool known){
+            auto evidence=std::make_shared<DesktopMouseFocusIdentity>();
+            evidence->epoch=request.focus;evidence->boundary=g_desktopMouseBoundary.load();
+            evidence->window=&request;evidence->pid=41;evidence->desktopOnly=true;evidence->mode=Mode::Auto;
+            evidence->context.identityKnown=known;
+            g_desktopMouseFocusIdentity.store(evidence);
+        };
+        publishIdentity(false);
+        need(!testNativeDesktopMouseRequestMatches(request),"unresolved cold Auto must not queue physical isolation");
+        need(!nativeDesktopMouseCommitVisibility(request)&&!request.visibilityStarted,
+            "an unresolved foreground must not commit even if the focus epoch is unchanged");
+        publishIdentity(true);
         need(testNativeDesktopMouseRequestMatches(request),"current Auto desktop focus can prepare an exclusive lease");
         ++g_desktopMouseFocusEpoch;
         need(!testNativeDesktopMouseRequestMatches(request),"stale Auto focus cannot begin desktop isolation");
         need(!nativeDesktopMouseCommitVisibility(request)&&!request.visibilityStarted,
             "late foreground change after reservation still prevents visibility mutation");
         request.focus=g_desktopMouseFocusEpoch.load();
+        publishIdentity(true);
         need(nativeDesktopMouseCommitVisibility(request)&&request.visibilityStarted,
             "current Auto focus commits the existing visibility path");
         ++g_desktopMouseFocusEpoch;
@@ -443,6 +460,7 @@ static void testColdAutoFocus(){
         need(testNativeDesktopMouseRequestMatches(request)&&nativeDesktopMouseCommitVisibility(request),
             "manual On does not inherit the Auto cold focus gate");
     }
+    g_desktopMouseFocusIdentity.store({});
     g_mousePolicyMode=0;
 }
 static void testNativeReconcilesSubmittedAutoJoyLaunch(){

@@ -70175,7 +70175,15 @@ static std::shared_ptr<const NativeDesktopMouseCandidate> nativeDesktopMouseCand
 }
 
 static bool nativeDesktopMouseColdFocusCurrent(const NativeDesktopMouseRequest& request) noexcept {
-    return request.mode!=1 || request.focus==g_desktopMouseFocusEpoch.load(std::memory_order_acquire);
+    if(request.mode!=1)return true;
+    // Do not remove the physical pad while a cold Auto start is still learning
+    // who owns the foreground. Committed leases skip this gate on window churn.
+    const auto identity=g_desktopMouseFocusIdentity.load(std::memory_order_acquire);
+    return identity&&identity->epoch==request.focus&&identity->desktopOnly&&
+        identity->mode==ymcc::mousePolicy::Mode::Auto&&identity->window&&identity->pid&&
+        identity->context.identityKnown&&!identity->context.ymcc&&
+        identity->boundary==g_desktopMouseBoundary.load(std::memory_order_acquire)&&
+        request.focus==g_desktopMouseFocusEpoch.load(std::memory_order_acquire);
 }
 
 static bool nativeDesktopMouseRequestMatches(const NativeDesktopMouseRequest& request) noexcept {
@@ -70192,7 +70200,7 @@ static bool nativeDesktopMouseRequestMatches(const NativeDesktopMouseRequest& re
 }
 
 static bool nativeDesktopMouseCommitVisibility(const NativeDesktopMouseRequest& request) noexcept {
-    // Recheck the original focus after the durable reservation. Once this
+    // Recheck the resolved focus after the durable reservation. Once this
     // gate passes, only the normal provider and lease lifecycle can yield.
     if(!nativeDesktopMouseColdFocusCurrent(request))return false;
     request.visibilityStarted.store(true,std::memory_order_release);
