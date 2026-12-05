@@ -70357,7 +70357,7 @@ static bool desktopMouseGameProofRenewed(const NativeGameValveSnapshot& next,con
        next.qualificationRulesEpoch!=previous->qualificationRulesEpoch||
        next.qualificationPower!=previous->qualificationPower||next.qualificationInventory!=previous->qualificationInventory||
        g_mousePolicyMode.load(std::memory_order_relaxed)!=1||
-       (!g_desktopMouseBackendSelected.load(std::memory_order_relaxed)&&!nativeDesktopMouseSupported()))return false;
+       !g_desktopMouseBackendSelected.load(std::memory_order_relaxed))return false;
     const auto now=GetTickCount64();
     return now>=previous->qualificationObservedAt&&
         now-previous->qualificationObservedAt>=ymcc::mousePolicy::DesktopGameProofMaxAgeMs&&
@@ -72827,8 +72827,9 @@ static ymcc::mousePolicy::Context mouseModeObserveForeground() {
         context.steam=mouseModeSteamDeckBlocked();return context;
     }
     const bool exclusiveDesktop=enabled&&desktopOnly&&exclusiveSupported;
-    const bool compatibilityDesktop=enabled&&!desktopOnly&&exclusiveSupported;
-    const bool desktopScoped=desktopOnly||exclusiveDesktop||compatibilityDesktop;
+    // JoyXoff uses the same foreground policy on every device, without an
+    // isolation lease or a requirement to prove the game inventory empty.
+    const bool desktopScoped=desktopOnly;
     // OFF needs ownership for cleanup, not the epochs that authorize output.
     if(desktopOnly&&!enabled){
         auto context=observeForeground(mouseModeSteamDeckBlocked(),false);
@@ -72866,18 +72867,10 @@ static ymcc::mousePolicy::Context mouseModeObserveForeground() {
     if(summon||(enabled&&!async&&desktopMouseYmccForeground()))context.ymcc=true;
     if(async){context.desktopBoundary=epochAtStart;context.desktopFocusEpoch=focusAtStart;}
     const auto target=automatic?g_gameValveObservation.load(std::memory_order_acquire):nullptr;
-    // Compatibility JoyXoff can keep operating during a pending window read,
-    // but a qualified positive verdict is independent of the window identity.
-    const auto gameOwns=[&](const NativeGameValveSnapshot* game){
-        return automatic&&!desktopOnly&&game&&game->game.pid!=0&&(compatibilityDesktop||
-            (game->generation&&game->game.processCreated&&game->qualificationObservedAt&&
-             game->discoveryState==NativeGameDiscoveryState::Complete));
-    };
-    context.gameRunning=gameOwns(target.get());
+    // An observed game can stop Auto only after it matches the foreground.
     if(desktopScoped){
         context.desktopOnly=desktopOnly;
         context.exclusiveDesktop=exclusiveDesktop;
-        context.compatibilityDesktop=compatibilityDesktop;
         context.desktopDeckKnown=!desktopOnly||!enabled||deck!=DeckState::Unknown;
         context.desktopDeckToken=deckToken;
         context.desktopBoundary=epochAtStart;
@@ -72956,9 +72949,6 @@ static ymcc::mousePolicy::Context mouseModeObserveForeground() {
         auto unknown=std::move(context);
         unknown.window=0;unknown.pid=0;unknown.created=0;unknown.identityKnown=false;
         unknown.foregroundImage.clear();unknown.foregroundClass.clear();
-        // Losing the foreground identity does not revoke the game owner's verdict.
-        const auto currentGame=g_gameValveObservation.load(std::memory_order_acquire);
-        unknown.gameRunning=gameOwns(currentGame.get());
         // Retry an observation that lost only its foreground identity. A hard
         // boundary still disarms in the pump before any further output.
         unknown.foregroundPending=async&&!context.steam&&
@@ -72966,12 +72956,6 @@ static ymcc::mousePolicy::Context mouseModeObserveForeground() {
         return unknown;
     }
     if(rulesCurrent)desktopMouseRefreshGameProof(classified,target.get(),rules.observationKnown,desktopPower);
-    if(compatibilityDesktop&&rulesCurrent&&!classified.classificationKnown){
-        const auto now=GetTickCount64();
-        const auto remaining=desktopMouseGameProofRemaining(target.get(),now,rules.rulesEpoch,
-            desktopPower.generation,context.desktopInventory,true);
-        if(remaining&&remaining<=ForegroundTransientGraceMs)classified.desktopProofWaitUntil=now+remaining;
-    }
     if(desktopOnly)desktopMouseObserveFocusVerdict(classified);
     return classified;
 }

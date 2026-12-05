@@ -59,14 +59,12 @@ assert.match(extract(main,'mouseModeApplyState').code,/next->focus=focus;[\s\S]*
 assert.ok(extract(main,'focusLightRecheckOnUi').code.includes('msiNativeForegroundResumeAfterLightDecision()'));
 const observe=extract(main,'mouseModeObserveForeground').code;
 assert.match(observe,/exclusiveDesktop=enabled&&desktopOnly&&exclusiveSupported;/);
-assert.match(observe,/compatibilityDesktop=enabled&&!desktopOnly&&exclusiveSupported;/);
+assert.match(observe,/const bool desktopScoped=desktopOnly;/);
+assert.doesNotMatch(observe,/compatibilityDesktop|\.gameRunning\s*=|\.desktopProofWaitUntil\s*=/);
 assert.match(extract(main,'mousePolicyForegroundEvent').code,/else g_mousePolicy\.foregroundChanged\(\);/);
 const identity=main.match(/^struct DesktopMouseFocusIdentity \{[\s\S]*?^\};/m)?.[0];
 assert.ok(identity);
 const identityConsumer=extract(main,'desktopMouseObserveIdentity').code;
-assert.ok(observe.indexOf('desktopMouseRefreshGameProof(classified')<observe.indexOf('classified.desktopProofWaitUntil=now+remaining'));
-assert.ok(observe.includes('compatibilityDesktop&&rulesCurrent&&!classified.classificationKnown'));
-assert.match(observe,/return automatic&&!desktopOnly&&game&&game->game.pid!=0/);
 assert.match(observe,/const bool async=enabled&&/);
 assert.match(observe,/!automatic&&async&&context\.identityKnown&&!context\.ymcc&&desktopMouseFocusCurrent\(context\)/);
 assert.match(observe,/std::find\(platforms\.begin\(\),platforms\.end\(\),executable\)!=platforms\.end\(\)/);

@@ -95,7 +95,7 @@ inline bool awaitForeground(Mode m,const Context& c){
 inline bool confirmedForegroundPlatform(const Context& c){return c.identityKnown&&!c.explorer&&c.gameLibrary;}
 inline bool hasConfirmedFocusRelease(Mode m,const Context& c){
  return (confirmedForegroundPlatform(c)||(m==Mode::Auto&&
-  ((!c.desktopOnly&&c.gameRunning)||(c.game&&c.identityKnown&&(!c.desktopOnly||!c.explorer)))))&&c.powerReady&&!c.steam&&!c.ymcc&&!c.physicalDeck&&
+  ((!c.desktopOnly&&c.gameRunning)||(c.game&&c.identityKnown&&!c.explorer))))&&c.powerReady&&!c.steam&&!c.ymcc&&!c.physicalDeck&&
   !c.virtualController&&!c.virtualStopPending;
 }
 inline bool sameForegroundReleaseOwner(const Context& before,const Context& now){
@@ -144,8 +144,9 @@ inline Decision decide(Mode m,const Context& c){
   if(c.game&&c.identityKnown&&!c.explorer)return {false,"game","game_foreground"};
   return {true,"desktop","desktop_foreground"};
  }
- // JoyXoff Auto retains its existing application rules and game veto.
- if(c.game||c.gameRunning)return {false,"game","game_foreground"};
+ // JoyXoff Auto keeps its existing application rules. A game rule may not
+ // mistake the verified Windows Explorer process for the focused game.
+ if((c.game&&!(c.identityKnown&&c.explorer))||c.gameRunning)return {false,"game","game_foreground"};
  if(c.emulator)return {false,"emulator","emulator_foreground"};
  if(c.gameLibrary)return {false,"game-library","game_library_foreground"};
  if(c.desktopScoped()){

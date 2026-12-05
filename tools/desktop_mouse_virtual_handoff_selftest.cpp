@@ -400,106 +400,72 @@ static void testNoGameRenewalPublication(){
         NativeGameValveSnapshot old;
         testTick=old.qualificationObservedAt+DesktopGameProofMaxAgeMs+100;
         auto renewed=old;++renewed.generation;renewed.qualificationObservedAt=static_cast<unsigned>(testTick-1);
+        const auto emptyWakes=joy?0u:1u;
         nativeValveStoreObservation(renewed,&old);
-        need(gameVerdictWakes==1&&lastWokenGameGeneration==renewed.generation&&!gameProofRevocations,
-            "an unchanged empty selection with fresh proof wakes Auto after publishing, without revoking the handoff");
+        need(gameVerdictWakes==emptyWakes&&(joy||lastWokenGameGeneration==renewed.generation)&&!gameProofRevocations,
+            "only YMCC consumes an empty inventory renewal, without revoking the handoff");
         auto heartbeat=renewed;++heartbeat.generation;
         nativeValveStoreObservation(heartbeat,&renewed);
-        need(gameVerdictWakes==1,"an empty heartbeat does not wake Auto");
+        need(gameVerdictWakes==emptyWakes,"an empty heartbeat does not wake Auto");
         ++heartbeat.qualificationObservedAt;
         nativeValveStoreObservation(heartbeat,&renewed);
-        need(gameVerdictWakes==1,"renewal of still-current proof does not wake Auto");
+        need(gameVerdictWakes==emptyWakes,"renewal of still-current proof does not wake Auto");
         auto bad=renewed;bad.qualificationInventory=5;
         nativeValveStoreObservation(bad,&old);
-        need(gameVerdictWakes==1,"an obsolete inventory cannot publish an Auto renewal wake");
+        need(gameVerdictWakes==emptyWakes,"an obsolete inventory cannot publish an Auto renewal wake");
         bad=renewed;bad.qualificationObservedAt=static_cast<unsigned>(testTick+1);
         nativeValveStoreObservation(bad,&old);
-        need(gameVerdictWakes==1,"a future proof cannot wake Auto");
+        need(gameVerdictWakes==emptyWakes,"a future proof cannot wake Auto");
         g_desktopMouseGameProofAfterLaunch=renewed.qualificationObservedAt;
         nativeValveStoreObservation(renewed,&old);
-        need(gameVerdictWakes==1,"a pre-launch proof cannot wake Auto");
+        need(gameVerdictWakes==emptyWakes,"a pre-launch proof cannot wake Auto");
         g_desktopMouseGameProofAfterLaunch=0;
         g_mousePolicyMode=0;nativeValveStoreObservation(renewed,&old);
         g_mousePolicyMode=2;nativeValveStoreObservation(renewed,&old);
-        need(gameVerdictWakes==1,"Off and manual On do not inherit the Auto wake");
+        need(gameVerdictWakes==emptyWakes,"Off and manual On do not inherit the Auto wake");
         g_mousePolicyMode=1;
         auto game=renewed;++game.generation;game.game={9,99};
         const auto revocations=gameProofRevocations;
         nativeValveStoreObservation(game,&renewed);
-        need(gameVerdictWakes==2&&lastWokenGameGeneration==game.generation&&
+        need(gameVerdictWakes==emptyWakes+1&&lastWokenGameGeneration==game.generation&&
             gameProofRevocations==revocations,"a game publication wakes policy but cannot revoke input without a foreground verdict");
     }
     testTick=oldTick;g_mousePolicyMode=0;g_desktopMouseFeeding=false;g_desktopMouseBackendSelected=false;
     g_gameValveObservation.store({});
 }
-static void testRenewalRouting(bool joy){
+static void testJoyForegroundWithoutGameInventory(){
     using Clock=std::chrono::steady_clock;
     Runtime worker;
-    Context base;base.desktopOnly=!joy;base.exclusiveDesktop=!joy;base.exclusiveInput=joy?0:2;
-    base.compatibilityDesktop=joy;
-    base.window=1;base.pid=2;base.created=3;base.identityKnown=base.classificationKnown=base.desktop=true;
-    base.foregroundImage="explorer.exe";base.desktopBoundary=base.desktopSafety=base.desktopInventory=1;
-    base.rulesEpoch=base.customRulesEpoch=1;
-    const auto waiting=[&](Context value){value.classificationKnown=false;value.desktopProofWaitUntil=350;return value;};
-    Context shared=waiting(base);
-    std::mutex contextLock;std::atomic<std::uint64_t> tick{100};
+    Context base;base.window=1;base.pid=2;base.created=3;base.identityKnown=base.desktop=base.explorer=true;
+    base.foregroundImage="explorer.exe";
+    Context shared=base;
+    std::mutex contextLock;
     std::atomic<unsigned> starts{0},stops{0},reads{0};
     const auto set=[&](Context value){std::lock_guard lock(contextLock);shared=std::move(value);};
     const auto send=[&](Context value){const auto before=reads.load();set(std::move(value));worker.wake();
         need(until([&]{return reads.load()>before;}),"worker observed the new context");};
-    const auto receipt=[&](bool on){return json{{"provider","ymcc"},{"backend",joy?"joyxoff":"ymcc"},
+    const auto receipt=[&](bool on){return json{{"provider","ymcc"},{"backend","joyxoff"},
         {"ok",true},{"controlAllowed",true},{"stateKnown",true},{"on",on}};};
     Deps deps;deps.observe=[&]{std::lock_guard lock(contextLock);++reads;return shared;};
     deps.apply=[&](bool on,const auto&){if(on)++starts;else ++stops;return receipt(on);};
     deps.release=[&]{++stops;return receipt(false);};
     deps.retainConfirmedState=[](const json&){return true;};
-    deps.desktopProofClock=[&]{return tick.load();};
     worker.start(std::move(deps),Mode::Auto);
-    need(until([&]{return worker.state().value("policyReason",std::string{})=="game_classification_unconfirmed";})&&
-        stops.load()==1&&starts.load()==0,"age grace cannot cold-start either backend");
-    send(base);
-    need(until([&]{return worker.state().value("on",false);})&&starts.load()==1,"fresh proof starts the selected backend");
-    auto next=base;next.window=2;
-    send(waiting(next));tick=125;send(waiting(next));
-    need(stops.load()==1&&starts.load()==1,"aged proof neither stops nor restarts on ordinary focus transitions");
-    // Resolve this pending classification through the shared publisher. No
-    // synthetic focus event may wake the worker between the two observations.
-    NativeGameValveSnapshot expired;
-    auto renewed=expired;++renewed.generation;
-    const auto previousTick=testTick;
-    testTick=expired.qualificationObservedAt+DesktopGameProofMaxAgeMs+100;
-    renewed.qualificationObservedAt=static_cast<unsigned>(testTick-1);
-    const auto publishedAt=Clock::now();
-    set(next);g_desktopMouseBackendSelected=!joy;g_mousePolicyMode=1;
-    gameVerdictWakeHook=[&]{worker.wake();};
-    nativeValveStoreObservation(renewed,&expired);
-    gameVerdictWakeHook={};
-    testTick=previousTick;g_desktopMouseBackendSelected=false;g_mousePolicyMode=0;g_gameValveObservation.store({});
-    need(until([&]{return worker.state().value("foregroundWindow",std::string{})=="2";})&&starts.load()==1&&stops.load()==1&&
-        Clock::now()-publishedAt<std::chrono::milliseconds(ForegroundTransientGraceMs/2),
-        "shared proof completion wakes the worker before grace expires without stopping or starting either provider");
-    tick=100;send(waiting(next));
-    auto game=waiting(next);game.game=true;
-    const auto edge=Clock::now();send(game);
-    need(until([&]{return worker.state().value("scene",std::string{})=="game";})&&stops.load()==2&&
-        Clock::now()-edge<std::chrono::milliseconds(ForegroundTransientGraceMs),
-        "confirmed game does not wait for the old proof deadline");
+    need(until([&]{return worker.state().value("on",false);})&&starts.load()==1&&stops.load()==0,
+        "resolved Explorer starts JoyXoff without an empty-game proof");
+    auto next=base;next.window=2;next.gameObservation="pending";
     send(next);
-    need(until([&]{return worker.state().value("on",false);})&&starts.load()==2,"confirmed desktop can start again");
-    send(waiting(next));tick=350;send(waiting(next));
-    need(until([&]{return stops.load()==3;})&&starts.load()==2,"expired timestamp returns the backend without renewal");
+    need(until([&]{return worker.state().value("foregroundWindow",std::string{})=="2";})&&starts.load()==1&&stops.load()==0,
+        "a pending game inventory does not restart JoyXoff during an Explorer focus change");
+    auto game=next;game.game=true;game.desktop=game.explorer=false;game.window=3;game.foregroundImage="game.exe";
+    const auto edge=Clock::now();send(game);
+    need(until([&]{return worker.state().value("scene",std::string{})=="game";})&&stops.load()==1&&
+        Clock::now()-edge<std::chrono::milliseconds(ForegroundTransientGraceMs),
+        "confirmed foreground game stops JoyXoff without waiting for inventory renewal");
+    send(next);
+    need(until([&]{return worker.state().value("on",false);})&&starts.load()==2&&stops.load()==1,
+        "JoyXoff resumes on Explorer while the game inventory is still pending");
     worker.stop();
-    auto boundary=waiting(next);++boundary.desktopSafety;
-    need(!canRetainDuringDesktopProofRenewal(Mode::Auto,next,boundary),"new input ownership cannot inherit the age grace");
-    boundary=waiting(next);boundary.ymcc=true;
-    need(!canRetainDuringDesktopProofRenewal(Mode::Auto,next,boundary),"summon cancels age grace");
-    boundary=waiting(next);boundary.steam=true;
-    need(!canRetainDuringDesktopProofRenewal(Mode::Auto,next,boundary),"Steam takes priority over age grace");
-    boundary=waiting(next);boundary.virtualController=true;
-    need(!canRetainDuringDesktopProofRenewal(Mode::Auto,next,boundary),"virtual controller takes priority over age grace");
-    boundary=waiting(next);boundary.powerReady=false;
-    need(!canRetainDuringDesktopProofRenewal(Mode::Auto,next,boundary),"sleep cancels age grace");
-    need(!canRetainDuringDesktopProofRenewal(Mode::On,next,waiting(next)),"manual-on does not borrow Auto grace");
 }
 static void testAutoForeground(bool joy,bool exclusive=true){
     Runtime worker;
@@ -1163,7 +1129,7 @@ int main(){try{
     testClaimOutput();
     testLiveFilterReadback();
     testLiveDeviceStack();
-    testDesktopProofDeadline();testNoGameRenewalPublication();testRenewalRouting(true);
+    testDesktopProofDeadline();testNoGameRenewalPublication();testJoyForegroundWithoutGameInventory();
     testDesktopProviderGameBoundary();
     testYmccKeepsUnresolvedForeground();
     testFocusEventStillFencesEnable();

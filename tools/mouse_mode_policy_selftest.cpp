@@ -107,8 +107,8 @@ static void isolationStopCases(){
   const auto identityReads=applicationForegroundReads;
   const auto first=mouseModeObserveForeground();
   if(!ymcc){
-   need(first.compatibilityDesktop&&!first.exclusiveDesktop&&first.exclusiveInput==0,
-        "joyxoff-does-not-consume-a-native-isolation-lease");
+   need(!first.desktopScoped()&&first.exclusiveInput==0,
+        "joyxoff-does-not-consume-a-native-isolation-lease-or-proof");
    const bool automatic=mode==Mode::Auto;
   need(awaitForeground(mode,first)==automatic&&applicationForegroundReads==identityReads+1,
         "joyxoff-only-holds-enable-for-unresolved-focus-in-auto");
@@ -339,6 +339,7 @@ static void applicationScopeCases(){
    g_gameRulesSnapshot=std::make_shared<const NativeGameRulesSnapshot>(NativeGameRulesSnapshot{!applicationRulesFail,applicationWhitelist,applicationConfigured});
   g_gameValveObservation.store(std::make_shared<const NativeGameValveSnapshot>(g_gameValveTarget));
   applicationForeground=Context{900,pid,created,false,false,false};applicationForeground.identityKnown=true;
+  applicationForeground.explorer=applicationForeground.desktop=lower(U2W(image))==L"c:\\windows\\explorer.exe";
   applicationForeground.foregroundImage=image;applicationWindow=900;return mouseModeObserveForeground();
  };
  g_gameValveTarget={};g_gameValveTarget.rulesEpoch=g_gameRulesEpoch.load();
@@ -350,21 +351,28 @@ static void applicationScopeCases(){
  }
  g_gameValveTarget.game={20,200,L"C:\\games\\title.exe"};
  g_gameValveTarget.qualificationObservedAt=1;
- for(int mode:{1,2}){
+ for(bool supportsIsolation:{false,true})for(int mode:{1,2}){
+  applicationIsolationSupported=supportsIsolation;
   g_mousePolicyMode=mode;
   const auto selected=mode==1?Mode::Auto:Mode::On;
   const auto confirmed=observe("c:\\apps\\chrome.exe");
-  need(confirmed.gameRunning==(mode==1)&&decide(selected,confirmed).on==(mode==2),"compatibility-provider-yields-to-confirmed-game-only-in-auto");
+  need(!confirmed.gameRunning&&decide(selected,confirmed).on,"joyxoff-background-game-does-not-pause-resolved-app");
+  const auto explorer=observe("c:\\Windows\\explorer.exe");
+  need(explorer.explorer&&decide(selected,explorer).on,"joyxoff-background-game-does-not-pause-explorer");
+  const auto game=observe("c:\\games\\title.exe",20,200);
+  need(game.game==(mode==1)&&decide(selected,game).on==(mode==2),"joyxoff-only-yields-to-foreground-game-in-auto");
   applicationForeground.foregroundPending=true;applicationForeground.identityKnown=false;
   const auto pending=mouseModeObserveForeground();
-  need(!awaitForeground(selected,pending)&&decide(selected,pending).on==(mode==2),"auto-game-proof-bypasses-pending-focus-grace");
+  need(awaitForeground(selected,pending)==(mode==1)&&decide(selected,pending).on==(mode==2),"joyxoff-background-game-does-not-bypass-async-grace");
   applicationForeground=confirmed;applicationWindow=901;
   const auto replaced=mouseModeObserveForeground();
-  need(replaced.gameRunning==(mode==1)&&decide(selected,replaced).on==(mode==2),"foreground-replacement-preserves-auto-game-proof-and-manual-output");
+  need(!replaced.gameRunning&&awaitForeground(selected,replaced)==(mode==1)&&decide(selected,replaced).on==(mode==2),"joyxoff-replaced-focus-does-not-reuse-game-verdict");
+  need(!decide(selected,observe("c:\\Steam\\steam.exe")).on,"joyxoff-yields-to-frontmost-platform-in-both-modes");
   g_gameValveTarget.discoveryState=NativeGameDiscoveryState::Pending;
   need(decide(selected,observe("c:\\apps\\chrome.exe")).on,"pending-game-discovery-does-not-block-ordinary-foreground");
   g_gameValveTarget.discoveryState=NativeGameDiscoveryState::Complete;
  }
+ applicationIsolationSupported=false;
  g_gameValveTarget={};g_gameValveTarget.rulesEpoch=g_gameRulesEpoch.load();
  g_mousePolicyMode=1;
  };
@@ -417,6 +425,11 @@ static void applicationScopeCases(){
  need(!observe("c:\\apps\\replacement.exe",20,200).game,"same-pid-and-birth-with-wrong-path-is-not-game-proof");
  applicationWhitelist={L"renamed-emu",L"custom-game*"};applicationConfigured={L"configured-game"};++g_gameRulesEpoch;g_gameValveTarget.rulesEpoch=g_gameRulesEpoch.load();
  for(const auto* exe:{"renamed-emu.exe","custom-game-two.exe","configured-game.exe"})need(!decide(Mode::Auto,observe(std::string("c:\\apps\\")+exe)).on,"shared-white-and-configured-games-block-auto-mouse");
+ applicationConfigured.push_back(L"explorer");++g_gameRulesEpoch;
+ const auto misclassifiedExplorer=observe("c:\\Windows\\explorer.exe");
+ need(misclassifiedExplorer.game&&misclassifiedExplorer.explorer&&decide(Mode::Auto,misclassifiedExplorer).on&&
+      !hasConfirmedFocusRelease(Mode::Auto,misclassifiedExplorer),"verified-explorer-is-not-a-game-release-even-if-listed");
+ need(!decide(Mode::Auto,observe("c:\\apps\\explorer.exe")).on,"same-named-user-program-does-not-get-explorer-exemption");
  applicationWhitelist.clear();applicationConfigured.clear();++g_gameRulesEpoch;g_gameValveTarget.rulesEpoch=g_gameRulesEpoch.load();need(decide(Mode::Auto,observe("c:\\apps\\renamed-emu.exe")).on,"removed-whitelist-rule-is-not-a-permanent-mouse-exclusion");
  auto emulator=observe("c:\\emu\\rpcs3.exe");auto steam=observe("c:\\Steam\\steam.exe");auto ordinary=observe("c:\\apps\\chrome.exe");
  for(const auto state:{NativeGameDiscoveryState::Pending,NativeGameDiscoveryState::Unavailable}){
