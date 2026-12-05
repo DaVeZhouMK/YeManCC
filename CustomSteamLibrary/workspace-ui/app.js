@@ -750,7 +750,11 @@ function pauseIdentitySearchLoading(){
 }
 function identitySearchOwnerCurrent(owner=identitySearchOwner){
   const modal=$('#identity-search-modal');
-  return Boolean(modal?.isConnected&&owner&&owner===identitySearchOwner&&owner.token===identitySearchToken&&owner.epoch===silentRefreshEpoch&&!silentRefreshClosed&&selectedActionGame&&keyFor(selectedActionGame)===owner.key&&normalizedUiPath(selectedActionGame.primaryExecutable)===owner.executable&&!modal.classList.contains('hidden'));
+  return Boolean(modal?.isConnected&&owner&&owner===identitySearchOwner&&owner.token===identitySearchToken&&
+    owner.epoch===silentRefreshEpoch&&!silentRefreshClosed&&owner.editEpoch===editPresentationEpoch&&owner.draft===editDraft&&
+    owner.dataRoot===normalizedUiPath(snapshot.dataRoot)&&selectedActionGame===owner.draft.game&&
+    keyFor(selectedActionGame)===owner.key&&normalizedUiPath(selectedActionGame.primaryExecutable)===owner.executable&&
+    !modal.classList.contains('hidden'));
 }
 function syncIdentitySearchLoading(){
   const owner=identitySearchOwner;let handle=0;
@@ -778,9 +782,11 @@ function requestIdentitySearchFocus(target,owner=identitySearchOwner){
 }
 function retireIdentitySearch(cancelNative=true){
   const active=identitySearchInFlight,executable=identitySearchOwner?.executable||identitySearchExecutable;
+  const modal=$('#identity-search-modal');
+  if(openWorkspaceDropdownState&&modal?.contains(openWorkspaceDropdownState.select))closeWorkspaceDropdown(false);
   if(identitySearchOwner?.deadline)clearTimeout(identitySearchOwner.deadline);
   identitySearchOwner=null;identitySearchToken++;identitySearchCancelled=true;identitySearchInFlight=false;identitySearchJobId='';searchReturnToEdit=false;identitySearchManualCandidate=null;
-  cancelIdentitySearchFocus();stopIdentitySearchLoading();$('#identity-search-modal')?.classList.add('hidden');
+  cancelIdentitySearchFocus();stopIdentitySearchLoading();modal?.classList.add('hidden');
   if(cancelNative&&active&&executable)invoke('cancelIdentitySearch',{executable}).catch(()=>{});
 }
 async function cancelIdentitySearch(){retireIdentitySearch();if(selectedActionGame)openEdit(selectedActionGame);}
@@ -1473,6 +1479,7 @@ function applyLibrarySnapshot(next, options = {}) {
   if(rootChanged){
     libraryPlaybackFeedback=null;
     retireSteamRuntimeFeedback();
+    if(identitySearchOwner)retireIdentitySearch();
   }
   const preserveWaiting = !rootChanged&&(options.preserveWaiting === true || snapshotLooksDegraded(next));
   const previousTab = activeTab;
@@ -2509,7 +2516,7 @@ function identitySearchModalControls() {
   const modal = $('#identity-search-modal');
   if (!modal || modal.classList.contains('hidden')) return [];
   const trigger = workspaceDropdownTriggerForSelect($('#identity-search-select'));
-  const confirm = modal.querySelector('#identity-search-list > .button');
+  const confirm = $('#identity-search-confirm');
   return [trigger, confirm].filter(item => item && isVisuallyPresent(item));
 }
 function handleIdentitySearchGamepadKey(event) {
@@ -2554,6 +2561,12 @@ function handleModalGamepadKey(event) {
     return moveContainerFocus(modal, key);
   }
   if (key === 'Enter' || key === ' ') {
+    if(event.workspaceAction&&modal.id==='identity-search-modal'&&active.id==='identity-search-confirm'){
+      event.preventDefault();event.stopPropagation();
+      const feedback=event.acceptFeedback&&workspaceFeedbackTarget(active);
+      event.selectionChanged=selectIdentitySearchCandidate(active)&&feedback;
+      return true;
+    }
     if (event.workspaceAction && modal.id === 'steam-commit-modal' && active?.id === 'steam-commit-confirm') {
       event.preventDefault(); event.stopPropagation();
       void confirmBatchSteamCommit(event.acceptFeedback && workspaceFeedbackTarget(active));
@@ -3448,6 +3461,7 @@ function openEdit(game) {
 }
 function candidateYear(candidate) { const raw = candidate?.year || candidate?.releaseYear || candidate?.releaseDate || candidate?.release_date || ''; const match = String(raw).match(/(19|20)\d{2}/); return match ? Number(match[0]) : 0; }
 function searchCandidatesFor(game) { const list = candidateDataFor(game).filter(candidate => candidate && candidate.name).map(candidate => ({ ...candidate, year: candidateYear(candidate) })); const currentName = gameDisplayName(game); if (currentName && !list.some(candidate => String(candidate.name).toLocaleLowerCase() === String(currentName).toLocaleLowerCase())) list.push({ name: currentName, steamAppId: formalSteamAppId(game) || null, preview: game.steam?.artworkPreview?.tall?.url || null, provider: '当前识别', score: 1, year: candidateYear(game.steam?.releaseDate) }); return list.sort((left, right) => (right.year - left.year) || (Number(right.score || 0) - Number(left.score || 0)) || String(left.name).localeCompare(String(right.name), 'zh-Hans')); }
+const identitySearchChoices=new WeakMap();
 function renderSearchCandidates(game, candidatesOverride = null, queryOverride = null) {
   const list = $('#identity-search-list');
   const incoming = (candidatesOverride || searchCandidatesFor(game)).slice();
@@ -3462,6 +3476,7 @@ function renderSearchCandidates(game, candidatesOverride = null, queryOverride =
     return rightPriority - leftPriority || (Number(right.year || 0) - Number(left.year || 0)) ||
       (Number(right.score || 0) - Number(left.score || 0));
   });
+  if(openWorkspaceDropdownState&&list.contains(openWorkspaceDropdownState.select))closeWorkspaceDropdown(false);
   list.replaceChildren(); stopIdentitySearchLoading();
   const query = String(queryOverride ?? game?._searchQuery ?? artworkSearchQuery(game) ?? '').trim();
   $('#identity-search-query').textContent = query;
@@ -3481,52 +3496,58 @@ function renderSearchCandidates(game, candidatesOverride = null, queryOverride =
     select.appendChild(option);
   }
   const confirm = document.createElement('button'); confirm.type = 'button'; confirm.className = 'button secondary';
+  confirm.id = 'identity-search-confirm';
   confirm.textContent = '选择名称和 ID';
-  confirm.addEventListener('click', () => identifyCandidate(candidates[Number(select.value) || 0]));
   list.append(select, confirm); upgradeWorkspaceSelect(select);
+  identitySearchChoices.set(confirm,{owner:identitySearchOwner,select,candidates});
+  confirm.addEventListener('click',event=>{
+    const feedback=workspaceTouchFeedback(event,confirm);
+    if(selectIdentitySearchCandidate(confirm)&&feedback)libraryInteractionMessage('librarySelectionFeedback');
+  });
   requestIdentitySearchFocus(workspaceDropdownTriggerForSelect(select));
 }
-async function identifyCandidate(candidate) {
+function identityDraftSelectionState(game){
+  const {name,steamId,igdbId,idCleared}=game.override||{};
+  return [draftName(),draftSteamId(),String(name??'').trim(),String(steamId??''),String(igdbId??''),idCleared===true,steamIdClearPending];
+}
+function selectIdentitySearchCandidate(button){
+  const choice=identitySearchChoices.get(button),modal=$('#identity-search-modal');
+  if(!choice||!identitySearchOwnerCurrent(choice.owner)||!libraryRenderAllowed()||activeWorkspaceModal()!==modal||
+     !workspaceInputTarget(button)||!modal.contains(choice.select)||workspaceDropdownCurrent(openWorkspaceDropdownState))return false;
+  const candidate=choice.candidates[choice.select.selectedIndex];
+  if(typeof candidate?.name!=='string'||!candidate.name.trim()||
+     candidate.steamAppId&&!validSteamAppIdInput(String(candidate.steamAppId)))return false;
+  const draft=editDraft,before=identityDraftSelectionState(draft.game);
+  identifyCandidate(candidate);
+  if(editDraft!==draft||activeWorkspaceModal()!==$('#edit-modal'))return false;
+  focusWorkspaceElement($('#edit-search-game'),false);
+  return identityDraftSelectionState(draft.game).some((value,index)=>value!==before[index]);
+}
+function identifyCandidate(candidate) {
   if (!selectedActionGame || !candidate?.name) return;
-  const game = selectedActionGame;
+  const game = selectedActionGame, fixedId=isNativeSteamGame(game)||game.mediaOnly;
+  const auxiliaryId=candidate.igdbId&&!candidate.steamAppId;
   retireIdentitySearch();
   identitySearchManualCandidate = null;
   searchReturnToEdit = false;
   game.override = { ...(game.override || {}) };
   game.override.name = candidate.name;
   ++editDraft.nameEdits;
-  if(candidate.steamAppId)++editDraft.steamIdEdits;
-  if (candidate.igdbId && !candidate.steamAppId) {
-    // Keep IGDB visible as a lower-priority search result, but never persist
-    // it as the game's identity. Only a Steam AppID may move the card toward
-    // the Steam import queue; IGDB artwork enrichment happens after that.
-    delete game.override.igdbId;
-    editDraft.identityDirty = true;
-    selectedActionGame = game;
-    $('#identity-name').value = candidate.name;
-    $('#identity-steam-id').value = formalSteamAppId(game) ? String(formalSteamAppId(game)) : '';
-    renderEditDraft(game);
-    renderArtworkDraft();
-    $('#edit-modal').classList.remove('hidden');
-    showNotice('IGDB ID 仅作辅助候选，未确认 SteamID；名称已暂存，请选择 Steam AppID 后保存。', false, libraryNotice);
-    return;
-  }
-  if (candidate.steamAppId) {
+  if (!fixedId&&candidate.steamAppId) {
+    ++editDraft.steamIdEdits;
     game.override.steamId = Number(candidate.steamAppId);
     delete game.override.igdbId; delete game.override.idCleared; steamIdClearPending = false;
-  } else if (candidate.igdbId) {
-    delete game.override.steamId;
-    game.override.igdbId = Number(candidate.igdbId);
-    game.override.idCleared = true; steamIdClearPending = true;
-  }
+  } else if (!fixedId&&auxiliaryId) delete game.override.igdbId;
   editDraft.identityDirty = true;
   selectedActionGame = game;
   $('#identity-name').value = candidate.name;
-  $('#identity-steam-id').value = candidate.steamAppId ? String(candidate.steamAppId) : '';
+  $('#identity-steam-id').value = fixedId||auxiliaryId ? formalSteamAppId(game) : String(candidate.steamAppId||'');
   renderEditDraft(game);
   renderArtworkDraft();
   $('#edit-modal').classList.remove('hidden');
-  showNotice('名称和 ID 已暂存，请点击“保存内容”后写入配置。', false, libraryNotice);
+  showNotice(fixedId?'名称已暂存，原游戏 ID 不变。':auxiliaryId?
+    'IGDB ID 仅作辅助候选，未确认 SteamID；名称已暂存，请选择 Steam AppID 后保存。':
+    '名称和 ID 已暂存，请点击“保存内容”后写入配置。', false, libraryNotice);
 }
 function identityEventMatches(message) {
   const owner=identitySearchOwner;
@@ -3552,7 +3573,10 @@ async function searchGame() {
   if (!selectedActionGame?.primaryExecutable) return showNotice('当前项目还没有可验证的主程序。', true, libraryNotice);
   const game=selectedActionGame,steamId=$('#identity-steam-id').value.trim(),name=$('#identity-name').value.trim()||artworkSearchQuery(game);
   if(steamId&&!validSteamAppIdInput(steamId))return showNotice('Steam AppID 必须是 1 到 2147483647 的整数。',true,libraryNotice);
-  const owner={token:++identitySearchToken,epoch:silentRefreshEpoch,key:keyFor(game),executable:normalizedUiPath(game.primaryExecutable),query:name,acknowledged:false,jobId:'',generation:0,terminal:false,presentation:null,earlyTerminal:null,focusTarget:null};
+  if(editDraft?.game!==game)return;
+  const owner={token:++identitySearchToken,epoch:silentRefreshEpoch,editEpoch:editPresentationEpoch,draft:editDraft,
+    dataRoot:normalizedUiPath(snapshot.dataRoot),key:keyFor(game),executable:normalizedUiPath(game.primaryExecutable),query:name,
+    acknowledged:false,jobId:'',generation:0,terminal:false,presentation:null,earlyTerminal:null,focusTarget:null};
   identitySearchOwner=owner;identitySearchInFlight=true;identitySearchCancelled=false;searchReturnToEdit=true;identitySearchExecutable=game.primaryExecutable;identitySearchQuery=name;
   identitySearchManualCandidate=steamId?{name,steamAppId:Number(steamId),provider:'当前输入',manualSelection:true,score:1,year:0}:null;
   $('#identity-search-query').textContent=name;$('#identity-search-summary').textContent=`名称：${name} · 正在后台搜索候选，不会阻塞编辑页面`;
