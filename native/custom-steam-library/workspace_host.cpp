@@ -5416,10 +5416,19 @@ static workspaceLaunch::Configuration workspaceLaunchOwner(const json& arguments
         !workspaceLaunch::equal(result.primaryExecutable.extension().native(),L".exe"))
         throw std::runtime_error("无法确认游戏目录和真实主程序");
     auto state = readHostDiscoveryState(g_dataRoot/L"state"/L"library-scan.json",json::object());
+    const bool editorPrimaryBound=jsonBoolOr(arguments,"editorPrimaryBound",false);
+    const auto matches=[&](const json& game,const char* field,const fs::path& path){
+        const auto stored=jsonStringOr(game,field);
+        return editorPrimaryBound?hostRootBoundPath(stored,path):samePath(fs::path(toWide(stored)),path);
+    };
     size_t found = 0;
     for (const auto& game : jsonArrayOr(state,"games")) {
-        if (!samePath(fs::path(toWide(jsonStringOr(game,"gameDirectory"))),result.gameRoot) ||
-            !samePath(fs::path(toWide(jsonStringOr(game,"primaryExecutable"))),result.primaryExecutable)) continue;
+        const bool ownsDirectory=matches(game,"gameDirectory",result.gameRoot);
+        if(!ownsDirectory&&!editorPrimaryBound)continue;
+        const bool ownsExecutable=matches(game,"primaryExecutable",result.primaryExecutable);
+        if(editorPrimaryBound&&ownsDirectory!=ownsExecutable)
+            throw std::runtime_error("启动配置的游戏或主程序已变化，请重新打开编辑");
+        if(!ownsDirectory||!ownsExecutable)continue;
         if (jsonBoolOr(game,"steamNative",false) || jsonStringOr(game,"contentType")=="steam-native")
             throw std::runtime_error("原生 Steam 游戏不使用自定义启动文件");
         ++found;
@@ -5712,7 +5721,8 @@ static json workspaceLaunchFileActionWithAccounts(const std::string& command,con
         const auto mode=jsonStringOr(submitted,"mode");
         if(const auto expected=arguments.find("editorExpectedLaunch");expected!=arguments.end()){
             const auto current=previous==configurations.end()?json(nullptr):previous->second.value;
-            if(*expected!=current)throw std::runtime_error("启动配置已变化，请重新打开编辑后再保存");
+            if(*expected!=current||(jsonBoolOr(arguments,"editorPrimaryBound",false)&&previous!=configurations.end()&&!current.is_object()))
+                throw std::runtime_error("启动配置已变化或路径别名有冲突，请重新打开编辑后再保存");
         }
         const auto prior=std::move(saved);
         // Persist the selected source (blank means follow the current EXE), not the expanded default.
@@ -5852,26 +5862,37 @@ static json executeWorkspaceCommand(
         for(const auto& operation:operations)if(!operation.is_object()||!allowed.contains(jsonStringOr(operation,"command"))||!operation.contains("arguments")||!operation["arguments"].is_object())throw std::runtime_error("编辑保存项目无效");
         for(size_t i=0;i<operations.size();++i)if(jsonStringOr(operations[i],"command")=="setPrimary"&&i!=0)throw std::runtime_error("请先保存主程序选择，再保存名称和素材");
         for(const auto& operation:operations)if(jsonStringOr(operation,"command")=="identifyOne")validateManualIdentityIds(operation["arguments"]);
-        if(!operations.empty()&&jsonStringOr(operations.front(),"command")=="setPrimary"&&operations.front()["arguments"].contains("previousExecutable")){
+        const bool boundPrimary=!operations.empty()&&jsonStringOr(operations.front(),"command")=="setPrimary"&&operations.front()["arguments"].contains("previousExecutable");
+        if(boundPrimary){
             const auto& selection=operations.front()["arguments"];
             const fs::path directory(toWide(jsonStringOr(selection,"gameDirectory"))),executable(toWide(jsonStringOr(selection,"executable")));
-            bool nameSeen=false,identitySeen=false;
+            bool nameSeen=false,identitySeen=false,artworkSeen=false,launchSeen=false;
             for(const auto& operation:operations){
                 const auto action=jsonStringOr(operation,"command");
                 const auto& args=operation["arguments"];
                 const bool name=action=="saveManualName",identity=action=="clearManualSteamId"||action=="identifyOne";
-                if(!name&&!identity)continue;
+                const bool artwork=action=="saveArtworkOverride",launch=action=="saveLaunchConfiguration";
+                if(!name&&!identity&&!artwork&&!launch)continue;
                 if(!hostRootBoundPath(jsonStringOr(args,"gameDirectory"),directory)||!hostRootBoundPath(jsonStringOr(args,"executable"),executable))
                     throw std::runtime_error("编辑保存目标与所选主程序不一致，请重新打开编辑。");
                 if(name){
                     if(nameSeen||!args.contains("editorExpectedName")||!args["editorExpectedName"].is_string())
                         throw std::runtime_error("缺少唯一的候选主程序名称基线，请重新打开编辑。");
                     nameSeen=true;
-                }else{
+                }else if(identity){
                     if(identitySeen||!args.contains("editorExpectedIdentity")||!args["editorExpectedIdentity"].is_object()||
                        (action=="identifyOne"&&(jsonStringOr(args,"steamId").empty()||!jsonStringOr(args,"manualName").empty())))
                         throw std::runtime_error("缺少唯一的候选主程序 AppID 基线，请重新打开编辑。");
                     identitySeen=true;
+                }else if(artwork){
+                    if(artworkSeen||args.contains("nativeSteamAppId")||!args.contains("editorExpectedArtwork")||!args["editorExpectedArtwork"].is_object()||
+                       !args.contains("editorArtworkTargetAppId")||args["editorArtworkTargetAppId"]!="")
+                        throw std::runtime_error("缺少唯一的候选主程序素材基线，请重新打开编辑。");
+                    artworkSeen=true;
+                }else{
+                    if(launchSeen||!args.contains("editorExpectedLaunch")||!(args["editorExpectedLaunch"].is_null()||args["editorExpectedLaunch"].is_object()))
+                        throw std::runtime_error("缺少唯一的候选主程序启动配置基线，请重新打开编辑。");
+                    launchSeen=true;
                 }
             }
         }
@@ -5881,6 +5902,7 @@ static json executeWorkspaceCommand(
         for(const auto& operation:operations) {
             const auto action=jsonStringOr(operation,"command");
             auto args=operation["arguments"];args["deferSnapshot"]=true;
+            if(boundPrimary&&action=="saveLaunchConfiguration")args["editorPrimaryBound"]=true;
             json receipt;
             try{
                 receipt=executeWorkspaceCommand(action,args,action=="saveLaunchConfiguration"?backgroundJob:nullptr);

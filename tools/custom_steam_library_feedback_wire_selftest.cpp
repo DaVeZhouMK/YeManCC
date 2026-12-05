@@ -177,20 +177,21 @@ void checkEditorWrites(const fs::path& root) {
     check(readEditorPrimaryChange({0,line(unchanged)},root,nextExe,nextExe)==false,"Same EXE was not identified as unchanged");
     std::cout<<"EDITOR_SAVE_NATIVE_WRITES_OK\n";
 }
+void writeFixtureArtwork(const fs::path& image) {
+    BITMAPFILEHEADER file{};BITMAPINFOHEADER info{};
+    info.biSize=sizeof(info);info.biWidth=320;info.biHeight=400;info.biPlanes=1;info.biBitCount=24;info.biSizeImage=320*400*3;
+    file.bfType=0x4d42;file.bfOffBits=sizeof(file)+sizeof(info);file.bfSize=file.bfOffBits+info.biSizeImage;
+    std::ofstream bmp(image,std::ios::binary);
+    bmp.write(reinterpret_cast<const char*>(&file),sizeof(file));bmp.write(reinterpret_cast<const char*>(&info),sizeof(info));
+    const std::string pixels(info.biSizeImage,'b');bmp.write(pixels.data(),pixels.size());
+}
 void checkArtworkWrites(const fs::path& root) {
     g_labRoot=root;g_dataRoot=root/L"data";
     check(fs::create_directories(g_dataRoot),"Artwork fixture requires a fresh root");
     std::ofstream(g_dataRoot/L"data-root.json")<<json{{"schemaVersion",1},{"dataRoot",toUtf8(g_dataRoot.wstring())}}.dump();
     const auto directory=root/L"Game",game=directory/L"Game.exe",image=root/L"cover.bmp";
     fs::create_directories(directory);std::ofstream(game)<<"fixture only";
-    {
-        BITMAPFILEHEADER file{};BITMAPINFOHEADER info{};
-        info.biSize=sizeof(info);info.biWidth=320;info.biHeight=400;info.biPlanes=1;info.biBitCount=24;info.biSizeImage=320*400*3;
-        file.bfType=0x4d42;file.bfOffBits=sizeof(file)+sizeof(info);file.bfSize=file.bfOffBits+info.biSizeImage;
-        std::ofstream bmp(image,std::ios::binary);
-        bmp.write(reinterpret_cast<const char*>(&file),sizeof(file));bmp.write(reinterpret_cast<const char*>(&info),sizeof(info));
-        const std::string pixels(info.biSizeImage,'b');bmp.write(pixels.data(),pixels.size());
-    }
+    writeFixtureArtwork(image);
     const auto dir=toUtf8(directory.wstring()),exe=toUtf8(game.wstring()),key=toUtf8(normalizedPathKey(game));
     writeJsonWithLocalBackup(g_dataRoot/L"state"/L"library-scan.json",{{"schemaVersion",1},{"games",json::array({
         {{"gameDirectory",dir},{"primaryExecutable",exe},{"status","ready"}}
@@ -349,6 +350,51 @@ void checkPrimaryWrites(const fs::path& root,const fs::path& worker) {
     const auto sameId=commit(json::array({primary(newExe,oldExe),storedId}));
     check(sameId.at("editorSaveFeedback")==json{{"operations",2},{"changed",1}}&&
         sameId.at("manualOverrides").at("items").at(oldKey).at("steamId")==620,"Current target AppID was re-written or not verified");
+
+    const auto image=root/L"original-cover.bmp";
+    writeFixtureArtwork(image);
+    auto transferDocument=readJson(overridesPath,json::object());
+    const json priorLaunch={{"mode","direct"},{"source",""},{"workingDirectory",""},{"command","Alternate.exe --existing"}};
+    const json independentLong={{"file","independent-wide.bmp"}};
+    transferDocument["items"][newKey]["long"]=independentLong;
+    transferDocument["items"][newKey]["artworkProtection"]["long"]="manual";
+    transferDocument["items"][newAlias]["launchConfiguration"]=priorLaunch;
+    writeJsonWithLocalBackup(overridesPath,transferDocument,false);
+    const auto art=[&](const json& original){return json{{"command","saveArtworkOverride"},{"arguments",{
+        {"gameDirectory",dir},{"executable",newExe},{"coverPath",toUtf8(image.wstring())},{"clearWallpaper",true},
+        {"editorArtworkTargetAppId",""},{"editorExpectedArtwork",editorArtworkBaseline(original,next,"",{{"cover",true},{"wallpaper",true}})}}}};};
+    const auto launch=[&](const json& original,const json& settings){return json{{"command","saveLaunchConfiguration"},{"arguments",{
+        {"gameDirectory",dir},{"executable",newExe},{"configuration",settings},{"editorExpectedLaunch",original}}}};};
+    auto nextLaunch=priorLaunch;nextLaunch["command"]="Alternate.exe --new";
+    const auto switchToAlternate=primary(oldExe,newExe);
+    auto foreignArt=art(transferDocument);foreignArt["arguments"]["executable"]=oldExe;
+    auto unguardedLaunch=launch(priorLaunch,nextLaunch);unguardedLaunch["arguments"].erase("editorExpectedLaunch");
+    const auto beforeTransferInventory=readText(inventory,1u<<20,true);
+    reject(json::array({switchToAlternate,foreignArt}),"目标与所选主程序不一致");
+    reject(json::array({switchToAlternate,unguardedLaunch}),"缺少唯一的候选主程序启动配置基线");
+    check(readText(inventory,1u<<20,true)==beforeTransferInventory,"Invalid artwork or launch batch changed the primary");
+
+    auto concurrentArt=transferDocument;concurrentArt["items"][newKey]["wallpaperSourceRevision"]="external-revision";
+    writeJsonWithLocalBackup(overridesPath,concurrentArt,false);
+    const auto concurrentArtBytes=readText(overridesPath,1u<<20,true);
+    reject(json::array({switchToAlternate,art(transferDocument)}),"素材已变化");
+    check(readText(overridesPath,1u<<20,true)==concurrentArtBytes&&
+        readJson(inventory,json::object()).at("games").at(0).at("primaryExecutable")==newExe,"Artwork conflict changed the target or did not publish the primary");
+    (void)commit(json::array({primary(newExe,oldExe)}));
+    const auto completed=commit(json::array({switchToAlternate,art(concurrentArt),launch(priorLaunch,nextLaunch)}));
+    const auto result=readJson(overridesPath,json::object()).at("items").at(newKey);
+    const auto copied=fs::path(toWide(jsonStringOr(result.at("cover"),"portableFile")));
+    check(completed.at("editorSaveFeedback")==json{{"operations",3},{"changed",3}}&&result.at("long")==independentLong&&
+        completed.at("artworkSave").at("slots").at("cover")==editorArtworkSlot(result,"cover")&&
+        result.at("artworkProtection").at("wallpaper")=="deleted"&&result.at("wallpaperSourceRevision")!="external-revision"&&
+        readText(copied,1u<<20,true)==readText(image,1u<<20,true)&&result.at("launchConfiguration")==nextLaunch&&
+        completed.at("launchConfigurations").at(newExe)==nextLaunch,"Mixed artwork and launch readback lost target fields or changed the wrong file");
+
+    (void)commit(json::array({primary(newExe,oldExe)}));
+    const auto afterTransferBytes=readText(overridesPath,1u<<20,true);
+    reject(json::array({switchToAlternate,launch(priorLaunch,priorLaunch)}),"启动配置已变化");
+    check(readText(overridesPath,1u<<20,true)==afterTransferBytes&&!fs::exists(directory/L"StartGame.vbs"),
+        "Stale launch baseline rewrote the current settings or script");
     std::cout<<"EDITOR_PRIMARY_REAL_WORKER_WRITES_OK\n";
 }
 void checkLaunchFileWrites(const fs::path& root) {

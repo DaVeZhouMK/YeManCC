@@ -2928,23 +2928,44 @@ function renderIdentityNameCandidates(game) {
 function cloneEditGame(game) { return JSON.parse(JSON.stringify(game || {})); }
 function editorIdentityName(game) { const formal=game?.resolvedIdentity?.formalName||game?.steam?.formalName; return String(game?.override?.name || (formal&&!executableLikeName(formal)?formal:'') || game?.steam?.suggestedName || game?.primaryProductName || game?.directoryName || ''); }
 function editorPrimaryBaselines(game) {
-  const baselines={};
+  const current=normalizedUiPath(game.primaryExecutable);
+  const paths=new Map([[current,game.primaryExecutable]]);
   if(!isNativeSteamGame(game))for(const candidate of game.candidates||[]){
+    if(paths.size===13)break; // The editor renders at most 12 candidates plus the current primary.
     const key=normalizedUiPath(candidate?.path);
-    if(!key||candidate.role==='mod-manager'||Object.hasOwn(baselines,key))continue;
-    const saved=manualOverride(candidate.path);
-    baselines[key]={name:saved.name||'',identity:editorManualIdentity(saved)};
+    if(key&&candidate.role!=='mod-manager'&&!paths.has(key))paths.set(key,candidate.path);
+  }
+  const aliases=new Map([...paths.keys()].map(key=>[key,[]]));
+  const overrides=snapshot.manualOverrides||{};
+  for(const [spelling,row] of Object.entries(overrides.items||{})){
+    if(spelling&&isWorkspaceRecord(row))aliases.get(normalizedUiPath(spelling))?.push([spelling,row]);
+  }
+  const appId=isNativeSteamGame(game)?String(game.nativeSteamAppId||''):'';
+  const baselines={};
+  for(const [key,executable] of paths){
+    const rows=aliases.get(key),saved=manualOverride(executable),nativeId=key===current?appId:'';
+    baselines[key]={name:saved.name||'',identity:editorManualIdentity(saved),
+      artwork:editorArtworkBaseline(key,rows,nativeId,overrides.nativeCovers?.[nativeId]),
+      launch:editorCandidateLaunchBaseline(key,rows)};
   }
   return baselines;
+}
+function editorCandidateLaunchBaseline(executable,aliases){
+  const configured=aliases.filter(([,row])=>Object.hasOwn(row,'launchConfiguration'));
+  if(!configured.length)return null;
+  const exact=configured.find(([key])=>key===executable);
+  if(exact)return isWorkspaceRecord(exact[1].launchConfiguration)?exact[1].launchConfiguration:undefined;
+  const prior=configured[0][1].launchConfiguration;
+  if(isWorkspaceRecord(prior)&&configured.every(([,row])=>JSON.stringify(row.launchConfiguration)===JSON.stringify(prior)))return prior;
 }
 function draftFor(game) {
   const cloned = cloneEditGame(game);
   cloned.override = { ...(cloned.override || {}) };
   cloned.override.artwork = { ...(cloned.override.artwork || {}) };
-  const bucket=manualBucket(game);
+  const bucket=manualBucket(game),primaryBaselines=editorPrimaryBaselines(game);
   return { game: cloned, mediaDataRoot: normalizedUiPath(snapshot.dataRoot), original: cloneEditGame(game), originalBucket: bucket, bucket, bucketEdits: 0, artworkDirty: false, artworkChanged: { cover: false, long: false, wallpaper: false }, identityDirty: false, primaryDirty: false,
     identityBaseline: {name:editorIdentityName(game).trim(),steamId:String(formalSteamAppId(game)||'')},nameEdits:0,steamIdEdits:0,launchEdits:0,primaryEdits:0,
-    artworkBaseline:editorArtworkBaseline(game),primaryBaselines:editorPrimaryBaselines(game),artworkEdits:0 };
+    artworkBaseline:primaryBaselines[normalizedUiPath(game.primaryExecutable)].artwork,primaryBaselines,artworkEdits:0,launchPatch:{} };
 }
 function canConfigureEditLaunch(game) {
   return Boolean(game?.gameDirectory&&game?.primaryExecutable&&!game.mediaOnly&&!isNativeSteamGame(game));
@@ -3137,6 +3158,7 @@ function renderEditLaunch(game) {
 function changeEditLaunch(change) {
   if(!editDraft||!canConfigureEditLaunch(editDraft.game))return;
   const game=editDraft.game;
+  Object.assign(editDraft.launchPatch,change);
   game.override.launchConfiguration={...editorLaunchConfiguration(game),...change};
   ++editDraft.launchEdits;
   renderEditLaunch(game);editLaunchFeedback('启动配置尚未保存。');
@@ -4349,7 +4371,10 @@ function rebaseSavedEditor(submitted,saved,refreshed,fields) {
     if(!idLater)for(const field of ['steamId','igdbId','idCleared'])copy(submitted.game.override,refreshed.override,field);
     if(!primaryLater){submitted.primaryEdits=0;submitted.game.primaryExecutable=refreshed.primaryExecutable;submitted.game.steam=structuredClone(refreshed.steam||{});}
     if(!bucketLater){submitted.bucket=base.bucket;submitted.bucketEdits=0;}
-    if(!launchLater){copy(submitted.game.override,refreshed.override,'launchConfiguration');submitted.launchEdits=0;}
+    if(!launchLater){
+      copy(submitted.game.override,refreshed.override,'launchConfiguration');submitted.launchEdits=0;submitted.launchPatch={};
+      if(primaryLater)applyEditorPrimaryLaunchDraft(submitted);
+    }
     submitted.game.override.artworkProtection||={};
     for(const type of ['cover','long','wallpaper']){
       if(!changed[type]){copy(submitted.game.override,refreshed.override,type);copy(submitted.game.override.artworkProtection,refreshed.override?.artworkProtection,type);}
@@ -4391,10 +4416,7 @@ function editorArtworkSlot(row,slot){
   return {asset,legacy:row?.artwork?.[slot]??null,policy:row?.artworkProtection?.[slot]??null,
     revision:slot==='wallpaper'?row?.wallpaperSourceRevision??null:null};
 }
-function editorArtworkBaseline(game){
-  const appId=isNativeSteamGame(game)?String(game.nativeSteamAppId||''):'',exe=normalizedUiPath(game.primaryExecutable);
-  const overrides=snapshot.manualOverrides||{},native=overrides.nativeCovers?.[appId];
-  const aliases=exe?Object.entries(overrides.items||{}).filter(([key,row])=>isWorkspaceRecord(row)&&normalizedUiPath(key)===exe):[];
+function editorArtworkBaseline(exe,aliases,appId,native){
   const slots={};
   for(const slot of ['cover','long','wallpaper']){
     const rows=Object.fromEntries(aliases.map(([key,row])=>[key,editorArtworkSlot(row,slot)])
@@ -4509,7 +4531,9 @@ async function persistEditDraft(onArtworkSaved,withFeedback=false) {
   if(id&&(primaryChanged?mayCarryIdentity:id!==originalId||saved.steamIdEdits>0&&id!==targetIdentity.steamId))
     add('identifyOne',{...identityArgs,manualName:'',steamId:id});
   const manualArtwork=artworkOverride(game),artworkChanges={...saved.artworkChanged};
+  const artworkBaseline=primaryChanged?targetBaseline.artwork:saved.artworkBaseline;
   if(primaryChanged)for(const type of ['cover','long','wallpaper']){
+    if(saved.artworkChanged[type]||Object.keys(artworkBaseline.slots[type].rows).length)continue;
     const entry=manualArtwork[type],deleted=manualArtwork.artworkProtection?.[type]==='deleted';
     // Only carry explicit saved choices. Automatic previews remain automatic;
     // a missing old source must not block an unrelated primary correction.
@@ -4525,16 +4549,19 @@ async function persistEditDraft(onArtworkSaved,withFeedback=false) {
         :entry?.path||entry?.file||entry?.portableFile||entry?.url||'';
       args[type+'Path']=value;args['clear'+type[0].toUpperCase()+type.slice(1)]=!value;
     }
-    if(!primaryChanged&&saved.artworkBaseline){
-      args.editorExpectedArtwork=Object.fromEntries(changedSlots.map(slot=>[slot,saved.artworkBaseline.slots[slot]]));
-      args.editorArtworkTargetAppId=saved.artworkBaseline.appId;
+    if(artworkBaseline){
+      args.editorExpectedArtwork=Object.fromEntries(changedSlots.map(slot=>[slot,artworkBaseline.slots[slot]]));
+      args.editorArtworkTargetAppId=artworkBaseline.appId;
     }
     operations.push({command:'saveArtworkOverride',arguments:args});
   }
   if(saved.bucket!==saved.originalBucket)add('setBucket',{gameDirectory:game.gameDirectory,bucket:saved.bucket,
     ...(primaryChanged?{}:{editorExpectedBucket:saved.originalBucket,expectedPrimary:original.primaryExecutable||''})});
-  if(saved.launchEdits&&canConfigureEditLaunch(game))add('saveLaunchConfiguration',{...editLaunchArgs(game),configuration:editorLaunchConfiguration(game),
-    ...(primaryChanged?{}:{editorExpectedLaunch:original.override?.launchConfiguration??null})});
+  if(saved.launchEdits&&canConfigureEditLaunch(game)){
+    const expected=primaryChanged?targetBaseline.launch:original.override?.launchConfiguration??null;
+    if(expected===undefined){showNotice('候选主程序的启动配置有冲突，请重新打开这张卡片后再保存。',true,libraryNotice);return false;}
+    add('saveLaunchConfiguration',{...editLaunchArgs(game),configuration:editorLaunchConfiguration(game),editorExpectedLaunch:expected});
+  }
   if(!operations.length){
     const failed=editorSaveTasks.get(key);
     // An explicit unchanged save withdraws this draft's failed intent. It
@@ -5428,12 +5455,22 @@ document.querySelectorAll('.page-tab').forEach(tab => tab.addEventListener('clic
 $('#edit-back-button').addEventListener('click', closeEdit); $('#edit-folder').addEventListener('click', () => selectedActionGame && invoke('openFolder', { path: selectedActionGame.gameDirectory }).catch(error => showError(error, libraryNotice))); $('#artwork-cancel')?.addEventListener('click', cancelArtworkEditor); $('#artwork-save')?.addEventListener('click', confirmArtworkDraft); document.querySelectorAll('.artwork-pane[data-artwork-editable="true"]').forEach(pane => { const type = pane.dataset.artworkType; const preview = pane.querySelector('.artwork-dropzone'); preview?.addEventListener('click', () => openArtworkActionMenu(type)); preview?.addEventListener('keydown', event => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); event.stopPropagation(); openArtworkActionMenu(type); } }); });
 $('#artwork-action-close').addEventListener('click', () => closeArtworkActionMenu(true)); $('#artwork-action-search').addEventListener('click', () => artworkActionForCurrentType('search')); $('#artwork-action-replace').addEventListener('click', () => artworkActionForCurrentType('replace')); $('#artwork-action-delete').addEventListener('click', () => artworkActionForCurrentType('delete'));
 $('#artwork-search-close').addEventListener('click', cancelArtworkTask); $('#artwork-search-cancel').addEventListener('click', cancelArtworkTask); $('#identity-search-cancel').addEventListener('click', cancelIdentitySearch);
+function applyEditorPrimaryLaunchDraft(draft){
+  const {game,original,primaryBaselines,launchPatch}=draft;
+  const changed=normalizedUiPath(game.primaryExecutable)!==normalizedUiPath(original.primaryExecutable);
+  const saved=changed?primaryBaselines[normalizedUiPath(game.primaryExecutable)]?.launch:original.override?.launchConfiguration;
+  if(changed||draft.launchEdits){
+    game.override.launchConfiguration={...editorLaunchConfiguration({override:{launchConfiguration:saved},steam:changed?null:original.steam}),...launchPatch};
+  }else if(saved)game.override.launchConfiguration=structuredClone(saved);
+  else delete game.override.launchConfiguration;
+}
 $('#edit-primary-select').addEventListener('change', event => {
   const value=event.target.value;
   if(!selectedActionGame||!editDraft||isNativeSteamGame(selectedActionGame)||!value||normalizedUiPath(selectedActionGame.primaryExecutable)===normalizedUiPath(value))return;
   selectedActionGame.primaryExecutable=value;
   ++editDraft.primaryEdits;
   editDraft.primaryDirty=normalizedUiPath(value)!==normalizedUiPath(editDraft.original.primaryExecutable);
+  applyEditorPrimaryLaunchDraft(editDraft);
   renderEditDraft(selectedActionGame);showNotice('主程序已暂存；点击“保存内容”才会写入配置。',false,libraryNotice);
 });
 $('#edit-bucket-select').addEventListener('change', event => {

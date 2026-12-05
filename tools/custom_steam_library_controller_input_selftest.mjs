@@ -235,7 +235,25 @@ try {
             const targetKey=normalizedUiPath(alternate),targetAlias=alternate.replaceAll(String.fromCharCode(92),'/');
             const occupied=kind.startsWith('primary-name-');
             const mixedIdentity=kind.startsWith('primary-id-');
+            const mixedArtwork=kind.startsWith('primary-artwork'),mixedLaunch=kind.startsWith('primary-launch')||kind==='primary-artwork-launch';
+            const coverPath='G:/Fixture/Data/original.bmp';
+            const priorLaunch={mode:'manual',source:'',workingDirectory:'',command:'Alternate.exe --safe'};
             if(occupied)data.manualOverrides.items[targetAlias]={name:'Independent name'};
+            if(mixedArtwork){
+              data.manualOverrides.items[key]={cover:{file:'G:/Fixture/old.bmp',portableFile:coverPath,available:true},
+                artworkProtection:{cover:'manual',long:'deleted',wallpaper:'deleted'}};
+              data.manualOverrides.items[targetAlias]={long:{file:'G:/Fixture/independent.bmp'},artworkProtection:{long:'manual'}};
+              if(kind==='primary-artwork-explicit')data.manualOverrides.items[targetAlias].cover={file:'G:/Fixture/target.bmp'};
+              if(kind==='primary-artwork-preserved')data.manualOverrides.items[targetAlias].artworkProtection={cover:'deleted',long:'manual',wallpaper:'deleted'};
+            }
+            if(mixedLaunch){
+              const old=data.manualOverrides.items[key]||{};delete old.name;
+              old.launchConfiguration={mode:'auto',source:'G:/Fixture/OldTool.exe',workingDirectory:'G:/Fixture/OldDirectory',command:'OldTool.exe'};
+              data.manualOverrides.items[key]=old;
+              data.manualOverrides.items[targetAlias]??={};
+              data.manualOverrides.items[targetAlias].launchConfiguration=priorLaunch;
+              if(kind==='primary-launch-conflict')data.manualOverrides.items[alternate.toUpperCase()]={launchConfiguration:{...priorLaunch,command:'Other.exe'}};
+            }
             if(mixedIdentity){
               data.manualOverrides.items[key]=kind==='primary-id-and-name'?{name:'Saved name',steamId:620}:{steamId:620};
               if(['primary-id-tombstone','primary-id-explicit-clear'].includes(kind))data.manualOverrides.items[key]={idCleared:true,igdbId:83};
@@ -260,6 +278,7 @@ try {
             applyLibrarySnapshot(data);openEdit(mergedGames()[0]);await frames();
             check(document.hasFocus()&&activeWorkspaceModal()?.id==='edit-modal','Editor is not the current foreground layer');
             const next=structuredClone(data),config={mode:'manual',source:'',workingDirectory:'',command:'game.exe'};
+            if(mixedLaunch&&kind!=='primary-launch-preserved')changeEditLaunch({mode:'direct'});
             if(kind.startsWith('primary')){
               const dropdown=workspaceDropdownForSelect($('#edit-primary-select'));
               focusWorkspaceElement(dropdown.trigger);check(saveAction('accept')===5,'Could not open primary dropdown');
@@ -298,6 +317,29 @@ try {
               }
               if(['primary-id-tombstone','primary-id-explicit-clear'].includes(kind))
                 next.manualOverrides.items[targetKey]=reply==='no-tombstone'?{}:{idCleared:true};
+              if(mixedArtwork&&kind!=='primary-artwork-preserved'){
+                if(kind==='primary-artwork-explicit')clearArtwork('cover');
+                const row=next.manualOverrides.items[targetKey]=structuredClone(data.manualOverrides.items[targetAlias]);
+                row.artworkProtection.wallpaper='deleted';row.wallpaperSourceRevision='new-revision';
+                row.artworkProtection.cover=kind==='primary-artwork-explicit'?'deleted':'manual';
+                if(kind==='primary-artwork-explicit')delete row.cover;
+                else row.cover={file:coverPath,portableFile:'G:/Fixture/Data/alternate.bmp',available:reply!=='unavailable-art'};
+                next.artworkSave={key:reply==='foreign-art'?key:targetKey,nativeCover:false,nativeAppId:'',
+                  slots:{cover:editorArtworkSlot(row,'cover'),wallpaper:editorArtworkSlot(row,'wallpaper')}};
+                if(reply==='concurrent-art'){
+                  const nearer=structuredClone(data);nearer.manualOverrides.items[targetKey]={cover:{file:'Other.bmp'}};applyLibrarySnapshot(nearer);
+                }
+              }
+              if(mixedLaunch&&kind!=='primary-launch-preserved'){
+                const row=next.manualOverrides.items[targetKey]??=(structuredClone(data.manualOverrides.items[targetAlias]));
+                row.launchConfiguration={...priorLaunch,mode:'direct'};
+                next.launchSave={saved:true,configuration:{...row.launchConfiguration},scriptSync:reply==='preserved-script'?'preserved':'current'};
+                if(reply==='wrong-launch')row.launchConfiguration.command='Wrong.exe';
+                if(reply==='concurrent-launch'){
+                  const nearer=structuredClone(data);nearer.manualOverrides.items[targetKey]={launchConfiguration:{...priorLaunch,command:'Other.exe'}};
+                  applyLibrarySnapshot(nearer);
+                }
+              }
             }
             if(['name','name-and-id','name-and-bucket','name-and-artwork'].includes(kind)){$('#identity-name').value='New name';$('#identity-name').dispatchEvent(new Event('input',{bubbles:true}));next.manualOverrides.items[key].name=reply==='foreign'?'Different name':'New name';}
             if(['artwork','name-and-artwork','native-cover'].includes(kind)){
@@ -340,9 +382,9 @@ try {
               if(reply==='no-bucket')delete next.config.manualBuckets;
               else next.config.manualBuckets={[bucketKey]:{gameDirectory:reply==='foreign-bucket-owner'?'G:/Other':fixtureGame.gameDirectory,bucket:reply==='foreign-bucket'?'unclassified':wanted}};
             }
-            const operations=kind==='primary-id-and-name'?3:kind.startsWith('name-and-')||
+            const operations=['primary-id-and-name','primary-artwork-launch'].includes(kind)?3:kind.startsWith('name-and-')||
               ['primary-and-name','primary-name-explicit','primary-name-clear','primary-name-same','primary-id-carry','primary-id-tombstone',
-                'primary-id-explicit','primary-id-explicit-clear'].includes(kind)?2:1;
+                'primary-id-explicit','primary-id-explicit-clear','primary-artwork','primary-artwork-explicit','primary-launch'].includes(kind)?2:1;
             if(kind!=='none'&&reply!=='missing')next.editorSaveFeedback={operations,changed:reply==='zero'?0:reply==='malformed'?'1':1};
             if(reply==='wrong-root')next.dataRoot='G:/Fixture/Other';
             window.fixtureSaveReply=next;
@@ -454,6 +496,34 @@ try {
           const primarySelect=$('#edit-primary-select'),selected=editDraft.game.primaryExecutable;
           for(const value of [fixtureGame.primaryExecutable,selected]){primarySelect.value=value;primarySelect.dispatchEvent(new Event('change',{bubbles:true}));}
           fixtureReleaseSave();await checkSave(false);
+          for(const kind of ['primary-artwork','primary-artwork-explicit','primary-artwork-launch']){
+            await stageSave(kind);pressSave();await checkSave(true);
+            const ops=saveRequests()[0].arguments.operations,args=ops[1].arguments;
+            check(ops[1].command==='saveArtworkOverride'&&Object.keys(args.editorExpectedArtwork).join(',')==='cover,wallpaper'&&
+              args.editorArtworkTargetAppId===''&&args.clearWallpaper&&!Object.hasOwn(args,'longPath')&&
+              args.clearCover===(kind==='primary-artwork-explicit'),'Mixed artwork changed a protected slot or lost a requested slot');
+            check(Object.keys(args.editorExpectedArtwork.cover.rows).length===(kind==='primary-artwork-explicit'?1:0),'Mixed artwork lost the prospective alias');
+          }
+          for(const kind of ['primary-artwork-preserved','primary-launch-preserved']){
+            await stageSave(kind);pressSave();await checkSave(true);
+            check(saveRequests()[0].arguments.operations.length===1,'Mixed save overwrote an independent configuration');
+          }
+          await stageSave('primary-launch');pressSave();await checkSave(true);
+          const launch=saveRequests()[0].arguments.operations[1].arguments;
+          check(launch.editorExpectedLaunch.mode==='manual'&&launch.configuration.mode==='direct'&&
+            launch.configuration.source===''&&launch.configuration.command==='Alternate.exe --safe','Mixed launch used old EXE values or lacked the prospective alias');
+          for(const [kind,reply] of [['primary-artwork','foreign-art'],['primary-artwork','unavailable-art'],
+            ['primary-launch','preserved-script'],['primary-launch','wrong-launch']]){
+            await stageSave(kind,reply);pressSave();await checkSave(false);
+          }
+          await stageSave('primary-launch-conflict');pressSave();await checkSave(false,false,0);
+          for(const [kind,reply] of [['primary-artwork','concurrent-art'],['primary-launch','concurrent-launch']]){
+            await stageSave(kind,reply);fixtureFailures.saveEditor='主程序已保存，但其余内容未全部保存。';
+            pressSave();await checkSave(false);delete fixtureFailures.saveEditor;
+            const args=saveRequests()[0].arguments.operations[1].arguments;
+            check(kind==='primary-artwork'?Object.keys(args.editorExpectedArtwork.cover.rows).length===0:
+              args.editorExpectedLaunch.command==='Alternate.exe --safe','A late change became the new baseline');
+          }
           for(const kind of ['artwork','name-and-artwork','native-cover']){
             await stageSave(kind);pressSave();await checkSave(true);
             const op=saveRequests()[0].arguments.operations.at(-1);
@@ -474,7 +544,7 @@ try {
         await command('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[artworkPoint]});
         await command('Input.dispatchTouchEvent',{type:'touchEnd',touchPoints:[]});
         await evaluate(`(async()=>{await waitFor(()=>saveRequests().length===1);await checkSave(true);closeEdit();})()`);
-        await evaluate(`stageSave('primary-id-and-name')`);
+        await evaluate(`stageSave('primary-artwork-launch')`);
         const primaryPoint=await evaluate(`(()=>{const r=$('#edit-save-content').getBoundingClientRect();return {x:r.x+r.width/2,y:r.y+r.height/2};})()`);
         await command('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[primaryPoint]});
         await command('Input.dispatchTouchEvent',{type:'touchEnd',touchPoints:[]});
