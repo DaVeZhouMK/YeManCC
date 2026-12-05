@@ -1910,6 +1910,15 @@ static void testRefreshReadback(){
     due();need(!nativeDesktopMouseCompleteRefreshLocked() && !restoreCalls && configReads==3 &&
         g_msiNativeForegroundLease.refreshSeriesActive,"only the timed proof can now queue the late HID refresh");
 
+    request=reset(false);newLeaf="HID-new";noticesDuringLeafPlan=2;
+    deferred(2);
+    need(request->topologyNotice==2 && request->topologyDirty && lateActions.empty(),
+        "the second inventory must not hide a leaf superseded by a notice");
+    need(!nativeDesktopMouseCompleteRefreshLocked() && configReads==3 && !restoreCalls && !g_desktopRefreshProofDue &&
+        !g_nativeDesktopMouseRefreshed.load() && request->input==0 && refreshedTargets.empty() &&
+        lateActions==std::vector<std::string>{"reserve:XUSB:HID-new","mark:HID-new","hide:HID-new","queue:msi-native-foreground"},
+        "the queued notice during the last inventory can start the exact late HID refresh before the timer");
+
     request=reset(false);topologyComplete=false;deferred(1);
     topologyComplete=true;newLeaf="HID-new";noteTopology(*request);movedRoot=true;
     deferred(2);need(lateActions.empty(),"an early mismatched root cannot write or cancel the original retry");
@@ -2041,13 +2050,13 @@ static void testRefreshReadback(){
         need(nativeDesktopMouseCompleteRefreshLocked()&&configReads==2&&!request->topologyDirty&&
              g_nativeDesktopMouseRefreshed.load()==request&&!restoreCalls&&request->topologyChecked==1,
              "one late device notice is rechecked before either provider receives a refresh fence");
-        request=reset(joy);lateNotices=2;deferred(2);deferred(2);
+        request=reset(joy);lateNotices=3;deferred(2);deferred(3);deferred(3);
         nativeDesktopMouseWakeRefreshProof();
         need(lateActions.empty(),"early device notices cannot spin the worker");
         due();nativeDesktopMouseWakeRefreshProof();
         need(lateActions==std::vector<std::string>{"queue:msi-native-foreground"},"one existing lifecycle wake per due check");
-        need(nativeDesktopMouseCompleteRefreshLocked() && configReads==3 && g_nativeDesktopMouseRefreshed.load()==request &&
-            request->topologyChecked==2 && request->input==0 && refreshedTargets.empty(),"late device-notice burst settles without replaying the helper");
+        need(nativeDesktopMouseCompleteRefreshLocked() && configReads==4 && g_nativeDesktopMouseRefreshed.load()==request &&
+            request->topologyChecked==3 && request->input==0 && refreshedTargets.empty(),"late device-notice burst settles without replaying the helper");
         request=reset(joy);topologyComplete=false;deferred(1);
         testTick=g_desktopRefreshProofDue.load();g_sleepPowerDispatch.pending=true;nativeDesktopMouseWakeRefreshProof();
         need(lateActions.empty()&&g_desktopRefreshProofDue==testTick,"sleep suppresses the proof wake");

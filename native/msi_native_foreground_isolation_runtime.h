@@ -2642,7 +2642,9 @@ static bool nativeDesktopMouseCompleteRefreshLocked() {
         const auto now=GetTickCount64();
         if(!lease.desktopRefreshProofDeadline)lease.desktopRefreshProofDeadline=now+1500;
         ++lease.desktopRefreshProofRetries;
-        lease.desktopRefreshProofNotice=request->topologyNotice.load(std::memory_order_acquire);
+        // Keep the last observed generation, not a notice that invalidated it.
+        // That notice can spend the existing one-shot early retry.
+        lease.desktopRefreshProofNotice=notice;
         g_desktopRefreshProofDue.store(std::min(lease.desktopRefreshProofDeadline,now+180),std::memory_order_release);
         if(lease.desktopRefreshProofRetries==1){
             try{msiNativeForegroundReceipt("desktop-refresh-proof-pending",failure);}catch(...){}
