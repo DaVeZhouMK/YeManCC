@@ -26,8 +26,9 @@ const manualScanCases=[720,800].map(height=>'manual-library-scan-feedback-'+heig
 const libraryPickerCases=['sources','manual'].flatMap(page=>[720,800].map(height=>'library-picker-ownership-'+page+'-'+height));
 const gameRemovalCases=[720,800].map(height=>'library-game-removal-feedback-'+height);
 const steamRemovalCases=[720,800].map(height=>'library-steam-removal-feedback-'+height);
+const steamArtworkCases=[720,800].map(height=>'library-steam-artwork-feedback-'+height);
 const sidebarCaseNames=[[1280,720],[1280,800],[1920,1080]].map(([w,h])=>'single-card-action-row-and-controller-navigation-'+w+'x'+h).concat([...fs.readFileSync(fileURLToPath(import.meta.url),'utf8').matchAll(/await test\('([^']+)'\s*,/g)].map(match=>match[1]).filter(name=>!name.endsWith('-')));
-sidebarCaseNames.push(...editorSaveCases,...interactionCases,...scanRootCases,...steamCardFeedbackCases,...cardSelectionCases,...densityCases,...manualScanCases,...libraryPickerCases,...gameRemovalCases,...steamRemovalCases);
+sidebarCaseNames.push(...editorSaveCases,...interactionCases,...scanRootCases,...steamCardFeedbackCases,...cardSelectionCases,...densityCases,...manualScanCases,...libraryPickerCases,...gameRemovalCases,...steamRemovalCases,...steamArtworkCases);
 if(selectedSidebarCases)assert(Array.isArray(selectedSidebarCases)&&selectedSidebarCases.length>0&&new Set(selectedSidebarCases).size===selectedSidebarCases.length&&selectedSidebarCases.every(name=>sidebarCaseNames.includes(name)),'Unknown/empty/duplicate controller sidebar selection');
 const ui = process.env.YEMAN_LIBRARY_UI_DIRECTORY ? path.resolve(process.env.YEMAN_LIBRARY_UI_DIRECTORY) : path.join(repo, 'CustomSteamLibrary/workspace-ui');
 assert(ui === path.join(repo, 'CustomSteamLibrary/workspace-ui') || ui.startsWith(build + path.sep), 'UI override must be an isolated Build package');
@@ -50,8 +51,10 @@ const mock = `
     steamPlan:{items:[],summary:{}},steamAccounts:{accounts:[],steamStatus:'installed-no-account'}};
   window.fixtureSteamAccounts={accounts:[{accountId:'1000',steamRoot:'G:/FixtureSteam'}],steamStatus:'ready'};
   const listeners = [];
+  const preflightTokens = new Set();
   window.fixtureEmit=message=>listeners.forEach(listener=>listener({data:message}));
   window.chrome.webview = {
+    hostObjects:{sync:{steamPreflightDelivery:{consume:key=>preflightTokens.delete(key)}}},
     addEventListener(type, listener) { if(type==='message')listeners.push(listener); },
     postMessage(request) {
       window.fixtureCalls.push(structuredClone(request));
@@ -82,15 +85,15 @@ const mock = `
       if(window.fixtureLaunchReplies?.[request.command])result=structuredClone(window.fixtureLaunchReplies[request.command]);
       if(request.command==='steamState' || request.command==='steamCommitPreflight')result={steamRunning:window.fixtureSteamRunning,steamPath:''};
       if(request.command==='steamCommitPreflight' && window.fixtureArtworkPreflight)result=structuredClone(window.fixtureArtworkPreflight);
-      if(request.command==='steamCommitPreflight'&&window.fixtureRemovalPreflight){
-        const preflight=structuredClone(window.fixtureRemovalPreflight);
-        window.chrome.webview.hostObjects={sync:{steamPreflightDelivery:{consume:key=>key==='91'}}};
-        setTimeout(()=>fixtureEmit({kind:'response',id:request.id,ok:true,result:preflight,steamPreflightDelivery:'91'}),0);
-        return;
-      }
+      if(request.command==='steamCommitPreflight'&&window.fixtureRemovalPreflight)result=structuredClone(window.fixtureRemovalPreflight);
       if(request.command==='closeSteam'){window.fixtureSteamRunning=false;result={steamRunning:false,steamPath:''};}
       if(window.fixtureFailures[request.command]) {
         setTimeout(()=>listeners.forEach(listener=>listener({data:{kind:'response',id:request.id,ok:false,error:window.fixtureFailures[request.command]}})),0);
+        return;
+      }
+      if(request.command==='steamCommitPreflight'){
+        const token=String(request.id);preflightTokens.add(token);
+        setTimeout(()=>fixtureEmit({kind:'response',id:request.id,ok:true,result,steamPreflightDelivery:token}),0);
         return;
       }
       const complete=()=>{
@@ -1461,6 +1464,86 @@ try {
         await command('Input.dispatchTouchEvent',{type:'touchEnd',touchPoints:[]});
         await evaluate('finishLibraryPickerTouch()');
         await evaluate('delete window.fixturePickerReply;delete window.fixtureHoldPicker;delete window.fixtureReleasePicker;delete window.fixtureHoldPickerWrite;delete window.fixtureReleasePickerWrite;delete window.fixtureMutePicker;delete window.fixtureManualGameChange;delete window.libraryPickerTouchPoint;delete window.finishLibraryPickerTouch;');
+      });
+    }
+    await command('Emulation.setTouchEmulationEnabled',{enabled:false});
+    await command('Emulation.setFocusEmulationEnabled',{enabled:false});
+  }
+  if(!selectedSidebarCases||steamArtworkCases.some(name=>selectedSidebarCases.includes(name))){
+    await command('Emulation.setFocusEmulationEnabled',{enabled:true});
+    await command('Emulation.setTouchEmulationEnabled',{enabled:true,maxTouchPoints:1});
+    for(const [index,height] of [720,800].entries()){
+      const name=steamArtworkCases[index];
+      if(selectedSidebarCases&&!selectedSidebarCases.includes(name))continue;
+      await command('Emulation.setDeviceMetricsOverride',{width:1280,height,deviceScaleFactor:1,mobile:false});
+      await test(name,`
+        const act=(key,permit=true)=>{lastDirectionalActionAt=0;const e=new CustomEvent('workspace-action',{detail:key});if(permit)e.ymccFeedback=0;window.dispatchEvent(e);return e.ymccFeedback;};
+        const calls=command=>fixtureCalls.filter(call=>call.command===command);
+        const receipts=()=>calls('librarySteamCardCommitFeedback').map(call=>call.arguments);
+        const expect=(begin,end)=>check(receipts().filter(row=>!row.committed).length===begin&&receipts().filter(row=>row.committed).length===end,'Wrong artwork receipts '+JSON.stringify(receipts()));
+        const cleanup=()=>{steamAddNotices.length=0;if(activeWorkspaceModal()===$('#steam-add-notice-modal'))closeSteamAddNotice();};
+        const stage=async(single=false,patch={},running=false)=>{
+          cleanup();if(editorOpen())closeEdit();
+          Object.assign(fixtureSnapshot,{dataRoot:'G:/Fixture/Repair',library:{games:[fixtureGame]},manualOverrides:{items:{}},
+            steamPlan:{items:[{...fixtureGame,status:'already-in-steam'}],summary:{}},steamPlanReadPending:false,steamPlanCacheOnly:false,
+            steamAccounts:{accounts:[],steamStatus:'ready'},steamArtworkWriteConfirmed:true,steamArtworkFilesRepaired:1,
+            steamArtworkPartial:false,steamArtworkCoverageIncomplete:false,steamArtworkViewStale:false,steamAccountWriteWarning:'',...patch});
+          fixtureFailures={};window.fixtureHoldArtworkRepair=true;window.fixtureReleaseArtworkRepair=null;
+          window.fixtureRemovalPreflight={steamRunning:running,steamPath:'G:/Fixture/steam.exe',
+            ...(running?{steamClient:{pid:65,birth:'66',powerGeneration:'67',powerSequence:'68',powerSerial:'69'}}:{})};
+          applyLibrarySnapshot(structuredClone({...fixtureSnapshot,dataRoot:'G:/Fixture/Repair'}));librarySidebarPage('library');
+          activeTab='in-steam';selectedSteamDirectories=new Set([keyFor(fixtureGame)]);renderLibrary();
+          if(single){openEdit(mergedGames()[0]);focusWorkspaceElement($('#artwork-long-preview'));}
+          else focusWorkspaceElement($('#page-invert-selection'));
+          await frames();fixtureEmit({kind:'event',event:'library-interaction-feedback'});fixtureCalls.length=0;
+          const target=$(single?'#edit-repair-steam-artwork':'#update-steam-artwork-button');
+          check(act('navigate-down')===1&&document.activeElement===target,'Direction did not reach repair: '+document.activeElement.id);
+          return target;
+        };
+        const start=(permit=true)=>check(act('accept',permit)===(permit?0:undefined),'Repair played a generic accept');
+        const waiting=async()=>{
+          await waitFor(()=>fixtureReleaseArtworkRepair||!steamArtworkRequestInFlight);
+          check(fixtureReleaseArtworkRepair&&calls('refreshSteamArtwork').length===1,'Wrong repair submission: '+JSON.stringify({calls:fixtureCalls,modal:activeWorkspaceModal()?.id,
+            message:$('#steam-add-notice-message').textContent,canRepair:canRepairEditorSteamArtwork(),focus:document.activeElement.id,
+            allowed:libraryRenderAllowed(),dropdown:!!workspaceDropdownCurrent(openWorkspaceDropdownState),busyHidden:busy.classList.contains('hidden'),
+            input:workspaceInputTarget(document.activeElement),draftMatches:editDraft?.game===selectedActionGame}));
+          return calls('refreshSteamArtwork')[0].arguments;
+        };
+        const finish=async()=>{fixtureReleaseArtworkRepair();await waitFor(()=>!steamArtworkRequestInFlight&&!busyOwner);await frames();};
+        const originalButton=await stage(true);start();let args=await waiting();expect(1,0);
+        check(args.expectedPrimaryExecutable===fixtureGame.primaryExecutable,'Single card lost primary binding');
+        originalButton.click();await finish();expect(1,1);
+        check(calls('refreshSteamArtwork').length===1&&receipts()[0].sequence===receipts()[1].sequence,'Duplicate write or result used a different input');
+        await stage(false,{steamArtworkViewStale:true});start();args=await waiting();expect(1,0);
+        check(args.expectedArtworkPrimaries.length===1&&normalizedUiPath(args.expectedArtworkPrimaries[0].primaryExecutable)===normalizedUiPath(fixtureGame.primaryExecutable),'Batch lost selected primary');
+        await finish();expect(1,1);
+        for(const patch of [{steamArtworkFilesRepaired:0},{steamArtworkWriteConfirmed:false},{steamArtworkPartial:true},
+                            {steamArtworkCoverageIncomplete:true},{dataRoot:'G:/Fixture/Wrong'}]){
+          await stage(false,patch);start();await waiting();await finish();expect(1,0);
+        }
+        await stage();start(false);await waiting();await finish();expect(0,0);
+        for(const revoke of [()=>window.dispatchEvent(new Event('blur')),()=>cancelActiveTask()]){
+          await stage();start();await waiting();await revoke();await finish();expect(1,0);
+        }
+        const steamExit=async()=>{await stage(false,{},true);start();await waitFor(()=>activeWorkspaceModal()?.id==='confirm-modal');expect(1,0);};
+        await steamExit();act('back');await frames();expect(1,0);check(!calls('refreshSteamArtwork').length,'Cancelled consent submitted');
+        await steamExit();check(act('navigate-down')===1,'Consent actions unreachable');
+        if(document.activeElement===$('#confirm-cancel'))check(act('navigate-right')===1,'Consent confirm unreachable');
+        check(document.activeElement===$('#confirm-confirm'),'Wrong consent focus');start();args=await waiting();expect(2,0);
+        check(args.forceCloseSteam&&args.steamClient.pid===65,'Steam instance not bound');await finish();expect(2,1);
+        check(receipts()[1].sequence===receipts()[2].sequence,'Result borrowed first consent');
+
+        window.stageSteamArtworkTouch=async()=>{const target=await stage();const r=target.getBoundingClientRect();return{x:r.x+r.width/2,y:r.y+r.height/2};};
+        window.finishSteamArtworkTouch=async()=>{
+          await waiting();await finish();expect(1,1);cleanup();
+          window.fixtureHoldArtworkRepair=false;window.fixtureRemovalPreflight=null;
+          for(const key of ['steamArtworkWriteConfirmed','steamArtworkFilesRepaired','steamArtworkPartial','steamArtworkCoverageIncomplete','steamArtworkViewStale','steamAccountWriteWarning'])delete fixtureSnapshot[key];
+        };
+      `,async()=>{
+        const point=await evaluate('stageSteamArtworkTouch()');
+        await command('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[point]});
+        await command('Input.dispatchTouchEvent',{type:'touchEnd',touchPoints:[]});
+        await evaluate('finishSteamArtworkTouch()');
       });
     }
     await command('Emulation.setTouchEmulationEnabled',{enabled:false});

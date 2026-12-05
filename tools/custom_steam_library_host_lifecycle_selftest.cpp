@@ -2023,8 +2023,6 @@ int wmain(int argc,wchar_t** argv) {
                     ? std::vector<const char*>{"blocked-portrait-with-hero", "blocked-only"}
                     : incompleteProjection
                     ? std::vector<const char*>{"unusable-cover-with-hero", "ambiguous-card-on-active-account"}
-                    : artworkPrimaryFence
-                    ? std::vector<const char*>{"plan-ready"}
                     : refreshProjection
                     ? std::vector<const char*>{"plan-ready","plan-failed","plan-failed-partial","nothing-to-repair","already-current","current-but-plan-failed","hero-missing"}
                     : std::vector<const char*>{"older-account-lost-receipt","older-account-write-failure","first-account-failure","all-confirmed"};
@@ -2094,7 +2092,9 @@ int wmain(int argc,wchar_t** argv) {
                         const bool stale=kind.starts_with("plan-failed")||kind=="current-but-plan-failed", partial=kind=="plan-failed-partial", zero=kind=="nothing-to-repair"||kind=="current-but-plan-failed";
                         const bool current=kind=="already-current";
                         const auto warning=jsonStringOr(got,"steamAccountWriteWarning");
+                        const bool repairConfirmed=artworkPrimaryFence&&(kind=="plan-ready"||kind=="plan-failed");
                         passed=error.empty()&&calls==(partial?json::array({"1002","1001"}):json::array({"1002","1001","1003"}))&&
+                            got.contains("steamArtworkWriteConfirmed")&&got["steamArtworkWriteConfirmed"]==repairConfirmed&&
                             jsonBoolOr(got,"steamArtworkPartial")==partial&&jsonIntegerOr(got,"steamArtworkFilesRepaired",-1)==(zero||current||kind=="blocked-only"?0:(blockedProjection||incompleteProjection)?1:2)&&
                             got.contains("steamArtworkAlreadyCurrent")&&jsonBoolOr(got,"steamArtworkAlreadyCurrent")==current&&(!current||warning.empty())&&
                             jsonBoolOr(got,"steamArtworkViewStale")==stale&&got.contains("steamPlanError")&&

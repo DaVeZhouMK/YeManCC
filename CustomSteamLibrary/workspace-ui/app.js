@@ -721,6 +721,7 @@ async function cancelActiveTask() {
   if (cancelInFlight || busy.classList.contains('hidden')) return;
   libraryScanRootRemovalFeedback = null;
   libraryGameRemovalFeedback = null;
+  if(librarySteamCardCommitFeedback?.artworkCurrent)librarySteamCardCommitFeedback=null;
   retireLibraryPathPicker();
   const owner = busyOwner;
   cancelInFlight = true;
@@ -2564,6 +2565,11 @@ function handleModalGamepadKey(event) {
       void joinEditedGameToSteam(workspaceFeedbackTarget(active));
       return true;
     }
+    if(event.workspaceAction&&modal.id==='edit-modal'&&active?.id==='edit-repair-steam-artwork'){
+      event.preventDefault();event.stopPropagation();
+      void requestEditorSteamArtworkRepair(false,event.acceptFeedback&&workspaceFeedbackTarget(active));
+      return true;
+    }
     if (modal.id === 'edit-modal' && active?.matches?.('.artwork-dropzone[data-artwork-editable="true"]')) {
       event.preventDefault(); event.stopPropagation(); return openArtworkActionMenu(active.dataset.artworkType);
     }
@@ -2652,6 +2658,10 @@ function handleLibraryGamepadKey(event) {
     }
     if (event.workspaceAction && active?.matches('#pick-root-button,#pick-game-button')) {
       void startLibraryPathPicker(active, event.acceptFeedback && workspaceFeedbackTarget(active));
+      return true;
+    }
+    if (event.workspaceAction && active?.id==='update-steam-artwork-button') {
+      void requestBatchSteamArtworkRepair(event.acceptFeedback&&workspaceFeedbackTarget(active));
       return true;
     }
     if (event.acceptFeedback && active?.matches('.game-card.selection-enabled,#library-dock-select,#page-select-all,#page-invert-selection,button[data-library-density]')) {
@@ -4885,6 +4895,7 @@ async function requestSteamCommit(directories = selectedCommitDirectories()) {
 }
 $('#commit-button').addEventListener('click', () => requestSteamCommit());
 function steamCardCommitInputCurrent(intent) {
+  if(intent.artworkCurrent)return intent.artworkCurrent();
   return steamActionContextCurrent(intent.context)&&editPresentationEpoch===intent.epoch&&editDraft===intent.draft&&
     keyFor(selectedActionGame)===intent.key&&normalizedUiPath(selectedActionGame?.primaryExecutable)===intent.primary&&
     !editDraft?.primaryDirty&&!editDraft?.launchEdits&&editorSaveFeedbackCurrent();
@@ -5720,15 +5731,30 @@ function syncUpdateSteamArtworkButton() {
   updateSteamArtworkButton.innerHTML = `修复Steam素材 <span class="count-label">${formatSelectedCount(count)}</span>`;
 }
 let steamArtworkRequestInFlight = false;
-async function requestSteamArtworkRepair(selected, editorOwner = null, afterSave = false, batchCards = null) {
+async function requestSteamArtworkRepair(selected, editorOwner = null, afterSave = false, batchCards = null, withFeedback = false) {
   if (steamArtworkRequestInFlight && steamActionContextCurrent(steamArtworkRequestInFlight)) return;
   const context = captureSteamActionContext();
-  const current = () => steamActionContextCurrent(context) && (!editorOwner || editorOwner.current() && canRepairEditorSteamArtwork()) &&
+  const page=librarySidebarState()?.page,tab=activeTab;
+  const origin=editorOwner?$('#edit-modal'):null;
+  if(activeWorkspaceModal()!==origin||workspaceDropdownCurrent(openWorkspaceDropdownState)||!busy.classList.contains('hidden'))return;
+  const samePage=()=>steamActionContextCurrent(context)&&librarySidebarState()?.page===page&&activeTab===tab&&(!editorOwner||editorOwner.current());
+  const current = () => samePage() && (!editorOwner || canRepairEditorSteamArtwork()) &&
     (!batchCards || batchSteamCardsCurrent(batchCards));
   if (!selected.length) return showNotice('请先选择已加入 Steam 的游戏。', true, libraryNotice);
   if (!current()) return;
   steamArtworkRequestInFlight = context;
+  let intent=null,submitted=false;
+  const retire=()=>{if(intent&&librarySteamCardCommitFeedback===intent)librarySteamCardCommitFeedback=null;intent=null;};
+  const acceptFeedback=()=>{
+    retire();
+    if(!context.dataRoot||!current()||!libraryRenderAllowed())return;
+    const pending={sequence:++librarySteamCardCommitSequence,artworkCurrent:()=>steamArtworkRequestInFlight===context&&samePage()&&
+      activeWorkspaceModal()===(submitted?busy:origin)&&!workspaceDropdownCurrent(openWorkspaceDropdownState)};
+    if(libraryInteractionMessage('librarySteamCardCommitFeedback',{sequence:pending.sequence,committed:false}))
+      librarySteamCardCommitFeedback=intent=pending;
+  };
   try {
+    if(withFeedback&&!afterSave)acceptFeedback();
     const preflight = await invoke('steamCommitPreflight');
     if (!current()) {
       if(batchCards&&steamActionContextCurrent(context))showNotice('Steam 卡片状态已变化，未同步素材。请刷新后重新选择。',true,libraryNotice);
@@ -5738,44 +5764,58 @@ async function requestSteamArtworkRepair(selected, editorOwner = null, afterSave
     const steamClient = captureSteamClient(preflight);
     let forceCloseSteam = false;
     if (preflight?.steamRunning === true) {
+      retire();
       if (!steamClient) throw new Error('无法确认 Steam 实例身份，未请求关闭或更新，请重新检测。');
       const accepted = await askConfirm(afterSave ? '素材已保存，尚未同步' : 'Steam 正在运行',
         '同步素材需要先退出 Steam。确认后会请求 Steam 正常退出，并更新已有卡片的素材；完成后由你手动启动 Steam。',
-        '关闭 Steam 并更新', { current: () => current() && steamClientCurrent(steamClient) });
+        '关闭 Steam 并更新', { current: () => current() && steamClientCurrent(steamClient), onUserAccept:acceptFeedback });
       if (!accepted || !current()) return;
       if (!steamClientCurrent(steamClient)) throw new Error('Steam 实例或电源状态已变化，请重新确认更新。');
       forceCloseSteam = true;
     } else if (afterSave && preflight?.steamRunning === false) {
-      if (!await askConfirm('素材已保存','同步到各账户已有的 Steam 卡片？','同步 Steam 素材',{current}) || !current()) return;
+      if (!await askConfirm('素材已保存','同步到各账户已有的 Steam 卡片？','同步 Steam 素材',{current,onUserAccept:acceptFeedback}) || !current()) return;
     }
     if (preflight?.steamRunning !== true && preflight?.steamRunning !== false) throw new Error('无法确认 Steam 是否已关闭，未更新，请重新检测。');
+    if(!current()||activeWorkspaceModal()!==origin||workspaceDropdownCurrent(openWorkspaceDropdownState)||!busy.classList.contains('hidden'))return;
     const target = { selectionMode: 'all-steam-accounts', selectedGameDirectories: selected };
     if (editorOwner) target.expectedPrimaryExecutable = editorOwner.primaryExecutable;
     if (batchCards) target.expectedArtworkPrimaries = [...batchCards].map(([gameDirectory, identity]) =>
       ({gameDirectory, primaryExecutable:JSON.parse(identity)[0]}));
     if (forceCloseSteam) { target.forceCloseSteam = true; target.steamClient = steamClient; }
+    submitted=true;
     await runBusy('refreshSteamArtwork', '正在修复 Steam 素材', forceCloseSteam
       ? '正在关闭 Steam、备份并更新封面/壁纸；完成后由你手动启动 Steam。'
       : '正在备份并更新已选择游戏的 Steam 封面/壁纸。', target,
       forceCloseSteam ? 'Steam 素材已写入并校验。请重新打开 Steam 查看。' : 'Steam 素材已写入并校验。',
-      editorOwner ? result => applyJoinedEditorArtworkRepair(result, editorOwner) : undefined);
+      result=>{
+        if(intent&&librarySteamCardCommitFeedback===intent&&intent.artworkCurrent()&&libraryRenderAllowed()&&!cancelInFlight&&
+           typeof result.dataRoot==='string'&&normalizedUiPath(result.dataRoot)===context.dataRoot&&
+           result.steamArtworkWriteConfirmed===true&&Number.isSafeInteger(result.steamArtworkFilesRepaired)&&result.steamArtworkFilesRepaired>0&&
+           result.steamArtworkPartial===false&&result.steamArtworkCoverageIncomplete===false){
+          const sequence=intent.sequence;retire();
+          libraryInteractionMessage('librarySteamCardCommitFeedback',{sequence,committed:true});
+        }
+        if(editorOwner)applyJoinedEditorArtworkRepair(result,editorOwner);
+      });
   } catch (error) { if (current()) showSteamArtworkNotice(error?.message || String(error), true, context.dataRoot); }
-  finally { if (steamArtworkRequestInFlight === context) steamArtworkRequestInFlight = false; }
+  finally { retire();if (steamArtworkRequestInFlight === context) steamArtworkRequestInFlight = false; }
 }
-updateSteamArtworkButton.addEventListener('click', () => {
+function requestBatchSteamArtworkRepair(withFeedback=false) {
+  if(!workspaceInputTarget(updateSteamArtworkButton))return;
   const cards=selectedConfirmedBatchSteamCards();
-  return requestSteamArtworkRepair([...cards.keys()],null,false,cards);
-});
-function requestEditorSteamArtworkRepair(afterSave = false) {
-  if (!canRepairEditorSteamArtwork()) return;
+  return requestSteamArtworkRepair([...cards.keys()],null,false,cards,withFeedback);
+}
+updateSteamArtworkButton.addEventListener('click',event=>requestBatchSteamArtworkRepair(workspaceTouchFeedback(event,event.currentTarget)));
+function requestEditorSteamArtworkRepair(afterSave = false,withFeedback = false) {
+  if (!canRepairEditorSteamArtwork()||(!afterSave&&!workspaceInputTarget($('#edit-repair-steam-artwork')))) return;
   const game=selectedActionGame,epoch=editPresentationEpoch;
   const key=keyFor(game),executable=normalizedUiPath(game.primaryExecutable),dataRoot=normalizedUiPath(snapshot.dataRoot);
   const current=()=>epoch===editPresentationEpoch&&dataRoot===normalizedUiPath(snapshot.dataRoot)&&!$('#edit-modal').classList.contains('hidden')&&
     editDraft?.game===selectedActionGame&&keyFor(selectedActionGame||{})===key&&normalizedUiPath(selectedActionGame?.primaryExecutable)===executable&&
     (!afterSave||libraryRenderAllowed());
-  return requestSteamArtworkRepair([game.gameDirectory],{key,executable,current,primaryExecutable:game.primaryExecutable,card:joinedArtworkCardKey(game.steam)},afterSave);
+  return requestSteamArtworkRepair([game.gameDirectory],{key,executable,current,primaryExecutable:game.primaryExecutable,card:joinedArtworkCardKey(game.steam)},afterSave,null,withFeedback);
 }
-$('#edit-repair-steam-artwork').addEventListener('click', () => requestEditorSteamArtworkRepair());
+$('#edit-repair-steam-artwork').addEventListener('click',event=>requestEditorSteamArtworkRepair(false,workspaceTouchFeedback(event,event.currentTarget)));
 
 // Build the visible editor dropdowns before the first startup snapshot so a
 // fast controller A/方向键 press cannot land on a native select during the

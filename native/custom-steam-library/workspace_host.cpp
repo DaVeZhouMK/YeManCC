@@ -1110,7 +1110,7 @@ static std::string mappedDataUrl(const fs::path& path) {
 }
 
 static std::string jsonStringOr(const json& value, const char* key, const std::string& fallback = {});
-static json refreshArtworkForAllSteamAccounts(const json& requestedTarget);
+static json refreshArtworkForAllSteamAccounts(const json& requestedTarget, bool* allAccountsConfirmed = nullptr);
 
 [[noreturn]] static void throwUnknownSteamPresence() {
     // Diagnose an orphaned workspace only after the public Steam read fails.
@@ -5839,7 +5839,8 @@ static json executeWorkspaceCommand(
         const bool forceClose = jsonBoolOr(target, "forceCloseSteam", false);
         if (forceClose) closeSteamForShortcutCommit(target);
         // Success and failure both leave Steam closed; the user owns the next launch.
-        const auto completed = refreshArtworkForAllSteamAccounts(target);
+        bool allAccountsConfirmed=false;
+        const auto completed = refreshArtworkForAllSteamAccounts(target,&allAccountsConfirmed);
         auto snapshot = workspaceSnapshotAfterSteamWrite(target);
         auto warning = jsonStringOr(completed, "accountReadWarning");
         const auto commitWarning = jsonStringOr(completed, "accountCommitWarning");
@@ -5883,6 +5884,8 @@ static json executeWorkspaceCommand(
         const bool viewStale = jsonBoolOr(snapshot, "readOnly") ||
             !snapshot.contains("steamPlanError") || !snapshot["steamPlanError"].is_null();
         const bool partial = jsonBoolOr(completed, "partialSteamAccounts", false);
+        const bool coverageIncomplete = unconfirmedCovers != 0 || unconfirmedHorizontal != 0 || unconfirmedWallpapers != 0 ||
+            blockedCards != 0 || missing != 0 || ambiguous != 0;
         const auto selected = jsonArrayOr(target, "selectedGameDirectories");
         const bool alreadyCurrent = !files && warning.empty() && !viewStale && !partial && !unrecognizedArtworkResult && !selected.empty() &&
             jsonBoolOr(completed, "committed") && std::all_of(selected.begin(), selected.end(), [&](const json& directory) {
@@ -5893,8 +5896,11 @@ static json executeWorkspaceCommand(
         snapshot["steamAccountWriteWarning"] = std::move(warning);
         snapshot["steamArtworkFilesRepaired"] = files;
         snapshot["steamArtworkAlreadyCurrent"] = alreadyCurrent;
-        snapshot["steamArtworkCoverageIncomplete"] = unconfirmedCovers != 0 || unconfirmedHorizontal != 0 || unconfirmedWallpapers != 0 ||
-            blockedCards != 0 || missing != 0 || ambiguous != 0;
+        snapshot["steamArtworkCoverageIncomplete"] = coverageIncomplete;
+        // The Worker checked the captured primaries and published digest-bound write receipts.
+        // Readback and summary publication cannot turn an actual repair into a second operation.
+        snapshot["steamArtworkWriteConfirmed"] = allAccountsConfirmed && !partial && !coverageIncomplete && files > 0 &&
+            !g_cancelRequested.load() && (target.contains("expectedPrimaryExecutable") || target.contains("expectedArtworkPrimaries"));
         snapshot["steamArtworkPartial"] = partial;
         snapshot["steamArtworkViewStale"] = viewStale;
         return snapshot;
@@ -7828,7 +7834,7 @@ static json commitToAllSteamAccounts(const json& requestedTarget) {
     return summary;
 }
 
-static json refreshArtworkForAllSteamAccounts(const json& requestedTarget) {
+static json refreshArtworkForAllSteamAccounts(const json& requestedTarget, bool* allAccountsConfirmed) {
     json accountDiscovery;
     auto accounts = steamAccountTargetsForWrite(&accountDiscovery);
     const auto selected = requestedTarget.value("selectedGameDirectories", json::array());
@@ -7907,6 +7913,7 @@ static json refreshArtworkForAllSteamAccounts(const json& requestedTarget) {
             (skipped ? "后续 " + std::to_string(skipped) + " 个账户未处理。" : "") +
             "请先刷新游戏库核对，勿直接重复修复。\n" + commitError;
     }
+    if(allAccountsConfirmed)*allAccountsConfirmed=results.size()==accounts.size()&&!jsonBoolOr(summary,"partialSteamAccounts",false);
     try { writeJsonWithLocalBackup(g_dataRoot / L"state" / L"last-steam-artwork-refresh-all-accounts.json", summary); }
     catch (const std::exception&) {
         const auto prior = jsonStringOr(summary, "accountCommitWarning");
