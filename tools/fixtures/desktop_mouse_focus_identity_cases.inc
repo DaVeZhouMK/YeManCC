@@ -154,6 +154,26 @@ static void testStartMenuPointerPolicy(){
     foregroundImage="C:\\Windows\\explorer.exe";foregroundExplorer=true;
 }
 
+static void testBlacklistObservationDoesNotDisarm(){
+    mouseAutoRules.overrides.blacklist={L"excluded.exe"};
+    for(const auto mode:{Mode::Auto,Mode::On}){
+        g_desktopMouseFocusIdentity.store({});g_gameValveObservation.store({});
+        ++g_desktopMouseFocusEpoch;g_desktopMouseBackendSelected=true;g_mousePolicy={mode};
+        foreground=&windowA;foregroundPid=12;foregroundBirth=100;foregroundExplorer=false;
+        foregroundImage="c:\\apps\\excluded.exe";readable=true;simulatedLeaseState=2;
+        g_desktopMouseFeeding=true;
+        const auto pending=mouseModeObserveForeground();
+        need(pending.foregroundPending&&g_mouseFocusReads.read&&g_desktopMouseFeeding&&decide(mode,pending).on,
+            "an unresolved blacklist candidate does not stop the active feed");
+        g_mouseFocusReads.finishRead()();
+        const auto excluded=mouseModeObserveForeground();
+        need(std::string_view(decide(mode,excluded).reason)=="mouse_blacklist_foreground"&&
+            g_desktopMouseFeeding,"a confirmed blacklist is a policy stop, not an observer-side disarm");
+    }
+    g_desktopMouseFeeding=false;simulatedLeaseState=1;mouseAutoRules.overrides.blacklist.clear();
+    foregroundImage="C:\\Windows\\explorer.exe";foregroundExplorer=true;
+}
+
 using NativeGameValveSnapshot=GameObservation;
 static std::atomic<int> g_mousePolicyMode{1};
 // Empty-inventory renewal has its own fixture; this round trip uses a positive target.
@@ -403,6 +423,7 @@ static void testGameQualificationChangesDuringClassification(){
 
 static void test(){
     testStartMenuPointerPolicy();
+    testBlacklistObservationDoesNotDisarm();
     const auto reset=[] {
         g_desktopMouseFocusEpoch=1;g_desktopMouseBoundary=1;g_desktopMouseFocusIdentity.store({});
         g_gameValveObservation.store({});g_mousePolicy={};g_desktopMouseBackendSelected=true;

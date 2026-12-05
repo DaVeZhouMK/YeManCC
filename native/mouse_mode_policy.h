@@ -97,8 +97,12 @@ inline bool awaitForeground(Mode m,const Context& c){
   !c.physicalDeck&&c.desktopDeckKnown&&!c.game&&!c.gameRunning&&!c.emulator&&!c.gameLibrary;
 }
 inline bool confirmedForegroundPlatform(const Context& c){return c.identityKnown&&!c.explorer&&c.gameLibrary;}
+inline bool confirmedForegroundBlacklist(Mode m,const Context& c){
+ return c.identityKnown&&!c.foregroundPending&&c.customRulesKnown&&c.customRule<0&&
+  (c.desktopOnly?m!=Mode::Off:m==Mode::Auto&&c.window);
+}
 inline bool hasConfirmedFocusRelease(Mode m,const Context& c){
- return (confirmedForegroundPlatform(c)||(m==Mode::Auto&&
+ return (confirmedForegroundPlatform(c)||confirmedForegroundBlacklist(m,c)||(m==Mode::Auto&&
   ((!c.desktopOnly&&c.gameRunning)||(c.game&&c.identityKnown&&!c.explorer))))&&c.powerReady&&!c.steam&&!c.ymcc&&!c.physicalDeck&&
   !c.virtualController&&!c.virtualStopPending;
 }
@@ -112,7 +116,7 @@ inline bool sameForegroundProviderOwner(const Context& before,const Context& now
 inline bool sameForegroundReleaseOwner(const Context& before,const Context& now){
  return sameForegroundProviderOwner(before,now)&&before.desktopInventory==now.desktopInventory;
 }
-// Both observations must still prove a game or platform that owns the focus.
+// Both observations must still prove an exclusion that owns the focus.
 inline bool sameConfirmedFocusRelease(Mode m,const Context& before,const Context& now){
  // An inventory refresh can invalidate an enable, but is not a change of
  // isolation owner when the new observation still confirms the focused game.
@@ -149,7 +153,7 @@ inline Decision decide(Mode m,const Context& c){
  if(c.exclusiveInput<0)return {false,"unknown","desktop_exclusive_input_lost"};
  if(c.desktopScoped()&&!c.desktopDeckKnown)return {false,"unknown","desktop_input_owner_unconfirmed"};
  if(confirmedForegroundPlatform(c))return {false,"game-library","game_library_foreground"};
- if(c.desktopOnly&&c.identityKnown&&c.customRulesKnown&&c.customRule<0)
+ if(c.desktopOnly&&confirmedForegroundBlacklist(m,c))
   return {false,"blacklist","mouse_blacklist_foreground"};
  if(m==Mode::On)return {true,"manual","manual_on"};
  if(c.desktopOnly){
@@ -171,7 +175,7 @@ inline Decision decide(Mode m,const Context& c){
  if(c.foregroundPending)return {false,"unknown","foreground_unconfirmed"};
  if(!c.window)return {false,"unknown","foreground_unconfirmed"};
  if(!c.customRulesKnown)return {false,"unknown","mouse_rules_unavailable"};
- if(c.customRule<0)return {false,"blacklist","mouse_blacklist_foreground"};
+ if(confirmedForegroundBlacklist(m,c))return {false,"blacklist","mouse_blacklist_foreground"};
  if(c.customRule>0)return {true,"desktop","mouse_whitelist_foreground"};
  if(c.desktop)return {true,"desktop","desktop_foreground"};
  // Preserve the legacy provider's default allow for ordinary applications.

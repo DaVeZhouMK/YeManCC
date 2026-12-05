@@ -1413,7 +1413,7 @@ static void testJoyModeReadbackRace(bool beforeApply,bool newerOff){
     }
     worker.stop();
 }
-static void testSubmittedJoyLaunchReconcilesFocus(int successor,bool unknown=false){
+static void testSubmittedJoyLaunchReconcilesFocus(int successor,bool unknown=false,bool blacklist=false){
     enum { PendingThenDesktop, PendingThenGame, Game, PowerLost, Off, BootExpired, GameThenPending };
     const bool pending=successor<=PendingThenGame,guarded=successor==BootExpired;
     Context desktop;
@@ -1429,7 +1429,7 @@ static void testSubmittedJoyLaunchReconcilesFocus(int successor,bool unknown=fal
         auto c=desktop;
         const auto step=phase.load();
         if(step==1){c.window=2;c.identityKnown=c.desktop=false;c.foregroundPending=true;}
-        if(step==2){c.window=2;c.pid=3;c.created=4;c.game=true;c.desktop=false;}
+        if(step==2){c.window=2;c.pid=3;c.created=4;c.game=!blacklist;c.customRule=blacklist?-1:0;c.desktop=false;}
         if(step==3)c.powerReady=false;
         if(step==4)c.window=5;
         return c;
@@ -1465,13 +1465,15 @@ static void testSubmittedJoyLaunchReconcilesFocus(int successor,bool unknown=fal
     if(guarded)worker.request(Mode::Auto,[&]{return bootCurrent.load();});
     if(successor==GameThenPending){
         need(until([&]{return retiredStops||withdrawals;})&&retiredStops==1&&running&&!stops&&!withdrawals,
-            "a game verdict during JoyXoff startup must recheck focus at stop submission");
+            blacklist?"a blacklist verdict during JoyXoff startup must recheck focus at stop submission":
+                "a game verdict during JoyXoff startup must recheck focus at stop submission");
         phase=4;worker.foregroundChanged();
         need(until([&]{return worker.state().value("foregroundWindow",std::string{})=="5";})&&
             running&&starts==1&&!stops&&!withdrawals,"desktop return keeps the original JoyXoff instance");
         phase=2;worker.foregroundChanged();
-        need(until([&]{return worker.state().value("policyReason",std::string{})=="game_foreground";})&&
-            starts==1&&stops==1&&!running&&!withdrawals,"stable game focus still stops the reconciled JoyXoff instance");
+        need(until([&]{return worker.state().value("policyReason",std::string{})==
+                (blacklist?"mouse_blacklist_foreground":"game_foreground");})&&
+            starts==1&&stops==1&&!running&&!withdrawals,"stable excluded focus still stops the reconciled JoyXoff instance");
     }else if(pending){
         need(until([&]{const auto output=worker.state();return output.value("policyReason",std::string{})==
             (unknown?"foreground_unconfirmed":"foreground_pending_retained")&&output.value("stateKnown",false)!=unknown;})&&
@@ -2245,7 +2247,7 @@ static void testPostApplyFocusReturn(bool rejectedUp,bool rejectedJoy){
         "fallback return keeps its truthful cleanup receipt and closes output");
     g_nativeDesktopMouseRequest={};ymccHeld=failUp=failStop=false;
 }
-static void testSubmittedExclusiveFeedReconcilesFocus(bool leaveGame,int powerLoss){
+static void testSubmittedExclusiveFeedReconcilesFocus(bool leaveGame,int powerLoss,bool blacklist=false){
     Context desktop;
     desktop.window=1;desktop.pid=2;desktop.created=3;desktop.identityKnown=desktop.desktop=true;
     desktop.desktopOnly=desktop.exclusiveDesktop=true;desktop.exclusiveInput=2;
@@ -2263,7 +2265,7 @@ static void testSubmittedExclusiveFeedReconcilesFocus(bool leaveGame,int powerLo
     deps.observe=[&]{
         auto c=desktop;
         switch(phase.load()){
-        case 1:c.window=2;c.pid=3;c.created=4;c.game=true;c.desktop=false;break;
+        case 1:c.window=2;c.pid=3;c.created=4;c.game=!blacklist;c.customRule=blacklist?-1:0;c.desktop=false;break;
         case 2:c.window=3;c.foregroundPending=true;c.identityKnown=false;break;
         case 3:c.powerReady=false;break;
         }
@@ -2297,14 +2299,15 @@ static void testSubmittedExclusiveFeedReconcilesFocus(bool leaveGame,int powerLo
     if(leaveGame){
         need(until([&]{return retiredStops||observedReturns!=before;})&&retiredStops==1&&
             g_desktopMouseFeeding&&ymccEmitting&&ymccHeld&&observedReturns==before,
-            "a freshly armed exclusive feed must not be returned before the fenced game stop");
+            blacklist?"a freshly armed exclusive feed must not be returned before the fenced blacklist stop":
+                "a freshly armed exclusive feed must not be returned before the fenced game stop");
         need(until([&]{return worker.state().value("foregroundWindow",std::string{})=="3";})&&
             starts==1&&!withdrawals&&g_nativeDesktopMouseRequest.load()==claim&&claim->input==NativeDesktopMouseRequest::kOutputClaimed&&
             !worker.state().contains("exclusiveFeedStarted"),
             "unresolved desktop return preserves the original claim without re-arming");
         phase=1;worker.foregroundChanged();
     }
-    const auto reason=powerLoss?"power_not_ready":"game_foreground";
+    const auto reason=powerLoss?"power_not_ready":blacklist?"mouse_blacklist_foreground":"game_foreground";
     need(until([&]{return worker.state().value("policyReason",std::string{})==reason;})&&
         starts==1&&stops==(powerLoss?0u:1u)&&withdrawals==(powerLoss?1u:0u)&&observedReturns==before+1&&
         !ymccEmitting&&!ymccHeld,"stable game uses the fenced stop; power loss uses immediate withdrawal");
@@ -2396,6 +2399,7 @@ int main(){try{
     testStaleEnableReturnsWithPendingUp();
     testNativeReconcilesSubmittedAutoJoyLaunch();
     testSubmittedExclusiveFeedReconcilesFocus(true,0);
+    testSubmittedExclusiveFeedReconcilesFocus(true,0,true);
     for(int powerLoss:{0,1,2})testSubmittedExclusiveFeedReconcilesFocus(false,powerLoss);
     for(bool up:{true,false})for(bool joy:{false,true})testPostApplyFocusReturn(up,joy);
     testFallbackReturnBoundaries();
@@ -2435,6 +2439,8 @@ int main(){try{
     for(int successor=0;successor<6;++successor)testSubmittedJoyLaunchReconcilesFocus(successor);
     for(int successor:{0,1,2,6})testSubmittedJoyLaunchReconcilesFocus(successor,true);
     testSubmittedJoyLaunchReconcilesFocus(6);
+    testSubmittedJoyLaunchReconcilesFocus(6,false,true);
+    testSubmittedJoyLaunchReconcilesFocus(6,true,true);
     testExclusiveModeReadbackRace(false,false);
     testExclusiveModeReadbackRace(true,false);
     testExclusiveModeReadbackRace(false,true);
