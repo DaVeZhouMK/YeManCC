@@ -293,14 +293,16 @@ class Runtime {
     }
     // Keep the current provider while focus is unresolved. Repeated focus
     // events cannot renew the grace, and a provider switch cannot inherit it.
-    if(awaitForeground(m,context)){
+    const bool waitingForForeground=awaitForeground(m,context);
+    bool pendingProviderHandoff=false;
+    if(waitingForForeground){
      unknownSince={};
      const auto now=std::chrono::steady_clock::now();
      if(focusDue==std::chrono::steady_clock::time_point::max())focusDue=now+std::chrono::milliseconds(ForegroundTransientGraceMs);
      const auto backend=confirmedState.value("backend",std::string{});
-     const bool handoff=!backend.empty()&&((backend=="ymcc")!=context.desktopOnly);
+     pendingProviderHandoff=!backend.empty()&&((backend=="ymcc")!=context.desktopOnly);
      focusExpired=now>=focusDue;
-     if(!handoff&&!focusExpired)continue;
+     if(!pendingProviderHandoff&&!focusExpired&&!forced.load())continue;
     }else {focusDue=std::chrono::steady_clock::time_point::max();focusExpired=false;}
    // Legacy providers retain their existing activation grace. YMCC can use it
    // only after retiring output, to avoid clearing the pointer continuation.
@@ -334,12 +336,26 @@ class Runtime {
     if(releasePending&&releaseReceipt.value("backend",std::string{})!=last.value("backend",std::string{})){clearRelease();first=true;}
     if(changed)first=true;
    }
-   // The grace bounds the initial wait, not a running JoyXoff session.
-   // An unresolved window is not evidence that the current provider must stop.
-   if(focusExpired&&awaitForeground(m,context)&&m==priorMode&&!guard&&!forced.load()&&
-      backendEpoch.load()==confirmedStateEpoch&&confirmedState.value("on",false)&&
-      confirmedState.value("backend",std::string{})=="joyxoff"&&deps.retainConfirmedState&&
-      deps.retainConfirmedState(confirmedState))continue;
+   if(waitingForForeground){
+    // The grace bounds a cold enable, not a JoyXoff session already running
+    // under the same provider, including a direct On -> Auto selection.
+    if(!guard&&backendEpoch.load()==confirmedStateEpoch&&confirmedState.value("on",false)&&
+       confirmedState.value("backend",std::string{})=="joyxoff"&&deps.retainConfirmedState&&
+       deps.retainConfirmedState(confirmedState)){
+     if(m!=priorMode||forced.load()){
+      auto retained=confirmedState;
+      retained["backendReadbackFresh"]=false;
+      if(publish(retained,m,context,rev,{true,"unknown","foreground_pending_retained"},confirmedStateEpoch,false,focusRev)){
+       previous=context;priorMode=m;first=false;focusRetry=false;
+       clearRelease();clearMigration();
+       std::lock_guard lock(mx);
+       if(revision.load()==rev)forced.store(false);
+      }else desktopProviderAvailable();
+     }
+     continue;
+    }
+    if(!pendingProviderHandoff&&!focusExpired)continue;
+   }
    const bool refresh=forced.exchange(false);
    // Ordinary wakes cannot accelerate a failed release. New authority always
    // decides afresh; no deferred OFF is carried into an allowed ON context.

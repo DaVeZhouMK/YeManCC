@@ -713,6 +713,41 @@ static void joySpeedCases(){
  }
 }
 
+static void joyRunningAutoSwitchCases(){
+ enum Phase{Desktop,Pending,Game,Overlay,Virtual,Asleep};
+ for(const auto stop:{Game,Overlay,Virtual,Asleep,Pending}){
+  Runtime worker;
+  std::atomic<Phase> phase{Desktop};
+  std::atomic<unsigned> starts{0},stops{0};
+  std::atomic<bool> running{false};
+  const auto receipt=[](bool on){return Json{{"ok",true},{"on",on},{"stateKnown",true},
+      {"controlAllowed",true},{"backend","joyxoff"},{"provider","ymcc"}};};
+  worker.start({[&]{Context c{1,10,100,true,false,false};const auto p=phase.load();
+     c.foregroundPending=p==Pending;c.identityKnown=p!=Pending;c.game=p==Game;c.ymcc=p==Overlay;
+     c.virtualController=p==Virtual;c.powerReady=p!=Asleep;return c;},
+   [&](bool on,const auto& valid){
+    if(!valid()){auto retired=receipt(running.load());retired["ok"]=false;return retired;}
+    if(on)++starts;else ++stops;running=on;return receipt(on);
+   },[&]{++stops;running=false;return receipt(false);},{},[](const Json& r){return r.value("backend",std::string{})=="joyxoff";}},Mode::Off);
+  need(worker.set(Mode::On).value("on",false)&&starts==1,"joy-auto-switch starts once on desktop");
+  const auto before=stops.load();
+  phase=Pending;
+  const auto switched=worker.set(Mode::Auto);
+  need(running&&starts==1&&stops==before&&switched.value("on",false)&&!switched.value("pending",true),
+       "joy-auto-switch retains existing output while foreground is unresolved");
+  need(!switched.value("backendReadbackFresh",true)&&switched.value("scene",std::string{})=="unknown",
+       "joy-auto-switch does not claim new provider readback or a desktop verdict");
+  if(stop==Pending){
+   need(!worker.set(Mode::Off).value("on",true)&&!running&&stops==before+1,"joy-auto-switch still allows immediate explicit off");
+  }else{
+   phase=stop;worker.foregroundChanged();
+   need(until([&]{return !running.load()&&!worker.state().value("on",true);})&&stops==before+1,
+        "joy-auto-switch still yields to settled game, overlay, virtual and sleep boundaries");
+  }
+  worker.stop();
+ }
+}
+
 int main(int argc,char** argv){try{
  if(argc!=1){
   if(argc!=3||std::string(argv[1])!="--selected")throw std::runtime_error("unknown-mouse-policy-selection");
@@ -723,6 +758,7 @@ int main(int argc,char** argv){try{
   }
   if(selection=="joy-speed"){
    joySpeedCases();
+   joyRunningAutoSwitchCases();
    std::cout<<Json{{"status","PASS"},{"cases",cases},{"selection",selection},{"hardware","NOT_TOUCHED"}}.dump();return 0;
   }
   if(selection=="isolation-stop"){
@@ -750,6 +786,7 @@ int main(int argc,char** argv){try{
  applicationScopeCases();
  isolationStopCases();
  desktopSpeedCases();
+ joyRunningAutoSwitchCases();
  auto virtualDesktop=desktop;virtualDesktop.desktopOnly=true;virtualDesktop.virtualController=true;
  for(const auto mode:{Mode::On,Mode::Auto}){
   const auto decision=decide(mode,virtualDesktop);
