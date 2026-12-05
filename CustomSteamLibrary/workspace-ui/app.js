@@ -157,6 +157,7 @@ let editReturnFocusFrame=0;
 let libraryFocusMemory = null;
 let manualRefreshProgress = { phase: 'idle', current: 0, total: 0 };
 let manualRefreshOwner = null, libraryOpenOwner = null, libraryPathPickerOwner = null;
+let manualRefreshFeedback = null;
 let controllerBackLastAt = 0;
 let controllerBackResetTimer = 0;
 const CONTROLLER_B_DOUBLE_MS = 500;
@@ -636,7 +637,7 @@ function normalizeWorkspaceSnapshot(value, previous = {}) {
   next.mediaDownloads=selectMediaDownloadDisplay(value.mediaDownloads,previous.mediaDownloads,dataRoot,previousDataRoot);
   return preserveNewerEditorMedia(next,previous);
 }
-const manualScanReceiptRoots = new WeakMap();
+const manualDispatchReceiptRoots = new WeakMap();
 function workspaceBridgeResult(command, result) {
   const snapshotCommands = new Set(['state', 'scan', 'prepare', 'openLibrary', 'plan', 'commit', 'saveEditor', 'deleteFromSteam', 'refreshSteamArtwork', 'removeGame']);
   if (['deleteFromSteam','refreshSteamArtwork','removeGame'].includes(command) && result?.steamWriteViewUnavailable===true && typeof result.dataRoot==='string') {
@@ -647,9 +648,10 @@ function workspaceBridgeResult(command, result) {
   if (!isSnapshot && snapshotCommands.has(command)) throw new Error('游戏库没有返回有效快照；已保留当前数据。');
   if (!isSnapshot) return result;
   const next = normalizeWorkspaceSnapshot(result, snapshot);
-  if (command === 'scan' && result.readOnly !== true && typeof result.dataRoot === 'string' &&
-      result.scanRequest?.mode === 'manual-scan' && result.scanRequest.started === true)
-    manualScanReceiptRoots.set(next, normalizedUiPath(result.dataRoot));
+  if ((command === 'scan' || command === 'prepare') && result.readOnly !== true && typeof result.dataRoot === 'string' &&
+      (command === 'scan' && result.scanRequest?.mode === 'manual-scan' && result.scanRequest.started === true ||
+       command === 'prepare' && result.scrapeRequest?.started === true && result.scrapeRequest.queued === false))
+    manualDispatchReceiptRoots.set(next, normalizedUiPath(result.dataRoot));
   if (command === 'commit') {
     // Cached and deduplicated plan rows may be useful for display, but are not proof of this write.
     const receipt = result.steamAddCompletion ?? (result.steamPlanSource === 'verified-steam-add-completion' ? result.steamPlan : null);
@@ -719,6 +721,7 @@ function setBusy(visible, title = '正在处理', detail = '弱网环境下可�
 async function cancelActiveTask() {
   if (identitySearchInFlight) return cancelIdentitySearch();
   if (cancelInFlight || busy.classList.contains('hidden')) return;
+  manualRefreshFeedback = null;
   libraryScanRootRemovalFeedback = null;
   libraryGameRemovalFeedback = null;
   if(librarySteamCardCommitFeedback?.artworkCurrent)librarySteamCardCommitFeedback=null;
@@ -2660,6 +2663,11 @@ function handleLibraryGamepadKey(event) {
     const active = document.activeElement;
     if (event.workspaceAction && active?.id === 'scan-library-button') {
       void startManualLibraryScan(active, event.acceptFeedback && workspaceFeedbackTarget(active));
+      return true;
+    }
+    if (event.workspaceAction && active?.id === 'refresh-artwork-button') {
+      event.workspaceDeferredFeedback = true;
+      void startNonBlockingRefresh(active, event.acceptFeedback && workspaceFeedbackTarget(active));
       return true;
     }
     if (event.workspaceAction && active?.matches('#pick-root-button,#pick-game-button')) {
@@ -4648,7 +4656,14 @@ async function runBusy(command, title, detail, args = {}, success = '', onSnapsh
     }
   }
 }
-async function startNonBlockingRefresh() {
+function manualRefreshInputCurrent(intent) {
+  return busyOwner === intent.owner && activeWorkspaceModal() === busy && !workspaceDropdownCurrent(openWorkspaceDropdownState) &&
+    steamActionContextCurrent(intent.owner.context) && libraryRenderAllowed() && librarySidebarState()?.page === intent.page &&
+    activeTab === intent.tab && !$('#library-view').classList.contains('hidden');
+}
+async function startNonBlockingRefresh(target, withFeedback = false) {
+  if (!workspaceInputTarget(target) || activeWorkspaceModal() || workspaceDropdownCurrent(openWorkspaceDropdownState) ||
+      !libraryRenderAllowed() || (librarySidebarState() && librarySidebarState().page !== 'library')) return;
   if (['starting', 'queued', 'running'].includes(manualRefreshProgress.phase) && (!manualRefreshOwner || steamActionContextCurrent(manualRefreshOwner))) return;
   const context = captureSteamActionContext();manualRefreshOwner = context;
   clearNotice();
@@ -4656,9 +4671,20 @@ async function startNonBlockingRefresh() {
   manualRefreshProgress = starting;
   renderArtworkRefreshControl();
   const owner = { kind: 'scrape', context };
+  let intent;
+  if (withFeedback && context.dataRoot) {
+    const sequence = ++manualScanFeedbackSequence;
+    if (libraryInteractionMessage('libraryManualScanFeedback', { sequence, committed: false }))
+      manualRefreshFeedback = intent = { sequence, owner, page: librarySidebarState()?.page, tab: activeTab };
+  }
   setBusy(true, '正在启动手动刷新', '识别将在后台合并执行，页面保持可操作。', owner);
   try {
     const next = await invoke('prepare');
+    if (intent && manualRefreshFeedback === intent && manualRefreshOwner === context && manualRefreshInputCurrent(intent) &&
+        !cancelInFlight && manualDispatchReceiptRoots.get(next) === context.dataRoot) {
+      manualRefreshFeedback = null;
+      libraryInteractionMessage('libraryManualScanFeedback', { sequence: intent.sequence, committed: true });
+    }
     // Progress and completion can arrive while Host is still building the
     // prepare reply. That reply must not roll back a newer progress event.
     if (manualRefreshOwner !== context || manualRefreshProgress !== starting) return;
@@ -4679,6 +4705,7 @@ async function startNonBlockingRefresh() {
     manualRefreshProgress = { phase: 'failed', current: 0, total: 0, round: 1, roundLabel: '第一轮', roundCurrent: 0, roundTotal: 0 };
     presentLibraryAction(() => { renderArtworkRefreshControl();showError(error, libraryNotice); }, 'manual-refresh-error-presentation');
   } finally {
+    if (intent && manualRefreshFeedback === intent) manualRefreshFeedback = null;
     if (busyOwner === owner) { cancelInFlight = false;setBusy(false, undefined, undefined, owner); }
   }
 }
@@ -4708,7 +4735,7 @@ async function openLibraryView() {
 $('#busy-cancel').addEventListener('click', cancelActiveTask);
 $('#open-library-button').addEventListener('click', openLibraryView);
 $('#back-entry-button').addEventListener('click', () => { closeEdit(); invoke('closeWorkspace').catch(error => showError(error, libraryNotice)); });
-$('#refresh-artwork-button').addEventListener('click', startNonBlockingRefresh);
+$('#refresh-artwork-button').addEventListener('click', event => startNonBlockingRefresh(event.currentTarget, workspaceTouchFeedback(event, event.currentTarget)));
 $('#page-select-all').addEventListener('click', event => applyLibrarySelection(event, () => setPageSelection('all')));
 $('#page-invert-selection').addEventListener('click', event => applyLibrarySelection(event, () => setPageSelection('invert')));
 $('#directory-settings-toggle').addEventListener('click', event => { if(librarySidebarState()){librarySidebarPageClick('sources',event,event.currentTarget);return;}const panel = $('#directory-settings-panel'); if (!panel) return; const open = panel.classList.toggle('hidden') === false; if (open) closeLibraryMenuPanels('directory-settings-panel'); $('#directory-settings-toggle').setAttribute('aria-expanded', String(open)); });
@@ -4776,7 +4803,7 @@ async function startManualLibraryScan(target, withFeedback) {
       return;
     }
     if (intent && manualScanFeedback === intent && libraryRenderAllowed() && !activeWorkspaceModal() &&
-        !workspaceDropdownCurrent(openWorkspaceDropdownState) && manualScanReceiptRoots.get(next) === intent.dataRoot)
+        !workspaceDropdownCurrent(openWorkspaceDropdownState) && manualDispatchReceiptRoots.get(next) === intent.dataRoot)
       libraryInteractionMessage('libraryManualScanFeedback',{sequence:intent.sequence,committed:true});
     snapshot = preserveNewerEditorMedia(next);
     presentLibraryAction(() => { if (libraryRenderAllowed()) { renderEntry();renderLibrary(); } else silentRenderPending = true; }, 'scan-library-presentation');
@@ -5385,6 +5412,7 @@ function routeWorkspaceAction(action, feedback = false) {
     stopPropagation() {}
   };
   routeWorkspaceKey(event);
+  if (event.workspaceDeferredFeedback) return feedback ? workspaceFeedback.silent : true;
   if (event.selectionChanged) return workspaceFeedback.confirm;
   return before ? workspaceActionResult(actionName, before, directional) : true;
 }
@@ -5478,12 +5506,13 @@ function resumeSilentRefresh(){
   else if(silentRenderPending)renderSilentSnapshot();
 }
 window.addEventListener('focus',resumeSilentRefresh);
-document.addEventListener('visibilitychange',()=>{if(document.hidden){retireLibraryPathPicker();libraryPlaybackFeedback=null;libraryEditorSaveFeedback=null;libraryScanRootRemovalFeedback=null;libraryGameRemovalFeedback=null;manualScanFeedback=null;librarySteamCardCommitFeedback=null;if(editLaunchMenu)editLaunchMenu.feedback=null;suspendCardOperationState();cancelEditReturnFocus();}resumeSilentRefresh();});
+document.addEventListener('visibilitychange',()=>{if(document.hidden){retireLibraryPathPicker();libraryPlaybackFeedback=null;libraryEditorSaveFeedback=null;libraryScanRootRemovalFeedback=null;libraryGameRemovalFeedback=null;manualScanFeedback=null;manualRefreshFeedback=null;librarySteamCardCommitFeedback=null;if(editLaunchMenu)editLaunchMenu.feedback=null;suspendCardOperationState();cancelEditReturnFocus();}resumeSilentRefresh();});
 document.addEventListener('focusin',()=>{
   if(libraryGameRemovalFeedback?.owner&&activeWorkspaceModal()!==busy)libraryGameRemovalFeedback=null;
   if(libraryEditorSaveFeedback&&!editorSaveFeedbackCurrent())libraryEditorSaveFeedback=null;
   if(librarySteamCardCommitFeedback&&!steamCardCommitInputCurrent(librarySteamCardCommitFeedback))librarySteamCardCommitFeedback=null;
   if(manualScanFeedback&&activeWorkspaceModal())manualScanFeedback=null;
+  if(manualRefreshFeedback&&!manualRefreshInputCurrent(manualRefreshFeedback))manualRefreshFeedback=null;
   if(libraryPathPickerOwner&&!libraryPathPickerOwner.retired){
     const modal=activeWorkspaceModal();
     if(modal&&(libraryPathPickerOwner.picking||modal!==busy))retireLibraryPathPicker();
@@ -5491,6 +5520,7 @@ document.addEventListener('focusin',()=>{
   if(editLaunchMenu?.busy&&editLaunchMenu.feedback&&activeWorkspaceModal()!==$('#edit-launch-modal'))editLaunchMenu.feedback=null;
 });
 window.addEventListener('blur',()=>{
+  manualRefreshFeedback=null;
   libraryGameRemovalFeedback=null;
   if(libraryPathPickerOwner&&!libraryPathPickerOwner.picking)retireLibraryPathPicker();
   manualScanFeedback=null;
@@ -5506,6 +5536,7 @@ window.addEventListener('blur',()=>{
   refreshAfterScrapeTimer=0;
 });
 window.addEventListener('pagehide',()=>{
+  manualRefreshFeedback=null;
   libraryGameRemovalFeedback=null;
   retireLibraryPathPicker();
   manualScanFeedback=null;
@@ -5676,7 +5707,7 @@ window.chrome.webview.addEventListener('message', event => {
     }
     if (message.status === 'ready' || message.status === 'failed') scheduleSilentRefresh();
   } else if (message.event === 'scrape-complete') {
-    setBusy(false);
+    if (busyOwner?.kind !== 'scrape') setBusy(false);
     if (String(message.scrape?.mode || '') === 'manual-refresh') {
       const total = Number(message.total);
       const current = Number(message.current);
@@ -5705,7 +5736,7 @@ window.chrome.webview.addEventListener('message', event => {
       showNotice('后台更新已完成。', false, libraryNotice);
     }
   } else if (message.event === 'scrape-paused') {
-    setBusy(false);
+    if (busyOwner?.kind !== 'scrape') setBusy(false);
     if (String(message.scrape?.mode || '') === 'manual-refresh') {
       manualRefreshProgress = {
         phase: 'paused',
@@ -5761,7 +5792,7 @@ window.chrome.webview.addEventListener('message', event => {
   } else if (['identity-search-started','identity-search-complete','identity-search-failed'].includes(message.event)) {
     consumeIdentitySearchEvent(message);
   } else if (message.event === 'scrape-error' || message.event === 'library-open-error') {
-    if (message.event === 'scrape-error') setBusy(false);
+    if (message.event === 'scrape-error' && busyOwner?.kind !== 'scrape') setBusy(false);
     if (message.event === 'scrape-error' && String(message.scrape?.mode || '') === 'manual-refresh') {
       manualRefreshProgress = {
         ...manualRefreshProgress,
@@ -6539,7 +6570,7 @@ function librarySidebarCurrentGame(){
 function librarySidebarPage(page='library',restore=true){
  const state=librarySidebarState();if(!state)return;
  const previous=state.page;state.page=page;
- if(previous!==page){retireLibraryPathPicker();libraryScanRootRemovalFeedback=null;libraryGameRemovalFeedback=null;manualScanFeedback=null;}
+ if(previous!==page){retireLibraryPathPicker();libraryScanRootRemovalFeedback=null;libraryGameRemovalFeedback=null;manualScanFeedback=null;manualRefreshFeedback=null;}
  const management=$('#library-management-page'),main=$('#library-main-page');
  main.classList.toggle('hidden',page!=='library');management.classList.toggle('hidden',page==='library');
  for(const [id,kind] of [['directory-settings-panel','sources'],['manual-game-panel','manual']])$('#'+id).classList.toggle('hidden',page!==kind);

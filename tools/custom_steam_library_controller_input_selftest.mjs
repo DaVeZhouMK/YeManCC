@@ -24,12 +24,13 @@ const batchSteamCommitCases=[720,800].map(height=>'batch-steam-commit-feedback-'
 const cardSelectionCases=[720,800].map(height=>'card-selection-feedback-'+height);
 const densityCases=[720,800].map(height=>'cover-density-feedback-'+height);
 const manualScanCases=[720,800].map(height=>'manual-library-scan-feedback-'+height);
+const manualRefreshCases=[720,800].map(height=>'manual-library-refresh-feedback-'+height);
 const libraryPickerCases=['sources','manual'].flatMap(page=>[720,800].map(height=>'library-picker-ownership-'+page+'-'+height));
 const gameRemovalCases=[720,800].map(height=>'library-game-removal-feedback-'+height);
 const steamRemovalCases=[720,800].map(height=>'library-steam-removal-feedback-'+height);
 const steamArtworkCases=[720,800].map(height=>'library-steam-artwork-feedback-'+height);
 const sidebarCaseNames=[[1280,720],[1280,800],[1920,1080]].map(([w,h])=>'single-card-action-row-and-controller-navigation-'+w+'x'+h).concat([...fs.readFileSync(fileURLToPath(import.meta.url),'utf8').matchAll(/await test\('([^']+)'\s*,/g)].map(match=>match[1]).filter(name=>!name.endsWith('-')));
-sidebarCaseNames.push(...editorSaveCases,...interactionCases,...scanRootCases,...steamCardFeedbackCases,...batchSteamCommitCases,...cardSelectionCases,...densityCases,...manualScanCases,...libraryPickerCases,...gameRemovalCases,...steamRemovalCases,...steamArtworkCases);
+sidebarCaseNames.push(...editorSaveCases,...interactionCases,...scanRootCases,...steamCardFeedbackCases,...batchSteamCommitCases,...cardSelectionCases,...densityCases,...manualScanCases,...manualRefreshCases,...libraryPickerCases,...gameRemovalCases,...steamRemovalCases,...steamArtworkCases);
 if(selectedSidebarCases)assert(Array.isArray(selectedSidebarCases)&&selectedSidebarCases.length>0&&new Set(selectedSidebarCases).size===selectedSidebarCases.length&&selectedSidebarCases.every(name=>sidebarCaseNames.includes(name)),'Unknown/empty/duplicate controller sidebar selection');
 const ui = process.env.YEMAN_LIBRARY_UI_DIRECTORY ? path.resolve(process.env.YEMAN_LIBRARY_UI_DIRECTORY) : path.join(repo, 'CustomSteamLibrary/workspace-ui');
 assert(ui === path.join(repo, 'CustomSteamLibrary/workspace-ui') || ui.startsWith(build + path.sep), 'UI override must be an isolated Build package');
@@ -71,6 +72,7 @@ const mock = `
         if(window.fixtureManualGameChange)Object.assign(result.manualGameChange,window.fixtureManualGameChange);
       }
       if(request.command==='scan'&&window.fixtureManualScanReply)Object.assign(result,structuredClone(window.fixtureManualScanReply));
+      if(request.command==='prepare'&&window.fixtureManualRefreshReply)Object.assign(result,structuredClone(window.fixtureManualRefreshReply));
       if(['addRoot','removeRoot'].includes(request.command)&&!window.fixtureFailures[request.command]) {
         const {path}=request.arguments, config=window.fixtureSnapshot.config;
         const adding=request.command==='addRoot',changed=adding!==config.roots.includes(path);
@@ -109,6 +111,7 @@ const mock = `
       if(request.command==='updateLaunchFile'&&window.fixtureHoldLaunchUpdate){window.fixtureReleaseLaunchUpdate=complete;return;}
       if(['removeRoot','rescanChangedRoots'].includes(request.command)&&window.fixtureHoldScanRoot===request.command){window.fixtureReleaseScanRoot=complete;return;}
       if(request.command==='scan'&&window.fixtureHoldManualScan){window.fixtureReleaseManualScan=complete;return;}
+      if(request.command==='prepare'&&window.fixtureHoldManualRefresh){window.fixtureReleaseManualRefresh=complete;return;}
       if(['pickDirectory','pickExecutable'].includes(request.command)&&window.fixtureHoldPicker){window.fixtureReleasePicker=complete;return;}
       if(['addRoot','addGame'].includes(request.command)&&window.fixtureHoldPickerWrite){window.fixtureReleasePickerWrite=complete;return;}
       if(['removeGame','deleteFromSteam'].includes(request.command)&&window.fixtureHoldRemoval){window.fixtureReleaseRemoval=complete;return;}
@@ -1511,6 +1514,72 @@ try {
         await command('Input.dispatchTouchEvent',{type:'touchEnd',touchPoints:[]});
         await evaluate('finishManualScanTouch()');
         await evaluate('delete window.manualScanTouchPoint;delete window.finishManualScanTouch;delete window.fixtureManualScanReply;delete window.fixtureHoldManualScan;delete window.fixtureReleaseManualScan');
+      });
+    }
+    await command('Emulation.setTouchEmulationEnabled',{enabled:false});
+    await command('Emulation.setFocusEmulationEnabled',{enabled:false});
+  }
+  if(!selectedSidebarCases||manualRefreshCases.some(name=>selectedSidebarCases.includes(name))){
+    await command('Emulation.setFocusEmulationEnabled',{enabled:true});
+    await command('Emulation.setTouchEmulationEnabled',{enabled:true,maxTouchPoints:1});
+    for(const [index,height] of [720,800].entries()){
+      const name=manualRefreshCases[index];
+      if(selectedSidebarCases&&!selectedSidebarCases.includes(name))continue;
+      await command('Emulation.setDeviceMetricsOverride',{width:1280,height,deviceScaleFactor:1,mobile:false});
+      await test(name,`
+        if(editorOpen())closeEdit();
+        steamAddNotices.length=0;if(activeWorkspaceModal()===$('#steam-add-notice-modal'))closeSteamAddNotice();
+        const root='G:/Fixture/RefreshFeedback';fixtureSnapshot.dataRoot=root;
+        applyLibrarySnapshot(structuredClone(fixtureSnapshot));librarySidebarPage('library');await frames();
+        fixtureEmit({kind:'event',event:'library-interaction-feedback'});
+        const refresh=$('#refresh-artwork-button'),requests=()=>fixtureCalls.filter(call=>call.command==='prepare');
+        const act= key=>{lastDirectionalActionAt=0;return routeWorkspaceAction(key,true);};
+        const valid={scrapeRequest:{started:true,queued:false}};
+        const stage=(reply=valid)=>{
+          manualRefreshProgress={phase:'idle',current:0,total:0};renderArtworkRefreshControl();
+          window.fixtureManualRefreshReply=reply;window.fixtureHoldManualRefresh=true;window.fixtureReleaseManualRefresh=null;
+          fixtureFailures={};fixtureCalls.length=0;focusWorkspaceElement(refresh);
+        };
+        const receipt=(begin,end)=>{
+          const rows=fixtureCalls.filter(call=>call.command==='libraryManualScanFeedback').map(call=>call.arguments);
+          check(rows.length===begin+end&&rows.filter(row=>row.committed).length===end,'Wrong refresh cues '+JSON.stringify(rows));
+          if(end)check(rows[0].sequence===rows[1].sequence,'Wrong refresh owner');
+        };
+        const release=async()=>{await waitFor(()=>window.fixtureReleaseManualRefresh);fixtureReleaseManualRefresh();await waitFor(()=>busy.classList.contains('hidden'));};
+        const start=()=>{check(act('accept')===0&&requests().length===1,'Expected one prepare request without a generic modal cue');receipt(1,0);};
+        stage();focusWorkspaceElement($('#library-search'));
+        check(act('navigate-right')===1&&document.activeElement===refresh,'Direction from search did not reach refresh');
+        start();refresh.click();check(requests().length===1,'Duplicate request during refresh admission');
+        fixtureEmit({kind:'event',event:'scrape-queue-started',scrape:{mode:'manual-refresh'},total:3});
+        receipt(1,0);await release();receipt(1,1);
+        check(manualRefreshProgress.phase==='running'&&manualRefreshProgress.total===3,'Prepare reply overwrote newer progress');
+        stage();start();
+        fixtureEmit({kind:'event',event:'scrape-paused',scrape:{mode:'automatic-first-pass'}});
+        check(activeWorkspaceModal()===busy,'Unrelated terminal event dismissed the pending input');
+        fixtureEmit({kind:'event',event:'scrape-complete',scrape:{mode:'manual-refresh'},current:3,total:3});
+        receipt(1,0);await release();receipt(1,1);
+        check(manualRefreshProgress.phase==='completed','Fast terminal result was overwritten');
+        for(const reply of [{scrapeRequest:{started:false,queued:true}},{scrapeRequest:{started:true,queued:true}},
+          {scrapeRequest:{started:'true',queued:false}},{},{...valid,readOnly:true},{...valid,dataRoot:undefined},{...valid,dataRoot:'G:/Fixture/WrongRoot'}]){
+          stage(reply);start();await release();receipt(1,0);
+        }
+        stage();start();window.dispatchEvent(new Event('blur'));await release();receipt(1,0);
+        stage();start();act('back');await release();receipt(1,0);
+        stage();start();librarySidebarPage('sources');librarySidebarPage('library');await release();receipt(1,0);
+        stage();const overlay=askConfirm('Fixture cover','Refresh is not available under another modal');await frames();
+        document.activeElement.blur();refresh.focus();refresh.click();act('accept');
+        check(requests().length===0,'Covered refresh started a request');closeConfirm(false);await overlay;
+        stage();refresh.click();await release();receipt(0,0);
+        stage();window.manualRefreshTouch=()=>{const r=refresh.getBoundingClientRect();return{x:r.x+r.width/2,y:r.y+r.height/2};};
+        window.finishManualRefreshTouch=async()=>{check(requests().length===1,'Touch did not submit exactly once');await release();receipt(1,1);};
+      `,async()=>{
+        const point=await evaluate('manualRefreshTouch()');
+        await command('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[point]});
+        await command('Input.dispatchTouchEvent',{type:'touchEnd',touchPoints:[]});
+        await evaluate('finishManualRefreshTouch()');
+        await evaluate(`delete window.manualRefreshTouch;delete window.finishManualRefreshTouch;delete window.fixtureManualRefreshReply;
+          delete window.fixtureHoldManualRefresh;delete window.fixtureReleaseManualRefresh;
+          manualRefreshProgress={phase:'idle',current:0,total:0};renderArtworkRefreshControl();`);
       });
     }
     await command('Emulation.setTouchEmulationEnabled',{enabled:false});
