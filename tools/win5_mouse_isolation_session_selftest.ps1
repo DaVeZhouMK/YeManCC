@@ -117,7 +117,11 @@ $cases=@(
     @{name='lease-at-edge';lease=$true;leaseTick=21405;leaseState='LEASE_TIME_AMBIGUOUS'},
     @{name='lease-different-collection';lease=$true;crossing='identity-different-path';leaseState='NO_MATCHED_RAW_COLLECTION'},
     @{name='round-trip';roundTrip=$true;roundTripState='MATCHED_CONFIG_ROUND_TRIP_WITH_RAW_REPORTS'},
-    @{name='round-trip-before-ack';roundTrip=$true;firstHideTick=9750;leaseState='NO_UNIQUE_LEASE_PAIR';roundTripState='MATCHED_CONFIG_ROUND_TRIP_WITH_RAW_REPORTS'},
+    @{name='round-trip-before-ack';roundTrip=$true;firstHideTick=9700;rowTick=9750;roundTripState='MATCHED_CONFIG_ROUND_TRIP_WITH_RAW_REPORTS'},
+    @{name='round-trip-before-off-control-ends';roundTrip=$true;firstHideTick=7900;rowTick=7950;
+        expected='NO_KNOWN_PROVIDER_STATE_ROW_IN_AUTO_WINDOW';leaseState='NO_UNIQUE_LEASE_PAIR';roundTripState='NO_UNIQUE_ROUND_TRIP'},
+    @{name='round-trip-auto-start-clock-overlap';roundTrip=$true;firstHideTick=8005;rowTick=8010;
+        expected='NO_KNOWN_PROVIDER_STATE_ROW_IN_AUTO_WINDOW';leaseState='LEASE_TIME_AMBIGUOUS';roundTripState='LEASE_TIME_AMBIGUOUS'},
     @{name='round-trip-final-collection-changed';roundTrip=$true;crossing='identity-final-different-instance';roundTripState='NO_MATCHED_FINAL_RAW_COLLECTION'},
     @{name='round-trip-duplicate-edge';roundTrip=$true;secondEdge=45;roundTripState='LEASE_IDENTITY_UNQUALIFIED'},
     @{name='round-trip-power-changed';roundTrip=$true;secondPower=13;roundTripState='LEASE_IDENTITY_UNQUALIFIED'},
@@ -132,7 +136,7 @@ foreach($case in $cases){
     if($case.roundTrip){$case.lease=$true;$case.leaseState=$case.leaseState ?? 'MATCHED_LEASE_RETURN_AND_LATER_RAW_REPORT'}
     if($case.lease){
         $case.game=$true;$case.crossing=$case.crossing ?? 'identity-same';$case.yieldCount=1;$case.returnCount=1
-        $case.expected='EXCLUSIVE_ON_ROW_IN_AUTO_WINDOW'
+        $case.expected=$case.expected ?? 'EXCLUSIVE_ON_ROW_IN_AUTO_WINDOW'
     }
     $dir=Join-Path $OutputDirectory $case.name
     $null=New-Item -ItemType Directory -Path $dir

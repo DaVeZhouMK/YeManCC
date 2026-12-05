@@ -49,10 +49,9 @@ function Get-ClockAnchor {
     $high=[Win5MouseSessionClock]::GetTickCount64()
     [pscustomobject]@{low=$low;high=$high;utcMs=$utc}
 }
-function Read-ProviderWindow($Rows,$Phase,[long]$OffsetLow,[long]$OffsetHigh,[bool]$IncludeTransition){
-    $start=if($IncludeTransition){$Phase.modeAcknowledgedTick}else{$Phase.startTick}
+function Read-ProviderWindow($Rows,[long]$Start,[long]$End,[long]$OffsetLow,[long]$OffsetHigh){
     $matched=@(foreach($item in $Rows){
-        if($item.utcMs-$OffsetHigh -ge $start+32 -and $item.utcMs-$OffsetLow -lt $Phase.endTick-32){$item.row}
+        if($item.utcMs-$OffsetHigh -ge $Start+32 -and $item.utcMs-$OffsetLow -lt $End-32){$item.row}
     })
     $on=@($matched | Where-Object {$_.stateKnown -eq $true -and $_.on -eq $true})
     $off=@($matched | Where-Object {$_.stateKnown -eq $true -and $_.on -eq $false})
@@ -133,8 +132,8 @@ function Test-LeasePair($a,$b,[string]$Instance){
     'LEASE_PAIR_MATCHED'
 }
 
-function Read-LeaseReturn($Rows,$Auto,$Game,$Candidate){
-    $window=Select-LeaseWindow $Rows $Auto.modeAcknowledgedTick $Game.endTick
+function Read-LeaseReturn($Rows,$Before,$Auto,$Game,$Candidate){
+    $window=Select-LeaseWindow $Rows $Before.endTick $Game.endTick
     if($window.state -cne 'LEASE_ROWS_READ'){return $window}
     $on=@($window.rows | Where-Object {$_.row.phase -ceq 'config-cycle-accepted'})
     $off=@($window.rows | Where-Object {$_.row.phase -ceq 'config-returned'})
@@ -314,23 +313,27 @@ if($offsetHigh-$offsetLow -le 100 -and $null -ne $native.timeZoneBiasMinutes -an
         if($null -eq $ms){continue}
         @{utcMs=$ms;row=$row}
     })
-    $report=Read-ProviderWindow $rows $auto $offsetLow $offsetHigh $gameScenario
+    # The Auto prompt is acknowledged after the switch. Only game and return
+    # prompts are acknowledged before the foreground transition.
+    $autoStart=if($gameScenario){$before.endTick}else{$auto.startTick}
+    $report=Read-ProviderWindow $rows $autoStart $auto.endTick $offsetLow $offsetHigh
     $report.state=if($report.exclusiveClaimed){'EXCLUSIVE_ON_ROW_IN_AUTO_WINDOW'}
         elseif($report.knownOn){'ON_ROW_WITHOUT_EXCLUSIVE_CLAIM_IN_AUTO_WINDOW'}
         elseif($report.knownOff){'OFF_ROW_IN_AUTO_WINDOW'}
         else{'NO_KNOWN_PROVIDER_STATE_ROW_IN_AUTO_WINDOW'}
     if($gameScenario){
-        $gameReport=Read-ProviderWindow $rows $observation.phases.'game-foreground' $offsetLow $offsetHigh $true
-        $returnReport=Read-ProviderWindow $rows $observation.phases.'desktop-return' $offsetLow $offsetHigh $true
+        $game=$observation.phases.'game-foreground'
+        $desktop=$observation.phases.'desktop-return'
+        $gameReport=Read-ProviderWindow $rows $game.modeAcknowledgedTick $game.endTick $offsetLow $offsetHigh
+        $returnReport=Read-ProviderWindow $rows $desktop.modeAcknowledgedTick $desktop.endTick $offsetLow $offsetHigh
         if($session.backend -cne 'ymcc'){$leaseReturn=$leaseRoundTrip=@{state='NOT_APPLICABLE'}}
         elseif(!$observation.leaseJoinCandidate){$leaseReturn=$leaseRoundTrip=@{state='NO_MATCHED_RAW_COLLECTION'}}
         else{
             $leases=Read-DesktopLeaseRows $LogZip $native $bias $offsetLow $offsetHigh
             if($leases.state -cne 'LEASE_ROWS_READ'){$leaseReturn=$leaseRoundTrip=$leases}
             else{
-                $game=$observation.phases.'game-foreground'
-                $leaseReturn=Read-LeaseReturn $leases.rows $auto $game $observation.leaseJoinCandidate
-                $leaseRoundTrip=Read-LeaseRoundTrip $leases.rows $before $auto $game $observation.phases.'desktop-return' $after $observation.leaseJoinCandidate
+                $leaseReturn=Read-LeaseReturn $leases.rows $before $auto $game $observation.leaseJoinCandidate
+                $leaseRoundTrip=Read-LeaseRoundTrip $leases.rows $before $auto $game $desktop $after $observation.leaseJoinCandidate
             }
         }
     }
