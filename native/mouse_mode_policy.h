@@ -119,6 +119,10 @@ inline bool sameExplicitOffRoute(const Context& before,const Context& now){
  return before.desktopOnly==now.desktopOnly&&before.steam==now.steam&&
   before.virtualController==now.virtualController&&before.virtualStopPending==now.virtualStopPending;
 }
+inline bool hasYmccPause(const Context& c){return c.ymcc&&!c.steam&&!c.virtualController&&!c.virtualStopPending;}
+inline bool sameYmccPause(const Context& before,const Context& now){
+ return hasYmccPause(before)&&hasYmccPause(now)&&sameExplicitOffRoute(before,now);
+}
 inline bool canRetainDuringDesktopProofRenewal(Mode m,const Context& before,const Context& now){
  return m==Mode::Auto&&now.desktopProofWaitUntil&&now.desktopScoped()&&
   before.desktopOnly==now.desktopOnly&&before.exclusiveDesktop==now.exclusiveDesktop&&
@@ -343,7 +347,7 @@ class Runtime {
      deps.retainConfirmedState&&!deps.retainConfirmedState(releaseReceipt);
    const bool expiredAutoRelease=m==Mode::Auto&&focusExpired&&awaitForeground(m,context);
    const bool sameRelease=releasePending&&m==priorMode&&(m==Mode::Off?
-     sameExplicitOffRoute(previous,context):sameConfirmedFocusRelease(m,previous,context)||
+     sameExplicitOffRoute(previous,context):sameYmccPause(previous,context)||sameConfirmedFocusRelease(m,previous,context)||
      (expiredAutoRelease&&sameExpiredAutoRelease(previous,context)));
    if(refresh||first||(context!=previous&&!sameRelease)||m!=priorMode||providerChanged){if(providerChanged)first=true;clearRelease();}
    // Only the unconfirmed legacy cleanup can defer a desktop enable. Reuse
@@ -360,7 +364,7 @@ class Runtime {
    // A new unresolved HWND cannot extend the spent Auto grace. The stop
    // still re-observes its owner and cancels if an allowed desktop arrives.
     const auto focusFence=(m!=Mode::Auto||context.virtualStopPending||(d.on&&context.desktopOnly)||
-      (!d.on&&(hasConfirmedFocusRelease(m,context)||expiredAutoRelease)))?0:focusRev;
+      (!d.on&&(hasYmccPause(context)||hasConfirmedFocusRelease(m,context)||expiredAutoRelease)))?0:focusRev;
    const auto focusFresh=[&]{return !focusFence||focusRevision.load()==focusFence;};
    const auto expired=[&](Json result=Json::object()){
     guard->expired.store(true);clearRelease();clearMigration();confirmedState=Json::object();
@@ -417,7 +421,7 @@ class Runtime {
       explicitOffFocusChanged=true;
       }else if(d.on){
        if((m!=Mode::On&&!context.desktopOnly)||!sameForegroundReleaseOwner(context,live)||!decide(m,live).on)return false;
-      }else if(!sameConfirmedFocusRelease(m,context,live)&&
+      }else if(!sameYmccPause(context,live)&&!sameConfirmedFocusRelease(m,context,live)&&
                !(expiredAutoRelease&&sameExpiredAutoRelease(context,live)))return false;
     }
     if((guard&&!guard->valid())||!revisionCurrent())return false;

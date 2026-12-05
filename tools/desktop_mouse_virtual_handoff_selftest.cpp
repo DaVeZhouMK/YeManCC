@@ -403,19 +403,28 @@ static void test(){
         }
         visible=false;
         std::atomic<unsigned> starts{0},stops{0};
+        std::atomic<unsigned> foreground{1},crossing{0};
+        std::atomic<int> crossingResult{-1};
         Runtime worker;
         Deps deps;
-        deps.observe=[=]{
+        deps.observe=[&]{
             Context c;
-            c.desktopOnly=desktopOnly;c.window=1;c.pid=2;c.created=3;
+            c.desktopOnly=desktopOnly;c.window=foreground.load();c.pid=2;c.created=3;
             c.desktop=c.explorer=c.identityKnown=c.classificationKnown=true;
             c.foregroundImage="explorer.exe";
             c.ymcc=observedSummon(true,desktopOnly);
             return c;
         };
         deps.apply=[&](bool on,const auto& valid){
+            const auto edge=on?0u:crossing.exchange(0);
+            if(edge){
+                if(edge==2)visible=false;
+                ++foreground;
+                worker.foregroundChanged();
+            }
             const bool permitted=valid();
             if(permitted)++(on?starts:stops);
+            if(edge)crossingResult=permitted?1:0;
             return Json{{"ok",permitted},{"on",starts.load()>stops.load()},{"stateKnown",true},
                 {"controlAllowed",true},{"backend",desktopOnly?"ymcc":"joyxoff"}};
         };
@@ -435,6 +444,19 @@ static void test(){
         desktopMousePresentationChanged();
         need(g_mousePolicy.wakes==before+1,"overlay close wakes both enabled providers without a foreground change");
         need(until([&]{return worker.state().value("on",false);})&&starts==2&&stops==1,"closing the overlay restores mouse on Explorer");
+        crossing=1;visible=true;desktopMousePresentationChanged();
+        need(until([&]{return crossingResult.load()!=-1;})&&crossingResult==1,
+            "a foreground event during release cannot cancel a still-visible YMCC overlay pause");
+        need(until([&]{const auto s=worker.state();return s.value("policyReason",std::string{})=="ymcc_foreground_paused"&&
+            s.value("foregroundWindow",std::string{})=="2"&&!s.value("on",true);})&&stops==2,
+            "the pause is confirmed against the current context, without another provider stop");
+        visible=false;desktopMousePresentationChanged();
+        need(until([&]{return worker.state().value("on",false);}),"the new Explorer window restores mouse after dismissal");
+        crossingResult=-1;crossing=2;visible=true;desktopMousePresentationChanged();
+        need(until([&]{return crossingResult.load()!=-1;})&&crossingResult==0,
+            "an overlay dismissed before provider mutation cannot close the desktop mouse");
+        need(until([&]{const auto s=worker.state();return s.value("foregroundWindow",std::string{})=="3"&&s.value("on",false);})&&stops==2,
+            "a stale overlay stop never replaces the active desktop state");
         g_mousePolicy.worker=nullptr;
         worker.stop();
     }
