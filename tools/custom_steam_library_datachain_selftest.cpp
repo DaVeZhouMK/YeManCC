@@ -4225,6 +4225,46 @@ int wmain(int argc,wchar_t** argv) {
             const auto outside=p/L"OutsideOther"/L"Other.exe";textFile(outside,"owned outside exe");const auto config=f.data/L"config"/L"library-config.json";const auto before=readBinaryFile(config);check(primaryCall(f,dir,outside,f.exe)!=0&&readBinaryFile(config)==before,"Outside EXE changed primary configuration");
             auto state=loadJsonDocument(f.scan);state["games"][0]["steamNative"]=true;state["games"][0]["contentType"]="steam-native";state["games"][0]["nativeSteamAppId"]=620;writeJsonAtomic(f.scan,state);const auto prior=readBinaryFile(f.scan);check(primaryCall(f,dir,next,f.exe)!=0&&readBinaryFile(config)==before&&readBinaryFile(f.scan)==prior,"Native Steam ownership was reclassified by editor primary save");
         });});
+        run("discovery-producer-manual-game-change-receipt",[](const fs::path& p){
+            DiscoveryProducerFixture f(p);
+            const auto dir=f.games/L"ManualChoice",first=dir/L"ManualChoice.exe",second=dir/L"ManualChoiceAlt.exe";
+            textFile(first,"owned executable, never run");textFile(second,"owned alternate, never run");
+            const auto configPath=f.data/L"config"/L"library-config.json";
+            const auto marker=std::string_view("LIBRARY_GAME_CHANGE_JSON: ");
+            const auto add=[&](const fs::path& exe){return f.call({L"--add-library-game",L"--game-dir",dir.wstring(),L"--exe",exe.wstring()});};
+            const auto readReceipt=[&](const fs::path& exe,bool changed){
+                const auto start=f.output.find(marker);
+                check(start!=std::string::npos&&f.output.find(marker,start+marker.size())==std::string::npos,"Missing or duplicate manual-game transaction receipt");
+                const auto end=f.output.find('\n',start);
+                const auto receipt=json::parse(f.output.substr(start+marker.size(),end-start-marker.size()));
+                check(receipt==json{{"schemaVersion",1},{"operation","add"},{"dataRoot",toUtf8(f.data.wstring())},
+                    {"gameDirectory",toUtf8(fs::weakly_canonical(dir).wstring())},{"executable",toUtf8(fs::weakly_canonical(exe).wstring())},
+                    {"changed",changed}},"Inexact manual-game transaction receipt");
+            };
+            check(add(first)==0,"First manual game addition failed");
+            auto config=loadLibraryConfig(configPath);
+            const auto key=canonicalPathKey(dir);
+            config["manualPrimary"][key]["updatedAt"]=1;
+            config["manualPrimary"][key]["keepPrimary"]=true;
+            config["manualGameDirectories"][0]["updatedAt"]=1;
+            config["manualGameDirectories"][0]["keepDirectory"]=true;
+            config["keepFuture"]=42;
+            writeJsonAtomic(configPath,config);
+            const auto before=fileText(configPath);
+            check(add(first)==0&&fileText(configPath)==before,"Duplicate selection performed a timestamp-only write");
+            readReceipt(first,false);
+            check(add(second)==0,"Changing the selected EXE failed");
+            readReceipt(second,true);
+            const auto changed=loadLibraryConfig(configPath);
+            check(changed["keepFuture"]==42&&changed["manualGameDirectories"]==config["manualGameDirectories"]&&
+                changed["manualPrimary"][key]["keepPrimary"]==true&&changed["manualPrimary"][key]["exe"]==toUtf8(fs::weakly_canonical(second).wstring()),
+                "EXE replacement did not preserve unrelated fields and the directory row");
+            const auto beforeFailure=fileText(configPath);
+            selftestMoveFault=[&](const auto&,const auto& to)->DWORD{return identityCallerPath(to)==identityCallerPath(configPath.wstring())?ERROR_WRITE_FAULT:0;};
+            const auto failure=add(first);selftestMoveFault={};
+            check(failure!=0&&f.output.find(marker)==std::string::npos&&fileText(configPath)==beforeFailure,
+                "Failed activation emitted a receipt or changed the configuration");
+        });
         run("discovery-producer-primary-rejects-blacklisted-and-protected-inventory",[&](const fs::path& p){primaryFixture(p,[&](auto& f,const auto& dir,const auto& next){
             const auto config=f.data/L"config"/L"library-config.json",blocked=dir/L"Steam.exe";textFile(blocked,"owned blocked exe");const auto before=readBinaryFile(config),prior=readBinaryFile(f.scan);check(primaryCall(f,dir,blocked,f.exe)!=0&&readBinaryFile(config)==before&&readBinaryFile(f.scan)==prior,"Explicit primary bypassed executable exclusion");
             auto future=f.catalog(99);writeJsonAtomic(f.scan,future);const auto raw=readBinaryFile(f.scan);check(primaryCall(f,dir,next,f.exe)!=0&&readBinaryFile(config)==before&&readBinaryFile(f.scan)==raw,"Future scan was overwritten by primary save");

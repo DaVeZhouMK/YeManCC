@@ -5412,7 +5412,8 @@ static json writeJsonWithBackup(
     const fs::path& target,
     const fs::path& backupDirectory,
     const std::string& backupPrefix,
-    const json& value, const json* baseline = nullptr) {
+    const json& value, const json* baseline = nullptr, bool* activated = nullptr) {
+    if (activated) *activated = false;
     // Serialization errors must occur before any backup or main file changes.
     const auto submittedText = value.dump(2);
     const size_t maximum = backupPrefix == "library-config" ? 4u << 20 :
@@ -5451,6 +5452,7 @@ static json writeJsonWithBackup(
             }
         }
         writeAtomic(target,std::vector<unsigned char>(text.begin(),text.end()));
+        if (activated) *activated = true;
         policy::remember(target,policy::read(target),committed);
         return committed;
     }
@@ -5489,6 +5491,7 @@ static json writeJsonWithBackup(
         }
     }
     writeAtomic(target, std::vector<unsigned char>(text.begin(), text.end()));
+    if (activated) *activated = true;
     return committed;
 }
 
@@ -18128,40 +18131,60 @@ int wmain(int argc, wchar_t** argv) {
             if (selectedExecutable) {
                 validateManualPrimaryAdmission(*gameDirectory, *selectedExecutable);
             }
-            auto config = loadLibraryConfig(libraryConfigPath);
-
-            auto configBaseline = config;
-            config["excludedGameDirectories"] = withoutConfiguredDirectory(
-                config.value("excludedGameDirectories", json::array()), *gameDirectory);
-            json updated = json::array(), previousDirectory = nullptr;
-            const auto wanted = canonicalPathKey(*gameDirectory);
-            for (const auto& item : config["manualGameDirectories"]) {
-                const auto raw = configuredDirectoryText(item);
-                if (raw.empty() || canonicalPathKey(fs::path(toWide(raw))) != wanted) {
-                    updated.push_back(item);
-                } else if (previousDirectory.is_null() && item.is_object()) {
-                    // Prefer the retained object over legacy string aliases.
-                    previousDirectory = item;
+            bool manualGameActivated = false;
+            const auto directoryText = toUtf8(gameDirectory->wstring());
+            const auto executableText = selectedExecutable ? toUtf8(selectedExecutable->wstring()) : std::string{};
+            {
+                // Keep the no-op decision and activation under the shared config lock.
+                DataTransactionMutex transaction;
+                const auto configBaseline = loadLibraryConfig(libraryConfigPath);
+                auto config = configBaseline;
+                config["excludedGameDirectories"] = withoutConfiguredDirectory(
+                    config.value("excludedGameDirectories", json::array()), *gameDirectory);
+                const auto updateManualGameRecord = [](const json& previous, const json& fields, const char* kind) {
+                    auto next = lockedUserLibraryRecord(previous,fields,kind);
+                    if (previous.is_object()) {
+                        auto oldFields = previous, newFields = next;
+                        oldFields.erase("updatedAt");newFields.erase("updatedAt");
+                        if (oldFields == newFields) return previous;
+                    }
+                    return next;
+                };
+                json updated = json::array(), previousDirectory = nullptr;
+                std::optional<size_t> directoryIndex;
+                const auto wanted = canonicalPathKey(*gameDirectory);
+                for (const auto& item : config["manualGameDirectories"]) {
+                    const auto raw = configuredDirectoryText(item);
+                    if (raw.empty() || canonicalPathKey(fs::path(toWide(raw))) != wanted) {
+                        updated.push_back(item);
+                        continue;
+                    }
+                    if (!directoryIndex) { directoryIndex = updated.size(); updated.push_back(nullptr); }
+                    if (previousDirectory.is_null() && item.is_object()) previousDirectory = item;
+                }
+                auto record = updateManualGameRecord(previousDirectory, {
+                    {"path", directoryText},{"bypassAutomaticPlatformExclusion", true}
+                }, "manual-game-directory");
+                if (directoryIndex) updated[*directoryIndex] = std::move(record);
+                else updated.push_back(std::move(record));
+                config["manualGameDirectories"] = std::move(updated);
+                if (selectedExecutable) config["manualPrimary"][wanted] = updateManualGameRecord(
+                    config["manualPrimary"].value(wanted, json::object()), {
+                        {"gameDirectory",directoryText},{"exe",executableText},{"protectedFromAutomaticOverwrite",true}
+                    }, "manual-primary");
+                if (config != configBaseline) {
+                    config["updatedAt"] = unixTimeMs();
+                    writeJsonWithBackup(libraryConfigPath, configurationBackups, "library-config", config, &configBaseline, &manualGameActivated);
                 }
             }
-            updated.push_back(lockedUserLibraryRecord(previousDirectory, {
-                {"path", toUtf8(gameDirectory->wstring())},
-                {"bypassAutomaticPlatformExclusion", true}
-            }, "manual-game-directory"));
-            config["manualGameDirectories"] = std::move(updated);
-            if (selectedExecutable) config["manualPrimary"][wanted] = lockedUserLibraryRecord(
-                config["manualPrimary"].value(wanted, json::object()), {
-                    {"gameDirectory",toUtf8(gameDirectory->wstring())},{"exe",toUtf8(selectedExecutable->wstring())},
-                    {"protectedFromAutomaticOverwrite",true}
-                }, "manual-primary");
-            config["updatedAt"] = unixTimeMs();
-            config = writeJsonWithBackup(libraryConfigPath, configurationBackups, "library-config", config, &configBaseline);
-            configBaseline = config;
-            appendLifecycleEvent(dataRoot, {
+            if (manualGameActivated) appendLifecycleEvent(dataRoot, {
                 {"type", "manual-game-directory-added"},
-                {"gameDirectory", toUtf8(gameDirectory->wstring())}, {"locked", true}
+                {"gameDirectory", directoryText}, {"locked", true}
             });
-            std::cout << "LIBRARY_GAME_DIRECTORY_SAVED: " << toUtf8(gameDirectory->wstring()) << "\n";
+            std::cout << "LIBRARY_GAME_CHANGE_JSON: " << json{{"schemaVersion",1},{"operation","add"},
+                {"dataRoot",toUtf8(dataRoot.wstring())},{"gameDirectory",directoryText},{"executable",executableText},
+                {"changed",manualGameActivated}}.dump() << '\n';
+            std::cout << "LIBRARY_GAME_DIRECTORY_SAVED: " << directoryText << "\n";
             std::cout << "BYPASS_AUTOMATIC_PLATFORM_EXCLUSION: true\n";
             std::cout << "MANUAL_LOCKED: true\n";
             std::cout << "OUTPUT: " << toUtf8(libraryConfigPath.wstring()) << "\n";
