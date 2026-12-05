@@ -20,10 +20,13 @@ const consumer=['ascii_lower','inputHostLifecycleWorkIsCleanup','inputHostDeferF
   .concat(['nativeDesktopMousePlanContains','nativeDesktopMouseExactXusbRoot','nativeDesktopMouseLateRefreshCurrent',
     'nativeDesktopMouseLateRefreshAdmitted','nativeForegroundRefreshLocked','nativeDesktopMouseNewLeafLocked','nativeDesktopMouseFilterStackFailure',
     'nativeDesktopMouseVisibilityFailureLocked','nativeDesktopMouseQueueLateLeafLocked','nativeDesktopMouseCompleteRefreshLocked',
-    'nativeDesktopMouseRecheckTopologyLocked','nativeDesktopMouseWakeRefreshProof','msiNativeForegroundLightOwnsFirstChoice',
+    'nativeDesktopMouseRecheckTopologyLocked','nativeDesktopMouseWakeRefreshProof',
+    'nativeDesktopMouseScheduleMissingSourceRetryLocked','nativeDesktopMouseRetryMissingSourceLocked','msiNativeForegroundLightOwnsFirstChoice',
     'msiNativeForegroundWaitForLightDecision','msiNativeForegroundResumeAfterLightDecision']
     .map(name=>extract(isolation,name).code)).join('\n');
 const refreshDispatch=extract(isolation,'msiNativeForegroundHandleWork').code;
+assert.match(refreshDispatch,/s\.attemptedEdge==facts\.edge\s*&&\s*\(!desktop \|\| s\.desktopMouse!=desktop \|\| !g_msiNativeForegroundSourceRetryNeeded \|\|\s*!nativeDesktopMouseRetryMissingSourceLocked\(\*desktop,GetTickCount64\(\)\)\)/);
+assert.match(refreshDispatch,/if\(s\.desktopMouse && candidates\.empty\(\)\)\s*nativeDesktopMouseScheduleMissingSourceRetryLocked\(/);
 const refresh=extract(isolation,'nativeForegroundRefreshLocked').code;
 const exactRootAdmission=refreshDispatch.indexOf('if(s.desktopMouse && !nativeDesktopMouseExactXusbRoot(s.root,s.xusbTargets))');
 assert.ok(exactRootAdmission>0 && exactRootAdmission<refreshDispatch.indexOf('msiNativeForegroundDurableHide('));

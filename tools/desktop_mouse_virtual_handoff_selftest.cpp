@@ -49,6 +49,8 @@ struct NativeDesktopMouseRequest {
     mutable std::atomic<std::uint64_t> topologyNotice{0},topologyChecked{0};
     mutable std::atomic<std::uint64_t> refreshedAt{0};
     mutable std::uint64_t missingSince=0;
+    mutable bool sourceRetrySpent=false;
+    mutable std::uint64_t sourceRetryDue=0;
     mutable void (*afterTopologyRead)(const NativeDesktopMouseRequest&,bool)=nullptr;
     bool startupTopologyReady() const noexcept {
         const bool ready=topologyChecked.load()==topologyNotice.load();
@@ -917,6 +919,36 @@ static void testRefreshReadback(){
     }
     testTick=900;lateNotices=0;
 }
+static void testMissingSourceRetry(){
+    NativeDesktopMouseRequest request;
+    ownerCurrent=true;queueOk=true;lateActions.clear();g_sleepPowerDispatch.pending=false;
+    g_desktopRefreshProofDue=0;testTick=1000;
+    need(!nativeDesktopMouseRetryMissingSourceLocked(request,testTick),"an unscheduled request cannot spend the settle retry");
+    nativeDesktopMouseScheduleMissingSourceRetryLocked(request,testTick);
+    nativeDesktopMouseScheduleMissingSourceRetryLocked(request,1200);
+    testTick=1449;nativeDesktopMouseWakeRefreshProof();
+    need(request.sourceRetryDue==1450&&g_desktopRefreshProofDue==1450&&lateActions.empty()&&
+        !nativeDesktopMouseRetryMissingSourceLocked(request,testTick),"one settle deadline survives extra wakes without polling");
+    testTick=1450;g_sleepPowerDispatch.pending=true;nativeDesktopMouseWakeRefreshProof();
+    need(lateActions.empty()&&!nativeDesktopMouseRetryMissingSourceLocked(request,testTick),"sleep fences the scheduled metadata read");
+    g_sleepPowerDispatch.pending=false;ownerCurrent=false;
+    need(!nativeDesktopMouseRetryMissingSourceLocked(request,testTick),"a retired source request cannot reacquire");
+    ownerCurrent=true;request.input=NativeDesktopMouseRequest::kOutputClaimed;
+    need(!nativeDesktopMouseRetryMissingSourceLocked(request,testTick),"a running provider cannot re-enter acquisition");
+    request.input=0;nativeDesktopMouseWakeRefreshProof();nativeDesktopMouseWakeRefreshProof();
+    need(g_desktopRefreshProofDue==0&&lateActions==std::vector<std::string>{"queue:msi-native-foreground"},
+        "existing proof wake queues one lifecycle read");
+    need(nativeDesktopMouseRetryMissingSourceLocked(request,testTick)&&request.input==0&&
+        !nativeDesktopMouseRetryMissingSourceLocked(request,testTick),"settle retry never claims output or retries twice");
+    nativeDesktopMouseScheduleMissingSourceRetryLocked(request,testTick+450);
+    need(!g_desktopRefreshProofDue,"failed retry cannot schedule another deadline");
+    NativeDesktopMouseRequest rawInputWon;
+    rawInputWon.sourceRetrySpent=true; // the existing Raw Input path consumed the same permit
+    nativeDesktopMouseScheduleMissingSourceRetryLocked(rawInputWon,testTick);
+    need(!rawInputWon.sourceRetryDue&&!nativeDesktopMouseRetryMissingSourceLocked(rawInputWon,testTick+450),
+        "Raw Input and the settle fallback share one permit");
+    lateActions.clear();
+}
 static void testLiveFilterReadback(){
     const auto setup=[](bool joy=true){
         auto request=std::make_shared<NativeDesktopMouseRequest>();
@@ -1123,7 +1155,7 @@ int main(){try{
     testColdAutoFocus();
     testJoySourceCompetition();
     testExactXusbRoot();
-    testRelease(false,false);testRelease(true,true);testRefreshReadback();testLightChoice();
+    testRelease(false,false);testRelease(true,true);testRefreshReadback();testMissingSourceRetry();testLightChoice();
     testClaimOutput();
     testLiveFilterReadback();
     testLiveDeviceStack();

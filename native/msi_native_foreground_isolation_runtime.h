@@ -78,6 +78,7 @@ struct NativeDesktopMouseRequest {
     }
     mutable uint64_t missingSince=0; // canonical sampler only
     mutable bool sourceRetrySpent=false; // native lease lock
+    mutable ULONGLONG sourceRetryDue=0; // native lease lock; shared proof wake
 };
 static std::atomic<std::shared_ptr<const NativeDesktopMouseRequest>> g_nativeDesktopMouseRequest;
 static std::atomic<std::shared_ptr<const NativeDesktopMouseRequest>> g_nativeDesktopMouseRefreshed;
@@ -2610,6 +2611,20 @@ static void nativeDesktopMouseRecheckTopologyLocked(bool suspendPending) {
     }
 }
 
+static void nativeDesktopMouseScheduleMissingSourceRetryLocked(const NativeDesktopMouseRequest& request, ULONGLONG now) noexcept {
+    if(request.sourceRetrySpent || request.sourceRetryDue)return;
+    request.sourceRetryDue=now+450;
+    g_desktopRefreshProofDue.store(request.sourceRetryDue,std::memory_order_release);
+}
+
+static bool nativeDesktopMouseRetryMissingSourceLocked(const NativeDesktopMouseRequest& request, ULONGLONG now) noexcept {
+    if(request.sourceRetrySpent || !request.sourceRetryDue || now<request.sourceRetryDue ||
+        request.input.load(std::memory_order_acquire)!=0 || !nativeDesktopMouseRequestCurrent(request) ||
+        !nativeDesktopMouseRequestMatches(request) || g_sleepPowerDispatch.pendingSuspend())return false;
+    request.sourceRetrySpent=true;
+    return true;
+}
+
 static void msiNativeForegroundHandleWork(const MsiNativeForegroundReadyWork* ready=nullptr) {
     if(!msiNativeForegroundReadyWorkAdmitted(ready))return;
     if(msiColdReturnMaintainOwner("cold-native-work"))return;
@@ -2694,7 +2709,10 @@ static void msiNativeForegroundHandleWork(const MsiNativeForegroundReadyWork* re
         }
         return;
     }
-    if(!ymcc::msi::nativeForegroundMayEnter(facts) || s.attemptedEdge==facts.edge)return;
+    if(!ymcc::msi::nativeForegroundMayEnter(facts))return;
+    if(s.attemptedEdge==facts.edge &&
+        (!desktop || s.desktopMouse!=desktop || !g_msiNativeForegroundSourceRetryNeeded ||
+         !nativeDesktopMouseRetryMissingSourceLocked(*desktop,GetTickCount64())))return;
     g_msiNativeForegroundSourceRetryNeeded=false;
     s.attemptedEdge=facts.edge;s.edge=facts.edge;s.power=facts.power;s.profile=nativeForegroundProfile();s.suspendSerial=suspendSerial;
     s.desktopMouse=desktop;
@@ -2733,8 +2751,15 @@ static void msiNativeForegroundHandleWork(const MsiNativeForegroundReadyWork* re
     std::vector<std::string> candidateRoots;
     for(const auto& candidate:candidates)candidateRoots.push_back(candidate.baseContainerDeviceInstanceId);
     facts.currentUniqueSource=ymcc::nativeForeground::uniqueSourceRoot(s.profile,candidateRoots) && !otherPhysicalMsiGameSource;
-    if(!facts.currentUniqueSource){g_msiNativeForegroundSourceRetryNeeded=true;msiNativeForegroundReceipt("deferred",otherPhysicalMsiGameSource?
-        "mixed-msi-native-and-dinput-sources":"native-source-not-unique");return;}
+    if(!facts.currentUniqueSource){
+        g_msiNativeForegroundSourceRetryNeeded=true;
+        // After returning the USB root, Raw Input can miss the re-enumeration edge.
+        // Spend the existing source retry once after settling, only for an empty scan.
+        if(s.desktopMouse && candidates.empty())
+            nativeDesktopMouseScheduleMissingSourceRetryLocked(*s.desktopMouse,GetTickCount64());
+        msiNativeForegroundReceipt("deferred",otherPhysicalMsiGameSource?
+            "mixed-msi-native-and-dinput-sources":"native-source-not-unique");return;
+    }
     const auto source=candidates.front();s.root=source.baseContainerDeviceInstanceId;
     if(!nativeForegroundRootCandidate(s.root)){
         g_msiNativeForegroundSourceRetryNeeded=true;msiNativeForegroundReceipt("deferred","native-source-usb-root-unverified");return;
