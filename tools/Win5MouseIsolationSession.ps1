@@ -88,7 +88,22 @@ function Read-PriorMouseProviderRow($Rows,$Provider,[long]$Start,[long]$Tick,[lo
         elseif(!$row.on){'OFF_OBSERVED'}
         elseif($row.desktopIsolationTrialSupported -eq $true -and $row.desktopIsolationRequestInput -eq 2){'EXCLUSIVE_ON_OBSERVED'}
         else{'ON_WITHOUT_EXCLUSIVE_CLAIM_OBSERVED'}
-    @{state=$state;sequence=$row.sequence;backend=$row.backend;mode=$row.mode;latestPossibleTick=$latest}
+    @{state=$state;sequence=$row.sequence;backend=$row.backend;mode=$row.mode;
+        policyReason=$row.policyReason;latestPossibleTick=$latest}
+}
+
+function Test-YmccAutoClaimDuringGesture($Rows,$Provider,$Window,[long]$Start,[long]$OffsetLow,[long]$OffsetHigh){
+    $atStart=Read-PriorMouseProviderRow $Rows $Provider $Start $Window.startTick $OffsetLow $OffsetHigh
+    if($atStart.state -cne 'EXCLUSIVE_ON_OBSERVED' -or $atStart.mode -cne 'auto'){return $false}
+    foreach($item in $Rows){
+        # Include uncertain edges and all modes/backends, unlike the stage counters.
+        if($item.utcMs-$OffsetHigh-32 -ge $Window.endTick -or $item.utcMs-$OffsetLow+32 -lt $Window.startTick){continue}
+        $row=$item.row
+        if($row.backend -cne 'ymcc' -or $row.mode -cne 'auto' -or $row.stateKnown -isnot [bool] -or !$row.stateKnown -or
+            $row.on -isnot [bool] -or !$row.on -or $row.desktopIsolationTrialSupported -ne $true -or
+            $row.desktopIsolationRequestInput -ne 2){return $false}
+    }
+    $true
 }
 
 function Read-DesktopExternalInput($Window,$Provider,$Before,$After,[bool]$SameCollection,
@@ -103,8 +118,9 @@ function Read-DesktopExternalInput($Window,$Provider,$Before,$After,[bool]$SameC
         elseif($x -gt $claim -or $raw -gt $claim){'EXTERNAL_RECORD_AFTER_CLAIM'}
         elseif($x -or $raw -or $carried){'ACTIVITY_WITHOUT_ORDERED_POST_CLAIM_RECORD'}
         elseif(!$controls){'NO_MATCHED_INPUT_CONTROLS'}
-        elseif($claim -gt $Window.startTick){'CLAIM_OBSERVED_DURING_GESTURE_WINDOW'}
+        elseif($claim -ge $Window.startTick){'CLAIM_OBSERVED_DURING_GESTURE_WINDOW'}
         elseif($Provider.knownOff){'OFF_ALSO_OBSERVED'}
+        elseif(!(Test-YmccAutoClaimDuringGesture $Rows $Provider $Window $Start $OffsetLow $OffsetHigh)){'DESKTOP_PROVIDER_STATE_UNQUALIFIED'}
         else{'NO_EXTERNAL_ACTIVITY_IN_SAMPLED_WINDOW'}
     @{state=$state;firstClaimLatestTick=$claim;lastActiveXInputRecordTick=$x;lastRawReportTick=$raw;
         carriedXInputState=$carried;matchedInputControls=$controls;
@@ -236,6 +252,19 @@ function Read-LeaseRoundTrip($Rows,$Before,$Auto,$Game,$Desktop,$After,$Candidat
         finalLastChangedReportTick=$Candidate.finalChangedTick}
 }
 
+function Read-GameYieldAndReturn($Lease,$Rows,$Provider,$Game,[long]$OffsetLow,[long]$OffsetHigh){
+    if($Lease.state -ceq 'NOT_APPLICABLE'){return @{state='NOT_APPLICABLE'}}
+    if($Lease.state -cne 'MATCHED_LEASE_RETURN_AND_LATER_RAW_REPORT'){
+        return @{state='NO_MATCHED_LEASE_RETURN';leaseReturnState=$Lease.state}
+    }
+    $tick=$Lease.lastChangedReportTick
+    $prior=Read-PriorMouseProviderRow $Rows $Provider $Game.modeAcknowledgedTick $tick $OffsetLow $OffsetHigh
+    $state=if($prior.state -ceq 'OFF_OBSERVED' -and $prior.mode -ceq 'auto' -and $prior.policyReason -ceq 'game_foreground'){
+        'MATCHED_GAME_YIELD_AND_RETURN_BEFORE_RAW_REPORT'
+    }else{'NO_GAME_YIELD_OBSERVED_BEFORE_REPORT'}
+    @{state=$state;returnLatestPossibleTick=$Lease.returnLatestPossibleTick;lastChangedReportTick=$tick;priorProvider=$prior}
+}
+
 $offline=Join-Path $PackageDirectory 'Offline'
 $crossing=Join-Path $offline 'Crossing'
 $package=Read-JsonFile (Join-Path $PackageDirectory 'PACKAGE-READBACK.json')
@@ -362,6 +391,7 @@ $gameReport=@{state='CLOCK_UNQUALIFIED';rows=@();confirmedGameYield=0}
 $returnReport=@{state='CLOCK_UNQUALIFIED';rows=@();knownOn=0;exclusiveClaimed=0;knownOff=0}
 $leaseReturn=@{state='CLOCK_UNQUALIFIED'}
 $leaseRoundTrip=$leaseReturn
+$gameYieldAndReturn=$leaseReturn
 $joyReport=$report
 if($offsetHigh-$offsetLow -le 100 -and $null -ne $native.timeZoneBiasMinutes -and
     [string]$native.timeZoneBiasMinutes -match '^-?[0-9]{1,4}$'){
@@ -397,6 +427,7 @@ if($offsetHigh-$offsetLow -le 100 -and $null -ne $native.timeZoneBiasMinutes -an
                 $leaseRoundTrip=Read-LeaseRoundTrip $leases.rows $before $auto $game $desktop $after $observation.leaseJoinCandidate
             }
         }
+        $gameYieldAndReturn=Read-GameYieldAndReturn $leaseReturn $contextRows $gameReport $game $offsetLow $offsetHigh
     }
     if($handoffScenario){
         $joyRows=@($autoRows | Where-Object {$_.row.backend -ceq 'joyxoff'})
@@ -418,7 +449,8 @@ $result=[ordered]@{status='SAME_PROCESS_CAPTURE_AND_LOG';commit=$package.commit;
 if($gameScenario){
     $result.scenario='game'
     $result.phases=$observation.phases
-    $result.gameForeground=@{provider=$gameReport;xinput=$observation.gameForeground.xinput;rawInput=$observation.gameForeground.rawInput}
+    $result.gameForeground=@{provider=$gameReport;xinput=$observation.gameForeground.xinput;rawInput=$observation.gameForeground.rawInput;
+        yieldAndReturn=$gameYieldAndReturn}
     $result.desktopReturn=@{provider=$returnReport;xinput=$observation.desktopReturn.xinput;rawInput=$observation.desktopReturn.rawInput}
     $result.leaseReturn=$leaseReturn
     $result.leaseRoundTrip=$leaseRoundTrip

@@ -16,9 +16,11 @@
 
 读取器分开报告 `gameForeground` 的外部手柄样本和 `game_foreground` 关闭记录，以及 `desktopReturn` 的外部手柄样本和再次独占的记录。阶段名称由操作者标记，不证明窗口一直在前台。请保留原始记录以便核对。
 
+`gameForeground.yieldAndReturn` 将 `leaseReturn` 的同一 Windows 输入集合变动报告与报告前最近一条鼠标状态记录对齐。`MATCHED_GAME_YIELD_AND_RETURN_BEFORE_RAW_REPORT` 要求归还配置和「YMCC 自动、因游戏前台关闭」都可靠地早于该报告。未匹配、后续更换模式或后端、时钟顺序不明确时，不算匹配。请另外确认游戏实际响应了手柄输入。
+
 `leaseRoundTrip` 核对首次独占、游戏前台归还、切回资源管理器后重新独占、最后关闭归还。`MATCHED_CONFIG_ROUND_TRIP_WITH_RAW_REPORTS` 要求两次归还之后都观察到与同一隔离设备匹配的变动报告。它本身不代表桌面段无泄漏。
 
-`desktopExternalInput` 单独报告首次进入桌面自动和切回桌面两段。`EXTERNAL_RECORD_AFTER_CLAIM` 表示接管记录之后仍收到外部 XInput 活动记录或 Raw Input 报告；该记录不绑定到具体 XInput 槽的物理身份，也不证明接管在整个阶段连续有效。`ACTIVITY_WITHOUT_ORDERED_POST_CLAIM_RECORD` 表示只看到较早的、无法和接管可靠排序的记录，或沿用的 XInput 状态。`NO_EXTERNAL_ACTIVITY_IN_SAMPLED_WINDOW` 要求接管记录早于手势采样、前后对照匹配，且手势段没有观察到外部活动。还需记录实际鼠标移动和游戏响应。
+`desktopExternalInput` 单独报告首次进入桌面自动和切回桌面两段。`EXTERNAL_RECORD_AFTER_CLAIM` 表示接管记录之后仍收到外部 XInput 活动记录或 Raw Input 报告；该记录不绑定到具体 XInput 槽的物理身份，也不证明接管在整个阶段连续有效。`ACTIVITY_WITHOUT_ORDERED_POST_CLAIM_RECORD` 表示只看到较早的、无法和接管可靠排序的记录，或沿用的 XInput 状态。`NO_EXTERNAL_ACTIVITY_IN_SAMPLED_WINDOW` 要求前后对照匹配、手势开始前最近的状态为 YMCC 自动独占，且手势段未观察到外部活动或与独占矛盾的记录。`DESKTOP_PROVIDER_STATE_UNQUALIFIED` 表示该状态无法可靠排序，或有可能覆盖手势段的换档、换后端、未知或未独占记录。采样静默不是连续隔离的证明，仍需记录实际鼠标移动和游戏响应。
 
 `lastRawReportPriorProvider` 和 `lastActiveXInputPriorProvider` 分别给出最后一条外部样本前的最近鼠标状态记录。`OFF_OBSERVED` 表示之前已记录关闭；`EXCLUSIVE_ON_OBSERVED` 表示之前已记录独占开启；`OTHER_BACKEND_OBSERVED` 表示最近记录来自其他后端；`ORDER_UNQUALIFIED` 表示日志与采样无法可靠排序。这些字段不改变原有告警，不把单条状态当作连续隔离，也不证明 HidHide 已归还；归还继续看 `leaseReturn` 和 `leaseRoundTrip`。
 

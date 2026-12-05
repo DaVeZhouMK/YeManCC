@@ -56,6 +56,17 @@ function Write-Log([string]$Path,$Case){
             $return.time=$utcBase.AddHours(8).AddMilliseconds(22200).ToString('yyyy-MM-ddTHH:mm:ss.fff')
             $return
         }
+        if($Case.extraProviderTick){
+            $extraProvider=$row.Clone();$extraProvider.sequence=12
+            $extraProvider.time=$utcBase.AddHours(8).AddMilliseconds($Case.extraProviderTick).ToString('yyyy-MM-ddTHH:mm:ss.fff')
+            switch($Case.extraProviderKind){
+                'off' {$extraProvider.mode='off';$extraProvider.on=$false;$extraProvider.desktopIsolationRequestInput=0}
+                'joyxoff' {$extraProvider.backend='joyxoff';$extraProvider.desktopIsolationRequestInput=0}
+                'unknown' {$extraProvider.stateKnown=$false}
+                'unclaimed' {$extraProvider.desktopIsolationRequestInput=1}
+            }
+            $extraProvider
+        }
         if($Case.handoff -and !$Case.noJoyRow){
             $joy=$row.Clone();$joy.sequence=7;$joy.backend='joyxoff';$joy.desktopIsolationRequestInput=0
             $joy.time=$utcBase.AddHours(8).AddMilliseconds(24100).ToString('yyyy-MM-ddTHH:mm:ss.fff')
@@ -136,7 +147,28 @@ $cases=@(
     @{name='lease-at-edge';lease=$true;leaseTick=21405;leaseState='LEASE_TIME_AMBIGUOUS'},
     @{name='lease-different-collection';lease=$true;crossing='identity-different-path';leaseState='NO_MATCHED_RAW_COLLECTION'},
     @{name='round-trip';roundTrip=$true;roundTripState='MATCHED_CONFIG_ROUND_TRIP_WITH_RAW_REPORTS'},
-    @{name='round-trip-before-ack';roundTrip=$true;firstHideTick=9700;rowTick=9750;roundTripState='MATCHED_CONFIG_ROUND_TRIP_WITH_RAW_REPORTS'},
+    @{name='round-trip-before-ack';roundTrip=$true;firstHideTick=9700;rowTick=9750;roundTripState='MATCHED_CONFIG_ROUND_TRIP_WITH_RAW_REPORTS';
+        attribution='MATCHED_GAME_YIELD_AND_RETURN_BEFORE_RAW_REPORT';gamePrior='OFF_OBSERVED';gamePolicyReason='game_foreground'},
+    @{name='game-yield-later-than-matching-report';roundTrip=$true;gameTick=20000;roundTripState='MATCHED_CONFIG_ROUND_TRIP_WITH_RAW_REPORTS';
+        attribution='NO_GAME_YIELD_OBSERVED_BEFORE_REPORT';gamePrior='NO_PRIOR_PROVIDER_ROW'},
+    @{name='game-yield-report-clock-overlap';roundTrip=$true;gameTick=19610;
+        attribution='NO_GAME_YIELD_OBSERVED_BEFORE_REPORT';gamePrior='ORDER_UNQUALIFIED'},
+    @{name='game-yield-overwritten-by-mode-change';roundTrip=$true;extraProviderTick=19350;extraProviderKind='off';
+        attribution='NO_GAME_YIELD_OBSERVED_BEFORE_REPORT';gamePrior='OFF_OBSERVED'},
+    @{name='game-yield-overwritten-by-backend-change';roundTrip=$true;extraProviderTick=19350;extraProviderKind='joyxoff';
+        attribution='NO_GAME_YIELD_OBSERVED_BEFORE_REPORT';gamePrior='OTHER_BACKEND_OBSERVED'},
+    @{name='game-yield-reason-is-ymcc';roundTrip=$true;gameReason='ymcc_foreground_paused';yieldCount=0;
+        attribution='NO_GAME_YIELD_OBSERVED_BEFORE_REPORT';gamePrior='OFF_OBSERVED';gamePolicyReason='ymcc_foreground_paused'},
+    @{name='round-trip-first-desktop-explicit-off';roundTrip=$true;rowTick=9750;extraProviderTick=11500;extraProviderKind='off';
+        suppression='DESKTOP_PROVIDER_STATE_UNQUALIFIED';returnSuppression='NO_EXTERNAL_ACTIVITY_IN_SAMPLED_WINDOW'},
+    @{name='round-trip-first-desktop-backend-changed';roundTrip=$true;rowTick=9750;extraProviderTick=15500;extraProviderKind='joyxoff';
+        suppression='DESKTOP_PROVIDER_STATE_UNQUALIFIED';returnSuppression='NO_EXTERNAL_ACTIVITY_IN_SAMPLED_WINDOW'},
+    @{name='round-trip-returned-desktop-clock-overlap';roundTrip=$true;rowTick=9750;extraProviderTick=24905;extraProviderKind='unknown';
+        suppression='NO_EXTERNAL_ACTIVITY_IN_SAMPLED_WINDOW';returnSuppression='DESKTOP_PROVIDER_STATE_UNQUALIFIED'},
+    @{name='round-trip-returned-desktop-unclaimed';roundTrip=$true;rowTick=9750;extraProviderTick=23000;extraProviderKind='unclaimed';
+        suppression='NO_EXTERNAL_ACTIVITY_IN_SAMPLED_WINDOW';returnSuppression='DESKTOP_PROVIDER_STATE_UNQUALIFIED'},
+    @{name='round-trip-returned-desktop-change-certainly-after-end';roundTrip=$true;rowTick=9750;extraProviderTick=24950;extraProviderKind='off';
+        suppression='NO_EXTERNAL_ACTIVITY_IN_SAMPLED_WINDOW';returnSuppression='NO_EXTERNAL_ACTIVITY_IN_SAMPLED_WINDOW'},
     @{name='round-trip-post-claim-report';roundTrip=$true;crossing='identity-desktop-post-claim-report';raw='CHANGED_GAME_HID_REPORTS_IN_AUTO';suppression='EXTERNAL_RECORD_AFTER_CLAIM';roundTripState='MATCHED_CONFIG_ROUND_TRIP_WITH_RAW_REPORTS'},
     @{name='desktop-report-after-pause';game=$true;crossing='identity-desktop-post-claim-report';expected='EXCLUSIVE_ON_ROW_IN_AUTO_WINDOW';yieldCount=1;returnCount=1;
         desktopOffTick=15500;suppression='EXTERNAL_RECORD_AFTER_CLAIM';rawPrior='OFF_OBSERVED';priorSequence=10},
@@ -177,7 +209,7 @@ $capture='ymcc-cross-ymcc-'+('a'*32)
 foreach($case in $cases){
     if($case.roundTrip){$case.lease=$true;$case.leaseState=$case.leaseState ?? 'MATCHED_LEASE_RETURN_AND_LATER_RAW_REPORT'}
     if($case.lease){
-        if(!$case.handoff){$case.game=$true;$case.yieldCount=1;$case.returnCount=1}
+        if(!$case.handoff){$case.game=$true;$case.yieldCount=$case.yieldCount ?? 1;$case.returnCount=$case.returnCount ?? 1}
         $case.expected=$case.expected ?? 'EXCLUSIVE_ON_ROW_IN_AUTO_WINDOW'
     }
     if($case.lease -or $case.handoff){$case.crossing=$case.crossing ?? 'identity-same'}
@@ -230,6 +262,14 @@ foreach($case in $cases){
     }
     if($case.roundTripState -and $result.leaseRoundTrip.state -cne $case.roundTripState){
         throw "Unexpected round trip $($case.name): $actual"
+    }
+    if($case.attribution){
+        $handover=$result.gameForeground.yieldAndReturn
+        if($handover.state -cne $case.attribution -or $handover.lastChangedReportTick -ne $result.leaseReturn.lastChangedReportTick -or
+            $handover.priorProvider.state -cne $case.gamePrior -or
+            ($case.gamePolicyReason -and $handover.priorProvider.policyReason -cne $case.gamePolicyReason)){
+            throw "Unexpected game yield and return ordering $($case.name): $actual"
+        }
     }
     $expectedSuppression=switch($case.name){
         'round-trip' {'CLAIM_OBSERVED_DURING_GESTURE_WINDOW'}
