@@ -25,12 +25,13 @@ const cardSelectionCases=[720,800].map(height=>'card-selection-feedback-'+height
 const densityCases=[720,800].map(height=>'cover-density-feedback-'+height);
 const manualScanCases=[720,800].map(height=>'manual-library-scan-feedback-'+height);
 const manualRefreshCases=[720,800].map(height=>'manual-library-refresh-feedback-'+height);
+const steamStatusCases=[720,800].map(height=>'steam-runtime-status-feedback-'+height);
 const libraryPickerCases=['sources','manual'].flatMap(page=>[720,800].map(height=>'library-picker-ownership-'+page+'-'+height));
 const gameRemovalCases=[720,800].map(height=>'library-game-removal-feedback-'+height);
 const steamRemovalCases=[720,800].map(height=>'library-steam-removal-feedback-'+height);
 const steamArtworkCases=[720,800].map(height=>'library-steam-artwork-feedback-'+height);
 const sidebarCaseNames=[[1280,720],[1280,800],[1920,1080]].map(([w,h])=>'single-card-action-row-and-controller-navigation-'+w+'x'+h).concat([...fs.readFileSync(fileURLToPath(import.meta.url),'utf8').matchAll(/await test\('([^']+)'\s*,/g)].map(match=>match[1]).filter(name=>!name.endsWith('-')));
-sidebarCaseNames.push(...editorSaveCases,...interactionCases,...scanRootCases,...steamCardFeedbackCases,...batchSteamCommitCases,...cardSelectionCases,...densityCases,...manualScanCases,...manualRefreshCases,...libraryPickerCases,...gameRemovalCases,...steamRemovalCases,...steamArtworkCases);
+sidebarCaseNames.push(...editorSaveCases,...interactionCases,...scanRootCases,...steamCardFeedbackCases,...batchSteamCommitCases,...cardSelectionCases,...densityCases,...manualScanCases,...manualRefreshCases,...steamStatusCases,...libraryPickerCases,...gameRemovalCases,...steamRemovalCases,...steamArtworkCases);
 if(selectedSidebarCases)assert(Array.isArray(selectedSidebarCases)&&selectedSidebarCases.length>0&&new Set(selectedSidebarCases).size===selectedSidebarCases.length&&selectedSidebarCases.every(name=>sidebarCaseNames.includes(name)),'Unknown/empty/duplicate controller sidebar selection');
 const ui = process.env.YEMAN_LIBRARY_UI_DIRECTORY ? path.resolve(process.env.YEMAN_LIBRARY_UI_DIRECTORY) : path.join(repo, 'CustomSteamLibrary/workspace-ui');
 assert(ui === path.join(repo, 'CustomSteamLibrary/workspace-ui') || ui.startsWith(build + path.sep), 'UI override must be an isolated Build package');
@@ -90,11 +91,20 @@ const mock = `
       if(request.command==='steamCommitPreflight' && window.fixtureArtworkPreflight)result=structuredClone(window.fixtureArtworkPreflight);
       if(request.command==='steamCommitPreflight'&&window.fixtureRemovalPreflight)result=structuredClone(window.fixtureRemovalPreflight);
       if(request.command==='closeSteam'){window.fixtureSteamRunning=false;result={steamRunning:false,steamPath:''};}
+      if(request.command==='closeSteam'&&window.fixtureSteamStatusClose)result=structuredClone(window.fixtureSteamStatusClose);
       if(window.fixtureFailures[request.command]) {
         setTimeout(()=>listeners.forEach(listener=>listener({data:{kind:'response',id:request.id,ok:false,error:window.fixtureFailures[request.command]}})),0);
         return;
       }
       if(request.command==='steamCommitPreflight'){
+        if(window.fixtureHoldSteamStatus){
+          window.fixtureReleaseSteamStatus=(reply,valid=true,ok=true)=>{
+            const token=String(request.id);
+            if(valid&&ok)preflightTokens.add(token);
+            fixtureEmit({kind:'response',id:request.id,ok,result:reply,steamPreflightDelivery:token,error:ok?undefined:'fixture state unknown'});
+          };
+          return;
+        }
         const token=String(request.id);preflightTokens.add(token);
         setTimeout(()=>fixtureEmit({kind:'response',id:request.id,ok:true,result,steamPreflightDelivery:token}),0);
         return;
@@ -112,6 +122,7 @@ const mock = `
       if(['removeRoot','rescanChangedRoots'].includes(request.command)&&window.fixtureHoldScanRoot===request.command){window.fixtureReleaseScanRoot=complete;return;}
       if(request.command==='scan'&&window.fixtureHoldManualScan){window.fixtureReleaseManualScan=complete;return;}
       if(request.command==='prepare'&&window.fixtureHoldManualRefresh){window.fixtureReleaseManualRefresh=complete;return;}
+      if(request.command==='closeSteam'&&window.fixtureHoldSteamStatusClose){window.fixtureReleaseSteamStatusClose=complete;return;}
       if(['pickDirectory','pickExecutable'].includes(request.command)&&window.fixtureHoldPicker){window.fixtureReleasePicker=complete;return;}
       if(['addRoot','addGame'].includes(request.command)&&window.fixtureHoldPickerWrite){window.fixtureReleasePickerWrite=complete;return;}
       if(['removeGame','deleteFromSteam'].includes(request.command)&&window.fixtureHoldRemoval){window.fixtureReleaseRemoval=complete;return;}
@@ -1584,6 +1595,111 @@ try {
     }
     await command('Emulation.setTouchEmulationEnabled',{enabled:false});
     await command('Emulation.setFocusEmulationEnabled',{enabled:false});
+  }
+  if(!selectedSidebarCases||steamStatusCases.some(name=>selectedSidebarCases.includes(name))){
+    await command('Emulation.setFocusEmulationEnabled',{enabled:true});
+    await command('Emulation.setTouchEmulationEnabled',{enabled:true,maxTouchPoints:1});
+    for(const [index,height] of [720,800].entries()){
+      const name=steamStatusCases[index];
+      if(selectedSidebarCases&&!selectedSidebarCases.includes(name))continue;
+      await command('Emulation.setDeviceMetricsOverride',{width:1280,height,deviceScaleFactor:1,mobile:false});
+      await test(name,`
+        const button=$('#steam-runtime-state'),root='G:/Fixture/SteamStatus';
+        const client={pid:4242,birth:'134409656485319927',powerGeneration:'1',powerSequence:'0',powerSerial:'0'};
+        const status=running=>({steamRunning:running,steamPath:running?'G:/Fixture/Steam.exe':'',
+          steamClient:running?client:null,requiresClose:running,restartBigPicture:false});
+        const closed={closed:true,steamRunning:false,steamPath:'G:/Fixture/Steam.exe'};
+        const requests=command=>fixtureCalls.filter(call=>call.command===command);
+        const act=(key,feedback=true)=>{lastDirectionalActionAt=0;return routeWorkspaceAction(key,feedback);};
+        const receipt=(begins,commits,label)=>{
+          const rows=requests('librarySteamCardCommitFeedback').map(row=>row.arguments);
+          check(rows.length===begins+commits&&rows.filter(row=>row.committed).length===commits,label+' '+JSON.stringify(rows));
+          if(commits)check(rows[0].committed===false&&rows[0].sequence===rows[1].sequence,label+' owner mismatch');
+        };
+        if(editorOpen())closeEdit();
+        steamAddNotices.length=0;if(activeWorkspaceModal()===$('#steam-add-notice-modal'))closeSteamAddNotice();
+        steamRuntimeWatchClosed=true;cancelSteamRuntimeWatchTimer();
+        if(steamRuntimeRequest)await steamRuntimeRequest;
+        fixtureSnapshot.dataRoot=root;applyLibrarySnapshot(structuredClone(fixtureSnapshot));librarySidebarPage('library');
+        await frames();fixtureEmit({kind:'event',event:'library-interaction-feedback'});
+        const stage=(running=false,reply=closed)=>{
+          window.fixtureHoldSteamStatus=true;window.fixtureReleaseSteamStatus=null;
+          window.fixtureHoldSteamStatusClose=true;window.fixtureReleaseSteamStatusClose=null;
+          fixtureFailures={};window.fixtureSteamStatusClose=reply;
+          applySteamRuntimeState(status(running));fixtureCalls.length=0;focusWorkspaceElement(button);
+        };
+        const begin=(command,expected=1)=>{
+          check(act('accept')===0&&requests(command).length===1,'A did not claim exactly one '+command+' without a generic cue');
+          receipt(expected,0,'pending '+command);
+        };
+        const read=async(reply=status(false),valid=true,ok=true)=>{
+          await waitFor(()=>fixtureReleaseSteamStatus);fixtureReleaseSteamStatus(reply,valid,ok);
+          await waitFor(()=>!steamRuntimeRequest);await frames();
+        };
+        const close=async()=>{
+          await waitFor(()=>fixtureReleaseSteamStatusClose);fixtureReleaseSteamStatusClose();
+          await waitFor(()=>busy.classList.contains('hidden')&&requests('steamCommitPreflight').length===1);
+        };
+        stage();
+        // The adjacent heading action is a real navigation origin, not a direct focus of the tested control.
+        focusWorkspaceElement($('#back-entry-button'));
+        check(act('navigate-left')===1&&document.activeElement===button,'Heading left did not reach the Steam status button');
+        begin('steamCommitPreflight');button.click();act('accept');
+        check(requests('steamCommitPreflight').length===1,'Repeated input started a second read');
+        await read();receipt(1,1,'confirmed new read, same status');fixtureReleaseSteamStatus(status(true));await frames();receipt(1,1,'duplicate read');
+        stage();begin('steamCommitPreflight');await read(status(true));receipt(1,1,'confirmed new running status');
+        for(const [reply,valid,ok] of [[{...status(false),steamRunning:'false'},true,true],
+          [{...status(false),requiresClose:true},true,true],[status(false),false,true],[status(false),true,false]]){
+          stage();begin('steamCommitPreflight');await read(reply,valid,ok);receipt(1,0,'invalid or failed read');
+        }
+        stage();void refreshSteamRuntimeState(true);begin('steamCommitPreflight',0);await read();receipt(0,0,'piggyback on watcher');
+        stage();begin('steamCommitPreflight');window.dispatchEvent(new Event('blur'));window.dispatchEvent(new Event('focus'));
+        await read();receipt(1,0,'focus round trip');
+        stage();begin('steamCommitPreflight');librarySidebarPage('sources');librarySidebarPage('library');
+        await read();receipt(1,0,'page round trip');
+        stage();begin('steamCommitPreflight');const original=structuredClone(snapshot);
+        applyLibrarySnapshot({...original,dataRoot:'G:/Fixture/OtherStatusRoot'});applyLibrarySnapshot(original);
+        await read();receipt(1,0,'root round trip');
+        stage();begin('steamCommitPreflight');const covering=askConfirm('Fixture cover','Pending Steam read');await frames();
+        closeConfirm(false);await covering;await read();receipt(1,0,'modal round trip');
+        stage();button.click();await read();receipt(0,0,'mouse/program click');
+        stage();button.setAttribute('data-key-feedback-silent','');begin('steamCommitPreflight',0);await read();
+        button.removeAttribute('data-key-feedback-silent');receipt(0,0,'explicitly silent');
+
+        stage(true);begin('closeSteam');
+        check(activeWorkspaceModal()===busy&&JSON.stringify(requests('closeSteam')[0].arguments.steamClient)===JSON.stringify(client),'Close changed its target instance');
+        check(!requests('steamCommitPreflight').length,'Progress must not send a reread before exit');
+        await close();receipt(1,1,'confirmed exit before existing reread');
+        await read();receipt(1,1,'following reread is silent');
+        for(const invalid of [{closed:false,steamRunning:false},{closed:true,steamRunning:true},{closed:1,steamRunning:false},{steamRunning:false}]){
+          stage(true,invalid);begin('closeSteam');await close();receipt(1,0,'not an exit receipt');
+          await read();receipt(1,0,'later absence cannot confirm this close');
+        }
+        stage(true);fixtureFailures.closeSteam='fixture rejected changed Steam instance';begin('closeSteam');
+        await waitFor(()=>busy.classList.contains('hidden')&&requests('steamCommitPreflight').length===1);
+        await read();receipt(1,0,'native rejected changed Steam client');
+        stage(true);begin('closeSteam');act('back');check(requests('cancelTask').length===1,'B did not cancel original close');
+        await close();await read();receipt(1,0,'cancel then late close');
+        stage(true);begin('closeSteam');window.dispatchEvent(new Event('blur'));window.dispatchEvent(new Event('focus'));
+        await close();await read();receipt(1,0,'close focus round trip');
+        stage(true);applySteamRuntimeState({...status(true),steamClient:null});button.click();
+        check(!requests('closeSteam').length,'Invalid live identity closed Steam');receipt(0,0,'disabled close');
+        window.stageSteamStatusTouch=running=>{stage(running);const r=button.getBoundingClientRect();return{x:r.x+r.width/2,y:r.y+r.height/2};};
+        window.finishSteamStatusTouch=async running=>{
+          check(requests(running?'closeSteam':'steamCommitPreflight').length===1,'Touch did not issue exactly one action');
+          receipt(1,0,'touch pending');if(running)await close();await read();receipt(1,1,'one touch confirmation');
+        };
+      `,async()=>{
+        for(const running of [false,true]){
+          const point=await evaluate('stageSteamStatusTouch('+running+')');
+          await command('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[point]});
+          await command('Input.dispatchTouchEvent',{type:'touchEnd',touchPoints:[]});
+          await evaluate('finishSteamStatusTouch('+running+')');
+        }
+        await evaluate('delete window.stageSteamStatusTouch;delete window.finishSteamStatusTouch;delete window.fixtureHoldSteamStatus;delete window.fixtureReleaseSteamStatus;delete window.fixtureHoldSteamStatusClose;delete window.fixtureReleaseSteamStatusClose;delete window.fixtureSteamStatusClose;steamRuntimeWatchClosed=false;');
+      });
+    }
+    await command('Emulation.setTouchEmulationEnabled',{enabled:false});
   }
   if(!selectedSidebarCases||libraryPickerCases.some(name=>selectedSidebarCases.includes(name))){
     await command('Emulation.setFocusEmulationEnabled',{enabled:true});
