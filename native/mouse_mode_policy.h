@@ -500,7 +500,10 @@ class Runtime {
       result.value("backend",std::string{})=="joyxoff"&&result.value("provider",std::string{})=="ymcc"&&
       result.value("controlAllowed",false)&&!result.value("desktopVirtualBlocked",false)){
     const auto live=deps.observe();
-    if(sameRequest()&&sameForegroundProviderOwner(context,live)&&(awaitForeground(m,live)||decide(m,live).on)){
+    // A focus-based stop must go through apply's last pre-action check, not
+    // the unfenced stale-enable release used for a revoked provider owner.
+    if(sameRequest()&&sameForegroundProviderOwner(context,live)&&
+       (awaitForeground(m,live)||decide(m,live).on||hasConfirmedFocusRelease(m,live))){
      // An unreadable final probe is not permission to close a just-started
      // process, nor is it a confirmed running receipt.
      confirmedState=confirmedJoyLaunch?std::move(result):Json::object();

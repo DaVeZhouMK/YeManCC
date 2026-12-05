@@ -1278,13 +1278,13 @@ static void testJoyModeReadbackRace(bool beforeApply,bool newerOff){
     worker.stop();
 }
 static void testSubmittedJoyLaunchReconcilesFocus(int successor,bool unknown=false){
-    enum { PendingThenDesktop, PendingThenGame, Game, PowerLost, Off, BootExpired };
+    enum { PendingThenDesktop, PendingThenGame, Game, PowerLost, Off, BootExpired, GameThenPending };
     const bool pending=successor<=PendingThenGame,guarded=successor==BootExpired;
     Context desktop;
     desktop.window=1;desktop.pid=2;desktop.created=3;desktop.identityKnown=desktop.desktop=true;
     std::atomic<int> phase{0};
     std::atomic<bool> running{false},bootCurrent{true};
-    std::atomic<unsigned> starts{0},stops{0},withdrawals{0};
+    std::atomic<unsigned> starts{0},stops{0},withdrawals{0},retiredStops{0};
     Runtime worker;
     Deps deps;
     const auto receipt=[](bool on){return Json{{"ok",true},{"on",on},{"stateKnown",true},
@@ -1300,11 +1300,22 @@ static void testSubmittedJoyLaunchReconcilesFocus(int successor,bool unknown=fal
     };
     deps.apply=[&](bool on,const auto& valid){
         if(!valid())return Json{{"ok",false}};
-        if(!on){if(running.exchange(false))++stops;return receipt(false);}
+        if(!on){
+            if(successor==GameThenPending&&phase==2&&!retiredStops){
+                phase=1;worker.foregroundChanged();
+                if(!valid()){
+                    ++retiredStops;
+                    return Json{{"ok",false},{"on",false},{"stateKnown",false},{"controlAllowed",true},
+                        {"backend","joyxoff"},{"reason","foreground_changed"},{"mutated",false}};
+                }
+            }
+            if(running.exchange(false))++stops;
+            return receipt(false);
+        }
         if(running.exchange(true))return receipt(true);
         ++starts;
         if(pending){phase=1;worker.foregroundChanged();}
-        if(successor==Game){phase=2;worker.foregroundChanged();}
+        if(successor==Game||successor==GameThenPending){phase=2;worker.foregroundChanged();}
         if(successor==PowerLost){phase=3;worker.foregroundChanged();}
         if(successor==Off)worker.request(Mode::Off);
         if(guarded){bootCurrent=false;valid();}
@@ -1316,7 +1327,16 @@ static void testSubmittedJoyLaunchReconcilesFocus(int successor,bool unknown=fal
     deps.retainConfirmedState=[](const Json&){return true;};
     worker.start(std::move(deps),guarded?Mode::Off:Mode::Auto);
     if(guarded)worker.request(Mode::Auto,[&]{return bootCurrent.load();});
-    if(pending){
+    if(successor==GameThenPending){
+        need(until([&]{return retiredStops||withdrawals;})&&retiredStops==1&&running&&!stops&&!withdrawals,
+            "a game verdict during JoyXoff startup must recheck focus at stop submission");
+        phase=4;worker.foregroundChanged();
+        need(until([&]{return worker.state().value("foregroundWindow",std::string{})=="5";})&&
+            running&&starts==1&&!stops&&!withdrawals,"desktop return keeps the original JoyXoff instance");
+        phase=2;worker.foregroundChanged();
+        need(until([&]{return worker.state().value("policyReason",std::string{})=="game_foreground";})&&
+            starts==1&&stops==1&&!running&&!withdrawals,"stable game focus still stops the reconciled JoyXoff instance");
+    }else if(pending){
         need(until([&]{const auto output=worker.state();return output.value("policyReason",std::string{})==
             (unknown?"foreground_unconfirmed":"foreground_pending_retained")&&output.value("stateKnown",false)!=unknown;})&&
             starts==1&&running&&!withdrawals&&!stops&&!worker.state().contains("joyLaunchSubmitted"),
@@ -1329,9 +1349,10 @@ static void testSubmittedJoyLaunchReconcilesFocus(int successor,bool unknown=fal
             "a retained JoyXoff follows the newly resolved foreground without restart");
     }else{
         const auto why=successor==Game?"game_foreground":successor==PowerLost?"power_not_ready":"manual_off";
-        need(until([&]{const auto output=worker.state();return starts==1&&withdrawals==1&&
+        need(until([&]{const auto output=worker.state();return starts==1&&
+            (successor==Game?stops==1&&!withdrawals:!stops&&withdrawals==1)&&
             output.value(guarded?"reason":"policyReason",std::string{})==(guarded?"boot_request_expired":why);})&&
-            !running&&!stops&&!worker.state().contains("joyLaunchSubmitted"),
+            !running&&!worker.state().contains("joyLaunchSubmitted"),
             "a confirmed foreground or revoked owner still withdraws the submitted start");
     }
     worker.stop();
@@ -2131,7 +2152,8 @@ int main(){try{
     testJoyModeReadbackRace(false,true);
     for(bool createFailed:{false,true})testRetiredJoyLaunchDoesNotStopDuringUnresolvedFocus(createFailed);
     for(int successor=0;successor<6;++successor)testSubmittedJoyLaunchReconcilesFocus(successor);
-    for(int successor=0;successor<2;++successor)testSubmittedJoyLaunchReconcilesFocus(successor,true);
+    for(int successor:{0,1,2,6})testSubmittedJoyLaunchReconcilesFocus(successor,true);
+    testSubmittedJoyLaunchReconcilesFocus(6);
     testExclusiveModeReadbackRace(false,false);
     testExclusiveModeReadbackRace(true,false);
     testExclusiveModeReadbackRace(false,true);
