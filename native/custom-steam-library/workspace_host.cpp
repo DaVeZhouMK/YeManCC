@@ -4210,7 +4210,7 @@ static json editorArtworkSlot(const json& row,const char* slot) {
         {"revision",std::string_view(slot)=="wallpaper"?value(row,"wallpaperSourceRevision"):json(nullptr)}};
 }
 
-static json requireWorkspaceEditorTarget(const json& arguments,const fs::path& executable) {
+static json requireWorkspaceEditorTarget(const json& arguments,const fs::path& executable,const std::set<std::wstring>* exclusiveAliases=nullptr) {
     const fs::path directory(toWide(jsonStringOr(arguments,"gameDirectory")));
     if(!directory.is_absolute()||!executable.is_absolute())throw std::runtime_error("缺少有效的游戏编辑目标");
     const auto scan=readJson(g_dataRoot/L"state"/L"library-scan.json",json::object());
@@ -4219,7 +4219,10 @@ static json requireWorkspaceEditorTarget(const json& arguments,const fs::path& e
     for(const auto& row:jsonArrayOr(scan,"games")){
         const fs::path dir(toWide(jsonStringOr(row,"gameDirectory"))),primary(toWide(jsonStringOr(row,"primaryExecutable")));
         const bool ownsDir=dir.is_absolute()&&hostRootLexicalKey(dir)==dirKey;
-        const bool ownsExe=primary.is_absolute()&&hostRootLexicalKey(primary)==exeKey;
+        const auto primaryKey=primary.is_absolute()?hostRootLexicalKey(primary):std::wstring{};
+        const bool ownsExe=primaryKey==exeKey;
+        if(exclusiveAliases&&!ownsDir&&exclusiveAliases->contains(primaryKey))
+            throw std::runtime_error("游戏分类 EXE 别名同时属于另一张卡片，请刷新后重试。");
         if(!ownsDir&&!ownsExe)continue;
         if(!ownsDir||!ownsExe||!matched.is_null()||jsonBoolOr(row,"nativeSteamScanUnconfirmed",false))
             throw std::runtime_error("游戏编辑目标已变化，请重新打开编辑后再保存");
@@ -5305,6 +5308,78 @@ static json changeWorkspaceEditorBucket(const json& arguments) {
     if(repaired)throw std::runtime_error("当前游戏库配置不完整，已保留原文件。");
 
     auto& rows=config["manualBuckets"];
+    const auto persist=[&]{
+        bool activated=false;
+        try{writeJsonWithLocalBackup(file,config,true,&activated,&source);}
+        catch(...){if(!activated)throw;}
+    };
+    if(const auto expected=arguments.find("editorExpectedBucketRows");expected!=arguments.end()){
+        const auto previous=jsonStringOr(arguments,"editorPreviousPrimary");
+        const fs::path oldPrimary(toWide(previous));
+        if(!jsonBoolOr(arguments,"editorPrimaryBound",false)||!expected->is_object()||primary.empty()||
+           (!previous.empty()&&!custom_steam_library::launch_file::absolutePath(oldPrimary)))
+            throw std::runtime_error("无法确认换主程序时的分类配置，请重新打开编辑。");
+        const auto oldKey=workspaceBucketPathKey(oldPrimary.wstring());
+        auto actual=json::object();
+        std::vector<std::string> changeable;
+        std::set<std::wstring> exclusiveAliases;
+        std::map<std::wstring,std::string> aliasValues;
+        std::string direct,exeDirect,fallback;
+        bool changed=false;
+        for(const auto& [key,row]:rows.items()){
+            if(key.empty()||key.find('\0')!=std::string::npos)continue;
+            const fs::path path(toWide(key));
+            const auto folded=workspaceBucketPathKey(path.wstring());
+            const bool directoryAlias=folded==directoryKey||folded==canonicalKey;
+            const bool newAlias=folded==primaryKey,oldAlias=!oldKey.empty()&&folded==oldKey;
+            const auto owner=jsonStringOr(row,"gameDirectory");
+            const auto ownerKey=workspaceBucketPathKey(toWide(owner));
+            const bool owned=ownerKey==directoryKey||ownerKey==canonicalKey;
+            if(!directoryAlias&&!newAlias&&!oldAlias&&!owned)continue;
+            const auto value=jsonStringOr(row,"bucket");
+            actual[key]={{"gameDirectory",owner},{"bucket",value}};
+            if((row.contains("gameDirectory")&&!row["gameDirectory"].is_string())||(!owner.empty()&&!owned)||
+               (!directoryAlias&&!owned&&!value.empty()&&value!=bucket))
+                throw std::runtime_error("游戏分类归属冲突，请刷新后重试。");
+            if(!value.empty()){
+                const auto [found,inserted]=aliasValues.try_emplace(folded,value);
+                if(!inserted&&found->second!=value)throw std::runtime_error("游戏分类别名配置冲突，请刷新后重试。");
+            }
+            if(directoryAlias||owned){
+                if(!directoryAlias){
+                    const auto lexical=hostRootLexicalKey(path);
+                    if(!custom_steam_library::launch_file::absolutePath(path)||
+                       !custom_steam_library::launch_file::equal(path.extension().native(),L".exe")||
+                       !(newAlias||oldAlias||lexical.starts_with(directoryKey+L"\\")||lexical.starts_with(canonicalKey+L"\\")))
+                        throw std::runtime_error("无法确认旧游戏分类别名归属，请刷新后重试。");
+                    exclusiveAliases.insert(lexical);
+                }
+                if(!value.empty()&&value!=bucket){changeable.push_back(key);changed=true;}
+            }
+            if(key==directKey)direct=value;
+            if(newAlias&&key==directPrimary)exeDirect=value;
+            if(fallback.empty()&&(folded==directoryKey||newAlias))fallback=value;
+        }
+        const auto current=direct.empty()?(exeDirect.empty()?fallback:exeDirect):direct;
+        const auto effective=valid(current)||current=="in-steam"||current=="native-steam"?current:"auto";
+        if(*expected!=actual||baseline!=effective)throw std::runtime_error("游戏分类已变化，请重新打开编辑后再保存。");
+        if(isNativeSteamRecord(requireWorkspaceEditorTarget(arguments,primary,&exclusiveAliases)))
+            throw std::runtime_error("候选主程序已变为原生 Steam 游戏，请重新打开编辑。");
+        changed=changed||effective!=bucket;
+        if(changed){
+            if(g_cancelRequested.load()||g_shuttingDown.load())throw std::runtime_error("TASK_CANCELLED");
+            const auto updatedAt=unixTimeMsHost();
+            for(const auto& key:changeable){rows[key]["bucket"]=bucket;rows[key]["updatedAt"]=updatedAt;actual[key]["bucket"]=bucket;}
+            auto& row=rows[directKey];
+            if(!row.is_object())row=json::object();
+            row["gameDirectory"]=text;row["bucket"]=bucket;row["source"]="user";row["updatedAt"]=updatedAt;
+            actual[directKey]={{"gameDirectory",text},{"bucket",bucket}};
+            config["updatedAt"]=updatedAt;
+            persist();
+        }
+        return {{"saved",true},{"editorBucketChanged",changed},{"editorBucketSave",{{"gameDirectory",text},
+            {"previousExecutable",previous},{"primaryExecutable",toUtf8(primary.wstring())},{"bucket",bucket},{"rows",std::move(actual)}}}};
+    }
     std::string direct,exeDirect,fallback;
     std::vector<std::string> owned;
     for(const auto& [key,row]:rows.items()){
@@ -5343,9 +5418,7 @@ static json changeWorkspaceEditorBucket(const json& arguments) {
     if(!row.is_object())row=json::object();
     row["gameDirectory"]=text;row["bucket"]=bucket;row["source"]="user";row["updatedAt"]=updatedAt;
     config["updatedAt"]=updatedAt;
-    bool activated=false;
-    try{writeJsonWithLocalBackup(file,config,true,&activated,&source);}
-    catch(...){if(!activated)throw;}
+    persist();
     return {{"saved",true},{"editorBucketChanged",true}};
 }
 
@@ -5866,14 +5939,16 @@ static json executeWorkspaceCommand(
         if(boundPrimary){
             const auto& selection=operations.front()["arguments"];
             const fs::path directory(toWide(jsonStringOr(selection,"gameDirectory"))),executable(toWide(jsonStringOr(selection,"executable")));
-            bool nameSeen=false,identitySeen=false,artworkSeen=false,launchSeen=false;
+            const auto previous=jsonStringOr(selection,"previousExecutable");
+            bool nameSeen=false,identitySeen=false,artworkSeen=false,launchSeen=false,bucketSeen=false;
             for(const auto& operation:operations){
                 const auto action=jsonStringOr(operation,"command");
                 const auto& args=operation["arguments"];
                 const bool name=action=="saveManualName",identity=action=="clearManualSteamId"||action=="identifyOne";
                 const bool artwork=action=="saveArtworkOverride",launch=action=="saveLaunchConfiguration";
-                if(!name&&!identity&&!artwork&&!launch)continue;
-                if(!hostRootBoundPath(jsonStringOr(args,"gameDirectory"),directory)||!hostRootBoundPath(jsonStringOr(args,"executable"),executable))
+                const bool bucket=action=="setBucket";
+                if(!name&&!identity&&!artwork&&!launch&&!bucket)continue;
+                if(!hostRootBoundPath(jsonStringOr(args,"gameDirectory"),directory)||!hostRootBoundPath(jsonStringOr(args,bucket?"expectedPrimary":"executable"),executable))
                     throw std::runtime_error("编辑保存目标与所选主程序不一致，请重新打开编辑。");
                 if(name){
                     if(nameSeen||!args.contains("editorExpectedName")||!args["editorExpectedName"].is_string())
@@ -5889,20 +5964,28 @@ static json executeWorkspaceCommand(
                        !args.contains("editorArtworkTargetAppId")||args["editorArtworkTargetAppId"]!="")
                         throw std::runtime_error("缺少唯一的候选主程序素材基线，请重新打开编辑。");
                     artworkSeen=true;
-                }else{
+                }else if(launch){
                     if(launchSeen||!args.contains("editorExpectedLaunch")||!(args["editorExpectedLaunch"].is_null()||args["editorExpectedLaunch"].is_object()))
                         throw std::runtime_error("缺少唯一的候选主程序启动配置基线，请重新打开编辑。");
                     launchSeen=true;
+                }else{
+                    if(bucketSeen||!args.contains("editorExpectedBucket")||!args["editorExpectedBucket"].is_string()||
+                       !args.contains("editorExpectedBucketRows")||!args["editorExpectedBucketRows"].is_object()||
+                       !args.contains("editorPreviousPrimary")||!args["editorPreviousPrimary"].is_string()||
+                       (previous.empty()?args["editorPreviousPrimary"]!="":!hostRootBoundPath(args["editorPreviousPrimary"],fs::path(toWide(previous)))))
+                        throw std::runtime_error("缺少唯一的候选主程序分类基线，请重新打开编辑。");
+                    bucketSeen=true;
                 }
             }
         }
-        json launchSave, artworkSave;
+        json launchSave, artworkSave, bucketSave;
         size_t confirmedEditorChanges=0;
         bool verifiableEditorSave=!operations.empty(),primaryPublished=false;
         for(const auto& operation:operations) {
             const auto action=jsonStringOr(operation,"command");
             auto args=operation["arguments"];args["deferSnapshot"]=true;
-            if(boundPrimary&&action=="saveLaunchConfiguration")args["editorPrimaryBound"]=true;
+            args.erase("editorPrimaryBound");
+            if(boundPrimary&&(action=="saveLaunchConfiguration"||action=="setBucket"))args["editorPrimaryBound"]=true;
             json receipt;
             try{
                 receipt=executeWorkspaceCommand(action,args,action=="saveLaunchConfiguration"?backgroundJob:nullptr);
@@ -5922,6 +6005,11 @@ static json executeWorkspaceCommand(
             }else if(action=="setBucket"&&args.contains("editorExpectedBucket")&&jsonBoolOr(receipt,"saved",false)&&
                      receipt.contains("editorBucketChanged")&&receipt["editorBucketChanged"].is_boolean()){
                 if(receipt["editorBucketChanged"].get<bool>())++confirmedEditorChanges;
+                if(boundPrimary){
+                    const auto applied=receipt.find("editorBucketSave");
+                    if(applied==receipt.end()||!applied->is_object()||bucketSave.is_object())verifiableEditorSave=false;
+                    else bucketSave=std::move(*applied);
+                }
             }else if(action=="saveArtworkOverride"&&args.contains("editorExpectedArtwork")&&jsonBoolOr(receipt,"saved",false)&&
                      receipt.contains("editorArtworkChanged")&&receipt["editorArtworkChanged"].is_boolean()){
                 if(receipt["editorArtworkChanged"].get<bool>())++confirmedEditorChanges;
@@ -5937,6 +6025,7 @@ static json executeWorkspaceCommand(
         if(verifiableEditorSave&&confirmedEditorChanges)result["editorSaveFeedback"]={{"operations",operations.size()},{"changed",confirmedEditorChanges}};
         if(launchSave.is_object())result["launchSave"]=std::move(launchSave);
         if(artworkSave.is_object())result["artworkSave"]=std::move(artworkSave);
+        if(bucketSave.is_object())result["editorBucketSave"]=std::move(bucketSave);
         return result;
     }
     if(command=="mediaImport"){ymcc::media::Store store(g_dataRoot);return describeWorkspaceMediaEntry(store,store.publish(workspaceLibraryMediaArguments(arguments),fs::path(toWide(jsonStringOr(arguments,"source"))),true));}

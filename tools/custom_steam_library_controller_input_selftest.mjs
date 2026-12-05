@@ -235,10 +235,18 @@ try {
             const targetKey=normalizedUiPath(alternate),targetAlias=alternate.replaceAll(String.fromCharCode(92),'/');
             const occupied=kind.startsWith('primary-name-');
             const mixedIdentity=kind.startsWith('primary-id-');
-            const mixedArtwork=kind.startsWith('primary-artwork'),mixedLaunch=kind.startsWith('primary-launch')||kind==='primary-artwork-launch';
+            const mixedBucket=kind.startsWith('primary-bucket'),full=kind==='primary-bucket-full';
+            const mixedArtwork=full||kind.startsWith('primary-artwork'),mixedLaunch=full||kind.startsWith('primary-launch')||kind==='primary-artwork-launch';
             const coverPath='G:/Fixture/Data/original.bmp';
             const priorLaunch={mode:'manual',source:'',workingDirectory:'',command:'Alternate.exe --safe'};
             if(occupied)data.manualOverrides.items[targetAlias]={name:'Independent name'};
+            if(mixedBucket){
+              const owner=fixtureGame.gameDirectory;
+              delete data.manualOverrides.items[key].name;
+              data.config.manualBuckets={[key]:{gameDirectory:owner,bucket:'non-game'},
+                [targetAlias]:{gameDirectory:owner,bucket:'unclassified'},
+                ['G:/Other/Unrelated.exe']:{gameDirectory:'G:/Other',bucket:'non-game'}};
+            }
             if(mixedArtwork){
               data.manualOverrides.items[key]={cover:{file:'G:/Fixture/old.bmp',portableFile:coverPath,available:true},
                 artworkProtection:{cover:'manual',long:'deleted',wallpaper:'deleted'}};
@@ -285,6 +293,7 @@ try {
               await frames();lastDirectionalActionAt=0;
               check(saveAction('navigate-down')===1&&dropdown.highlight===1,'Could not move to alternate primary');
               check(saveAction('accept')===5&&editDraft.game.primaryExecutable===alternate&&!saveRequests().length,'Primary draft selection performed a write');
+              if(mixedBucket)check(editDraft.bucket==='unclassified','Category preview used the old EXE instead of the prospective class');
               Object.assign(next.library.games[0],{primaryExecutable:alternate,selectionSource:'manual',selectionLocked:reply!=='unlocked-inventory'});
               if(reply==='foreign-inventory')next.library.games[0].primaryExecutable=fixtureGame.primaryExecutable;
               if(reply!=='missing-primary-config')next.config.manualPrimary={[bucketKey]:{gameDirectory:fixtureGame.gameDirectory,
@@ -368,8 +377,8 @@ try {
               if(reply!=='no-tombstone')next.manualOverrides.items[key].idCleared=true;
             }
             if(kind==='launch'){changeEditLaunch(config);next.manualOverrides.items[key].launchConfiguration=config;next.launchSave={saved:true,configuration:config};}
-            if(['bucket','auto-bucket','name-and-bucket'].includes(kind)){
-              const wanted=kind==='auto-bucket'?'auto':'non-game',select=$('#edit-bucket-select');
+            if(['bucket','auto-bucket','name-and-bucket'].includes(kind)||mixedBucket&&kind!=='primary-bucket-preserve'){
+              const wanted=kind==='auto-bucket'||kind==='primary-bucket-auto'?'auto':'non-game',select=$('#edit-bucket-select');
               const dropdown=workspaceDropdownForSelect(select);
               focusWorkspaceElement(dropdown.trigger);check(saveAction('accept')===5,'Could not open bucket');
               await frames();
@@ -379,10 +388,21 @@ try {
               }
               const cue=saveAction('accept');
               check(cue===5&&editDraft.bucket===wanted&&!saveRequests().length,'Bucket selection mismatch: '+kind+'/'+reply+', cue='+cue+', draft='+editDraft.bucket);
-              if(reply==='no-bucket')delete next.config.manualBuckets;
+              if(mixedBucket){
+                const owner=fixtureGame.gameDirectory,rows=next.config.manualBuckets;
+                for(const spelling of [bucketKey,key,targetAlias])rows[spelling]={gameDirectory:owner,bucket:wanted};
+                if(reply==='missing-bucket-alias')delete rows[key];
+                if(reply!=='no-bucket-receipt')next.editorBucketSave={gameDirectory:owner,previousExecutable:reply==='wrong-bucket-old'?alternate:fixtureGame.primaryExecutable,
+                  primaryExecutable:alternate,bucket:wanted,rows:editorBucketRows(rows,bucketKey,new Set([key,targetKey]))};
+                if(reply==='old-bucket-reappeared')rows[key].bucket='unclassified';
+                if(reply==='concurrent-bucket'){
+                  const newer=structuredClone(data);newer.config.manualBuckets[targetAlias].bucket='not-in-steam';applyLibrarySnapshot(newer);
+                }
+              }else if(reply==='no-bucket')delete next.config.manualBuckets;
               else next.config.manualBuckets={[bucketKey]:{gameDirectory:reply==='foreign-bucket-owner'?'G:/Other':fixtureGame.gameDirectory,bucket:reply==='foreign-bucket'?'unclassified':wanted}};
             }
-            const operations=['primary-id-and-name','primary-artwork-launch'].includes(kind)?3:kind.startsWith('name-and-')||
+            const operations=full?4:['primary-id-and-name','primary-artwork-launch'].includes(kind)?3:kind.startsWith('name-and-')||
+              mixedBucket&&kind!=='primary-bucket-preserve'||
               ['primary-and-name','primary-name-explicit','primary-name-clear','primary-name-same','primary-id-carry','primary-id-tombstone',
                 'primary-id-explicit','primary-id-explicit-clear','primary-artwork','primary-artwork-explicit','primary-launch'].includes(kind)?2:1;
             if(kind!=='none'&&reply!=='missing')next.editorSaveFeedback={operations,changed:reply==='zero'?0:reply==='malformed'?'1':1};
@@ -517,6 +537,27 @@ try {
             await stageSave(kind,reply);pressSave();await checkSave(false);
           }
           await stageSave('primary-launch-conflict');pressSave();await checkSave(false,false,0);
+          await stageSave('primary-bucket-preserve');pressSave();await checkSave(true);
+          check(saveRequests()[0].arguments.operations.length===1,'Unedited category issued a configuration write');
+          for(const kind of ['primary-bucket','primary-bucket-auto','primary-bucket-full']){
+            await stageSave(kind);pressSave();await checkSave(true);
+            const op=saveRequests()[0].arguments.operations.find(op=>op.command==='setBucket'),args=op.arguments;
+            const old=normalizedUiPath(fixtureGame.primaryExecutable);
+            check(args.editorExpectedBucket==='unclassified'&&args.editorPreviousPrimary===fixtureGame.primaryExecutable&&
+              args.editorExpectedBucketRows[old].bucket==='non-game'&&Object.keys(args.editorExpectedBucketRows).length===2&&
+              args.bucket===(kind==='primary-bucket-auto'?'auto':'non-game'),'Mixed classification lost the target or source alias baseline');
+          }
+          for(const reply of ['no-bucket-receipt','wrong-bucket-old','old-bucket-reappeared','missing-bucket-alias']){
+            await stageSave('primary-bucket',reply);pressSave();await checkSave(false);
+          }
+          await stageSave('primary-bucket','concurrent-bucket');fixtureFailures.saveEditor='主程序已保存，但其余内容未全部保存。';
+          pressSave();await checkSave(false);delete fixtureFailures.saveEditor;
+          check(saveRequests()[0].arguments.operations.at(-1).arguments.editorExpectedBucket==='unclassified','Concurrent category silently became the edit baseline');
+          await stageSave('primary-bucket');fixtureHoldSave=true;pressSave();
+          const categoryPicker=$('#edit-bucket-select');for(const value of ['unclassified','non-game']){
+            categoryPicker.value=value;categoryPicker.dispatchEvent(new Event('change',{bubbles:true}));
+          }
+          fixtureReleaseSave();await checkSave(false);
           for(const [kind,reply] of [['primary-artwork','concurrent-art'],['primary-launch','concurrent-launch']]){
             await stageSave(kind,reply);fixtureFailures.saveEditor='主程序已保存，但其余内容未全部保存。';
             pressSave();await checkSave(false);delete fixtureFailures.saveEditor;
@@ -544,7 +585,7 @@ try {
         await command('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[artworkPoint]});
         await command('Input.dispatchTouchEvent',{type:'touchEnd',touchPoints:[]});
         await evaluate(`(async()=>{await waitFor(()=>saveRequests().length===1);await checkSave(true);closeEdit();})()`);
-        await evaluate(`stageSave('primary-artwork-launch')`);
+        await evaluate(`stageSave('primary-bucket-full')`);
         const primaryPoint=await evaluate(`(()=>{const r=$('#edit-save-content').getBoundingClientRect();return {x:r.x+r.width/2,y:r.y+r.height/2};})()`);
         await command('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[primaryPoint]});
         await command('Input.dispatchTouchEvent',{type:'touchEnd',touchPoints:[]});

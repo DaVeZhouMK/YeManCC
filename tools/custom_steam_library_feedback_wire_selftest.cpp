@@ -395,6 +395,59 @@ void checkPrimaryWrites(const fs::path& root,const fs::path& worker) {
     reject(json::array({switchToAlternate,launch(priorLaunch,priorLaunch)}),"启动配置已变化");
     check(readText(overridesPath,1u<<20,true)==afterTransferBytes&&!fs::exists(directory/L"StartGame.vbs"),
         "Stale launch baseline rewrote the current settings or script");
+
+    const auto libraryConfigPath=g_dataRoot/L"config"/L"library-config.json";
+    auto expectedLibraryConfig=readJson(libraryConfigPath,json::object());
+    const auto otherOwned=toUtf8((directory/L"Older.exe").wstring());
+    const auto unrelated=toUtf8((root/L"Other"/L"Other.exe").wstring());
+    const auto bucketRow=[&](const char* category){return json{{"gameDirectory",dir},{"bucket",category}};};
+    const json openingRows={{alias,bucketRow("non-game")},{newAlias,bucketRow("unclassified")},{otherOwned,bucketRow("non-game")}};
+    expectedLibraryConfig["manualBuckets"]=openingRows;
+    expectedLibraryConfig["manualBuckets"][otherOwned]["keep"]=5;
+    expectedLibraryConfig["manualBuckets"][unrelated]={{"gameDirectory",toUtf8((root/L"Other").wstring())},{"bucket","non-game"}};
+    writeJsonWithLocalBackup(libraryConfigPath,expectedLibraryConfig,false);
+    const auto classify=[&](const std::string& previous,const std::string& executable,const char* expected,const char* desired,const json& rows){
+        return json{{"command","setBucket"},{"arguments",{{"gameDirectory",dir},{"expectedPrimary",executable},
+            {"editorPreviousPrimary",previous},{"editorExpectedBucket",expected},{"editorExpectedBucketRows",rows},{"bucket",desired}}}};
+    };
+    const auto classifyOld=classify(newExe,oldExe,"non-game","auto",openingRows);
+    auto invalidBucket=classifyOld;invalidBucket["arguments"]["expectedPrimary"]=newExe;
+    const auto beforeBucketInventory=readText(inventory,1u<<20,true),beforeBucketConfig=readText(libraryConfigPath,1u<<20,true);
+    reject(json::array({primary(newExe,oldExe),invalidBucket}),"目标与所选主程序不一致");
+    invalidBucket=classifyOld;invalidBucket["arguments"]["editorPreviousPrimary"]=oldExe;
+    reject(json::array({primary(newExe,oldExe),invalidBucket}),"缺少唯一的候选主程序分类基线");
+    check(readText(inventory,1u<<20,true)==beforeBucketInventory&&readText(libraryConfigPath,1u<<20,true)==beforeBucketConfig,
+        "Mixed classification preflight changed the wrong game or configuration");
+
+    auto concurrentCategory=expectedLibraryConfig;
+    concurrentCategory["manualBuckets"][newAlias]["bucket"]="not-in-steam";
+    writeJsonWithLocalBackup(libraryConfigPath,concurrentCategory,false);
+    reject(json::array({primary(newExe,oldExe),classifyOld}),"游戏分类已变化");
+    check(readJson(libraryConfigPath,json::object()).at("manualBuckets")==concurrentCategory.at("manualBuckets")&&
+        readJson(inventory,json::object()).at("games").at(0).at("primaryExecutable")==oldExe,"Classification conflict hid a partial save or erased the competing category");
+
+    auto currentRows=openingRows;currentRows[newAlias]["bucket"]="not-in-steam";
+    const auto withClass=commit(json::array({switchToAlternate,launch(nextLaunch,nextLaunch),classify(oldExe,newExe,"not-in-steam","auto",currentRows)}));
+    auto savedRows=currentRows;
+    for(auto& [spelling,entry]:savedRows.items())entry["bucket"]="auto";
+    savedRows[key]=bucketRow("auto");
+    const auto& bucketReceipt=withClass.at("editorBucketSave");
+    const auto& savedBuckets=withClass.at("config").at("manualBuckets");
+    check(withClass.at("editorSaveFeedback")==json{{"operations",3},{"changed",2}}&&bucketReceipt.at("rows")==savedRows&&
+        bucketReceipt.at("previousExecutable")==oldExe&&bucketReceipt.at("primaryExecutable")==newExe&&savedBuckets.at(otherOwned).at("keep")==5&&
+        savedBuckets.at(unrelated)==expectedLibraryConfig.at("manualBuckets").at(unrelated),"Classification lost its aliases, unrelated config, or exact mixed receipt");
+    for(const auto& [spelling,entry]:savedRows.items())check(savedBuckets.at(spelling).at("bucket")=="auto","A same-card exclusion survived Auto");
+    const auto noOp=commit(json::array({primary(newExe,oldExe),classify(newExe,oldExe,"auto","auto",savedRows)}));
+    check(noOp.at("editorSaveFeedback")==json{{"operations",2},{"changed",1}}&&noOp.at("editorBucketSave").at("rows")==savedRows,
+        "An unchanged classification was counted as a second write or lost its receipt");
+
+    auto ambiguous=readJson(libraryConfigPath,json::object());
+    ambiguous["manualBuckets"][otherOwned]["gameDirectory"]=toUtf8((root/L"Other").wstring());
+    ambiguous["manualBuckets"][alias].erase("gameDirectory");ambiguous["manualBuckets"][alias]["bucket"]="non-game";
+    writeJsonWithLocalBackup(libraryConfigPath,ambiguous,false);
+    auto oldUnproved=savedRows;oldUnproved.erase(otherOwned);oldUnproved[alias]={{"gameDirectory",""},{"bucket","non-game"}};
+    reject(json::array({switchToAlternate,classify(oldExe,newExe,"auto","unclassified",oldUnproved)}),"游戏分类归属冲突");
+    check(readJson(libraryConfigPath,json::object()).at("manualBuckets")==ambiguous.at("manualBuckets"),"An unowned old EXE category was overwritten");
     std::cout<<"EDITOR_PRIMARY_REAL_WORKER_WRITES_OK\n";
 }
 void checkLaunchFileWrites(const fs::path& root) {
