@@ -631,7 +631,7 @@ class Owner {
                     }
                     if (routeChanged) output.close();
                     else if (!submitted) {
-                        backoff(activePower, activeEpoch, activePresentation);
+                        backoff(activePower, activeEpoch, activePresentation, activeScope);
                         if (fault) reportOutputFault(*fault);
                     }
                     else if (activePresentation && playbackBegan) {
@@ -669,21 +669,23 @@ class Owner {
                 const auto hr=output.service(activeCurrent);
                 if (hr==AUDCLNT_E_DEVICE_INVALIDATED) { output.close(); reportOutputFault({OutputFailure::DeviceInvalidated, hr}); }
                 else if (FAILED(hr)) {
-                    output.close(); backoff(activePower, activeEpoch, activePresentation);
+                    output.close(); backoff(activePower, activeEpoch, activePresentation, activeScope);
                     reportOutputFault({OutputFailure::Render, hr});
                 }
             } else if (ready == WAIT_FAILED || (ready == WAIT_TIMEOUT && Clock::now() >= output.deadline())) {
                 const auto code = ready == WAIT_FAILED ? HRESULT_FROM_WIN32(GetLastError()) : S_OK;
                 output.close();
-                backoff(activePower, activeEpoch, activePresentation);
+                backoff(activePower, activeEpoch, activePresentation, activeScope);
                 reportOutputFault({ready == WAIT_FAILED ? OutputFailure::Wait : OutputFailure::Stall, code});
             }
         }
     }
 
-    void backoff(const sleeppower::SharedPowerV1& power, unsigned generation, bool presentation) {
+    void backoff(const sleeppower::SharedPowerV1& power, unsigned generation, bool presentation, const PlaybackScope& scope) {
         std::lock_guard lock(mutex_);
         const bool sameEpoch = epoch_.load(std::memory_order_relaxed) == generation;
+        // Ordinary focus can change without advancing the audio epoch.
+        if (!scope.current()) return;
         // A newer window edge already admitted during this open is still eligible.
         if ((!sameEpoch && !(presentation && pendingEdge_ &&
                 sleeppower::samePowerRevocation(pendingEdge_->power, power))) ||

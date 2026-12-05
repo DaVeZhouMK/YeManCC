@@ -20,6 +20,8 @@ struct QueueFixture {
     void (*beforeSubmit)(QueueFixture&){};
     void (*beforeService)(QueueFixture&){};
     void (*onWait)(QueueFixture&){};
+    std::optional<DWORD> completedWait;
+    DWORD injectedWait{};
     bool playbackWindowCurrent=true;
     std::uintptr_t focusEpoch=1;
 
@@ -50,7 +52,8 @@ struct QueueFixture {
         HANDLE event() const { return active ? render : nullptr; }
         HANDLE routeEvent() const { return nullptr; }
         bool routeChanged() const { return false; }
-        Time deadline() const { return Time::max(); }
+        Time deadline_ = Time::max();
+        Time deadline() const { return active ? deadline_ : Time::max(); }
         template<class Current>
         HRESULT service(const Current& current) {
             auto& f=*running;
@@ -120,6 +123,10 @@ struct QueueFixture {
         advance();
         owner.drain(output, [this](DWORD count, HANDLE* events, BOOL, DWORD delay) -> DWORD {
             if (onWait) onWait(*this);
+            if (const auto result = std::exchange(completedWait, std::nullopt)) {
+                SetLastError(ERROR_INVALID_HANDLE);
+                return *result;
+            }
             const DWORD signalled = WaitForMultipleObjects(count, events, FALSE, 0);
             if (signalled != WAIT_TIMEOUT) return signalled;
             if (!delay || delay > 50) throw std::runtime_error("unexpected queue wait");
@@ -521,6 +528,35 @@ int wmain(int argc, wchar_t** argv) {
         f.advance(2s); f.cue(L"DefaultOk"); f.drain();
         return f.played({21}) && f.misses.empty();
     });
+    for (const DWORD outcome : std::array<DWORD,2>{WAIT_FAILED, WAIT_TIMEOUT}) {
+        test(outcome == WAIT_FAILED ? "retired wait failure preserves new focus work" :
+                                      "retired stall preserves new focus work", [=](auto& f) {
+            f.enableRender();
+            f.injectedWait = outcome;
+            f.onWait = [](QueueFixture& g) {
+                g.onWait = nullptr;
+                // The old wait has returned, but focus can change before its result is handled.
+                if (g.injectedWait == WAIT_TIMEOUT) g.output.deadline_ = Clock::now() - 1ms;
+                g.completedWait = g.injectedWait;
+                g.reenter(); g.scopedCue(L"DefaultOk");
+            };
+            f.scopedCue(L"BasicNav"); f.drain();
+            return f.played({10, 21}) && f.misses.empty() && f.output.stopped == 2;
+        });
+        test(outcome == WAIT_FAILED ? "current wait failure still backs off" :
+                                      "current stall still backs off", [=](auto& f) {
+            f.enableRender();
+            f.injectedWait = outcome;
+            f.onWait = [](QueueFixture& g) {
+                g.onWait = nullptr;
+                if (g.injectedWait == WAIT_TIMEOUT) g.output.deadline_ = Clock::now() - 1ms;
+                g.completedWait = g.injectedWait;
+            };
+            f.scopedCue(L"BasicNav"); f.drain();
+            f.advance(100ms); f.scopedCue(L"DefaultOk");
+            return f.played({10}) && f.misses.empty() && f.output.stopped == 1;
+        });
+    }
     test("a temporarily missing edge needs a fresh request and recovers after cooldown", [&](auto& f) {
         f.present(true, f.power); f.drain();
         if (!f.played({}) || f.misses.size() != 1) return false;
