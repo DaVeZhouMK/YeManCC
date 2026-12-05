@@ -881,6 +881,62 @@ static void testRunningJoyDuringUnresolvedFocus(int confirmed){
         !worker.state().value("on",true),"a real boundary stops JoyXoff once after unresolved focus");
     worker.stop();
 }
+static void testJoyModeReadbackRace(bool beforeApply,bool newerOff){
+    using namespace std::chrono;
+    Context ordinary;
+    ordinary.window=1;ordinary.pid=2;ordinary.created=3;
+    ordinary.identityKnown=ordinary.desktop=true;ordinary.foregroundImage="explorer.exe";
+    std::atomic<unsigned> phase{0},transitionReads{0},enableChecks{0},starts{0},stops{0},withdrawals{0};
+    std::atomic<bool> active{false};
+    Runtime worker;
+    const auto receipt=[](bool on){return Json{{"ok",true},{"on",on},{"stateKnown",true},
+        {"controlAllowed",true},{"provider","ymcc"},{"backend","joyxoff"}};};
+    const auto loseFocus=[&]{phase=2;worker.foregroundChanged();};
+    Deps deps;
+    deps.observe=[&]{
+        auto c=ordinary;
+        if(worker.current()==Mode::Auto&&phase==1&&beforeApply&&++transitionReads==2)loseFocus();
+        if(phase==2){
+            c.window=2;c.identityKnown=c.desktop=false;c.foregroundImage.clear();c.foregroundPending=true;
+        }else if(phase==3){c.window=3;c.game=true;c.desktop=false;c.foregroundImage="title.exe";}
+        return c;
+    };
+    deps.apply=[&](bool on,const auto& valid){
+        if(!valid())return Json{{"ok",false}};
+        if(!on){if(active.exchange(false))++stops;return receipt(false);}
+        ++enableChecks;
+        if(!active.exchange(true)){++starts;return receipt(true);}
+        if(!beforeApply&&phase==1){
+            if(newerOff){active=false;worker.acceptBackendReadback(receipt(false));}
+            loseFocus();
+            return Json{{"ok",false},{"backend","joyxoff"},{"on",false},{"stateKnown",false},
+                {"controlAllowed",true},{"mutated",false},{"joyEnableUnchanged",true}};
+        }
+        return receipt(true);
+    };
+    deps.release=[&]{++withdrawals;active=false;return receipt(false);};
+    deps.retainConfirmedState=[](const Json&){return true;};
+    worker.start(std::move(deps),Mode::On);
+    need(until([&]{return worker.state().value("on",false);})&&starts==1,"On confirms the original JoyXoff process");
+    phase=1;worker.request(Mode::Auto);
+    need(until([&]{return phase==2;}),"focus changes at the selected enable checkpoint");
+    std::this_thread::sleep_for(milliseconds(ForegroundTransientGraceMs+50));
+    const auto out=worker.state();
+    need(enableChecks==(beforeApply?1u:2u)&&!withdrawals,"focus race never launches or withdraws another process");
+    if(newerOff){
+        need(!active&&!out.value("on",true)&&!stops,"newer OFF readback supersedes the old JoyXoff process receipt");
+    }else{
+        need(active&&!stops,beforeApply?"pre-IO focus race stopped the original JoyXoff process":
+            "unchanged stale enable stopped the original JoyXoff process");
+        need(!out.value("pending",true)&&out.value("on",false)&&!out.value("backendReadbackFresh",true)&&
+            out.value("policyReason",std::string{})=="foreground_pending_retained"&&!out.contains("joyEnableUnchanged"),
+            "Auto settles from old provider evidence without claiming a fresh readback");
+        phase=3;worker.foregroundChanged();
+        need(until([&]{return worker.state().value("policyReason",std::string{})=="game_foreground";})&&
+             stops==1&&!active&&starts==1,"confirmed foreground still stops the original process exactly once");
+    }
+    worker.stop();
+}
 static void testExclusiveModeReadbackRace(bool leaveDesktop,bool changedOutput){
     Context base;
     base.desktopOnly=base.exclusiveDesktop=base.desktopDeckKnown=true;base.exclusiveInput=2;
@@ -1449,6 +1505,9 @@ int main(){try{
         testForegroundRetryWakesBeforeRelease(joy,true,true);
     }
     for(int confirmed:{0,1,2})testRunningJoyDuringUnresolvedFocus(confirmed);
+    testJoyModeReadbackRace(false,false);
+    testJoyModeReadbackRace(true,false);
+    testJoyModeReadbackRace(false,true);
     testExclusiveModeReadbackRace(false,false);
     testExclusiveModeReadbackRace(true,false);
     testExclusiveModeReadbackRace(false,true);

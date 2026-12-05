@@ -342,7 +342,7 @@ class Runtime {
     if(!guard&&backendEpoch.load()==confirmedStateEpoch&&confirmedState.value("on",false)&&
        confirmedState.value("backend",std::string{})=="joyxoff"&&deps.retainConfirmedState&&
        deps.retainConfirmedState(confirmedState)){
-     if(m!=priorMode||forced.load()){
+     if(first||m!=priorMode||forced.load()){
       auto retained=confirmedState;
       retained["backendReadbackFresh"]=false;
       if(publish(retained,m,context,rev,{true,"unknown","foreground_pending_retained"},confirmedStateEpoch,false,focusRev)){
@@ -424,7 +424,6 @@ class Runtime {
     else if(rebound)confirmedState=std::move(retained);
     continue;
    }
-   confirmedState=Json::object();
    const auto revisionCurrent=[&]{return !stopping.load()&&revision.load()==rev&&selected.load()==m&&focusFresh();};
    bool explicitOffFocusChanged=false;
    const auto current=[&](Context* latest=nullptr){
@@ -462,6 +461,12 @@ class Runtime {
    // The provider already owns withdrawal of its just-submitted enable. An
    // expired boot claim must not add another release against a newer owner.
    if(guard&&guard->expired.load()){expired(std::move(result));continue;}
+   // A pre-dispatch cancellation leaves the old receipt intact. After IO,
+   // keep it only if the adapter proved it did not change the running JoyXoff.
+   const bool keepJoyReceipt=!stillCurrent&&unchangedJoy&&confirmedStateEpoch==readEpoch&&
+    confirmedState.value("backend",std::string{})=="joyxoff"&&confirmedState.value("on",false)&&
+    (result.value("on",false)||(!result.value("stateKnown",false)&&!result.value("mutated",true)));
+   if(!keepJoyReceipt)confirmedState=Json::object();
    // Acquisition has not enabled a provider. Its post-refresh read can race
    // this receipt; reconcile that new observation without undoing the hide.
    // An unchanged feed did not start a new provider. Reconcile it against
