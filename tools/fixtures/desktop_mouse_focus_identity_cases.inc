@@ -37,8 +37,9 @@ static std::atomic<std::shared_ptr<const DesktopMouseFocusIdentity>> g_desktopMo
 static struct Policy {
     Mode selected=Mode::Auto;
     unsigned wakes=0,invalidations=0;
+    Runtime* runtime=nullptr;
     Mode current() const{return selected;}
-    void desktopProviderAvailable(){++wakes;}
+    void desktopProviderAvailable(){++wakes;if(runtime)runtime->desktopProviderAvailable();}
     void foregroundChanged(){++invalidations;}
 } g_mousePolicy;
 static struct Executor {
@@ -111,6 +112,90 @@ static auto lower(std::wstring image){
     return image;
 }
 #include "desktop_mouse_foreground_consumer.inc"
+
+using NativeGameValveSnapshot=GameObservation;
+static std::atomic<int> g_mousePolicyMode{1};
+// Empty-inventory renewal has its own fixture; this round trip uses a positive target.
+static bool desktopMouseGameProofRenewed(const GameObservation&,const GameObservation*)noexcept{return false;}
+#include "desktop_mouse_game_publisher.inc"
+
+static void testLateGamePublicationWithoutFocusEvent(bool builtIn){
+    std::mutex stateMx;
+    std::atomic<unsigned> starts{0},stops{0},observed{0};
+    std::atomic<bool> on{false};
+    Runtime runtime;
+    g_mousePolicy={Mode::Auto,0,0,&runtime};
+    g_desktopMouseBackendSelected=builtIn;g_desktopMouseFocusIdentity.store({});g_gameValveObservation.store({});
+    foreground=&windowA;foregroundPid=12;foregroundBirth=100;foregroundImage="C:\\Windows\\explorer.exe";
+    ++g_desktopMouseFocusEpoch;foregroundExplorer=true;readable=true;tick=100;reads=0;simulatedLeaseState=2;
+    const auto hasJob=[&]{std::lock_guard hold(stateMx);return !!g_mouseFocusReads.read;};
+    const auto finish=[&]{
+        std::lock_guard hold(stateMx);
+        need(!!g_mouseFocusReads.read,"a scheduled identity read is available");
+        g_mouseFocusReads.finishRead()();
+    };
+    const auto focus=[&](bool explorer){
+        std::lock_guard hold(stateMx);
+        foregroundExplorer=explorer;readable=explorer;foreground=explorer?&windowA:&windowB;
+        foregroundPid=explorer?12:19;foregroundBirth=explorer?100:500;
+        foregroundImage=explorer?"C:\\Windows\\explorer.exe":"C:\\Games\\title.exe";
+        ++g_desktopMouseFocusEpoch;runtime.foregroundChanged();
+    };
+    Deps deps;
+    deps.observe=[&]{std::lock_guard hold(stateMx);auto context=mouseModeObserveForeground();++observed;return context;};
+    deps.apply=[&](bool enable,const auto& valid){
+        const bool current=valid();
+        if(current&&on.exchange(enable)!=enable)++(enable?starts:stops);
+        return Json{{"ok",current},{"stateKnown",true},{"on",on.load()},{"controlAllowed",true},
+            {"backend",builtIn?"ymcc":"joyxoff"},{"provider","ymcc"}};
+    };
+    deps.retainConfirmedState=[](const Json&){return true;};
+    runtime.start(std::move(deps),Mode::Auto);
+    need(until(hasJob),"desktop identity is dispatched by the real policy worker");
+    finish();
+    need(until([&]{return runtime.state().value("on",false);})&&starts==1,"one live provider before focus changes");
+    focus(false);
+    need(until(hasJob),"unknown new foreground schedules an asynchronous read");
+    unsigned base=observed;
+    finish();
+    need(until([&]{return observed>base;}),"first failure completion is observed by policy");
+    {
+        std::lock_guard hold(stateMx);
+        tick+=ForegroundIdentityRetryMs;
+        runtime.desktopProviderAvailable();
+    }
+    need(until(hasJob),"existing bounded retry is made available");
+    base=observed;finish();
+    need(until([&]{return observed>base;}),"final negative identity read leaves the provider running");
+    const auto originalFocus=g_desktopMouseFocusEpoch.load();
+    std::shared_ptr<const GameObservation> publication;
+    {
+        std::lock_guard hold(stateMx);
+        GameObservation target{{19,500,L"C:\\Games\\title.exe"},9,tick,NativeGameDiscoveryState::Pending};
+        const auto wakes=g_mousePolicy.wakes;
+        nativeValveStoreObservation(target,nullptr);
+        need(g_mousePolicy.wakes==wakes&&!g_mouseFocusReads.read&&reads==4&&on&&!stops,
+            "an incomplete game selection cannot revoke the existing provider or start another read");
+        const auto pending=g_gameValveObservation.load();
+        target.discoveryState=NativeGameDiscoveryState::Complete;++target.generation;
+        readable=true;
+        nativeValveStoreObservation(target,pending.get());
+        publication=g_gameValveObservation.load();
+        need(g_mousePolicy.wakes==wakes+1&&g_desktopMouseFocusEpoch.load()==originalFocus,
+            "the confirmed game publication wakes Auto without another foreground event");
+    }
+    need(until(hasJob)&&on&&!stops,"the provider remains active while the late game receives its fresh identity read");
+    finish();
+    need(until([&]{return runtime.state().value("policyReason",std::string{})=="game_foreground";})&&
+        g_desktopMouseFocusEpoch.load()==originalFocus&&stops==1&&!on,
+        "the confirmed game stops the active route exactly once on the original foreground");
+    focus(true);
+    need(until(hasJob),"return to Explorer dispatches its own identity read");
+    finish();
+    need(until([&]{return runtime.state().value("on",false);})&&starts==2&&stops==1&&g_gameValveObservation.load()==publication,
+        "Explorer resumes the route without retiring the running game observation");
+    runtime.stop();g_mousePolicy.runtime=nullptr;
+}
 
 static void testBackgroundGameRoundTrip(){
     const auto completeIdentity=[] {
@@ -244,5 +329,7 @@ static void test(){
     need(observe().identityKnown&&g_mousePolicy.wakes==3&&!g_mousePolicy.invalidations&&reads==2,
         "late Auto completion does not invalidate an already qualified On decision");
     testBackgroundGameRoundTrip();
+    testLateGamePublicationWithoutFocusEvent(false);
+    testLateGamePublicationWithoutFocusEvent(true);
 }
 }
