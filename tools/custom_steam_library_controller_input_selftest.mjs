@@ -231,11 +231,28 @@ try {
             const data=structuredClone(fixtureSnapshot),key=normalizedUiPath(fixtureGame.primaryExecutable);
             data.dataRoot='G:/Fixture/Data';data.manualOverrides={items:{[key]:{name:'Saved name',launchConfiguration:{mode:'direct',source:'',workingDirectory:'',command:''}}}};
             const bucketKey=normalizedUiPath(fixtureGame.gameDirectory);
+            const alternate=fixtureGame.primaryExecutable.slice(0,-'Game.exe'.length)+'Alternate.exe';
+            if(kind==='primary'||kind==='primary-and-name'){
+              data.library.games[0].candidates=[{path:fixtureGame.primaryExecutable},{path:alternate}];
+              if(kind==='primary')delete data.manualOverrides.items[key];
+            }
             if(kind==='auto-bucket')data.config.manualBuckets={[bucketKey]:{gameDirectory:fixtureGame.gameDirectory,bucket:'non-game'}};
             if(['id','clear-id','name-and-id'].includes(kind))data.manualOverrides.items[key].steamId=620;
             applyLibrarySnapshot(data);openEdit(mergedGames()[0]);await frames();
             check(document.hasFocus()&&activeWorkspaceModal()?.id==='edit-modal','Editor is not the current foreground layer');
             const next=structuredClone(data),config={mode:'manual',source:'',workingDirectory:'',command:'game.exe'};
+            if(kind==='primary'||kind==='primary-and-name'){
+              const dropdown=workspaceDropdownForSelect($('#edit-primary-select'));
+              focusWorkspaceElement(dropdown.trigger);check(saveAction('accept')===5,'Could not open primary dropdown');
+              await frames();lastDirectionalActionAt=0;
+              check(saveAction('navigate-down')===1&&dropdown.highlight===1,'Could not move to alternate primary');
+              check(saveAction('accept')===5&&editDraft.game.primaryExecutable===alternate&&!saveRequests().length,'Primary draft selection performed a write');
+              Object.assign(next.library.games[0],{primaryExecutable:alternate,selectionSource:'manual',selectionLocked:reply!=='unlocked-inventory'});
+              if(reply==='foreign-inventory')next.library.games[0].primaryExecutable=fixtureGame.primaryExecutable;
+              if(reply!=='missing-primary-config')next.config.manualPrimary={[bucketKey]:{gameDirectory:fixtureGame.gameDirectory,
+                exe:reply==='foreign-primary-config'?fixtureGame.primaryExecutable:alternate,source:'user',locked:reply!=='unlocked-primary-config',protectedFromAutomaticOverwrite:true}};
+              if(kind==='primary-and-name')next.manualOverrides.items[normalizedUiPath(alternate)]={name:'Saved name'};
+            }
             if(['name','name-and-id','name-and-bucket'].includes(kind)){$('#identity-name').value='New name';$('#identity-name').dispatchEvent(new Event('input',{bubbles:true}));next.manualOverrides.items[key].name=reply==='foreign'?'Different name':'New name';}
             if(kind==='id'||kind==='name-and-id'){
               $('#identity-steam-id').value='400';$('#identity-steam-id').dispatchEvent(new Event('input',{bubbles:true}));
@@ -261,7 +278,7 @@ try {
               if(reply==='no-bucket')delete next.config.manualBuckets;
               else next.config.manualBuckets={[bucketKey]:{gameDirectory:reply==='foreign-bucket-owner'?'G:/Other':fixtureGame.gameDirectory,bucket:reply==='foreign-bucket'?'unclassified':wanted}};
             }
-            if(kind!=='none'&&reply!=='missing')next.editorSaveFeedback={operations:kind.startsWith('name-and-')?2:1,changed:reply==='zero'?0:reply==='malformed'?'1':1};
+            if(kind!=='none'&&reply!=='missing')next.editorSaveFeedback={operations:kind.startsWith('name-and-')||kind==='primary-and-name'?2:1,changed:reply==='zero'?0:reply==='malformed'?'1':1};
             if(reply==='wrong-root')next.dataRoot='G:/Fixture/Other';
             window.fixtureSaveReply=next;
             focusWorkspaceElement($('#edit-search-game'));
@@ -314,10 +331,31 @@ try {
           await stageSave();fixtureHoldSave=true;pressSave();saveAction('back');fixtureReleaseSave();await checkSave(false);
           await stageSave();fixtureHoldSave=true;pressSave();$('#identity-name').value='Later draft';$('#identity-name').dispatchEvent(new Event('input',{bubbles:true}));fixtureReleaseSave();await checkSave(false);
           await stageSave();$('#edit-save-content').click();await checkSave(false,false);
+          await stageSave('primary');pressSave();await checkSave(true);
+          const primary=saveRequests()[0].arguments.operations;
+          check(primary.length===1&&primary[0].command==='setPrimary'&&primary[0].arguments.previousExecutable===fixtureGame.primaryExecutable&&
+            normalizedUiPath(selectedActionGame.primaryExecutable).endsWith('alternate.exe'),'Primary save lost the baseline or did not rebase');
+          pressSave();await checkSave(true);
+          for(const reply of ['missing','missing-primary-config','foreign-primary-config','unlocked-primary-config','foreign-inventory','unlocked-inventory','zero']){
+            await stageSave('primary',reply);pressSave();await checkSave(false);
+          }
+          await stageSave('primary');fixtureHoldSave=true;pressSave();
+          const alternate=editDraft.game.primaryExecutable;
+          for(const value of [fixtureGame.primaryExecutable,alternate]){
+            const select=$('#edit-primary-select');select.value=value;select.dispatchEvent(new Event('change',{bubbles:true}));
+          }
+          fixtureReleaseSave();await checkSave(false);
+          await stageSave('primary-and-name');pressSave();await checkSave(false,false);
+          check(saveRequests()[0].arguments.operations.map(op=>op.command).join(',')==='setPrimary,saveManualName','Unverified transfer did not use the original batch');
           await stageSave('bucket');
         })()`);
         const point=await evaluate(`(()=>{const r=$('#edit-save-content').getBoundingClientRect();return {x:r.x+r.width/2,y:r.y+r.height/2};})()`);
         await command('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[point]});
+        await command('Input.dispatchTouchEvent',{type:'touchEnd',touchPoints:[]});
+        await evaluate(`(async()=>{await waitFor(()=>saveRequests().length===1);await checkSave(true);closeEdit();})()`);
+        await evaluate(`stageSave('primary')`);
+        const primaryPoint=await evaluate(`(()=>{const r=$('#edit-save-content').getBoundingClientRect();return {x:r.x+r.width/2,y:r.y+r.height/2};})()`);
+        await command('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[primaryPoint]});
         await command('Input.dispatchTouchEvent',{type:'touchEnd',touchPoints:[]});
         await evaluate(`(async()=>{await waitFor(()=>saveRequests().length===1);await checkSave(true);closeEdit();})()`);
       }catch(cause){error=cause;}

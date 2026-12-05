@@ -2933,7 +2933,7 @@ function draftFor(game) {
   cloned.override.artwork = { ...(cloned.override.artwork || {}) };
   const bucket=manualBucket(game);
   return { game: cloned, mediaDataRoot: normalizedUiPath(snapshot.dataRoot), original: cloneEditGame(game), originalBucket: bucket, bucket, bucketEdits: 0, artworkDirty: false, artworkChanged: { cover: false, long: false, wallpaper: false }, identityDirty: false, primaryDirty: false,
-    identityBaseline: {name:editorIdentityName(game).trim(),steamId:String(formalSteamAppId(game)||'')},nameEdits:0,steamIdEdits:0,launchEdits:0 };
+    identityBaseline: {name:editorIdentityName(game).trim(),steamId:String(formalSteamAppId(game)||'')},nameEdits:0,steamIdEdits:0,launchEdits:0,primaryEdits:0 };
 }
 function canConfigureEditLaunch(game) {
   return Boolean(game?.gameDirectory&&game?.primaryExecutable&&!game.mediaOnly&&!isNativeSteamGame(game));
@@ -4306,7 +4306,7 @@ function rebaseSavedEditor(submitted,saved,refreshed,fields) {
   const nameLater=draftName()!==fields.name||submitted.nameEdits!==saved.nameEdits;
   const idLater=draftSteamId()!==fields.steamId||submitted.steamIdEdits!==saved.steamIdEdits;
   syncIdentityDraft();syncArtworkDraftToEdit();
-  const primaryLater=normalizedUiPath(submitted.game.primaryExecutable)!==normalizedUiPath(saved.game.primaryExecutable);
+  const primaryLater=submitted.primaryEdits!==saved.primaryEdits||normalizedUiPath(submitted.game.primaryExecutable)!==normalizedUiPath(saved.game.primaryExecutable);
   const bucketLater=submitted.bucket!==saved.bucket||submitted.bucketEdits!==saved.bucketEdits;
   const launchLater=submitted.launchEdits!==saved.launchEdits;
   const changed={};
@@ -4329,7 +4329,7 @@ function rebaseSavedEditor(submitted,saved,refreshed,fields) {
     submitted.nameEdits=nameLater?1:0;submitted.steamIdEdits=idLater?1:0;
     if(!nameLater)copy(submitted.game.override,refreshed.override,'name');
     if(!idLater)for(const field of ['steamId','igdbId','idCleared'])copy(submitted.game.override,refreshed.override,field);
-    if(!primaryLater){submitted.game.primaryExecutable=refreshed.primaryExecutable;submitted.game.steam=structuredClone(refreshed.steam||{});}
+    if(!primaryLater){submitted.primaryEdits=0;submitted.game.primaryExecutable=refreshed.primaryExecutable;submitted.game.steam=structuredClone(refreshed.steam||{});}
     if(!bucketLater){submitted.bucket=base.bucket;submitted.bucketEdits=0;}
     if(!launchLater){copy(submitted.game.override,refreshed.override,'launchConfiguration');submitted.launchEdits=0;}
     submitted.game.override.artworkProtection||={};
@@ -4361,7 +4361,9 @@ function editorManualIdentity(override){
   return {steamId:String(override?.steamId??''),igdbId:String(override?.igdbId??''),idCleared:override?.idCleared===true};
 }
 function editorSaveOperationVerifiable({command,arguments:args}){
-  return command==='saveManualName'||command==='saveLaunchConfiguration'||
+  return (command==='setPrimary'&&typeof args.previousExecutable==='string')||
+    (command==='saveManualName'&&typeof args.editorExpectedName==='string')||
+    (command==='saveLaunchConfiguration'&&Object.hasOwn(args,'editorExpectedLaunch'))||
     (command==='setBucket'&&typeof args.editorExpectedBucket==='string')||
     Boolean(args.editorExpectedIdentity&&(command==='clearManualSteamId'||command==='identifyOne'&&args.steamId));
 }
@@ -4374,6 +4376,16 @@ function confirmEditorSaveFeedback(intent,next,operations,refreshed){
      next?.readOnly===true||next?.dataValidationWarnings?.length||receipt?.operations!==operations.length||
      !Number.isSafeInteger(receipt.changed)||receipt.changed<1||receipt.changed>operations.length)return;
   const matches=operations.every(({command,arguments:args})=>{
+    if(command==='setPrimary'){
+      const key=normalizedUiPath(args.gameDirectory),executable=normalizedUiPath(args.executable);
+      const choice=next.config?.manualPrimary?.[key];
+      const inventory=Array.isArray(next.library?.games)?next.library.games.filter(game=>normalizedUiPath(game?.gameDirectory)===key):[];
+      return intent.draft.primaryEdits===intent.primaryEdits&&normalizedUiPath(intent.draft.game.primaryExecutable)===executable&&
+        !isNativeSteamGame(refreshed)&&!refreshed.mediaOnly&&choice?.source==='user'&&choice.locked===true&&choice.protectedFromAutomaticOverwrite===true&&
+        normalizedUiPath(choice.gameDirectory)===key&&normalizedUiPath(choice.exe)===executable&&inventory.length===1&&
+        inventory[0].status==='ready'&&inventory[0].selectionSource==='manual'&&inventory[0].selectionLocked===true&&
+        normalizedUiPath(inventory[0].primaryExecutable)===executable;
+    }
     if(command==='saveManualName')return intent.draft.nameEdits===intent.nameEdits&&draftName()===intent.name&&(refreshed.override?.name||'')===args.name;
     if(command==='setBucket'){
       const key=normalizedUiPath(args.gameDirectory),row=next.config?.manualBuckets?.[key];
@@ -4463,7 +4475,7 @@ async function persistEditDraft(onArtworkSaved,withFeedback=false) {
      operations.every(editorSaveOperationVerifiable)){
     const intent={sequence:++libraryEditorSaveFeedbackSequence,draft:submitted,epoch:editPresentationEpoch,dataRoot,
       name:submittedFields.name,nameEdits:saved.nameEdits,launchEdits:saved.launchEdits,
-      steamId:submittedFields.steamId,steamIdEdits:saved.steamIdEdits,bucketEdits:saved.bucketEdits};
+      steamId:submittedFields.steamId,steamIdEdits:saved.steamIdEdits,bucketEdits:saved.bucketEdits,primaryEdits:saved.primaryEdits};
     if(sendLibraryEditorSaveFeedback(intent.sequence,false))feedback=libraryEditorSaveFeedback=intent;
   }
   editorSaveTasks.set(key,task);editSaveInFlight=true;refreshCardOperationState();
@@ -5339,7 +5351,14 @@ document.querySelectorAll('.page-tab').forEach(tab => tab.addEventListener('clic
 $('#edit-back-button').addEventListener('click', closeEdit); $('#edit-folder').addEventListener('click', () => selectedActionGame && invoke('openFolder', { path: selectedActionGame.gameDirectory }).catch(error => showError(error, libraryNotice))); $('#artwork-cancel')?.addEventListener('click', cancelArtworkEditor); $('#artwork-save')?.addEventListener('click', confirmArtworkDraft); document.querySelectorAll('.artwork-pane[data-artwork-editable="true"]').forEach(pane => { const type = pane.dataset.artworkType; const preview = pane.querySelector('.artwork-dropzone'); preview?.addEventListener('click', () => openArtworkActionMenu(type)); preview?.addEventListener('keydown', event => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); event.stopPropagation(); openArtworkActionMenu(type); } }); });
 $('#artwork-action-close').addEventListener('click', () => closeArtworkActionMenu(true)); $('#artwork-action-search').addEventListener('click', () => artworkActionForCurrentType('search')); $('#artwork-action-replace').addEventListener('click', () => artworkActionForCurrentType('replace')); $('#artwork-action-delete').addEventListener('click', () => artworkActionForCurrentType('delete'));
 $('#artwork-search-close').addEventListener('click', cancelArtworkTask); $('#artwork-search-cancel').addEventListener('click', cancelArtworkTask); $('#identity-search-cancel').addEventListener('click', cancelIdentitySearch);
-$('#edit-primary-select').addEventListener('change', event => { if (!selectedActionGame || isNativeSteamGame(selectedActionGame) || !event.target.value) return; selectedActionGame.primaryExecutable = event.target.value; editDraft.primaryDirty = true; renderEditDraft(selectedActionGame); showNotice('主程序已暂存；点击“保存内容”才会写入配置。', false, libraryNotice); });
+$('#edit-primary-select').addEventListener('change', event => {
+  const value=event.target.value;
+  if(!selectedActionGame||!editDraft||isNativeSteamGame(selectedActionGame)||!value||normalizedUiPath(selectedActionGame.primaryExecutable)===normalizedUiPath(value))return;
+  selectedActionGame.primaryExecutable=value;
+  ++editDraft.primaryEdits;
+  editDraft.primaryDirty=normalizedUiPath(value)!==normalizedUiPath(editDraft.original.primaryExecutable);
+  renderEditDraft(selectedActionGame);showNotice('主程序已暂存；点击“保存内容”才会写入配置。',false,libraryNotice);
+});
 $('#edit-bucket-select').addEventListener('change', event => {
   if(!editDraft||!selectedActionGame||editDraft.bucket===event.target.value)return;
   ++editDraft.bucketEdits;editDraft.bucket=event.target.value;

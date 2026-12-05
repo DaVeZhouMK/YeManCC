@@ -5109,6 +5109,35 @@ static json readManualGameChange(const ProcessResult& worker,const fs::path& dir
     return receipt;
 }
 
+// A legacy or malformed reply suppresses feedback without undoing accepted work.
+static std::optional<bool> readEditorPrimaryChange(const ProcessResult& worker,const fs::path& directory,
+                                                  const fs::path& previous,const fs::path& executable) {
+    constexpr std::string_view prefix="LIBRARY_EDITOR_PRIMARY_JSON: ";
+    const auto start=worker.output.find(prefix);
+    if(worker.exitCode||worker.output.find("WORKER_OUTPUT_TRUNCATED")!=std::string::npos||start==std::string::npos||
+       (start&&worker.output[start-1]!='\n')||worker.output.find(prefix,start+prefix.size())!=std::string::npos)return std::nullopt;
+    const auto payload=start+prefix.size(),end=worker.output.find('\n',payload);
+    if(end==std::string::npos||end-payload>32768)return std::nullopt;
+    try {
+        const auto reply=json::parse(worker.output.begin()+payload,worker.output.begin()+end,nullptr,false);
+        if(!reply.is_object()||!reply.contains("schemaVersion")||!reply["schemaVersion"].is_number_integer()||reply["schemaVersion"]!=1||
+           !reply.contains("changed")||!reply["changed"].is_boolean())return std::nullopt;
+        const auto matches=[&](const char* field,const fs::path& expected){
+            const auto value=reply.find(field);
+            if(value==reply.end()||!value->is_string())return false;
+            const auto& text=value->get_ref<const std::string&>();
+            if(expected.empty())return text.empty();
+            const fs::path path(toWide(text));
+            return path.is_absolute()&&samePath(path,expected);
+        };
+        if(!matches("dataRoot",g_dataRoot)||!matches("gameDirectory",directory)||
+           !matches("previousExecutable",previous)||!matches("executable",executable))return std::nullopt;
+        const bool changed=previous.empty()||!samePath(previous,executable);
+        if(reply["changed"]!=changed)return std::nullopt;
+        return changed;
+    } catch(const std::exception&) { return std::nullopt; }
+}
+
 static bool gameRemovalFeedbackConfirmed(const ProcessResult& worker,const fs::path& directory,
                                          const json* expectedPrimary,bool manualList) {
     constexpr std::string_view prefix="LIBRARY_GAME_REMOVAL_JSON: ";
@@ -5752,7 +5781,10 @@ static json executeWorkspaceCommand(
             const auto action=jsonStringOr(operation,"command");
             auto args=operation["arguments"];args["deferSnapshot"]=true;
             auto receipt=executeWorkspaceCommand(action,args,action=="saveLaunchConfiguration"?backgroundJob:nullptr);
-            if(action=="saveManualName"&&args.contains("editorExpectedName")&&jsonBoolOr(receipt,"saved",false)){
+            if(action=="setPrimary"&&args.contains("previousExecutable")&&jsonBoolOr(receipt,"saved",false)&&
+               receipt.contains("editorPrimaryChanged")&&receipt["editorPrimaryChanged"].is_boolean()){
+                if(receipt["editorPrimaryChanged"].get<bool>())++confirmedEditorChanges;
+            }else if(action=="saveManualName"&&args.contains("editorExpectedName")&&jsonBoolOr(receipt,"saved",false)){
                 if(!jsonBoolOr(receipt,"unchanged",false))++confirmedEditorChanges;
             }else if((action=="clearManualSteamId"||(action=="identifyOne"&&!jsonStringOr(args,"steamId").empty()))&&
                      args.contains("editorExpectedIdentity")&&jsonBoolOr(receipt,"saved",false)&&
@@ -6099,11 +6131,15 @@ static json executeWorkspaceCommand(
         if(selected.is_null())throw std::runtime_error("当前游戏已不在库中，请刷新后重试");
         if(isNativeSteamRecord(selected))throw std::runtime_error("原生 Steam 主程序由安装清单管理，不能在此改写");
         const auto previous=jsonStringOr(arguments,"previousExecutable",jsonStringOr(selected,"primaryExecutable"));
-        requireSuccess(runWorker({L"--set-library-primary",L"--game-dir",directory.wstring(),L"--exe",executable.wstring(),L"--publish-primary-state",L"--expected-primary",toWide(previous)}));
+        const auto worker=runWorker({L"--set-library-primary",L"--game-dir",directory.wstring(),L"--exe",executable.wstring(),L"--publish-primary-state",L"--expected-primary",toWide(previous)});
+        requireSuccess(worker);
         // The worker publishes only this game through the same scan validator.
         // Dependent identity writes now see the new EXE without a whole-library
         // scan, discovery, or a background refresh racing the save batch.
-        return jsonBoolOr(arguments,"deferSnapshot",false)?json{{"saved",true}}:workspaceSnapshot(false);
+        if(!jsonBoolOr(arguments,"deferSnapshot",false))return workspaceSnapshot(false);
+        json saved={{"saved",true}};
+        if(const auto changed=readEditorPrimaryChange(worker,directory,fs::path(toWide(previous)),executable))saved["editorPrimaryChanged"]=*changed;
+        return saved;
     }
     if (command == "identifyOne") {
         custom_steam_library::rejectBuiltinExcludedSteamTool(arguments);

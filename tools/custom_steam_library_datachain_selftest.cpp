@@ -3902,6 +3902,18 @@ int wmain(int argc,wchar_t** argv) {
             DiscoveryProducerFixture f(p);const auto dir=f.exe.parent_path().parent_path(),next=dir/L"Alternate.exe";textFile(next,"owned alternate, never launched");auto catalog=f.catalog();catalog["games"][0]["ownerNote"]="keep";catalog["games"].push_back({{"gameDirectory",toUtf8((p/L"OtherGame").wstring())},{"primaryExecutable",toUtf8((p/L"OtherGame"/L"Other.exe").wstring())},{"status","ready"},{"ownerNote","unrelated"}});writeJsonAtomic(f.scan,catalog);fn(f,dir,next);
         };
         auto primaryCall=[&](DiscoveryProducerFixture& f,const fs::path& dir,const fs::path& next,const fs::path& expected){return f.call({L"--set-library-primary",L"--game-dir",dir.wstring(),L"--exe",next.wstring(),L"--publish-primary-state",L"--expected-primary",expected.wstring()});};
+        constexpr std::string_view primaryReceiptPrefix="LIBRARY_EDITOR_PRIMARY_JSON: ";
+        auto primaryReceipt=[&](const DiscoveryProducerFixture& f){
+            const auto start=f.output.find(primaryReceiptPrefix);check(start!=std::string::npos,"Missing primary change receipt");
+            return json::parse(f.output.substr(start+primaryReceiptPrefix.size()));
+        };
+        run("discovery-producer-primary-feedback-receipt-binds-real-change",[&](const fs::path& p){primaryFixture(p,[&](auto& f,const auto& dir,const auto& next){
+            check(primaryCall(f,dir,next,f.exe)==0,"Primary change failed");
+            check(primaryReceipt(f)==json{{"schemaVersion",1},{"dataRoot",toUtf8(f.data.wstring())},{"gameDirectory",toUtf8(dir.wstring())},
+                {"previousExecutable",toUtf8(f.exe.wstring())},{"executable",toUtf8(next.wstring())},{"changed",true}},"Wrong primary change receipt");
+            check(primaryCall(f,dir,next,next)==0&&primaryReceipt(f)["changed"]==false,"Same EXE reported a primary change");
+            check(primaryCall(f,dir,f.exe,f.exe)!=0&&f.output.find(primaryReceiptPrefix)==std::string::npos,"Stale primary reported success");
+        });});
         run("discovery-producer-primary-publishes-exact-game-before-dependent-write",[&](const fs::path& p){primaryFixture(p,[&](auto& f,const auto& dir,const auto& next){
             bootstrapPeIdentityBoundary(p);
             {
@@ -4297,8 +4309,8 @@ int wmain(int argc,wchar_t** argv) {
 
         run("discovery-producer-primary-state-write-failure-reports-and-retains-choice-for-retry",[&](const fs::path& p){primaryFixture(p,[&](auto& f,const auto& dir,const auto& next){
             const auto prior=readBinaryFile(f.scan);selftestMoveFault=[&](const auto&,const auto& to){return identityCallerPath(to)==identityCallerPath(f.scan.wstring())?DWORD{ERROR_ACCESS_DENIED}:DWORD{0};};
-            const auto code=primaryCall(f,dir,next,f.exe);selftestMoveFault={};check(code!=0&&readBinaryFile(f.scan)==prior,"Failed primary state publication falsely succeeded or lost old inventory");
-            check(loadLibraryConfig(f.data/L"config"/L"library-config.json")["manualPrimary"][canonicalPathKey(dir)]["exe"]==toUtf8(next.wstring()),"Failure discarded the user's durable primary choice");check(primaryCall(f,dir,next,f.exe)==0&&loadJsonDocument(f.scan)["games"][0]["primaryExecutable"]==toUtf8(next.wstring()),"Explicit retry could not finish a retained primary choice");
+            const auto code=primaryCall(f,dir,next,f.exe);selftestMoveFault={};check(code!=0&&readBinaryFile(f.scan)==prior&&f.output.find(primaryReceiptPrefix)==std::string::npos,"Failed primary state publication falsely succeeded or lost old inventory");
+            check(loadLibraryConfig(f.data/L"config"/L"library-config.json")["manualPrimary"][canonicalPathKey(dir)]["exe"]==toUtf8(next.wstring()),"Failure discarded the user's durable primary choice");check(primaryCall(f,dir,next,f.exe)==0&&loadJsonDocument(f.scan)["games"][0]["primaryExecutable"]==toUtf8(next.wstring())&&primaryReceipt(f)["changed"]==true,"Explicit retry could not finish a retained primary choice");
         });});
         run("discovery-producer-primary-old-full-scan-cannot-replace-new-choice",[&](const fs::path& p){primaryFixture(p,[&](auto& f,const auto& dir,const auto& next){
             LibraryScanObservation observed;const auto report=loadLibraryScanState(f.scan,&observed);const auto configPath=f.data/L"config"/L"library-config.json";auto config=loadLibraryConfig(configPath);const auto captured=config["manualPrimary"];

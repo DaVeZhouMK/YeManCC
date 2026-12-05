@@ -12942,7 +12942,7 @@ static bool publishFreshLibraryScan(const fs::path& dataRoot, const fs::path& pe
 }
 // Persist an editor's explicit primary choice and publish its exact current
 // game before dependent identity/artwork writes. No whole-library discovery.
-static void saveEditorPrimary(const fs::path& dataRoot,const fs::path& directory,const fs::path& executable,const std::string& expected){
+static json saveEditorPrimary(const fs::path& dataRoot,const fs::path& directory,const fs::path& executable,const std::string& expected){
     DataTransactionMutex transaction;
     const auto statePath=dataRoot/L"state"/L"library-scan.json",configPath=dataRoot/L"config"/L"library-config.json";
     LibraryScanObservation observation;auto state=loadLibraryScanState(statePath,&observation);
@@ -12956,13 +12956,15 @@ static void saveEditorPrimary(const fs::path& dataRoot,const fs::path& directory
     if(jsonBoolSafe(original,"steamNative",false)||jsonStringOr(original,"contentType")=="steam-native"||jsonIntCaseInsensitive(original,"nativeSteamAppId").value_or(0)>0)
         throw std::runtime_error("Native Steam primary selection is managed by its installation manifest");
     const auto previous=jsonStringOr(original,"primaryExecutable");
-    if((previous.empty()!=expected.empty())||(!previous.empty()&&canonicalPathKey(fs::path(toWide(previous)))!=canonicalPathKey(fs::path(toWide(expected)))))
+    const auto previousKey=previous.empty()?std::string{}:canonicalPathKey(fs::path(toWide(previous)));
+    const auto executableKey=canonicalPathKey(executable);
+    if(previousKey!=(expected.empty()?std::string{}:canonicalPathKey(fs::path(toWide(expected)))))
         throw std::runtime_error("Primary changed after the editor opened; refresh before saving");
     auto config=loadLibraryConfig(configPath);const auto baseline=config;
     const auto choice=config["manualPrimary"].find(canonicalPathKey(directory));
     const auto configured=choice!=config["manualPrimary"].end()&&choice->is_object()?jsonStringOr(*choice,"exe"):std::string{};
-    if(!configured.empty()&&canonicalPathKey(fs::path(toWide(configured)))!=canonicalPathKey(executable)&&
-        (expected.empty()||canonicalPathKey(fs::path(toWide(configured)))!=canonicalPathKey(fs::path(toWide(expected)))))
+    const auto configuredKey=configured.empty()?std::string{}:canonicalPathKey(fs::path(toWide(configured)));
+    if(!configuredKey.empty()&&configuredKey!=executableKey&&configuredKey!=previousKey)
         throw std::runtime_error("A newer primary choice is already saved; refresh before replacing it");
     const auto primaryKey = canonicalPathKey(directory);
     config["manualPrimary"][primaryKey] = lockedUserLibraryRecord(config["manualPrimary"].value(primaryKey, json::object()), {
@@ -13005,6 +13007,8 @@ static void saveEditorPrimary(const fs::path& dataRoot,const fs::path& directory
     std::string reason;
     if(!writeLibraryDiscoveryPlan(dataRoot,statePath,validated,reason,&observation.proof,DiscoveryOutput::LibraryState))throw std::runtime_error("Primary choice is saved, but current inventory publication must be retried: "+reason);
     appendLifecycleEvent(dataRoot,{{"type","manual-primary-selected"},{"gameDirectory",toUtf8(directory.wstring())},{"executable",toUtf8(executable.wstring())},{"locked",true},{"targetedStatePublished",true}});
+    return {{"schemaVersion",1},{"dataRoot",toUtf8(dataRoot.wstring())},{"gameDirectory",toUtf8(directory.wstring())},
+        {"previousExecutable",previous},{"executable",toUtf8(executable.wstring())},{"changed",previousKey!=executableKey}};
 }
 
 static void printLibraryScanUnavailable(const std::string& reason, bool stateCommitted = false) {
@@ -18227,8 +18231,9 @@ int wmain(int argc, wchar_t** argv) {
             }
             if(publishPrimaryState){
                 if(!expectedPrimary)throw std::runtime_error("Editor primary save requires the captured previous EXE");
-                saveEditorPrimary(dataRoot,*gameDirectory,*executable,*expectedPrimary);
-                std::cout<<"LIBRARY_PRIMARY_SAVED: "<<toUtf8(executable->wstring())<<"\nTARGETED_STATE_PUBLISHED: true\n";return 0;
+                const auto receipt=saveEditorPrimary(dataRoot,*gameDirectory,*executable,*expectedPrimary);
+                std::cout<<"LIBRARY_PRIMARY_SAVED: "<<toUtf8(executable->wstring())<<"\nTARGETED_STATE_PUBLISHED: true\n"
+                    <<"LIBRARY_EDITOR_PRIMARY_JSON: "<<receipt.dump()<<'\n';return 0;
             }
             if(expectedPrimary)throw std::runtime_error("--expected-primary requires --publish-primary-state");
             validateManualPrimaryAdmission(*gameDirectory, *executable);

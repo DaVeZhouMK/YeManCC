@@ -161,7 +161,49 @@ void checkEditorWrites(const fs::path& root) {
     writeJsonWithLocalBackup(configFile,persisted,false);
     rejectBucket(category("auto","not-in-steam"));
     check(changedBucket.at("config").at("manualBuckets").at(dirKey).at("gameDirectory")==directory,"bucket snapshot did not bind the saved row to its card");
+    const auto nextExe=root/L"Alternate.exe";
+    const json primary={{"schemaVersion",1},{"dataRoot",toUtf8(g_dataRoot.wstring())},{"gameDirectory",directory},
+        {"previousExecutable",exe},{"executable",toUtf8(nextExe.wstring())},{"changed",true}};
+    const auto line=[](const json& value){return "LIBRARY_EDITOR_PRIMARY_JSON: "+value.dump()+"\r\n";};
+    const auto read=[&](std::string output,DWORD result=0){return readEditorPrimaryChange({result,std::move(output)},root,game,nextExe);};
+    check(read("TARGETED_STATE_PUBLISHED: true\r\n"+line(primary))==true,"Valid primary receipt not accepted");
+    check(!read("TARGETED_STATE_PUBLISHED: true\n")&&!read(line(primary),2)&&!read(line(primary)+line(primary))&&
+        !read(line(primary)+"WORKER_OUTPUT_TRUNCATED")&&!read(line(primary).substr(0,line(primary).size()-2)),"Missing or malformed primary output trusted");
+    for(const auto* field:{"dataRoot","gameDirectory","previousExecutable","executable","changed"}){
+        auto foreign=primary;foreign[field]="wrong";
+        check(!read(line(foreign)),"Primary receipt accepted a foreign operation");
+    }
+    auto unchanged=primary;unchanged["previousExecutable"]=toUtf8(nextExe.wstring());unchanged["changed"]=false;
+    check(readEditorPrimaryChange({0,line(unchanged)},root,nextExe,nextExe)==false,"Same EXE was not identified as unchanged");
     std::cout<<"EDITOR_SAVE_NATIVE_WRITES_OK\n";
+}
+void checkPrimaryWrites(const fs::path& root,const fs::path& worker) {
+    g_labRoot=root;g_worker=worker;g_dataRoot=root/L"data";
+    check(fs::is_regular_file(g_worker)&&fs::create_directories(g_dataRoot),"Primary fixture requires a worker and fresh root");
+    check(SetEnvironmentVariableW(L"YEMAN_STEAM_BIG_PICTURE_DATA_ROOT",g_dataRoot.c_str())!=FALSE,"Cannot isolate primary worker data");
+    std::ofstream(g_dataRoot/L"data-root.json")<<json{{"schemaVersion",1},{"dataRoot",toUtf8(g_dataRoot.wstring())}}.dump();
+    const auto directory=root/L"Game",old=directory/L"Game.exe",next=directory/L"Alternate.exe";
+    fs::create_directories(directory);
+    std::ofstream(old)<<"fixture only";std::ofstream(next)<<"fixture only";
+    const auto dir=toUtf8(directory.wstring()),oldExe=toUtf8(old.wstring()),newExe=toUtf8(next.wstring());
+    const auto inventory=g_dataRoot/L"state"/L"library-scan.json";
+    writeJsonWithLocalBackup(inventory,{{"schemaVersion",1},{"games",json::array({
+        {{"gameDirectory",dir},{"primaryExecutable",oldExe},{"status","ready"}}
+    })}},false);
+    const auto save=[&](const std::string& previous,const std::string& executable){return executeWorkspaceCommand("saveEditor",
+        {{"operations",json::array({{{"command","setPrimary"},{"arguments",{{"gameDirectory",dir},{"executable",executable},{"previousExecutable",previous}}}}})}});};
+    const auto saved=save(oldExe,newExe);
+    check(saved.at("editorSaveFeedback")==json{{"operations",1},{"changed",1}},"Real Worker change was not accepted by Host");
+    const auto key=toUtf8(normalizedPathKey(directory));
+    const auto& lock=saved.at("config").at("manualPrimary").at(key);
+    const auto& row=saved.at("library").at("games").at(0);
+    check(lock.at("exe")==newExe&&lock.at("locked")==true&&lock.at("protectedFromAutomaticOverwrite")==true&&
+        row.at("primaryExecutable")==newExe&&row.at("selectionSource")=="manual"&&row.at("selectionLocked")==true,"Primary readback not locked on both sides");
+    check(!save(newExe,newExe).contains("editorSaveFeedback"),"Same primary sounded");
+    const auto original=readText(inventory,64*1024,true);
+    bool refused=false;try{(void)save(oldExe,oldExe);}catch(const std::runtime_error&){refused=true;}
+    check(refused&&readText(inventory,64*1024,true)==original,"Stale primary save changed the inventory");
+    std::cout<<"EDITOR_PRIMARY_REAL_WORKER_WRITES_OK\n";
 }
 void checkLaunchFileWrites(const fs::path& root) {
     const auto game=root/L"game.exe", script=root/L"StartGame.vbs";
@@ -723,6 +765,9 @@ int wmain(int argc,wchar_t** argv) {
     const bool childMode=argc==4&&std::wstring_view(argv[1])==L"--wire-child";
     try {
         if(childMode)return child(fs::absolute(argv[2]),std::stoul(argv[3]));
+        if(argc==4&&std::wstring_view(argv[1])==L"--primary-writes"){
+            checkPrimaryWrites(fs::absolute(argv[2]),fs::absolute(argv[3]));return 0;
+        }
         if(argc==3&&std::wstring_view(argv[1])==L"--editor-writes"){
             g_labRoot=fs::absolute(argv[2]);
             check(fs::create_directory(g_labRoot),"editor write fixture requires a fresh root");
