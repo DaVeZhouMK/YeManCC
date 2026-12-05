@@ -486,6 +486,9 @@ class Runtime {
    const auto launch=result.find("joyLaunchSubmitted");
    const bool submittedJoy=m==Mode::Auto&&!context.desktopOnly&&d.on&&launch!=result.end()&&*launch==true;
    if(launch!=result.end())result.erase(launch);
+   const auto feed=result.find("exclusiveFeedStarted");
+   const bool submittedDesktop=m==Mode::Auto&&context.exclusiveDesktop&&d.on&&feed!=result.end()&&*feed==true;
+   if(feed!=result.end())result.erase(feed);
    // Re-observe after bounded provider IO.
    Context latest;
    const bool stillCurrent=current(&latest);
@@ -495,6 +498,18 @@ class Runtime {
     expired(std::move(result));continue;
    }
    const auto sameRequest=[&]{return !stopping.load()&&revision.load()==rev&&selected.load()==m&&backendEpoch.load()==readEpoch;};
+   if(!stillCurrent&&submittedDesktop&&!guard&&sameRequest()&&confirmedReceipt(result)&&result.value("on",false)&&
+      result.value("backend",std::string{})=="ymcc"&&result.value("provider",std::string{})=="ymcc"&&
+      !result.value("desktopVirtualBlocked",false)&&deps.retainConfirmedState){
+    const auto live=deps.observe();
+    // A newly armed feed still owns the pad across a focus-only change.
+    // Let the next decision stop it through the normal pre-action fence.
+    if(sameRequest()&&sameForegroundProviderOwner(context,live)&&
+       (decide(m,live).on||hasConfirmedFocusRelease(m,live))&&deps.retainConfirmedState(result)){
+     confirmedState=std::move(result);confirmedStateEpoch=readEpoch;joyHoldOnly=false;
+     first=true;desktopProviderAvailable();continue;
+    }
+   }
    const bool confirmedJoyLaunch=submittedJoy&&confirmedReceipt(result)&&result.value("on",false);
    if(!stillCurrent&&submittedJoy&&!guard&&sameRequest()&&(confirmedJoyLaunch||!result.value("stateKnown",false))&&
       result.value("backend",std::string{})=="joyxoff"&&result.value("provider",std::string{})=="ymcc"&&

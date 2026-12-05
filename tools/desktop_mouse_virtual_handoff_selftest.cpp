@@ -45,8 +45,9 @@ static Result set(const char*,bool on,void(*)()){
     if(on||failStop.load())return {false};joyRunning=false;return {true};
 }
 }
-static json mouseModeStateLocked(){return {{"on",ymccHeld.load()||joyRunning.load()},
-    {"stateKnown",!g_desktopMouseTakeover.view().pending()}, {"controlAllowed",false}, {"backend","ymcc"}};}
+static json mouseModeStateLocked(){return {{"ok",true},{"on",ymccHeld.load()||joyRunning.load()},
+    {"stateKnown",!g_desktopMouseTakeover.view().pending()}, {"controlAllowed",!g_desktopMouseTakeover.view().owned()},
+    {"backend","ymcc"},{"provider","ymcc"}};}
 struct NativeDesktopMouseRequest {
     static constexpr int kFresh=1,kOutputClaimed=2;
     std::wstring reader;
@@ -2034,6 +2035,72 @@ static void testPostApplyFocusReturn(bool rejectedUp,bool rejectedJoy){
         "fallback return keeps its truthful cleanup receipt and closes output");
     g_nativeDesktopMouseRequest={};ymccHeld=failUp=failStop=false;
 }
+static void testSubmittedExclusiveFeedReconcilesFocus(bool leaveGame,int powerLoss){
+    Context desktop;
+    desktop.window=1;desktop.pid=2;desktop.created=3;desktop.identityKnown=desktop.desktop=true;
+    desktop.desktopOnly=desktop.exclusiveDesktop=true;desktop.exclusiveInput=2;
+    const auto claim=std::make_shared<NativeDesktopMouseRequest>();
+    claim->input=NativeDesktopMouseRequest::kOutputClaimed;
+    g_nativeDesktopMouseRequest=claim;g_nativeDesktopMouseRefreshed=claim;
+    g_mousePolicyMode=1;
+    const auto before=observedReturns.load();
+    std::atomic<int> phase{0};
+    std::atomic<unsigned> starts{0},stops{0},withdrawals{0},retiredStops{0};
+    Runtime worker;
+    Deps deps;
+    const auto receipt=[](bool on){return Json{{"ok",true},{"on",on},{"stateKnown",true},
+        {"controlAllowed",true},{"provider","ymcc"},{"backend","ymcc"}};};
+    deps.observe=[&]{
+        auto c=desktop;
+        switch(phase.load()){
+        case 1:c.window=2;c.pid=3;c.created=4;c.game=true;c.desktop=false;break;
+        case 2:c.window=3;c.foregroundPending=true;c.identityKnown=false;break;
+        case 3:c.powerReady=false;break;
+        }
+        return c;
+    };
+    deps.apply=[&](bool on,const auto& valid){
+        if(!on&&leaveGame&&phase==1&&!retiredStops){
+            phase=2;worker.foregroundChanged();
+            if(!valid()){
+                ++retiredStops;
+                return Json{{"ok",false},{"reason","foreground_changed"},{"mutated",false}};
+            }
+        }
+        if(!valid())return Json{{"ok",false},{"reason","foreground_changed"},{"mutated",false}};
+        if(!on){
+            if(g_desktopMouseFeeding.exchange(false)){++stops;desktopMouseStopAndReturn(true);}
+            return receipt(false);
+        }
+        if(g_desktopMouseFeeding.exchange(true))return receipt(true);
+        ++starts;ymccEmitting=ymccHeld=true;
+        phase=1;worker.foregroundChanged();
+        const auto losePower=[&]{phase=3;currentFeedAuthority=false;worker.foregroundChanged();};
+        auto result=settleEnable("ymcc",claim,[&]{if(powerLoss==1)losePower();return valid();});
+        if(powerLoss==1&&!ymccEmitting){g_desktopMouseFeeding=false;g_nativeDesktopMouseRequest={};}
+        if(powerLoss==2)losePower();
+        return result;
+    };
+    deps.release=[&]{++withdrawals;g_desktopMouseFeeding=false;if(g_nativeDesktopMouseRequest.load())desktopMouseStopAndReturn(true);return receipt(false);};
+    deps.retainConfirmedState=[&](const Json& r){return r.value("on",false)?desktopMouseRetainExclusiveFeed(claim):!g_desktopMouseFeeding;};
+    worker.start(std::move(deps),Mode::Auto);
+    if(leaveGame){
+        need(until([&]{return retiredStops||observedReturns!=before;})&&retiredStops==1&&
+            g_desktopMouseFeeding&&ymccEmitting&&ymccHeld&&observedReturns==before,
+            "a freshly armed exclusive feed must not be returned before the fenced game stop");
+        need(until([&]{return worker.state().value("foregroundWindow",std::string{})=="3";})&&
+            starts==1&&!withdrawals&&g_nativeDesktopMouseRequest.load()==claim&&claim->input==NativeDesktopMouseRequest::kOutputClaimed&&
+            !worker.state().contains("exclusiveFeedStarted"),
+            "unresolved desktop return preserves the original claim without re-arming");
+        phase=1;worker.foregroundChanged();
+    }
+    const auto reason=powerLoss?"power_not_ready":"game_foreground";
+    need(until([&]{return worker.state().value("policyReason",std::string{})==reason;})&&
+        starts==1&&stops==(powerLoss?0u:1u)&&withdrawals==(powerLoss?1u:0u)&&observedReturns==before+1&&
+        !ymccEmitting&&!ymccHeld,"stable game uses the fenced stop; power loss uses immediate withdrawal");
+    worker.stop();
+    g_nativeDesktopMouseRequest={};g_nativeDesktopMouseRefreshed={};g_mousePolicyMode=0;currentFeedAuthority=true;
+}
 static void testFallbackReturnBoundaries(){
     for(unsigned route:{0u,1u,2u,3u,4u}){
         auto claim=std::make_shared<NativeDesktopMouseRequest>();
@@ -2118,6 +2185,8 @@ int main(){try{
     testUnselectedLeaseReturn();
     testStaleEnableReturnsWithPendingUp();
     testNativeReconcilesSubmittedAutoJoyLaunch();
+    testSubmittedExclusiveFeedReconcilesFocus(true,0);
+    for(int powerLoss:{0,1,2})testSubmittedExclusiveFeedReconcilesFocus(false,powerLoss);
     for(bool up:{true,false})for(bool joy:{false,true})testPostApplyFocusReturn(up,joy);
     testFallbackReturnBoundaries();
     mousePresentationFixture::test();

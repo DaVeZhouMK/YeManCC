@@ -72105,7 +72105,10 @@ static json mouseModeApplyState(bool enabled,const std::function<bool()>& stillV
     // Creation and liveness are separate. The policy worker reconciles a
     // submitted Auto start even if the first process readback was unknown.
     const bool reconcileJoyLaunch=joyLaunchSubmitted&&g_mousePolicyMode.load(std::memory_order_acquire)==1;
-    if (enabled && (targetChanged || virtualChanged || (foregroundChanged&&!reconcileJoyLaunch))) {
+    // An armed Auto feed can survive focus churn only while its original claim is current.
+    const bool reconcileDesktopStart=enabled&&!targetChanged&&!virtualChanged&&!exclusiveFeedUnchanged&&
+        g_mousePolicyMode.load(std::memory_order_acquire)==1&&desktopMouseRetainExclusiveFeed(exclusiveClaim);
+    if (enabled && (targetChanged || virtualChanged || (foregroundChanged&&!reconcileJoyLaunch&&!reconcileDesktopStart))) {
         if(!targetChanged&&!virtualChanged&&exclusiveFeedUnchanged&&desktopMouseRetainExclusiveFeed(exclusiveClaim)){
             auto retired=requestRetired();retired["exclusiveFeedUnchanged"]=true;return retired;
         }
@@ -72130,6 +72133,7 @@ static json mouseModeApplyState(bool enabled,const std::function<bool()>& stillV
     }
     auto state = mouseModeStateLocked();
     if(reconcileJoyLaunch)state["joyLaunchSubmitted"]=true;
+    if(reconcileDesktopStart)state["exclusiveFeedStarted"]=true;
     if(joyEnableUnchanged)state["joyEnableUnchanged"]=true;
     if(exclusiveFeedUnchanged)state["exclusiveFeedUnchanged"]=true;
     const bool actual = backend == "joyxoff" ? state.value("joyxoffOn", false) : state.value("ymccOn", false);
