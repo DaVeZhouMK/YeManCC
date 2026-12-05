@@ -2466,36 +2466,40 @@ function handleIdentitySearchGamepadKey(event) {
 function handleModalGamepadKey(event) {
   const modal = activeWorkspaceModal();
   if (!modal) return false;
+  const key = event.key;
+  const active = document.activeElement;
+  // DOM focus can still belong to the covered editor or library.
+  if ((key === 'Enter' || key === ' ') && (!modal.contains(active) || !workspaceInputTarget(active))) {
+    event.preventDefault(); event.stopPropagation();
+    return true;
+  }
   if (modal.id === 'artwork-action-modal' && handleArtworkActionGamepadKey(event)) return true;
   if (modal.id === 'identity-search-modal' && handleIdentitySearchGamepadKey(event)) return true;
-  const key = event.key;
   if (['ArrowUp','ArrowDown','ArrowLeft','ArrowRight'].includes(key)) {
     event.preventDefault(); event.stopPropagation();
-    const active = document.activeElement;
     if (active?.classList?.contains('artwork-candidate') && moveArtworkCandidateFocus(active, key)) return true;
     if (modal.id === 'edit-modal') return moveEditModalFocus(key);
     return moveContainerFocus(modal, key);
   }
   if (key === 'Enter' || key === ' ') {
-    const active = document.activeElement;
     if(event.workspaceAction&&modal.id==='confirm-modal'&&active?.id==='confirm-confirm'&&confirmReturnFocus?.onUserAccept){
       event.preventDefault();event.stopPropagation();
-      if(workspaceInputTarget(active))closeConfirm(true,true);
+      closeConfirm(true,true);
       return true;
     }
     if(event.workspaceAction&&modal.id==='edit-launch-modal'&&active?.id==='edit-launch-main'&&editLaunchMenu?.fileState==='missing'){
       event.preventDefault();event.stopPropagation();
-      if(workspaceInputTarget(active))void performEditLaunchFile('createLaunchFile',workspaceFeedbackTarget(active));
+      void performEditLaunchFile('createLaunchFile',workspaceFeedbackTarget(active));
       return true;
     }
     if(event.workspaceAction&&modal.id==='edit-modal'&&active?.id==='edit-save-content'){
       event.preventDefault();event.stopPropagation();
-      if(workspaceInputTarget(active))void saveEditorContent(workspaceFeedbackTarget(active));
+      void saveEditorContent(workspaceFeedbackTarget(active));
       return true;
     }
     if(event.workspaceAction&&modal.id==='edit-modal'&&active?.id==='edit-add-to-steam'){
       event.preventDefault();event.stopPropagation();
-      if(workspaceInputTarget(active))void joinEditedGameToSteam(workspaceFeedbackTarget(active));
+      void joinEditedGameToSteam(workspaceFeedbackTarget(active));
       return true;
     }
     if (modal.id === 'edit-modal' && active?.matches?.('.artwork-dropzone[data-artwork-editable="true"]')) {

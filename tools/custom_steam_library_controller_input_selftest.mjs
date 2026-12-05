@@ -549,10 +549,36 @@ try {
     check(changes.length===4&&editDraft.bucket===value&&!state.open,'Keyboard Enter did not select its focused option');
     check(!fixtureCalls.slice(requests).some(call=>['saveEditor','mediaEdit','setBucket'].includes(call.command)),'Dropdown feedback caused a configuration write');
     select.removeEventListener('change',record);closeEdit();await frames();`;
+  const coveredEditorOwnership = `
+    await resetEditor();
+    const modal=$('#confirm-modal'), underlying=$('#edit-back-button');
+    const feedback=action=>{
+      lastDirectionalActionAt=0;
+      const event=new CustomEvent('workspace-action',{detail:action});
+      event.ymccFeedback=0;window.dispatchEvent(event);return event.ymccFeedback;
+    };
+    focusWorkspaceElement(underlying);
+    const pending=askConfirm('Fixture cover','The editor must not receive A behind this dialog');
+    await frames();
+    focusWorkspaceElement(underlying);
+    check(activeWorkspaceModal()===modal&&document.activeElement===underlying,'Fixture did not retain a covered editor focus');
+    const rejected=feedback('accept');
+    check(rejected===0&&activeWorkspaceModal()===modal&&editorOpen(),
+      'Covered editor accepted A: result='+rejected+' editorOpen='+editorOpen()+' modal='+activeWorkspaceModal()?.id);
+    window.dispatchEvent(new CustomEvent('workspace-action',{detail:'accept'}));
+    check(activeWorkspaceModal()===modal&&editorOpen(),'A without a feedback request bypassed input ownership');
+    check(feedback('navigate-up')===1&&document.activeElement===$('#confirm-confirm'),'Direction did not reach the visible confirm button with one navigation result');
+    check(feedback('accept')===0&&await pending===true&&editorOpen(),'Visible confirmation did not preserve its operation and deferred-feedback contract');
+    await frames();
+    check(document.activeElement===underlying,'Closing the dialog did not restore the editor target');
+    check(feedback('accept')===4&&!editorOpen(),'The now-current target did not own its dismissal feedback');
+    await frames();`;
   await command('Emulation.setDeviceMetricsOverride',{width:1280,height:720,deviceScaleFactor:1,mobile:false});
   await test('workspace-dropdown-owns-input-and-draft-at-720p',dropdownOwnership);
+  await test('workspace-covered-editor-rejects-accept-at-720p',coveredEditorOwnership);
   await command('Emulation.setDeviceMetricsOverride',{width:1280,height:800,deviceScaleFactor:1,mobile:false});
   await test('workspace-dropdown-owns-input-and-draft-at-800p',dropdownOwnership);
+  await test('workspace-covered-editor-rejects-accept-at-800p',coveredEditorOwnership);
   await command('Emulation.clearDeviceMetricsOverride');
   await test('A-enters-AppID-input-and-blur-relocks', `
     await resetEditor();focusWorkspaceElement($('#identity-steam-id'));routeWorkspaceAction('accept');
