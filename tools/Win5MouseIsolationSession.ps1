@@ -73,7 +73,7 @@ function Get-LogUtcMs($Time,[int]$Bias){
     ([DateTimeOffset]::new([datetime]::SpecifyKind($local,[DateTimeKind]::Unspecified),[timespan]::FromMinutes(-$Bias))).ToUnixTimeMilliseconds()
 }
 
-function Read-LeaseReturn($Path,$Native,$Auto,$Game,$Candidate,[int]$Bias,[long]$OffsetLow,[long]$OffsetHigh){
+function Read-DesktopLeaseRows($Path,$Native,[int]$Bias,[long]$OffsetLow,[long]$OffsetHigh){
     $leases=[Collections.Generic.List[object]]::new()
     $zip=[IO.Compression.ZipFile]::OpenRead((Get-Item -LiteralPath $Path).FullName)
     try {
@@ -93,33 +93,32 @@ function Read-LeaseReturn($Path,$Native,$Auto,$Game,$Candidate,[int]$Bias,[long]
                         $row.desktopMouseBackend -cne 'ymcc'){continue}
                     $ms=Get-LogUtcMs $row.time $Bias
                     if($null -eq $ms){return @{state='LOG_UNQUALIFIED'}}
-                    $low=$ms-$OffsetHigh-32
-                    $high=$ms-$OffsetLow+32
-                    if($low -ge $Auto.modeAcknowledgedTick -and $high -lt $Game.endTick){
-                        $leases.Add(@{row=$row;low=$low;high=$high})
-                    } elseif($high -ge $Auto.modeAcknowledgedTick -and $low -lt $Game.endTick){
-                        return @{state='LEASE_TIME_AMBIGUOUS'}
-                    }
+                    $leases.Add(@{row=$row;low=$ms-$OffsetHigh-32;high=$ms-$OffsetLow+32})
                 }
             } finally {$reader.Dispose()}
         }
     } finally {$zip.Dispose()}
-    $on=@($leases | Where-Object {$_.row.phase -ceq 'config-cycle-accepted'})
-    $off=@($leases | Where-Object {$_.row.phase -ceq 'config-returned'})
-    if($on.Count -ne 1 -or $off.Count -ne 1){return @{state='NO_UNIQUE_LEASE_PAIR'}}
-    if($on[0].high -ge $Auto.endTick -or $off[0].low -lt $Game.modeAcknowledgedTick -or $off[0].high -ge $Candidate.lastChangedTick){
-        return @{state='LEASE_OR_RAW_ORDER_UNQUALIFIED'}
+    @{state='LEASE_ROWS_READ';rows=$leases}
+}
+
+function Select-LeaseWindow($Rows,[long]$Start,[long]$End){
+    $overlap=@($Rows | Where-Object {$_.high -ge $Start -and $_.low -lt $End})
+    if(@($overlap | Where-Object {$_.low -lt $Start -or $_.high -ge $End}).Count){
+        return @{state='LEASE_TIME_AMBIGUOUS'}
     }
-    $a=$on[0].row; $b=$off[0].row
+    @{state='LEASE_ROWS_READ';rows=$overlap}
+}
+
+function Test-LeasePair($a,$b,[string]$Instance){
     if(!(Is-Unsigned $a.edge) -or !$a.edge -or $a.edge -ne $b.edge -or
         !(Is-Unsigned $a.producerPowerGeneration) -or $a.producerPowerGeneration -ne $b.producerPowerGeneration -or
         $a.powerGeneration -ne $a.producerPowerGeneration -or $b.powerGeneration -ne $b.producerPowerGeneration -or
         !$a.sourceRoot -or !$b.sourceRoot -or ![string]::Equals($a.sourceRoot,$b.sourceRoot,[StringComparison]::OrdinalIgnoreCase)){
-        return @{state='LEASE_IDENTITY_UNQUALIFIED'}
+        return 'LEASE_IDENTITY_UNQUALIFIED'
     }
     foreach($row in @($a,$b)){
-        if(@($row.ownedPaths | Where-Object {[string]::Equals($_,$Candidate.instanceId,[StringComparison]::OrdinalIgnoreCase)}).Count -ne 1){
-            return @{state='COLLECTION_NOT_IN_LEASE'}
+        if(@($row.ownedPaths | Where-Object {[string]::Equals($_,$Instance,[StringComparison]::OrdinalIgnoreCase)}).Count -ne 1){
+            return 'COLLECTION_NOT_IN_LEASE'
         }
     }
     $hidden=$a.hiddenConfigurationEvidence; $returned=$b.returnConfigurationEvidence
@@ -129,10 +128,63 @@ function Read-LeaseReturn($Path,$Native,$Auto,$Game,$Candidate,[int]$Bias,[long]
         $returned.schema -ne 1 -or $returned.snapshotRead -isnot [bool] -or !$returned.snapshotRead -or
         $returned.selectedPathsComplete -isnot [bool] -or !$returned.selectedPathsComplete -or
         $returned.selectedConfiguration -cne 'no-filter-for-selected-paths' -or $returned.ownedEntriesCurrentlyAbsent -cne 'yes'){
-        return @{state='LEASE_CONFIGURATION_UNQUALIFIED'}
+        return 'LEASE_CONFIGURATION_UNQUALIFIED'
     }
+    'LEASE_PAIR_MATCHED'
+}
+
+function Read-LeaseReturn($Rows,$Auto,$Game,$Candidate){
+    $window=Select-LeaseWindow $Rows $Auto.modeAcknowledgedTick $Game.endTick
+    if($window.state -cne 'LEASE_ROWS_READ'){return $window}
+    $on=@($window.rows | Where-Object {$_.row.phase -ceq 'config-cycle-accepted'})
+    $off=@($window.rows | Where-Object {$_.row.phase -ceq 'config-returned'})
+    if($on.Count -ne 1 -or $off.Count -ne 1){return @{state='NO_UNIQUE_LEASE_PAIR'}}
+    if($on[0].high -ge $Auto.endTick -or $off[0].low -lt $Game.modeAcknowledgedTick -or $off[0].high -ge $Candidate.lastChangedTick){
+        return @{state='LEASE_OR_RAW_ORDER_UNQUALIFIED'}
+    }
+    $a=$on[0].row
+    $match=Test-LeasePair $a $off[0].row $Candidate.instanceId
+    if($match -cne 'LEASE_PAIR_MATCHED'){return @{state=$match}}
     @{state='MATCHED_LEASE_RETURN_AND_LATER_RAW_REPORT';edge=$a.edge;powerGeneration=$a.producerPowerGeneration;
         returnLatestPossibleTick=$off[0].high;lastChangedReportTick=$Candidate.lastChangedTick}
+}
+
+function Read-LeaseRoundTrip($Rows,$Before,$Auto,$Game,$Desktop,$After,$Candidate){
+    if(!$Candidate.finalChangedTick){return @{state='NO_MATCHED_FINAL_RAW_COLLECTION'}}
+    # Switching Auto and Off happens before acknowledging the prompt. For
+    # game and Explorer focus, the prompt instead precedes the focus change.
+    $windows=@(
+        @{start=$Before.endTick;end=$Auto.endTick;phase='config-cycle-accepted'},
+        @{start=$Game.modeAcknowledgedTick;end=$Game.endTick;phase='config-returned'},
+        @{start=$Desktop.modeAcknowledgedTick;end=$Desktop.endTick;phase='config-cycle-accepted'},
+        @{start=$Desktop.endTick;end=$After.endTick;phase='config-returned'}
+    )
+    $interval=Select-LeaseWindow $Rows $Before.endTick $After.endTick
+    if($interval.state -cne 'LEASE_ROWS_READ'){return $interval}
+    $orderedRows=[Collections.Generic.List[object]]::new()
+    foreach($bounds in $windows){
+        $part=Select-LeaseWindow $interval.rows $bounds.start $bounds.end
+        if($part.state -cne 'LEASE_ROWS_READ'){return $part}
+        if($part.rows.Count -ne 1 -or $part.rows[0].row.phase -cne $bounds.phase){return @{state='NO_UNIQUE_ROUND_TRIP'}}
+        $orderedRows.Add($part.rows[0])
+    }
+    if($interval.rows.Count -ne $orderedRows.Count){return @{state='NO_UNIQUE_ROUND_TRIP'}}
+    for($i=0;$i -lt 4;$i+=2){
+        $match=Test-LeasePair $orderedRows[$i].row $orderedRows[$i+1].row $Candidate.instanceId
+        if($match -cne 'LEASE_PAIR_MATCHED'){return @{state=$match}}
+    }
+    $a=$orderedRows[0].row; $b=$orderedRows[2].row
+    if($a.edge -ge $b.edge -or $a.producerPowerGeneration -ne $b.producerPowerGeneration -or
+        ![string]::Equals($a.sourceRoot,$b.sourceRoot,[StringComparison]::OrdinalIgnoreCase)){
+        return @{state='LEASE_IDENTITY_UNQUALIFIED'}
+    }
+    if($orderedRows[1].high -ge $Candidate.lastChangedTick -or $orderedRows[3].high -ge $Candidate.finalChangedTick){
+        return @{state='LEASE_OR_RAW_ORDER_UNQUALIFIED'}
+    }
+    @{state='MATCHED_CONFIG_ROUND_TRIP_WITH_RAW_REPORTS';firstEdge=$a.edge;secondEdge=$b.edge;
+        powerGeneration=$a.producerPowerGeneration;gameReturnLatestPossibleTick=$orderedRows[1].high;
+        gameLastChangedReportTick=$Candidate.lastChangedTick;finalReturnLatestPossibleTick=$orderedRows[3].high;
+        finalLastChangedReportTick=$Candidate.finalChangedTick}
 }
 
 $offline=Join-Path $PackageDirectory 'Offline'
@@ -251,6 +303,7 @@ $report=@{state='CLOCK_UNQUALIFIED';rows=@();knownOn=0;exclusiveClaimed=0;knownO
 $gameReport=@{state='CLOCK_UNQUALIFIED';rows=@();confirmedGameYield=0}
 $returnReport=@{state='CLOCK_UNQUALIFIED';rows=@();knownOn=0;exclusiveClaimed=0;knownOff=0}
 $leaseReturn=@{state='CLOCK_UNQUALIFIED'}
+$leaseRoundTrip=$leaseReturn
 if($offsetHigh-$offsetLow -le 100 -and $null -ne $native.timeZoneBiasMinutes -and
     [string]$native.timeZoneBiasMinutes -match '^-?[0-9]{1,4}$'){
     $bias=[int]$native.timeZoneBiasMinutes
@@ -269,9 +322,17 @@ if($offsetHigh-$offsetLow -le 100 -and $null -ne $native.timeZoneBiasMinutes -an
     if($gameScenario){
         $gameReport=Read-ProviderWindow $rows $observation.phases.'game-foreground' $offsetLow $offsetHigh $true
         $returnReport=Read-ProviderWindow $rows $observation.phases.'desktop-return' $offsetLow $offsetHigh $true
-        $leaseReturn=if($session.backend -cne 'ymcc'){@{state='NOT_APPLICABLE'}}
-            elseif(!$observation.leaseJoinCandidate){@{state='NO_MATCHED_RAW_COLLECTION'}}
-            else{Read-LeaseReturn $LogZip $native $auto $observation.phases.'game-foreground' $observation.leaseJoinCandidate $bias $offsetLow $offsetHigh}
+        if($session.backend -cne 'ymcc'){$leaseReturn=$leaseRoundTrip=@{state='NOT_APPLICABLE'}}
+        elseif(!$observation.leaseJoinCandidate){$leaseReturn=$leaseRoundTrip=@{state='NO_MATCHED_RAW_COLLECTION'}}
+        else{
+            $leases=Read-DesktopLeaseRows $LogZip $native $bias $offsetLow $offsetHigh
+            if($leases.state -cne 'LEASE_ROWS_READ'){$leaseReturn=$leaseRoundTrip=$leases}
+            else{
+                $game=$observation.phases.'game-foreground'
+                $leaseReturn=Read-LeaseReturn $leases.rows $auto $game $observation.leaseJoinCandidate
+                $leaseRoundTrip=Read-LeaseRoundTrip $leases.rows $before $auto $game $observation.phases.'desktop-return' $after $observation.leaseJoinCandidate
+            }
+        }
     }
 }
 $result=[ordered]@{status='SAME_PROCESS_CAPTURE_AND_LOG';commit=$package.commit;pid=$native.pid;provider=$report;
@@ -284,6 +345,7 @@ if($gameScenario){
     $result.gameForeground=@{provider=$gameReport;xinput=$observation.gameForeground.xinput;rawInput=$observation.gameForeground.rawInput}
     $result.desktopReturn=@{provider=$returnReport;xinput=$observation.desktopReturn.xinput;rawInput=$observation.desktopReturn.rawInput}
     $result.leaseReturn=$leaseReturn
+    $result.leaseRoundTrip=$leaseRoundTrip
     $result.physicalReturn='NOT_DETERMINED'
 }
 $result | ConvertTo-Json -Depth 10

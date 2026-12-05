@@ -30,6 +30,7 @@ $cases = @(
     @{ name = 'identity-same'; game = $true; identity = $true; collection = 'SAME_WINDOWS_COLLECTION_OBSERVED' }
     @{ name = 'identity-different-path'; game = $true; identity = $true; collection = 'DIFFERENT_WINDOWS_COLLECTION_OBSERVED' }
     @{ name = 'identity-different-instance'; game = $true; identity = $true; collection = 'DIFFERENT_WINDOWS_COLLECTION_OBSERVED' }
+    @{ name = 'identity-final-different-instance'; game = $true; identity = $true; collection = 'SAME_WINDOWS_COLLECTION_OBSERVED'; finalCollection = 'DIFFERENT_WINDOWS_COLLECTION_OBSERVED' }
     @{ name = 'identity-unavailable'; game = $true; identity = $true; collection = 'UNKNOWN'; collectionState = 'IDENTITY_UNAVAILABLE' }
     @{ name = 'identity-multiple'; game = $true; identity = $true; collection = 'UNKNOWN'; collectionState = 'MULTIPLE_REPORTING_LIFETIMES' }
     @{ name = 'identity-missing'; game = $true; identity = $true; rejects = $true }
@@ -142,6 +143,7 @@ foreach ($case in $cases) {
             foreach ($inputRow in $inputs) {
                 $id = $inputRow.device
                 $identity = @{ event='identity'; ms=$inputRow.ms; device=$id; status='resolved'; interfacePath='\\?\HID#A'; instanceId='HID\A\1' }
+                if ($id -eq 3 -and $name -eq 'identity-final-different-instance') { $identity.instanceId = 'HID\A\2' }
                 if ($id -eq 2) {
                     $identity.interfacePath = '\\?\hid#a'; $identity.instanceId = 'hid\a\1'
                     if ($name -eq 'identity-different-path') { $identity.interfacePath = '\\?\HID#B' }
@@ -186,7 +188,7 @@ foreach ($case in $cases) {
     if ($case.identity -and !$case.rejects -and ($v.rawCollections.state -cne 'WINDOWS_COLLECTIONS_ONLY' -or
         $v.rawCollections.phases.'game-foreground'.comparedToBeforeOff -cne $case.collection -or
         ($case.collectionState -and $v.rawCollections.phases.'game-foreground'.state -cne $case.collectionState) -or
-        $v.rawCollections.phases.'after-off'.comparedToBeforeOff -cne 'SAME_WINDOWS_COLLECTION_OBSERVED' -or
+        $v.rawCollections.phases.'after-off'.comparedToBeforeOff -cne ($case.finalCollection ?? 'SAME_WINDOWS_COLLECTION_OBSERVED') -or
         $v.leaseJoinCandidate -or ($out -join "`n") -cmatch 'interfacePath|instanceId')) { throw "Wrong collection readback: $name ($out)" }
 }
 "WIN5_MOUSE_CROSSING_READER_SELFTEST PASS ($($cases.Count)/$($cases.Count))"

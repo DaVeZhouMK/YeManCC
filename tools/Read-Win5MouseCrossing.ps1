@@ -276,6 +276,10 @@ try {
             $result.leaseJoinCandidate = @{
                 instanceId=$lifetimes[$id].identity.instanceId;lastChangedTick=$game.rawInput.deviceCounts[$id].lastChangedTick
             }
+            if ($collections['after-off'].comparedToBeforeOff -ceq 'SAME_WINDOWS_COLLECTION_OBSERVED') {
+                $finalId = $collections['after-off'].device
+                $result.leaseJoinCandidate.finalChangedTick=$after.rawInput.deviceCounts[$finalId].lastChangedTick
+            }
         }
         $result.scope = 'Operator-marked game and desktop windows. Windows collection readback does not bind a physical pad to the YMCC lease, prove focus continuity, or establish isolation.'
     }
