@@ -61541,6 +61541,14 @@ static bool nativeDesktopMouseSameRoute(DWORD slot,unsigned identity,std::uint64
 
 static void nativeDesktopMouseObserveXinput(const InputHostFallbackXinputRead& sample,DWORD admittedMask) {
     if(!g_mousePolicyMode.load(std::memory_order_relaxed)||!nativeDesktopMouseSupported())return;
+    const bool selected=g_desktopMouseBackendSelected.load(std::memory_order_acquire);
+    const auto request=g_nativeDesktopMouseRefreshed.load(std::memory_order_acquire);
+    static bool candidateSampling=false; // canonical sampler only
+    if(!selected){
+        if(candidateSampling)g_nativeDesktopMouseCandidate.store({},std::memory_order_release);
+        candidateSampling=false;
+        if(!request)return;
+    }else candidateSampling=true;
     const auto power=sample.window.readPowerGeneration;
     const auto now=GetTickCount64();
     if(sample.identity!=g_xinputSlotIdentityEpoch.load(std::memory_order_acquire)||
@@ -61550,30 +61558,31 @@ static void nativeDesktopMouseObserveXinput(const InputHostFallbackXinputRead& s
     const auto mask=admittedMask&settledMask;
     const bool singlePad=std::has_single_bit(sample.physicalMask)&&!g_xinputSlotUnknownMask&&
         !g_xinputVirtualEndpointMask;
-    auto candidate=g_nativeDesktopMouseCandidate.load(std::memory_order_acquire);
-    uint64_t episode=0;
-    std::wstring_view path;
-    for(auto available=mask;available;available&=available-1){
-        const auto slot=static_cast<DWORD>(std::countr_zero(available));
-        episode=desktopMouseXboxSampleBinding(slot,sample.identity,power);
-        if(!episode)continue;
-        path=g_xinputFeedbackIdentity[slot].physicalPath(sample.identity,power);
-        break;
+    if(selected){
+        auto candidate=g_nativeDesktopMouseCandidate.load(std::memory_order_acquire);
+        uint64_t episode=0;
+        std::wstring_view path;
+        for(auto available=mask;available;available&=available-1){
+            const auto slot=static_cast<DWORD>(std::countr_zero(available));
+            episode=desktopMouseXboxSampleBinding(slot,sample.identity,power);
+            if(!episode)continue;
+            path=g_xinputFeedbackIdentity[slot].physicalPath(sample.identity,power);
+            break;
+        }
+        if(path.empty()){
+            if(candidate){g_nativeDesktopMouseCandidate.store({},std::memory_order_release);nativeDesktopMouseInputChanged();}
+        }else if(!candidate||candidate->power!=power||candidate->identity!=sample.identity||candidate->episode!=episode||
+                 candidate->topology!=sample.window.readTopologyGeneration||candidate->route!=path||candidate->singlePad!=singlePad){
+            try{
+                static uint64_t candidateTicket=0; // canonical sampler only
+                auto next=std::make_shared<const NativeDesktopMouseCandidate>(NativeDesktopMouseCandidate{
+                    std::wstring(path),power,episode,++candidateTicket,sample.identity,sample.window.readTopologyGeneration,singlePad});
+                g_nativeDesktopMouseCandidateTick.store(now,std::memory_order_release);
+                g_nativeDesktopMouseCandidate.store(std::move(next),std::memory_order_release);
+                nativeDesktopMouseInputChanged();
+            }catch(const std::bad_alloc&){}
+        }else g_nativeDesktopMouseCandidateTick.store(now,std::memory_order_release);
     }
-    if(path.empty()){
-        if(candidate){g_nativeDesktopMouseCandidate.store({},std::memory_order_release);nativeDesktopMouseInputChanged();}
-    }else if(!candidate||candidate->power!=power||candidate->identity!=sample.identity||candidate->episode!=episode||
-             candidate->topology!=sample.window.readTopologyGeneration||candidate->route!=path||candidate->singlePad!=singlePad){
-        try{
-            static uint64_t candidateTicket=0; // canonical sampler only
-            auto next=std::make_shared<const NativeDesktopMouseCandidate>(NativeDesktopMouseCandidate{
-                std::wstring(path),power,episode,++candidateTicket,sample.identity,sample.window.readTopologyGeneration,singlePad});
-            g_nativeDesktopMouseCandidateTick.store(now,std::memory_order_release);
-            g_nativeDesktopMouseCandidate.store(std::move(next),std::memory_order_release);
-            nativeDesktopMouseInputChanged();
-        }catch(const std::bad_alloc&){}
-    }else g_nativeDesktopMouseCandidateTick.store(now,std::memory_order_release);
-    const auto request=g_nativeDesktopMouseRefreshed.load(std::memory_order_acquire);
     if(!request || g_nativeDesktopMouseRequest.load(std::memory_order_acquire)!=request ||
        request->power!=power || !nativeDesktopMouseRequestCurrent(*request) ||
        sample.window.readStartedTick<=request->refreshedAt.load(std::memory_order_acquire))return;

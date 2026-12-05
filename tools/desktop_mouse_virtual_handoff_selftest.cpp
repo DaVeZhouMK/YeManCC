@@ -284,7 +284,10 @@ struct InputHostFallbackXinputRead {ymcc::VirtualOutputSourceWindow window{1,899
 struct NativeDesktopMouseCandidate {std::wstring route;std::uint64_t power,episode,ticket;unsigned identity,topology;bool singlePad;};
 static std::atomic<std::shared_ptr<const NativeDesktopMouseCandidate>> g_nativeDesktopMouseCandidate;
 static std::atomic<std::uint64_t> g_nativeDesktopMouseCandidateTick{0};
-static std::uint64_t desktopMouseXboxSampleBinding(DWORD slot,unsigned,std::uint64_t){return (testBoundMask&(1u<<slot))?slot+1:0;}
+static unsigned sampleBindingReads=0;
+static std::uint64_t desktopMouseXboxSampleBinding(DWORD slot,unsigned,std::uint64_t){
+    ++sampleBindingReads;return (testBoundMask&(1u<<slot))?slot+1:0;
+}
 static struct TestSlot { std::wstring_view path; std::wstring_view physicalPath(unsigned,std::uint64_t) const{return path;} }
     g_xinputFeedbackIdentity[]={{L"selected"},{L"other"},{}, {}};
 static bool nativeDesktopMouseSameRoute(DWORD slot,unsigned identity,std::uint64_t power,const NativeDesktopMouseRequest&){
@@ -555,6 +558,7 @@ static void testJoySourceCompetition(){
         if(joy)request->reader=L"JoyXoff.exe";
         g_nativeDesktopMouseRequest.store(request);g_nativeDesktopMouseRefreshed.store(request);
         g_xinputSlotUnknownMask=g_xinputVirtualEndpointMask=0;g_xinputSlotReprobeMask=0;
+        g_desktopMouseBackendSelected=!joy;
         testBoundMask=1;testTick=900;g_mousePolicyMode=1;
         return request;
     };
@@ -591,6 +595,39 @@ static void testJoySourceCompetition(){
     nativeDesktopMouseObserveXinput(sample,1);
     need(request->input==R::kOutputClaimed,"YMCC keeps the selected physical route without following another controller");
     g_nativeDesktopMouseRequest.store({});g_nativeDesktopMouseRefreshed.store({});g_nativeDesktopMouseCandidate.store({});g_mousePolicyMode=0;
+    g_desktopMouseBackendSelected=false;
+}
+static void testUnusedDesktopCandidateSampling(){
+    using R=NativeDesktopMouseRequest;
+    const auto wakes=desktopProofWakes,reads=sampleBindingReads;
+    InputHostFallbackXinputRead sample;
+    g_xinputSlotUnknownMask=g_xinputVirtualEndpointMask=0;g_xinputSlotReprobeMask=0;
+    g_xinputSlotIdentityEpoch=4;g_xinputTopologyEpoch=3;testBoundMask=1;testTick=900;
+    g_nativeDesktopMouseRequest={};g_nativeDesktopMouseRefreshed={};g_nativeDesktopMouseCandidate={};
+    for(int mode:{1,2}){
+        g_desktopMouseBackendSelected=false;g_mousePolicyMode=mode;
+        nativeDesktopMouseObserveXinput(sample,1);
+        need(!g_nativeDesktopMouseCandidate.load()&&desktopProofWakes==wakes&&sampleBindingReads==reads,
+            "JoyXoff without a retained lease does not scan or publish YMCC candidates");
+    }
+    g_desktopMouseBackendSelected=true;g_mousePolicyMode=1;
+    nativeDesktopMouseObserveXinput(sample,1);
+    const auto first=g_nativeDesktopMouseCandidate.load();
+    need(first&&first->route==L"selected"&&desktopProofWakes==wakes+1,"YMCC immediately receives the canonical candidate");
+    auto retained=std::make_shared<R>();retained->input=R::kOutputClaimed;retained->power=2;retained->refreshedAt=800;
+    g_nativeDesktopMouseRequest=retained;g_nativeDesktopMouseRefreshed=retained;
+    g_desktopMouseBackendSelected=false;
+    nativeDesktopMouseObserveXinput(sample,1);
+    need(!g_nativeDesktopMouseCandidate.load()&&desktopProofWakes==wakes+1&&!retained->missingSince&&
+        retained->input==R::kOutputClaimed&&sampleBindingReads==reads+2,
+        "JoyXoff switch retires the candidate, but still validates the retained lease without new discovery");
+    g_nativeDesktopMouseRequest={};g_nativeDesktopMouseRefreshed={};
+    g_desktopMouseBackendSelected=true;
+    nativeDesktopMouseObserveXinput(sample,1);
+    const auto next=g_nativeDesktopMouseCandidate.load();
+    need(next&&next->route==first->route&&next->ticket!=first->ticket&&desktopProofWakes==wakes+2,
+        "the first canonical read after switching back republishes and wakes YMCC without a timer");
+    g_desktopMouseBackendSelected=false;nativeDesktopMouseObserveXinput(sample,1);g_mousePolicyMode=0;
 }
 static void testMissingFirstExclusiveInput(){
     using R=NativeDesktopMouseRequest;
@@ -2408,6 +2445,7 @@ int main(){try{
     testColdAutoFocus();
     testEnabledModeLeaseContinuity();
     testExclusiveFeedReadback();
+    testUnusedDesktopCandidateSampling();
     testJoySourceCompetition();
     testMissingFirstExclusiveInput();
     testExactXusbRoot();
