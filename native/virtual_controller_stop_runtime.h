@@ -496,6 +496,7 @@ static void inputHostStopLocked(const char* reason) {
     bool knownRuntimePreflight = !knownRuntimeReturnRequired;
 
     const bool psReturnRequired = g_psEndpointOwnership.retirementRequired();
+    const bool psExplicitFaultReturn = psReturnRequired && !releaseProven && explicitRestoreAfterExit;
     bool psReturnProven = !psReturnRequired;
     if (psReturnRequired && hostExitConfirmed) {
         if (releaseProven) psReturnProven=true;
@@ -518,6 +519,11 @@ static void inputHostStopLocked(const char* reason) {
             {"ownedTargets",g_msiSteamDeckReleaseDebt.ownedTargets()},{"scope","MSI SD only; no XInput substitute"}});
     } else if (psReturnRequired && !psReturnProven) {
         visibilityDecision = "ps-owned-return-unproven";
+        g_inputHostReleaseQuarantined=true;g_inputHostStartBlocked=true;
+    } else if (psExplicitFaultReturn) {
+        // Keep the exact retired tuple until quarantine restores visibility and
+        // commits the PS duty. A direct Stop would discard the proof owner.
+        visibilityDecision = "ps-owned-return-settlement-pending";
         g_inputHostReleaseQuarantined=true;g_inputHostStartBlocked=true;
     } else if (knownRuntimeReturnRequired &&
             !(knownRuntimePreflight=inputHostTargetReturnBeforeRuntimeRestoreLocked(g_inputHostRunId,g_inputHostEpoch,runtimeReturnPower))) {
@@ -564,7 +570,7 @@ static void inputHostStopLocked(const char* reason) {
             {"safeStop", true}, {"pXinput", "UNENCLOSED"}
         });
     }
-    if (psReturnRequired && psReturnProven && (visibilityRestored || visibilityHeld ||
+    if (psReturnRequired && psReturnProven && !psExplicitFaultReturn && (visibilityRestored || visibilityHeld ||
             std::strcmp(visibilityDecision,"wake-held")==0))
         g_psEndpointOwnership.confirmRetirement(g_inputHostRunId,g_inputHostEpoch);
     // A failed CloseHandle is still this exact old session's debt. Apply the

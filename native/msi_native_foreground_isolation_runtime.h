@@ -27,6 +27,10 @@ static ymcc::nativeForeground::Profile nativeForegroundProfile() {
     return Profile::Unsupported;
 }
 static bool nativeForegroundFamilyAllowed() {return nativeForegroundProfile()!=ymcc::nativeForeground::Profile::Unsupported;}
+static bool nativeForegroundIsExactWin5() {
+    return g_machineIdentity.resolved && g_machineIdentity.family==YmccFamily::Gpd &&
+        g_machineIdentity.deviceClass=="HandheldCompanion.Devices.GPDWin5";
+}
 static bool nativeForegroundRootCandidate(const std::string& root) {return ymcc::nativeForeground::rootCandidate(nativeForegroundProfile(),root);}
 static bool nativeForegroundGameInputAdmitted(bool sameRoot,bool virtualIdentity,unsigned vendor,unsigned product,unsigned page,unsigned usage) {
     return ymcc::nativeForeground::gameInputAdmitted(nativeForegroundProfile(),sameRoot,virtualIdentity,vendor,product,page,usage);
@@ -111,9 +115,9 @@ struct MsiNativeForegroundLease {
     bool virtualHandoffHeld=false;
     bool virtualContinuationEnded=false; // Start already rejected/ended or mandatory fault; not waiting work
     // Isolated selected-source HC cycle substep, owned by the original R3.
-    bool coldReturnCycle=false,coldReturnAborted=false;
+    bool coldReturnCycle=false,coldReturnAborted=false,coldReturnForSelectedWin5Ps=false;
     uint64_t coldReturnTicket=0,coldReturnIntent=0,coldReturnDeadline=0;
-    MsiColdReturnReceipt coldReturnReceipt; // one original OFF/root; retained across lease cleanup
+    MsiColdReturnReceipt coldReturnReceipt; // one original request/root; retained across lease cleanup
     bool postHideCycle=false,postHideAborted=false,postHideReadmitAttempted=false,postHideReadmitted=false;
     uint64_t postHideTicket=0,postHideEpoch=0,postHideTerminalTick=0,postHideBaselineSequence=0,postHideSourceAfterTick=0;
     unsigned postHideValidatedTopology=0;
@@ -1263,7 +1267,7 @@ static int msiNativeForegroundCycleLocked(bool restoring,const HidHidePhysicalId
         try {
             std::vector<std::string> positions;for(const auto& position:s.locations)positions.push_back(W2U(position));
             if(s.postHideCycle && !g_postHideSharedWriterSession){s.helperFailure="post-hide-start-fence-missing";return 2;}
-            auto scope=s.postHideCycle?
+            auto scope=(s.postHideCycle || (s.coldReturnForSelectedWin5Ps && g_postHideSharedWriterSession))?
                 std::make_unique<ymcc::nativeRefreshWriter::LaunchScope>(g_postHideSharedWriterSession,s.root,gameTarget,positions):
                 s.nativeVisibilitySession?
                 std::make_unique<ymcc::nativeRefreshWriter::LaunchScope>(s.nativeVisibilitySession,s.root,gameTarget,positions):
@@ -1669,11 +1673,13 @@ static bool msiColdReturnLeaseMatchesLocked(uint64_t ticket,uint64_t power) {
 static bool msiColdReturnContextCurrentLocked() {
     const auto& s=g_msiNativeForegroundLease;
     const auto now=inputHostStartProtectionNow();const auto view=g_virtualStartProtection.view(now);
+    const char* expected=s.coldReturnForSelectedWin5Ps?"dualsense-edge":"disabled";
     return msiColdReturnLeaseMatchesLocked(view.requestId,currentPowerGeneration()) && !s.coldReturnAborted &&
         nativeForegroundProfile()==ymcc::nativeForeground::Profile::Gpd &&
-        view.locked && view.remainingMs && view.persona=="disabled" && now<s.coldReturnDeadline &&
-        g_virtualStartProtection.canContinueExecution(s.coldReturnTicket,"disabled",now) &&
-        inputHostConfiguredPersona()=="disabled" && !g_realStickTest.virtualTargetEnabled &&
+        (!s.coldReturnForSelectedWin5Ps || nativeForegroundIsExactWin5()) &&
+        view.locked && view.remainingMs && view.persona==expected && now<s.coldReturnDeadline &&
+        g_virtualStartProtection.canContinueExecution(s.coldReturnTicket,expected,now) &&
+        inputHostConfiguredPersona()==expected && g_realStickTest.virtualTargetEnabled==s.coldReturnForSelectedWin5Ps &&
         !g_inputHostVirtualIntentWriters.load(std::memory_order_acquire) &&
         !g_msiNativeForegroundPowerHold && g_powerLifecycle.load(std::memory_order_acquire)==PowerLifecycle::Ready &&
         g_inputReady && hardwareWriteAllowed() && !g_inputHostPowerAdmissionRevoked &&
@@ -1719,7 +1725,7 @@ static bool msiColdReturnMaintainOwner(const char* reason,bool exiting) {
 // 0: same helper + exact Job durably retired; 1: that helper is pending;
 // 2: unavailable/failed. Only a proven pre-mutation rejection may resume once.
 static int msiColdReturnCycleStepLocked(uint64_t ticket,uint64_t power,uint64_t intent,
-        uint64_t deadline,const std::string& root) {
+        uint64_t deadline,const std::string& root,bool selectedWin5Ps=false) {
     auto& s=g_msiNativeForegroundLease;
     const auto sameReceipt=[&](){const auto& r=s.coldReturnReceipt;
         // Spend is immutable for the original ticket/power/root. Intent is only
@@ -1727,7 +1733,8 @@ static int msiColdReturnCycleStepLocked(uint64_t ticket,uint64_t power,uint64_t 
         return r.spent && r.ticket==ticket;
     };
     if(s.active){
-        if(!msiColdReturnLeaseMatchesLocked(ticket,power) || ascii_lower(s.root)!=ascii_lower(root))return 2;
+        if(!msiColdReturnLeaseMatchesLocked(ticket,power) || s.coldReturnForSelectedWin5Ps!=selectedWin5Ps ||
+            ascii_lower(s.root)!=ascii_lower(root))return 2;
         if(!msiColdReturnContextCurrentLocked()){(void)msiColdReturnCleanupLocked("cold-context-retired");return 2;}
         if(g_msiNativeForegroundCyclePending)(void)msiNativeForegroundPollCycleLocked();
         if(g_msiNativeForegroundCyclePending || s.cycleProcess || s.nativeRefreshWriter)return 1;
@@ -1766,15 +1773,17 @@ static int msiColdReturnCycleStepLocked(uint64_t ticket,uint64_t power,uint64_t 
     auto observedOrigin=std::move(s.coldReturnReceipt.observedOrigin);
     s.coldReturnReceipt={ticket,power,intent,root,true,false,observedRootHidden,false,resumes,std::move(observedOrigin)};
     s.profile=ymcc::nativeForeground::Profile::Gpd;
-    s.active=true;s.coldReturnCycle=true;s.configurationReturned=true;
+    s.active=true;s.coldReturnCycle=true;s.coldReturnForSelectedWin5Ps=selectedWin5Ps;s.configurationReturned=true;
     g_coldReturnCycleOwned.store(true,std::memory_order_release);
     s.coldReturnTicket=ticket;s.power=power;s.coldReturnIntent=intent;s.coldReturnDeadline=deadline;
     s.root=root;s.locations=positions;
     if(!msiColdReturnContextCurrentLocked())return 2;
-    if(resume)msiNativeForegroundReceipt("cold-pre-mutation-resume","same-OFF-period;exact-writer-returned;no-device-call");
+    if(resume)msiNativeForegroundReceipt("cold-pre-mutation-resume",selectedWin5Ps?
+        "same-ps-on-period;exact-writer-returned;no-device-call":"same-OFF-period;exact-writer-returned;no-device-call");
     anchor.deviceInstanceId=root;
     const int result=msiNativeForegroundCycleLocked(true,&anchor,true);
-    msiNativeForegroundReceipt("cold-return-cycle-started","owned-current-exact-root;original-OFF-period");
+    msiNativeForegroundReceipt("cold-return-cycle-started",selectedWin5Ps?
+        "owned-current-exact-root;original-ps-on-period":"owned-current-exact-root;original-OFF-period");
     if(result==0)s.coldReturnReceipt.accepted=s.cycleAccepted && s.helperExitCode==0;
     return result;
 }
@@ -2610,7 +2619,7 @@ static void msiNativeForegroundHandleWork(const MsiNativeForegroundReadyWork* re
     std::lock_guard<std::mutex> leaseLock(g_msiNativeForegroundMx);
     if(!msiNativeForegroundReadyWorkAdmitted(ready))return;
     auto& s=g_msiNativeForegroundLease;
-    if(s.coldReturnCycle)return; // only its original OFF consumer may progress it
+    if(s.coldReturnCycle)return; // only its original request may progress it
     const auto suspendSerial=g_sharedPowerSuspendSerial.load(std::memory_order_acquire);
     std::shared_ptr<const NativeDesktopMouseRequest> desktop;
     auto facts=msiNativeForegroundFacts(&desktop);

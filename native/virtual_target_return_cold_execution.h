@@ -9,11 +9,14 @@
 // consumer used by production and offline fault fixtures, not a copied model.
 namespace ymcc::targetReturn::coldExecution {
 enum class State { Clean, Deferred };
+enum class ReclaimDispatch { NotAdmitted, Pending, Unconfirmed };
 enum class Reason {
     Complete, ContextRetired, StoreUnavailable, WeakBinding, LegacyWriter,
     NativeWriterUnproven, HostWriterUnproven, CliWriterUnproven,
     TargetAbsenceUnproven, VisibilityUnproven, PhysicalAncestryUnproven,
-    PathStillHidden, PathCommitFailed, OriginCommitFailed, Exception
+    PathStillHidden, PathCommitFailed, OriginCommitFailed, Exception,
+    PhysicalReturnedTargetStillPresent, PhysicalRefreshUnproven,
+    TargetReclaimUnconfirmed, TargetReclaimBootPending
 };
 struct Result {
     State state=State::Deferred;
@@ -38,10 +41,41 @@ inline const char* reasonName(Reason r) noexcept {
     case Reason::PathStillHidden:return "owned-path-still-hidden";
     case Reason::PathCommitFailed:return "owned-path-settlement-not-committed";
     case Reason::OriginCommitFailed:return "origin-settlement-not-committed";
+    case Reason::PhysicalReturnedTargetStillPresent:return "physical-returned-target-still-unproven";
+    case Reason::PhysicalRefreshUnproven:return "owned-physical-refresh-unproven";
+    case Reason::TargetReclaimUnconfirmed:return "scoped-target-reclaim-unconfirmed";
+    case Reason::TargetReclaimBootPending:return "scoped-target-reclaim-boot-pending";
     default:return "cold-return-exception";}
 }
 inline bool containsPath(const std::vector<std::string>& paths,const std::string& exact){
     return std::any_of(paths.begin(),paths.end(),[&](const auto& p){return detail::fold(p)==detail::fold(exact);});
+}
+// A target-only debt and a physical-only debt must come from the very same
+// execution. The old pin is not evidence about who owns the currently seen PS.
+inline bool pairedPsPhysical(const Obligation& ps,const Obligation& physical){
+    const auto& a=ps.origin;const auto& b=physical.origin;
+    if(!ps.acceptedPsPin||!ps.targetMayExist||!a.physicalRoot.empty()||!ps.paths.empty()||
+        physical.acceptedPsPin||physical.targetMayExist||physical.paths.empty()||b.physicalRoot.empty()||
+        a.persona!="dualsense-edge"||b.persona!=a.persona||a.transactionId==b.transactionId||
+        !detail::sameProcess(a.parent,b.parent)||!detail::sameProcess(a.host,b.host)||
+        a.hostInstanceId!=b.hostInstanceId||a.runId!=b.runId||a.targetId!=b.targetId||a.epoch!=b.epoch)return false;
+    const auto root=detail::fold(b.physicalRoot);
+    return std::any_of(physical.paths.begin(),physical.paths.end(),[&](const auto& p){return detail::fold(p.instanceId)==root;});
+}
+inline bool selectedWin5PsPhysicalReturn(std::string_view persona,bool exactWin5) noexcept {
+    return exactWin5 && persona=="dualsense-edge";
+}
+// The request selects what follows cold return. The old, independently
+// validated PS obligation selects the reclaimer; never use the new persona for that.
+inline bool win5PsTargetReclaimRequest(std::string_view persona,bool exactWin5) noexcept {
+    return exactWin5 && (persona=="disabled" || persona=="dualsense-edge" ||
+        persona=="steamdeck" || persona=="elite");
+}
+inline bool rootReturnRecorded(const Obligation& physical){
+    const auto root=detail::fold(physical.origin.physicalRoot);
+    return std::any_of(physical.paths.begin(),physical.paths.end(),[&](const auto& p){
+        return p.stage==DispatchStage::MayHaveIssued && detail::fold(p.instanceId)==root;
+    });
 }
 // The existing CLI merges stdout/stderr. Do not silently drop an error or
 // malformed line and then claim an empty hidden set. Query success and complete
@@ -70,6 +104,13 @@ template<class Environment> inline Result run(Environment& env) noexcept {
         if(record->obligations.empty()){result.state=State::Clean;result.reason=Reason::Complete;return result;}
         if(record->machineBinding.rfind("windows-machine-guid:",0)!=0)return defer(Reason::WeakBinding);
         const auto obligations=record->obligations;
+        const auto initialRevision=record->revision;
+        const auto machine=record->machineBinding;
+        const auto maySettleTarget=[&](const Obligation& group){
+            if constexpr(requires{env.targetOriginMaySettle(group);})
+                return !group.acceptedPsPin || env.targetOriginMaySettle(group);
+            else return true;
+        };
         const auto guard=[&](const Origin& origin){
             result.originKey=origin.transactionId;
             if(!env.current())return Reason::ContextRetired;
@@ -93,7 +134,154 @@ template<class Environment> inline Result run(Environment& env) noexcept {
         }
         // A historical pin is only a negative witness. The census also checks
         // every supported virtual family even if this list is empty.
-        if(!env.targetAbsent(knownIds))return defer(Reason::TargetAbsenceUnproven);
+        const bool initiallyAbsent=env.targetAbsent(knownIds);
+        const auto returnPairedPhysical=[&]() -> std::optional<Result> {
+            if constexpr(requires(const Origin& o,const std::string& id){
+                env.selectedWin5PsReturn();env.blockedPsPhysicalReturnAllowed(id,knownIds,true);
+                env.linkedPhysicalPathProven(id,id);env.unhideBlockedPsPhysicalPath(id);
+                env.finishBlockedPsPhysicalReturn(o,knownIds);env.consumeReturnedPhysicalPath(o,id);
+            }){
+                if(obligations.size()!=2)return {};
+                const auto& ps=obligations[obligations.front().acceptedPsPin?0:1];
+                const auto& physical=obligations[obligations.front().acceptedPsPin?1:0];
+                const auto& origin=physical.origin;
+                const auto& root=origin.physicalRoot;
+                if(!pairedPsPhysical(ps,physical))return {};
+                const bool selectedPs=env.selectedWin5PsReturn();
+                // PS absence does not return the physical root. It may still
+                // be hidden before its refresh duty has ever been recorded.
+                if(initiallyAbsent && !selectedPs)return {};
+                if(!env.blockedPsPhysicalReturnAllowed(root,knownIds,initiallyAbsent))
+                    return defer(Reason::TargetAbsenceUnproven);
+                const auto guardBoth=[&](){const auto reason=guard(ps.origin);return reason==Reason::Complete?guard(origin):reason;};
+                auto reason=guardBoth();if(reason!=Reason::Complete)return defer(reason);
+                std::vector<std::string> hidden;
+                if(!env.visibility(hidden))return defer(Reason::VisibilityUnproven);
+                // The live root is always required. A historical child that
+                // is no longer hidden needs no device write or live ancestry.
+                // Any child that becomes hidden later is rechecked before IO.
+                const auto rootKey=detail::fold(root);
+                for(const auto& path:physical.paths){
+                    result.pathInstanceId=path.instanceId;
+                    if(!env.current())return defer(Reason::ContextRetired);
+                    const bool needsLiveAncestry=detail::fold(path.instanceId)==rootKey||containsPath(hidden,path.instanceId);
+                    if(containsPath(knownIds,path.instanceId)||(needsLiveAncestry&&!env.linkedPhysicalPathProven(root,path.instanceId)))
+                        return defer(Reason::PhysicalAncestryUnproven);
+                }
+                for(const auto& path:physical.paths){
+                    result.pathInstanceId=path.instanceId;
+                    if(!containsPath(hidden,path.instanceId))continue;
+                    if(!env.current())return defer(Reason::ContextRetired);
+                    if(!env.linkedPhysicalPathProven(root,path.instanceId))return defer(Reason::PhysicalAncestryUnproven);
+                    reason=guardBoth();if(reason!=Reason::Complete)return defer(reason);
+                    (void)env.unhideBlockedPsPhysicalPath(path.instanceId);
+                    ++result.unhideAttempts;
+                    if(!env.current())return defer(Reason::ContextRetired);
+                    hidden.clear();
+                    if(!env.visibility(hidden))return defer(Reason::VisibilityUnproven);
+                    if(containsPath(hidden,path.instanceId))return defer(Reason::PathStillHidden);
+                }
+                reason=guardBoth();if(reason!=Reason::Complete)return defer(reason);
+                if(!env.finishBlockedPsPhysicalReturn(origin,knownIds))return defer(Reason::PhysicalRefreshUnproven);
+                if(!env.current())return defer(Reason::ContextRetired);
+                hidden.clear();
+                if(!env.visibility(hidden))return defer(Reason::VisibilityUnproven);
+                for(const auto& path:physical.paths)if(containsPath(hidden,path.instanceId)){
+                    result.pathInstanceId=path.instanceId;return defer(Reason::PathStillHidden);
+                }
+                // Settle the root last, so a partial commit/restart retains
+                // the provenance needed to finish the remaining physical work.
+                auto paths=physical.paths;
+                std::stable_partition(paths.begin(),paths.end(),[&](const auto& p){return detail::fold(p.instanceId)!=rootKey;});
+                for(const auto& path:paths){
+                    result.pathInstanceId=path.instanceId;
+                    reason=guardBoth();if(reason!=Reason::Complete)return defer(reason);
+                    if(!env.consumeReturnedPhysicalPath(origin,path.instanceId))return defer(Reason::PathCommitFailed);
+                    ++result.settledPaths;
+                }
+                ++result.settledOrigins;result.pathInstanceId.clear();
+                if(selectedPs){
+                    reason=guard(ps.origin);if(reason!=Reason::Complete)return defer(reason);
+                    if(env.targetAbsent(knownIds)){
+                        if(!maySettleTarget(ps))return defer(Reason::TargetReclaimBootPending);
+                        reason=guard(ps.origin);if(reason!=Reason::Complete)return defer(reason);
+                        if(!env.consumeOrigin(ps.origin))return defer(Reason::OriginCommitFailed);
+                        ++result.settledOrigins;
+                        const auto* remaining=env.record();
+                        if(!remaining||!remaining->obligations.empty())return defer(Reason::OriginCommitFailed);
+                        result.state=State::Clean;result.reason=Reason::Complete;return result;
+                    }
+                }
+                // Physically usable is not PS startup admission.
+                return defer(Reason::PhysicalReturnedTargetStillPresent);
+            }
+            return {};
+        };
+        if(const auto returned=returnPairedPhysical())return *returned;
+        if(!initiallyAbsent){
+            // A capable backend holds the exact scope lease through removal,
+            // both readbacks and the original Session commit. A historical pin
+            // is a candidate filter, not a grant to acquire that lease.
+            if constexpr(requires(const Obligation& group){env.dispatchWin5PsReclaim(group,knownIds);}){
+                if(obligations.size()!=1)return defer(Reason::TargetAbsenceUnproven);
+                const auto& group=obligations.front();
+                if(!group.acceptedPsPin||!group.targetMayExist||!group.paths.empty()||!group.origin.physicalRoot.empty()||
+                    group.origin.persona!="dualsense-edge"||!env.exactPinnedTargetSeen(*group.acceptedPsPin))
+                    return defer(Reason::TargetAbsenceUnproven);
+                const auto reason=guard(group.origin);if(reason!=Reason::Complete)return defer(reason);
+                switch(env.dispatchWin5PsReclaim(group,knownIds)){
+                case ReclaimDispatch::Pending:return defer(Reason::ContextRetired);
+                case ReclaimDispatch::Unconfirmed:return defer(Reason::TargetReclaimUnconfirmed);
+                default:return defer(Reason::TargetAbsenceUnproven);
+                }
+            }else if constexpr(requires(const Obligation& group){
+                env.exactPinnedTargetSeen(*group.acceptedPsPin);
+                env.acquireWin5PsReclaim(group);
+            }){
+                if(obligations.size()!=1)return defer(Reason::TargetAbsenceUnproven);
+                const auto& group=obligations.front();
+                if(!group.acceptedPsPin||!group.targetMayExist||!group.paths.empty()||!group.origin.physicalRoot.empty()||
+                    group.origin.persona!="dualsense-edge")return defer(Reason::TargetAbsenceUnproven);
+                // A negative absence result includes unknown and unrelated targets.
+                // Require the preceding census's exact match even to ask for a lease.
+                if(!env.exactPinnedTargetSeen(*group.acceptedPsPin))return defer(Reason::TargetAbsenceUnproven);
+                const auto sameLedger=[&](){
+                    const auto* live=env.record();
+                    if(!live||live->revision!=initialRevision||live->machineBinding!=machine||live->obligations.size()!=1)return false;
+                    const auto& current=live->obligations.front();
+                    return current.targetMayExist&&current.paths.empty()&&current.origin.physicalRoot.empty()&&current.acceptedPsPin&&
+                        detail::sameOrigin(current.origin,group.origin)&&detail::samePin(*current.acceptedPsPin,*group.acceptedPsPin);
+                };
+                auto reason=guard(group.origin);if(reason!=Reason::Complete)return defer(reason);
+                if(!sameLedger())return defer(Reason::OriginCommitFailed);
+                if(!env.current())return defer(Reason::ContextRetired);
+                auto lease=env.acquireWin5PsReclaim(group);
+                if(!lease)return defer(Reason::TargetAbsenceUnproven);
+                reason=guard(group.origin);if(reason!=Reason::Complete)return defer(reason);
+                if(!sameLedger())return defer(Reason::OriginCommitFailed);
+                if(!env.current())return defer(Reason::ContextRetired);
+                // The backend revalidates owner, birth and exact topology under
+                // the same claims as creation before each attempted mutation.
+                if(!lease->removeIfStillOwned())return defer(Reason::TargetReclaimUnconfirmed);
+                for(int i=0;i<2;++i){
+                    reason=guard(group.origin);if(reason!=Reason::Complete)return defer(reason);
+                    if(!sameLedger())return defer(Reason::OriginCommitFailed);
+                    if(!lease->stillExclusive())return defer(Reason::TargetReclaimUnconfirmed);
+                    if(!env.targetAbsent(knownIds))return defer(Reason::TargetAbsenceUnproven);
+                }
+                // A writer can become active while the last census is in flight.
+                reason=guard(group.origin);if(reason!=Reason::Complete)return defer(reason);
+                if(!sameLedger())return defer(Reason::OriginCommitFailed);
+                if(!lease->stillExclusive())return defer(Reason::TargetReclaimUnconfirmed);
+                if(!maySettleTarget(group))return defer(Reason::TargetReclaimBootPending);
+                if(!env.current())return defer(Reason::ContextRetired);
+                if(!env.consumeOrigin(group.origin))return defer(Reason::OriginCommitFailed);
+                const auto* final=env.record();
+                if(!final||!final->obligations.empty())return defer(Reason::OriginCommitFailed);
+                result.settledOrigins=1;result.state=State::Clean;result.reason=Reason::Complete;return result;
+            }
+            return defer(Reason::TargetAbsenceUnproven);
+        }
         for(const auto& group:obligations){
             for(const auto& path:group.paths){
                 result.pathInstanceId=path.instanceId;
@@ -102,6 +290,10 @@ template<class Environment> inline Result run(Environment& env) noexcept {
                 if(!env.visibility(hidden))return defer(Reason::VisibilityUnproven);
                 if(containsPath(hidden,path.instanceId)){
                     if(!env.pathProven(group.origin.physicalRoot,path.instanceId))return defer(Reason::PhysicalAncestryUnproven);
+                    // Visibility and ancestry IO can outlive the initial target census.
+                    // Recheck before exposing the physical path, not just before settlement.
+                    if(!env.current())return defer(Reason::ContextRetired);
+                    if(!env.targetAbsent(knownIds))return defer(Reason::TargetAbsenceUnproven);
                     reason=guard(group.origin);if(reason!=Reason::Complete)return defer(reason);
                     // ACK loss is not completion. Conversely, a lost ACK may
                     // still have taken effect; only the later readback settles.
@@ -114,16 +306,18 @@ template<class Environment> inline Result run(Environment& env) noexcept {
                 }
                 reason=guard(group.origin);if(reason!=Reason::Complete)return defer(reason);
                 if(!env.targetAbsent(knownIds))return defer(Reason::TargetAbsenceUnproven);
-                if(!env.current())return defer(Reason::ContextRetired);
+                // The device census can outlive the writer observations.
+                reason=guard(group.origin);if(reason!=Reason::Complete)return defer(reason);
                 if(!env.consumePath(group.origin,path.instanceId))return defer(Reason::PathCommitFailed);
                 ++result.settledPaths;
             }
             const auto* live=env.record();if(!live)return defer(Reason::StoreUnavailable);
             const bool remaining=std::any_of(live->obligations.begin(),live->obligations.end(),[&](const auto& value){return detail::sameOrigin(value.origin,group.origin);});
             if(remaining){
-                const auto reason=guard(group.origin);if(reason!=Reason::Complete)return defer(reason);
+                auto reason=guard(group.origin);if(reason!=Reason::Complete)return defer(reason);
                 if(!env.targetAbsent(knownIds))return defer(Reason::TargetAbsenceUnproven);
-                if(!env.current())return defer(Reason::ContextRetired);
+                if(!maySettleTarget(group))return defer(Reason::TargetReclaimBootPending);
+                reason=guard(group.origin);if(reason!=Reason::Complete)return defer(reason);
                 if(!env.consumeOrigin(group.origin))return defer(Reason::OriginCommitFailed);
             }
             ++result.settledOrigins;result.pathInstanceId.clear();

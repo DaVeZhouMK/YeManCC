@@ -53,6 +53,7 @@ internal sealed class PsEndpointOwnership
     private ulong _generation;
     private bool _active, _exhausted;
     private Evidence? _evidence;
+    private Evidence? _releasePin;
     internal PsEndpointOwnership() : this(ApprovedSdk) { }
     // Data-only metadata seam for SDK-free fixtures; shipping uses ApprovedSdk.
     internal PsEndpointOwnership(SdkContract sdk) => _sdk = sdk;
@@ -61,6 +62,7 @@ internal sealed class PsEndpointOwnership
     // Call immediately before the real SDK factory, not before backend preparation.
     internal void BeginCreate(Binding binding)
     {
+        _releasePin = null;
         _active = false; _controller = null; _binding = binding;
         if (_generation == ulong.MaxValue) _exhausted = true;
         else ++_generation;
@@ -79,11 +81,19 @@ internal sealed class PsEndpointOwnership
     internal void Invalidate(string reason)
     {
         if (_binding is null) return;
+        if (_evidence is { Complete: true } pin) _releasePin = pin;
         _active = false; _controller = null;
         _evidence = Incomplete(reason);
     }
 
     internal Evidence? ForBinding(Binding binding) => _binding == binding && _generation > 0 ? _evidence : null;
+
+    // A failed release barrier can leave the same SDK object alive. Keep its
+    // exact IDs for cleanup only; ownership replies still use ForBinding.
+    internal Evidence? ReleasePinForBinding(Binding binding) =>
+        ForBinding(binding) is { Complete: true } pin ? pin : _binding == binding ? _releasePin : null;
+
+    internal void ClearReleasePin() => _releasePin = null;
 
     private Evidence? Incomplete(string reason, string root = "") => _binding is null ? null :
         new(Version, Persona, _binding.HostInstanceId, _binding.RunId, _binding.Epoch,

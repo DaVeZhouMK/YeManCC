@@ -39,6 +39,7 @@ static void logLocked(const char* stage, const char* reason,
             {"executionInspectionRemainingMs",view.requestId==request.requestId?json(view.verificationRemainingMs):json(nullptr)},
             {"powerGeneration",request.power},{"hostEpoch",request.hostEpoch},
             {"deadline",request.deadline},{"error",static_cast<unsigned long>(request.error)},
+            {"issuedPsFrameSequence",request.psFrameDisconnectSequence},
             {"faultKind",request.localFault!=InputHostSwitchLocalFault::None?localFaultName(request.localFault):
                 (request.tupleFault?"tuple-receipt":"transport")},{"persona",request.persona},
             {"ownedRoot",request.localRoot},{"ownedTargetCount",request.localTargets.size()},
@@ -85,7 +86,8 @@ static const char* staleLocked(InputHostSwitchRecoveryRequest& request, Tick now
     // Ten seconds is the inspection window, not a second retry hard cap.
     // An already diagnosed repair still belongs to the original 30s budget.
     if (view.persona != request.persona || inputHostConfiguredPersona() != request.persona ||
-            (!request.tupleFault && request.localFault==InputHostSwitchLocalFault::None && request.persona != "steamdeck") ||
+            (!request.tupleFault && request.localFault==InputHostSwitchLocalFault::None && request.persona != "steamdeck" &&
+                !(request.psFrameDisconnectSequence && request.persona=="dualsense-edge" && nativeForegroundIsExactWin5())) ||
             !g_realStickTest.enabled || (!g_realStickTest.virtualTargetEnabled &&
                 !g_externalPriorityVirtualSuspended.load(std::memory_order_acquire)))
         return "steamdeck-intent-retired";
@@ -101,9 +103,11 @@ static bool cleanLocked() noexcept {
         !g_inputHostReleaseQuarantined && !g_inputHostStartBlocked;
 }
 // A verification fault may still own its target/journal. Only this exact current
-// tuple may be stopped; ordinary transport retains its SteamDeck scope. Local
+// tuple may be stopped; ordinary transport retains its SteamDeck scope, with
+// one issued-frame disconnect admission for exact Win5 PS. Local
 // visibility/tuple producers supply separate exact ownership, never UI guesses.
-static bool recoverableOwnedStateLocked(Tick power,bool tupleFault=false,bool localFault=false,Tick ticket=0) noexcept {
+static bool recoverableOwnedStateLocked(Tick power,bool tupleFault=false,bool localFault=false,Tick ticket=0,
+        bool issuedPsFrame=false) noexcept {
     const auto& proof=g_inputHostKeptTupleWakeProof;
     const bool keptTuple=tupleFault && ticket && proof.ticket==ticket && proof.generation==power &&
         proof.epoch==g_inputHostEpoch && proof.boundGeneration && proof.boundGeneration==g_inputHostBoundPowerGeneration &&
@@ -111,7 +115,8 @@ static bool recoverableOwnedStateLocked(Tick power,bool tupleFault=false,bool lo
          proof.suspendSerial==g_sharedPowerSuspendSerial.load(std::memory_order_acquire));
     return cleanLocked() || (power && currentPowerGeneration() == power &&
         g_inputHostProcess && g_inputHostHello && !g_inputHostRunId.empty() && g_inputHostEpoch &&
-        ((tupleFault || localFault) ? g_inputHostBoundPersona == inputHostConfiguredPersona() : g_inputHostBoundPersona == "steamdeck") &&
+        ((tupleFault || localFault) ? g_inputHostBoundPersona == inputHostConfiguredPersona() :
+            g_inputHostBoundPersona == (issuedPsFrame?"dualsense-edge":"steamdeck")) &&
         (g_inputHostBoundPowerGeneration == power || keptTuple) && (tupleFault || localFault || g_inputHostTransportFault) &&
         !g_inputHostReleaseQuarantined && !g_inputHostStartBlocked);
 }
@@ -218,7 +223,8 @@ static bool localFaultReadyLocked(InputHostSwitchRecoveryRequest& request) {
 // Stop/return-proof/Start -> verified final, always within T0+30s. Known gaps
 // discovered by normal execution stay execution; this remains the fallback.
 static void inputHostSwitchRecoveryOfferLocked(std::uint64_t ticket,
-        std::uint64_t power, DWORD error,bool tupleFault,InputHostSwitchLocalFault localFault) {
+        std::uint64_t power, DWORD error,bool tupleFault,InputHostSwitchLocalFault localFault,
+        const InputHostTupleRecoveryToken* issuedPsFrame) {
     namespace runtime = ymcc::inputHost::switchRecoveryRuntime;
     const bool local=localFault!=InputHostSwitchLocalFault::None;
     if (!ticket || !power || (tupleFault && local) || (!tupleFault && !local && !runtime::retryable(error)) ||
@@ -228,14 +234,22 @@ static void inputHostSwitchRecoveryOfferLocked(std::uint64_t ticket,
     const auto now = inputHostStartProtectionNow();
     const auto view = g_virtualStartProtection.view(now);
     const auto remaining = view.remainingMs;
+    // A timeout while the game is busy is not a PS disconnect. Only the
+    // already-written frame's definitive pipe error can grant this exception.
+    if(issuedPsFrame && (tupleFault || local || view.persona!="dualsense-edge" || !nativeForegroundIsExactWin5() ||
+            (error!=ERROR_BROKEN_PIPE && error!=ERROR_NO_DATA && error!=ERROR_PIPE_NOT_CONNECTED) ||
+            !issuedPsFrame->protectedCycle || !issuedPsFrame->sequence || issuedPsFrame->requestId!=ticket ||
+            issuedPsFrame->power!=power || !inputHostTupleRecoveryCurrentLocked(*issuedPsFrame) ||
+            !g_inputHostPrepared || !g_inputHostNeutralized || !g_inputHostTransportFault ||
+            !g_psEndpointOwnership.snapshot().valid))return;
     if (view.requestId != ticket || view.persona == "disabled" ||
-            (!tupleFault && !local && view.persona != "steamdeck") ||
+            (!tupleFault && !local && !issuedPsFrame && view.persona != "steamdeck") ||
             (view.phase != "pending" && view.phase != "verifying") ||
             !view.locked || !remaining ||
             currentPowerGeneration() != power || inputHostConfiguredPersona() != view.persona ||
             !g_realStickTest.enabled || !g_realStickTest.virtualTargetEnabled ||
             inputHostExitFenceRaised() || g_exitRequested.load(std::memory_order_acquire) ||
-            g_inputCaptureStop.load(std::memory_order_acquire) || !runtime::recoverableOwnedStateLocked(power,tupleFault,local,ticket) ||
+            g_inputCaptureStop.load(std::memory_order_acquire) || !runtime::recoverableOwnedStateLocked(power,tupleFault,local,ticket,issuedPsFrame!=nullptr) ||
             remaining > (std::numeric_limits<std::uint64_t>::max)() - now) return;
     // Preserve the original 30s remainder; the 10s inspection is not a retry hard cap.
     // A newer ticket may replace state; an older queued ticket can never borrow it.
@@ -246,6 +260,7 @@ static void inputHostSwitchRecoveryOfferLocked(std::uint64_t ticket,
     request.stoppedRunId = g_inputHostRunId;
     request.deadline = now + remaining;
     request.error = error;
+    request.psFrameDisconnectSequence=issuedPsFrame?issuedPsFrame->sequence:0;
     request.persona = view.persona;
     request.tupleFault = tupleFault;
     request.localFault = localFault;
@@ -260,7 +275,7 @@ static void inputHostSwitchRecoveryOfferLocked(std::uint64_t ticket,
         inputHostStartProtectionFinish(ticket,"failure",local?"execution-classified-visibility-failure":
             (tupleFault?"execution-classified-tuple-failure":"execution-classified-transport-failure"));
     runtime::logLocked("scheduled",local?"classified-owned-visibility-failure":
-        (tupleFault?"classified-tuple-receipt-failure":"classified-transport-failure"),request);
+        (tupleFault?"classified-tuple-receipt-failure":issuedPsFrame?"classified-win5-ps-issued-frame-disconnect":"classified-transport-failure"),request);
 }
 
 static void inputHostSwitchRecoveryMaintenanceLocked() {
@@ -293,7 +308,7 @@ static void inputHostSwitchRecoveryMaintenanceLocked() {
         if(!runtime::localFaultReadyLocked(request))return;
         if (request.spent || (!request.tupleFault && request.localFault==InputHostSwitchLocalFault::None && !runtime::retryable(request.error)) ||
                 runtime::budgetBlockedLocked(GetTickCount64()) ||
-                !runtime::recoverableOwnedStateLocked(request.power,request.tupleFault,request.localFault!=InputHostSwitchLocalFault::None,request.requestId)) {
+                !runtime::recoverableOwnedStateLocked(request.power,request.tupleFault,request.localFault!=InputHostSwitchLocalFault::None,request.requestId,request.psFrameDisconnectSequence!=0)) {
             runtime::retireLocked("blocked","budget-or-cleanup-not-admitted");
             return;
         }
@@ -366,7 +381,7 @@ static void inputHostPerformSwitchRecovery(std::uint64_t ticket) {
                 if (runtime::stopHeldLocked(recoveryNow)) return;
                 if(!runtime::localFaultReadyLocked(request))return;
                 if ((!request.tupleFault && request.localFault==InputHostSwitchLocalFault::None && !runtime::retryable(request.error)) || runtime::budgetBlockedLocked(recoveryNow) ||
-                        !runtime::recoverableOwnedStateLocked(request.power,request.tupleFault,request.localFault!=InputHostSwitchLocalFault::None,request.requestId)) {
+                        !runtime::recoverableOwnedStateLocked(request.power,request.tupleFault,request.localFault!=InputHostSwitchLocalFault::None,request.requestId,request.psFrameDisconnectSequence!=0)) {
                     runtime::retireLocked("blocked","budget-or-cleanup-not-admitted");
                     return;
                 }
@@ -498,7 +513,7 @@ static bool inputHostConsumeSwitchFaultCleanup(std::uint64_t faultEpoch) {
             return true;
         }
         if (runtime::stopHeldLocked(GetTickCount64()) || runtime::budgetBlockedLocked(GetTickCount64()) ||
-                !runtime::recoverableOwnedStateLocked(request.power,request.tupleFault,request.localFault!=InputHostSwitchLocalFault::None,request.requestId)) {
+                !runtime::recoverableOwnedStateLocked(request.power,request.tupleFault,request.localFault!=InputHostSwitchLocalFault::None,request.requestId,request.psFrameDisconnectSequence!=0)) {
             runtime::retireLocked("blocked","fault-cleanup-priority");
             return false;
         }

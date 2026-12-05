@@ -67,7 +67,7 @@ const legacyCall=block(submit,'actual legacy SUBMIT_FRAME request call',
  const localFrameCall=request.includes('InputFrameSubmission* localFrameSubmission = nullptr');
  const parts={
  LOCAL_CONTEXT_CONDITION:block(submit,'actual context classification expression','            } else if(frameSubmission.rejected',') {\n                // Context retirement').replace('            } else if(',''),
- TRANSPORT_UNUSABLE:block(submit,'actual unusable transport condition','                const bool transportUnusable =','                if (transportUnusable)'),
+ TRANSPORT_UNUSABLE:block(submit,'actual failed frame deactivation and unusable transport condition','                g_inputHostActive = false;\n                g_inputHostHealthySinceTick.store','                if (transportUnusable)'),
  TRANSPORT_FAULT:block(submit,'actual unusable transport handling','                    // R103: transport health cannot erase an accepted PREPARE.','                } else {\n                    g_inputHostLifecycle = "faulted-no-write";'),
  SUBMISSION_RESULT:block(submit,'actual final hostSubmission output','    result["hostSubmission"] =','    if(frameSubmission.rejected ||'),
  LEGACY_CALL:legacyCall, BACKEND_HOLD:backendHold, LOCAL_FRAME_ARGUMENT:localFrameCall?'&frameSubmission':'nullptr',

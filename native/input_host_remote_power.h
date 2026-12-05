@@ -33,6 +33,7 @@ public:
     struct Ticket {
         std::shared_ptr<sleeppower::remote::NativeScope> remote;
         sleeppower::remote::Purpose purpose=sleeppower::remote::Purpose::Observation;
+        const char* failureStage=nullptr; // Static labels, set only on local failure.
     };
     bool prepare(sleeppower::remote::NativeProvider& provider,
                  sleeppower::remote::NativeRemoteTransport& transport,
@@ -42,7 +43,9 @@ public:
         using namespace sleeppower::remote;
         header=nullptr;ticket={};
         if(!source||!source->current()||!heldConsumer||run.empty()||!epoch||nonce.empty()||!inputPurpose(purpose)||
-           (purpose==Purpose::InputFrame&&!inputAdmitted(source->power(),source->keepTarget())))return false;
+           (purpose==Purpose::InputFrame&&!inputAdmitted(source->power(),source->keepTarget()))){
+            ticket.failureStage="offer-preconditions";return false;
+        }
         auto& slot=purpose==Purpose::InputFrame?frame_:lifecycle_;
         try{
             if(slot&&slot->source==source&&slot->originalConsumer==heldConsumer&&
@@ -54,20 +57,21 @@ public:
             retire(slot,&provider);
             auto next=std::make_unique<Entry>();next->run=run;next->epoch=epoch;next->nonce=nonce;
             next->originalConsumer=heldConsumer;next->source=source;
-            if(!next->peer.bind(heldConsumer))return false;
+            if(!next->peer.bind(heldConsumer)){ticket.failureStage="hold-peer";return false;}
             ProcessIdentityV1 peer;
-            if(!processIdentity(next->peer.get(),peer))return false;
+            if(!processIdentity(next->peer.get(),peer)){ticket.failureStage="peer-identity";return false;}
             RemoteOfferV1 offer;
             next->remote=transport.capture(next->peer.get(),{epoch,peer.birth100ns},purpose,
                 [source,purpose](Purpose requested){return requested==purpose&&source->current()&&
                     (purpose!=Purpose::InputFrame||inputAdmitted(source->power(),source->keepTarget()));},offer,
                 [source](HANDLE event)->std::shared_ptr<void>{return source->linkCancellationEvent(event);});
-            if(!next->remote)return false;
+            if(!next->remote){ticket.failureStage="transport-capture";return false;}
             if(!encodeRemotePowerOfferHeaderV1(offer,next->header)||!source->current()){
+                ticket.failureStage="offer-finalization";
                 (void)provider.withdrawUnclaimed(next->remote->binding().scope,next->peer.get());return false;
             }
             ticket={next->remote,purpose};slot=std::move(next);header=&slot->header;return true;
-        }catch(...){return false;}
+        }catch(...){ticket.failureStage="offer-exception";return false;}
     }
     void accepted(const Ticket& ticket) noexcept {
         auto& slot=ticket.purpose==sleeppower::remote::Purpose::InputFrame?frame_:lifecycle_;

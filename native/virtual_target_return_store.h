@@ -23,7 +23,7 @@ private:
     // Session holding the actual owner-file exclusion may inspect this hint.
     std::optional<Record> unmatchedHistory_;
     friend class Session;
-    friend LoadResult load(const std::wstring&,const std::string&);
+    friend LoadResult load(const std::wstring&,const std::string&,RecordRole);
 };
 enum class StoreState { Committed, RetryableIo, Invalid };
 struct StoreResult {
@@ -72,7 +72,7 @@ inline bool sameInfo(const BY_HANDLE_FILE_INFORMATION&a,const BY_HANDLE_FILE_INF
         a.ftLastWriteTime.dwHighDateTime==b.ftLastWriteTime.dwHighDateTime&&a.ftLastWriteTime.dwLowDateTime==b.ftLastWriteTime.dwLowDateTime&&a.nNumberOfLinks==b.nNumberOfLinks&&a.dwFileAttributes==b.dwFileAttributes;
 }
 }
-inline LoadResult load(const std::wstring&rawPath,const std::string&expectedMachineBinding){
+inline LoadResult load(const std::wstring&rawPath,const std::string&expectedMachineBinding,RecordRole role=RecordRole::ReturnLedger){
     LoadResult r;std::wstring path;if(!fileDetail::normalize(rawPath,path)||!detail::text(expectedMachineBinding,4096)){r.reason="invalid-explicit-path-or-machine";return r;}
     DWORD e=0;bool invalid=false;if(!fileDetail::parents(path,e,invalid)){r.state=invalid?LoadState::Invalid:LoadState::RetryableIo;r.win32Error=e;r.reason="parent-directory-unavailable-or-unsafe";return r;}
     const DWORD leafAttributes=GetFileAttributesW(path.c_str());
@@ -84,12 +84,12 @@ inline LoadResult load(const std::wstring&rawPath,const std::string&expectedMach
     if(before.nFileSizeHigh||before.nFileSizeLow==0||before.nFileSizeLow>maxRecordBytes){r.reason="record-file-size-invalid";return r;}
     std::string bytes(before.nFileSizeLow,'\0');DWORD got=0;if(!ReadFile(h.value,bytes.data(),before.nFileSizeLow,&got,nullptr)||got!=before.nFileSizeLow){r.state=LoadState::RetryableIo;r.win32Error=GetLastError();r.reason="record-read-incomplete";return r;}
     char extra=0;DWORD extraRead=0;if(!ReadFile(h.value,&extra,1,&extraRead,nullptr)||extraRead||!fileDetail::info(h.value,after,e)||!fileDetail::sameInfo(before,after)){r.state=LoadState::RetryableIo;r.win32Error=e;r.reason="record-read-snapshot-changed";return r;}
-    Record record;if(!decode(bytes,record,&r.reason))return r;
+    Record record;if(!decode(bytes,record,&r.reason,role))return r;
     if(record.machineBinding!=expectedMachineBinding){r.reason="record-machine-binding-mismatch";r.unmatchedHistory_=std::move(record);return r;}
     r.state=LoadState::Valid;r.record=std::move(record);r.reason="historical-provenance-only";return r;
 }
-inline StoreResult store(const std::wstring&rawPath,const Record&record){
-    StoreResult r;std::string bytes;std::wstring path;if(!fileDetail::normalize(rawPath,path)||!encode(record,bytes,&r.reason)){r.reason="invalid-explicit-path-or-record";return r;}
+inline StoreResult store(const std::wstring&rawPath,const Record&record,RecordRole role=RecordRole::ReturnLedger){
+    StoreResult r;std::string bytes;std::wstring path;if(!fileDetail::normalize(rawPath,path)||!encode(record,bytes,&r.reason,role)){r.reason="invalid-explicit-path-or-record";return r;}
     DWORD error=0;bool invalid=false;if(!fileDetail::parents(path,error,invalid)){r.state=invalid?StoreState::Invalid:StoreState::RetryableIo;r.win32Error=error;r.reason="parent-directory-unavailable-or-unsafe";return r;}
     const DWORD leafAttributes=GetFileAttributesW(path.c_str());
     if(leafAttributes!=INVALID_FILE_ATTRIBUTES&&(leafAttributes&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT))){r.reason="destination-file-kind-invalid";return r;}
@@ -97,22 +97,22 @@ inline StoreResult store(const std::wstring&rawPath,const Record&record){
     {fileDetail::Handle existing(CreateFileW(path.c_str(),FILE_READ_ATTRIBUTES,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,nullptr,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT,nullptr));
         if(existing.valid()){BY_HANDLE_FILE_INFORMATION info{};if(!fileDetail::info(existing.value,info,error)){r.win32Error=error;r.state=error==ERROR_INVALID_DATA?StoreState::Invalid:StoreState::RetryableIo;r.reason="destination-file-kind-invalid";return r;}}
         else{error=GetLastError();if(error!=ERROR_FILE_NOT_FOUND){r.state=StoreState::RetryableIo;r.win32Error=error;r.reason="destination-open-failed";return r;}}}
-    auto prior=load(path,record.machineBinding);
+    auto prior=load(path,record.machineBinding,role);
     std::string priorBinding=record.machineBinding;
     // A first real write may replace an empty, safely decoded cache whose
     // machine hint missed. The original source snapshot must still match the
     // current empty file. Ordinary nonempty/unknown history is not rewritten.
     if(prior.state==LoadState::Invalid&&prior.reason=="record-machine-binding-mismatch"&&!record.sourceRecord.empty()&&!record.obligations.empty()){
         Record basis;
-        if(decode(record.sourceRecord,basis)&&basis.obligations.empty()&&basis.machineBinding!=record.machineBinding&&
+        if(decode(record.sourceRecord,basis,nullptr,role)&&basis.obligations.empty()&&basis.machineBinding!=record.machineBinding&&
             basis.revision!=(std::numeric_limits<std::uint64_t>::max)()&&record.revision==basis.revision+1){
-            auto historical=load(path,basis.machineBinding);std::string historicalBytes;
+            auto historical=load(path,basis.machineBinding,role);std::string historicalBytes;
             if(historical.state==LoadState::RetryableIo){
                 r.state=StoreState::RetryableIo;r.win32Error=historical.win32Error;
                 r.reason="destination-record-unconfirmed:"+historical.reason;return r;
             }
             if(historical.state==LoadState::Valid&&historical.record->obligations.empty()&&
-                encode(*historical.record,historicalBytes)&&historicalBytes==record.sourceRecord){
+                encode(*historical.record,historicalBytes,nullptr,role)&&historicalBytes==record.sourceRecord){
                 priorBinding=basis.machineBinding;prior=std::move(historical);
             }
         }
@@ -123,9 +123,9 @@ inline StoreResult store(const std::wstring&rawPath,const Record&record){
     }
     std::string priorBytes;
     if(prior.record){
-        if(!encode(*prior.record,priorBytes,&r.reason))return r;
+        if(!encode(*prior.record,priorBytes,&r.reason,role))return r;
         if(bytes!=priorBytes){Record basis;
-            if(record.sourceRecord.empty()||!decode(record.sourceRecord,basis)||record.sourceRecord!=priorBytes||
+            if(record.sourceRecord.empty()||!decode(record.sourceRecord,basis,nullptr,role)||record.sourceRecord!=priorBytes||
                 basis.revision==(std::numeric_limits<std::uint64_t>::max)()||record.revision!=basis.revision+1){
                 r.reason="stale-or-unbound-record-candidate";return r;
             }
@@ -141,8 +141,8 @@ inline StoreResult store(const std::wstring&rawPath,const Record&record){
     if(!h.close())return fail("temporary-close-failed",GetLastError());
     // Recheck the serialized owner's snapshot at publication, under the
     // caller's existing exclusion. This does not turn rename into global CAS.
-    const auto latest=load(path,priorBinding);std::string latestBytes;
-    if(latest.state!=prior.state||(latest.record&&(!encode(*latest.record,latestBytes)||latestBytes!=priorBytes)))
+    const auto latest=load(path,priorBinding,role);std::string latestBytes;
+    if(latest.state!=prior.state||(latest.record&&(!encode(*latest.record,latestBytes,nullptr,role)||latestBytes!=priorBytes)))
         return fail("destination-record-changed-or-unreadable",latest.win32Error);
     if(!MoveFileExW(tmp.c_str(),path.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH))return fail("atomic-replace-failed",GetLastError());
     r.state=StoreState::Committed;r.reason="file-committed-not-ownership-cas";return r;

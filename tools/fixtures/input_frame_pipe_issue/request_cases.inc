@@ -145,6 +145,77 @@ static void runLocalPublicVetoCases(Checks& c){
   c.check(!r.sent&&!r.contextRejected&&g_inputHostFaultHoldsStart&&faultBranches==1,"actual backend hold still applies to a real backend rejection");
  });
 
+ for(const bool legacy:{false,true})for(const bool ui:{false,true})
+  for(const auto mode:{FixtureOffer::NoTransport,FixtureOffer::Rejected}){
+   const std::string name="public-power-veto/offer/"+std::string(legacy?"legacy/":"prepared/")+
+    (ui?"ui-neutral/":"capture/")+(mode==FixtureOffer::NoTransport?"missing":"rejected");
+   c.run(name.c_str(),[&]{
+    BorrowedCancellationOwner liveHost;g_inputHostProcess=liveHost.event;g_inputHostActive=true;
+    const auto epoch=g_inputHostEpoch;
+    auto sample=makeSample();
+    const auto r=submit(ui?nullptr:&sample,true,ui,[&]{fixtureOffer=mode;},legacy);
+    c.check(!r.sent&&r.contextRejected&&r.hostSubmission=="frame-skipped-context-retired","unavailable authenticated offer is a local pre-wire veto");
+    c.check(fake::connects==0&&fake::writes==0&&fake::reads==0&&commandSequence==0,"no wire sequence or IO before offer admission");
+    c.check(!g_inputHostFaultHoldsStart&&!g_inputHostTransportFault&&faultBranches==0&&g_inputHostActive&&
+     g_inputHostPrepared&&g_inputHostNeutralized&&preWireRecoveryOffers==0,"live writer is not faulted or deactivated");
+    fixtureOffer=FixtureOffer::Available;
+    auto fresh=makeSample();fresh.readAttemptSequence=10;
+    const auto next=submit(ui?nullptr:&fresh,true,ui,{},legacy);
+    c.check(next.sent&&commandSequence==1&&fake::writes==1&&g_inputHostProcess==liveHost.event&&
+     g_inputHostEpoch==epoch&&newHosts==0,"next valid offer resumes same session without rearm");
+   });
+  }
+ for(const bool ui:{false,true})c.run((std::string("public-power-veto/offer/confirmed-dead/")+(ui?"ui-neutral":"capture")).c_str(),[&]{
+  BorrowedCancellationOwner deadHost;g_inputHostProcess=deadHost.event;g_inputHostActive=true;
+  g_inputHostServerPipe=inputHostCreateServerPipeLocked();g_inputHostPipeConnected=true;
+  auto sample=makeSample();
+  const auto r=submit(ui?nullptr:&sample,true,ui,[&]{SetEvent(deadHost.event);fixtureOffer=FixtureOffer::Rejected;});
+  c.check(!r.sent&&!r.contextRejected&&r.transportFaultHandled&&r.hostSubmission=="not-admitted-or-failed","held signalled Host routes to the fault owner, not a local veto");
+  c.check(g_inputHostTransportFault&&!g_inputHostFaultHoldsStart&&!g_inputHostActive&&!g_inputHostNeutralized&&
+   g_inputHostPrepared&&!g_inputHostPipeConnected&&!g_inputHostServerPipe,"dead transport retires without erasing target ownership");
+  c.check(fake::connects==0&&fake::writes==0&&fake::reads==0&&commandSequence==0,"dead Host needs no bogus wire request or sequence");
+  c.check(preWireRecoveryOffers==1&&preWireRecoveryIdentity,"offer exact held dead transport to the existing runtime recovery port before target deactivation");
+ });
+ // 16:37 archive, lifecycle 2408: first rejection, not first frame.
+ for(const bool dead:{false,true})c.run(dead?"public-power-veto/win5-ps-steady-host-exited":"public-power-veto/win5-ps-steady-offer-rejected",[&]{
+  constexpr unsigned long long lastWireSequence=11390;
+  BorrowedCancellationOwner host;g_inputHostProcess=host.event;g_inputHostActive=true;
+  commandSequence=lastWireSequence;
+  g_inputHostServerPipe=inputHostCreateServerPipeLocked();g_inputHostPipeConnected=true;
+  const auto originalPipe=g_inputHostServerPipe;
+  const auto epoch=g_inputHostEpoch;
+  auto sample=makeSample();
+  const auto result=submit(&sample,true,false,[&]{
+   if(dead)SetEvent(host.event);
+   fixtureOffer=FixtureOffer::Rejected;
+  });
+  c.check(!result.sent&&commandSequence==lastWireSequence&&fake::connects==0&&fake::writes==0&&fake::reads==0,
+   "steady failed offer does not send, reset, or consume the established wire sequence");
+  c.check(!g_inputHostFaultHoldsStart&&g_inputHostPrepared&&g_inputHostProcess==host.event&&g_inputHostEpoch==epoch,
+   "steady failed offer preserves the recorded target and does not invent a backend reject");
+  if(dead){
+   c.check(result.transportFaultHandled&&!result.contextRejected&&g_inputHostTransportFault&&!g_inputHostActive&&
+    !g_inputHostPipeConnected&&!g_inputHostServerPipe&&preWireRecoveryOffers==1&&preWireRecoveryIdentity,
+    "a confirmed exited writer retires only its transport and hands off its exact recorded target");
+  }else{
+   c.check(result.contextRejected&&!result.transportFaultHandled&&!g_inputHostTransportFault&&g_inputHostActive&&
+    g_inputHostPipeConnected&&g_inputHostServerPipe==originalPipe&&preWireRecoveryOffers==0,
+    "a live writer keeps its original ready transport on a local pre-wire veto");
+   fixtureOffer=FixtureOffer::Available;
+   auto fresh=makeSample();fresh.readAttemptSequence=10;
+   const auto next=submit(&fresh,true,false);
+   c.check(next.sent&&commandSequence==lastWireSequence+1&&fake::writes==1&&fake::reads==1&&
+    g_inputHostProcess==host.event&&g_inputHostEpoch==epoch&&g_inputHostServerPipe==originalPipe&&newHosts==0,
+    "the next steady frame resumes the same writer and pipe at the immediately following sequence");
+  }
+ });
+ c.run("public-power-veto/offer/host-reply-same-detail",[&]{
+  BorrowedCancellationOwner liveHost;g_inputHostProcess=liveHost.event;
+  auto s=makeSample();const auto r=submit(&s,true,false,{},false,true,"authenticated-Host-power-offer-unavailable");
+  c.check(!r.sent&&!r.contextRejected&&g_inputHostFaultHoldsStart&&preWireRecoveryOffers==0&&
+   fake::writes==1&&commandSequence==1,"remote reply text cannot create a local pre-wire rejection");
+ });
+
  for(const bool legacy:{false,true})for(const bool ui:{false,true})c.run((std::string("public-power-veto/late-ack/")+(legacy?"legacy/":"prepared/")+(ui?"ui-neutral":"capture")).c_str(),[&]{
   auto s=makeSample();fake::writeHook=revoke;const auto host=g_inputHostProcess;const auto epoch=g_inputHostEpoch;
   const auto r=submit(ui?nullptr:&s,true,ui,{},legacy);

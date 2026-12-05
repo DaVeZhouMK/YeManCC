@@ -45,6 +45,8 @@ struct Result {
     ULONG hardwareIdsBytes=0;
     DEVPROPTYPE hardwareIdsType=DEVPROP_TYPE_EMPTY;
     std::vector<unsigned> hardwareIdsHead,hardwareIdsTail;
+    // Set only on an observed exact match. An instance ID is not an owner identity.
+    std::string matchedHistoricalInstanceId;
     bool absent()const noexcept{return state==State::Absent;}
 };
 inline const char* stateName(State s)noexcept{
@@ -228,10 +230,14 @@ inline Result verifyWithPolicy(const std::vector<std::string>& knownExactIds,Rea
                 for(std::size_t i=observed.size()>8?observed.size()-8:0;i<observed.size();++i)invalid.deviceIdTail.push_back(unsigned(observed[i]));
                 return finish(std::move(invalid));
             }
-            const std::string instance=leafDetail::instanceUtf8(observed);
+            std::string instance=leafDetail::instanceUtf8(observed);
             const auto folded=ymcc::targetReturn::detail::fold(instance);
             if(!identities.insert(std::wstring(observed)).second)return finish({State::Unknown,Reason::RepeatedInstance,scanned});
-            if(known.count(folded))return finish({State::Present,Reason::ExactIdPresent,scanned});
+            if(known.count(folded)){
+                Result result{State::Present,Reason::ExactIdPresent,scanned};
+                result.matchedHistoricalInstanceId=std::move(instance);
+                return finish(std::move(result));
+            }
             std::array<wchar_t,maxHardwareIdBytes/sizeof(wchar_t)> hardware;hardware.fill(wchar_t(0xffff));
             DEVPROPTYPE type=DEVPROP_TYPE_EMPTY;ULONG bytes=ULONG(maxHardwareIdBytes);
             const auto property=reader.hardwareIds(info.DevInst,&DEVPKEY_Device_HardwareIds,&type,reinterpret_cast<PBYTE>(hardware.data()),&bytes,0);

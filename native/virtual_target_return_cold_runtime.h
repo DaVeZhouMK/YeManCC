@@ -1,6 +1,8 @@
 #pragma once
 #include "virtual_target_return_cold_execution.h"
 #include "virtual_target_return_pnp_absence.h"
+#include "win5_ps_return_reclaim_claim.h"
+#include "win5_ps_return_reclaim_pnp.h"
 
 // Included after targetReturnRuntime's real producer/normal-return definitions.
 // All writes remain on g_inputHostMx and the original R3 absolute deadline.
@@ -30,6 +32,22 @@ static bool inputHostTargetReturnColdHidden(std::vector<std::string>& hidden) {
         ymcc::targetReturn::coldExecution::parseHidden(raw,hidden);
 }
 namespace ymcc::inputHost::targetReturnRuntime {
+struct Win5PsReclaimWork {
+    std::uint64_t ticket,power,intent,deadline;
+    std::string persona,boot;
+    std::wstring witnessPath,legacyFencePath;
+    duty::Record ledger;
+    std::vector<std::string> ids;
+    duty::psReclaimPnp::Route route;
+    bool liveQuarantine=false;
+    std::size_t groupIndex=0;
+    std::atomic<bool> pnpMayHaveIssued{false}, witnessedAbsent{false};
+    std::atomic<bool> done{false};
+    bool recheckAcceptedReceipt=false; // Worker publishes via done; lifecycle owner reads under g_inputHostMx.
+    duty::psReclaimPnp::LiveAbsenceRecheck recheck; // g_inputHostMx after done
+};
+static std::shared_ptr<Win5PsReclaimWork> win5PsReclaimWork; // g_inputHostMx
+
 struct ColdEnvironment {
     std::uint64_t ticket=0,power=0;
     std::string persona;
@@ -38,6 +56,7 @@ struct ColdEnvironment {
     duty::process::Probe nativeWriterProbe{},hostWriterProbe{};
     bool absenceObserved=false;
     ymcc::targetReturn::pnpAbsence::Result absenceResult;
+    std::vector<std::string> initialHistoricalTargetIds;
     bool physicalAbsenceObserved=false;
     ymcc::targetReturn::pnpAbsence::Result physicalAbsenceResult;
     bool current() const {
@@ -86,7 +105,57 @@ struct ColdEnvironment {
         return physicalWritersQuiescent();
     }
     bool targetAbsent(const std::vector<std::string>& ids){
+        if(!absenceObserved)initialHistoricalTargetIds=ids;
         absenceObserved=true;absenceResult=inputHostTargetReturnColdAbsence(ids);return absenceResult.absent();
+    }
+    bool exactPinnedTargetSeen(const duty::AcceptedPsPin& pin) const {
+        namespace pnp=duty::pnpAbsence;
+        const auto& id=absenceResult.matchedHistoricalInstanceId;
+        return absenceObserved && absenceResult.state==pnp::State::Present &&
+            absenceResult.reason==pnp::Reason::ExactIdPresent && !id.empty() &&
+            (duty::detail::fold(id)==duty::detail::fold(pin.sdkRootInstanceId) ||
+             duty::coldExecution::containsPath(pin.hidInstanceIds,id));
+    }
+    duty::coldExecution::ReclaimDispatch dispatchWin5PsReclaim(const duty::Obligation& group,
+                                                               const std::vector<std::string>& ids);
+    bool selectedWin5PsReturn() const {
+        return ymcc::targetReturn::coldExecution::selectedWin5PsPhysicalReturn(persona,nativeForegroundIsExactWin5());
+    }
+    bool targetOriginMaySettle(const duty::Obligation& group) const {
+        if(!nativeForegroundIsExactWin5())return true;
+        const auto* live=record();
+        if(!current()||!live)return false;
+        if(duty::psLegacyFenceGroup(group)){
+            const auto path=(fspath::path(state.path).parent_path()/L"ps-legacy-reclaim-fence.json").wstring();
+            const auto saved=duty::load(path,live->machineBinding,duty::RecordRole::PsLegacyFence);
+            if(!duty::psReclaimPnp::legacyFenceAllowsSettlement(*live,group,saved.state,
+                    saved.record?&*saved.record:nullptr,bootModeStartupIdentity()))return false;
+        }
+        const auto path=(fspath::path(state.path).parent_path()/L"ps-install-witness.json").wstring();
+        const auto saved=duty::load(path,live->machineBinding,duty::RecordRole::PsWitness);
+        if(saved.state==duty::LoadState::Missing)return true;
+        if(saved.state!=duty::LoadState::Valid||!saved.record)return false;
+        if(saved.record->psReclaimBoot.empty())return true;
+        return !duty::psReclaimBlocksAbsence(*live,group,*saved.record,bootModeStartupIdentity());
+    }
+    bool selectedPsPhysicalWriteCurrent() const {
+        return selectedWin5PsReturn() && g_realStickTest.virtualTargetEnabled && hardwareWriteAllowed() &&
+            !g_inputHostVirtualIntentWriters.load(std::memory_order_acquire) && !physicalReleaseWindowActive();
+    }
+    bool blockedPsPhysicalReturnAllowed(const std::string& root,const std::vector<std::string>& ids,
+                                       bool allowConfirmedAbsence) const {
+        namespace pnp=ymcc::targetReturn::pnpAbsence;
+        const bool selectedPs=selectedWin5PsReturn();
+        if(!current() || !nativeForegroundIsExactWin5() || !nativeForegroundRootCandidate(root) ||
+            !absenceObserved || (persona!="disabled" && !selectedPs))return false;
+        if(selectedPs && !selectedPsPhysicalWriteCurrent())return false;
+        if(selectedPs && allowConfirmedAbsence && absenceResult.absent())return true;
+        return absenceResult.state==pnp::State::Present && absenceResult.reason==pnp::Reason::ExactIdPresent &&
+            !absenceResult.matchedHistoricalInstanceId.empty() &&
+            ymcc::targetReturn::coldExecution::containsPath(ids,absenceResult.matchedHistoricalInstanceId);
+    }
+    bool linkedPhysicalPathProven(const std::string& root,const std::string& path){
+        return current() && inputHostTargetReturnVerifyPhysicalPath(root,path).proven();
     }
     // Diagnostic copy of the reads the return consumer already performs.
     // No new device query, refresh authority or condition of completion.
@@ -122,12 +191,15 @@ struct ColdEnvironment {
         physicalAbsenceResult=inputHostTargetReturnColdAbsence({path});
         return physicalAbsenceResult.absent();
     }
-    bool unhide(const std::string& path){
-        if(!current())return false;
+    bool unhideBlockedPsPhysicalPath(const std::string& path){
+        return unhide(path,selectedWin5PsReturn());
+    }
+    bool unhide(const std::string& path,bool selectedPsReturn=false){
+        if(!current() || (selectedPsReturn && !selectedPsPhysicalWriteCurrent()))return false;
         // Both callers already observed this key hidden and proved exact
         // ancestry. Remember the real root-return duty BEFORE issuing unhide;
         // ordinary producer reservations are promoted only for this observed root.
-        if(persona=="disabled" && nativeForegroundProfile()==ymcc::nativeForeground::Profile::Gpd){
+        if((persona=="disabled" || selectedPsReturn) && nativeForegroundProfile()==ymcc::nativeForeground::Profile::Gpd){
             const auto* live=record();if(!live)return false;
             std::optional<duty::Origin> observedOrigin;
             if(live->machineBinding.rfind("windows-machine-guid:",0)==0)
@@ -141,7 +213,7 @@ struct ColdEnvironment {
                 if(owner.active && !msiColdReturnLeaseMatchesLocked(ticket,power))return false;
                 auto& receipt=owner.coldReturnReceipt;
                 if(receipt.ticket==ticket){
-                    // A completed same-OFF settings writer may refresh only the
+                    // A completed same-request settings writer may refresh only the
                     // observation intent. Never rebind an active old helper.
                     if(receipt.power!=power || duty::detail::fold(receipt.root)!=duty::detail::fold(path) ||
                         (receipt.observedOrigin && !duty::sameOrigin(*receipt.observedOrigin,*observedOrigin)))return false;
@@ -163,6 +235,7 @@ struct ColdEnvironment {
 #ifdef YMCC_MSI_FOREGROUND_ISOLATION_TEST
         if(g_msiNativeForegroundTestIo.coldUnhide)return g_msiNativeForegroundTestIo.coldUnhide(path);
 #endif
+        if(selectedPsReturn && (!current() || !selectedPsPhysicalWriteCurrent()))return false;
         DWORD code=1;return hidHideRun(L"--dev-unhide \""+U2W(path)+L"\"",nullptr,&code)&&code==ERROR_SUCCESS;
     }
     bool refreshWaiting=false,refreshAttempted=false,rootProofCommitFailed=false;
@@ -203,8 +276,9 @@ struct ColdEnvironment {
         owner.coldReturnReceipt.accepted=accepted;
         return accepted?0:2;
     }
-    bool prepareColdRoot(const duty::Origin& origin){
-        if(persona!="disabled")return true;
+    bool prepareColdRoot(const duty::Origin& origin,const std::vector<std::string>* blockedPsIds=nullptr){
+        const bool selectedPsReturn=blockedPsIds && selectedWin5PsReturn();
+        if(persona!="disabled" && !selectedPsReturn)return true;
         if(rootProofCommitFailed)return false;
         const auto profile=nativeForegroundProfile();
         if(profile!=ymcc::nativeForeground::Profile::Gpd && profile!=ymcc::nativeForeground::Profile::Unsupported)return true;
@@ -266,49 +340,66 @@ struct ColdEnvironment {
                 duty::detail::fold(selectedNow.baseContainerDeviceInstanceId)!=duty::detail::fold(selected))return !refreshUnreturned;
         }
         const auto groups=live->obligations;
+        const auto targetStatePermitsPhysicalRefresh=[&](){
+            if(!blockedPsIds)return targetAbsent(initialHistoricalTargetIds);
+            (void)targetAbsent(*blockedPsIds);
+            return blockedPsPhysicalReturnAllowed(selected,*blockedPsIds,selectedPsReturn);
+        };
         // All same-root origins must be retired before this batch can issue IO.
         for(const auto& group:groups)if(duty::detail::fold(group.origin.physicalRoot)==duty::detail::fold(selected)){
             if(!current() || group.origin.cliWriterProtocol!=1 ||
-                !nativeDead(group.origin.parent) || !hostDead(group.origin.host) || !writersQuiet() || !targetAbsent({}))return false;
+                !nativeDead(group.origin.parent) || !hostDead(group.origin.host) || !writersQuiet() || !targetStatePermitsPhysicalRefresh())return false;
         }
-        // A COMPLETE census excluding this exact old root permits the old
-        // exact-key return to finish. It never authorizes finding another root.
-        const auto rootPresence=inputHostTargetReturnColdAbsence({selected});
-        if(!current())return false;
-        if(rootPresence.absent()){
-            std::lock_guard lease(g_msiNativeForegroundMx);const auto& receipt=g_msiNativeForegroundLease.coldReturnReceipt;
-            if((durableRootDuty && !currentRefreshAccepted) ||
-                (receipt.spent && !receipt.accepted && duty::detail::fold(receipt.root)==duty::detail::fold(selected))){
-                // Our attempted refresh must not turn a transient absence into
-                // successful restoration. Wait only inside this original R3.
-                refreshAttempted=receipt.spent;refreshWaiting=durableRootDuty || (receipt.preMutationRejected && receipt.preMutationResumes<1);
-                return false;
+        if(blockedPsIds){
+            // With PS still visible, only a live exact physical root can be refreshed.
+            if(!linkedPhysicalPathProven(selected,selected) || !current())return false;
+        }else{
+            // A complete census excluding this exact root permits the old key to finish.
+            const auto rootPresence=inputHostTargetReturnColdAbsence({selected});
+            if(!current())return false;
+            if(rootPresence.absent()){
+                std::lock_guard lease(g_msiNativeForegroundMx);const auto& receipt=g_msiNativeForegroundLease.coldReturnReceipt;
+                if((durableRootDuty && !currentRefreshAccepted) ||
+                    (receipt.spent && !receipt.accepted && duty::detail::fold(receipt.root)==duty::detail::fold(selected))){
+                    // In-flight refresh may briefly remove the root. Do not use that as proof of return.
+                    refreshAttempted=receipt.spent;refreshWaiting=durableRootDuty || (receipt.preMutationRejected && receipt.preMutationResumes<1);
+                    return false;
+                }
+                return true; // exact absent key only, external access unknown
             }
-            return true; // no attempted refresh: exact absent old key only, external unknown
+            if(rootPresence.state!=ymcc::targetReturn::pnpAbsence::State::Present ||
+                rootPresence.reason!=ymcc::targetReturn::pnpAbsence::Reason::ExactIdPresent)return false;
         }
-        if(rootPresence.state!=ymcc::targetReturn::pnpAbsence::State::Present ||
-            rootPresence.reason!=ymcc::targetReturn::pnpAbsence::Reason::ExactIdPresent)return false;
         // Generic run is path-at-a-time. Its first consume reaches this throat
         // before other origins' paths are returned; finish ONLY this same-root
         // batch first. Re-read hidden state and issue only still-hidden keys.
         std::vector<std::string> hidden;if(!visibility(hidden))return false;
         for(const auto& group:groups)if(duty::detail::fold(group.origin.physicalRoot)==duty::detail::fold(selected))
             for(const auto& debt:group.paths)if(ymcc::targetReturn::coldExecution::containsPath(hidden,debt.instanceId)){
-                if(!current() || !pathProven(selected,debt.instanceId) || !writersQuiet())return false;
+                if(blockedPsIds || !current() || !pathProven(selected,debt.instanceId))return false;
+                // Ancestry IO may outlive the earlier target census. Keep the
+                // original exact pins and recheck before each sibling write.
+                if(!current() || !targetStatePermitsPhysicalRefresh() || !writersQuiet() || !current())return false;
                 (void)unhide(debt.instanceId);
                 if(!current() || !visibility(hidden) || ymcc::targetReturn::coldExecution::containsPath(hidden,debt.instanceId))return false;
             }
-        if(!current() || !writersQuiet() || !targetAbsent({}) || !visibility(hidden))return false;
+        if(!current() || !writersQuiet() || !targetStatePermitsPhysicalRefresh() || !visibility(hidden) || (blockedPsIds && !current()))return false;
         for(const auto& group:groups)if(duty::detail::fold(group.origin.physicalRoot)==duty::detail::fold(selected))
             for(const auto& debt:group.paths)if(ymcc::targetReturn::coldExecution::containsPath(hidden,debt.instanceId))return false;
         std::lock_guard lease(g_msiNativeForegroundMx);
         const int result=msiColdReturnCycleStepLocked(ticket,power,
-            intent,g_inputHostSwitchRecoveryStartDeadline,selected);
+            intent,g_inputHostSwitchRecoveryStartDeadline,selected,selectedPsReturn);
         refreshWaiting=result==1;refreshAttempted=g_msiNativeForegroundLease.coldReturnReceipt.spent;
         return result==0;
     }
     bool consumePath(const duty::Origin& origin,const std::string& path){
-        if(!current() || !state.session || !state.session->ready() || !prepareColdRoot(origin) || !current())return false;
+        return current() && state.session && state.session->ready() && prepareColdRoot(origin) && consumeReturnedPhysicalPath(origin,path);
+    }
+    bool finishBlockedPsPhysicalReturn(const duty::Origin& origin,const std::vector<std::string>& ids){
+        return blockedPsPhysicalReturnAllowed(origin.physicalRoot,ids,true) && prepareColdRoot(origin,&ids);
+    }
+    bool consumeReturnedPhysicalPath(const duty::Origin& origin,const std::string& path){
+        if(!current() || !state.session || !state.session->ready())return false;
         if(!state.session->consumePath(state.session->record()->revision,origin,path))return false;
         const auto* live=record();
         const bool rootRemaining=live && std::any_of(live->obligations.begin(),live->obligations.end(),[&](const auto& group){
@@ -326,6 +417,269 @@ struct ColdEnvironment {
             state.session->consumeOrigin(state.session->record()->revision,origin);
     }
 };
+
+static bool win5PsReclaimRunningLocked() noexcept {
+    return win5PsReclaimWork && !win5PsReclaimWork->done.load(std::memory_order_acquire);
+}
+
+static bool samePsQuarantineTuple(const duty::Origin& origin,const ymcc::psEndpointOwnership::Retirement& debt) {
+    return debt.required&&debt.target.valid&&origin.runId==debt.owner.runId&&origin.epoch==debt.owner.epoch&&
+        origin.hostInstanceId==debt.owner.hostInstanceId&&origin.targetId==debt.owner.targetId&&origin.persona==debt.owner.persona;
+}
+
+static const duty::Obligation* win5PsCurrentQuarantineGroup(const duty::Record& ledger) {
+    if(!g_inputHostMx.ownedByCurrentThread() || !g_inputHostReleaseQuarantined || !g_inputHostTransportFault ||
+       g_inputHostProcess || g_inputHostPrimaryThread || g_inputHostActive || g_inputHostServerPipe ||
+       !inputHostPipeRetirementProvenLocked() || !nativeForegroundIsExactWin5())return nullptr;
+    const auto debt=g_psEndpointOwnership.retirement();
+    if(!debt.required||!debt.target.valid||debt.owner.persona!="dualsense-edge"||debt.owner.targetId!=kInputHostTargetId||
+       debt.owner.runId!=g_inputHostRunId||debt.owner.epoch!=g_inputHostEpoch||
+       debt.owner.hostInstanceId!=g_inputHostHostInstanceId)return nullptr;
+    const auto self=inputHostTargetReturnCaptureOwner(GetCurrentProcess());
+    if(!self)return nullptr;
+    const duty::AcceptedPsPin retired{debt.target.rootInstanceId,debt.target.hidInstanceIds,debt.target.generation};
+    const duty::Obligation* match=nullptr;
+    for(const auto& target:state.targets){
+        if(!samePsQuarantineTuple(target.origin,debt))continue;
+        const bool exited=inputHostTargetReturnProbePhysicalWriter(target.origin.host).state==duty::process::State::Dead;
+        const auto* group=duty::psReclaimPnp::currentNativeGroup(ledger,target.origin,*self,retired,exited);
+        if(!group)continue;
+        if(match)return nullptr;
+        match=group;
+    }
+    return match;
+}
+
+static bool win5PsLiveReclaimAllowed(std::uint64_t power,std::uint64_t demand) {
+    return power&&demand&&currentPowerGeneration()==power&&g_inputHostRecoveryIntent.revision()==demand&&
+        !g_inputHostVirtualIntentWriters.load(std::memory_order_acquire)&&
+        !g_exitRequested.load(std::memory_order_acquire)&&!g_inputCaptureStop.load(std::memory_order_acquire)&&
+        !g_inputHostPowerAdmissionRevoked.load(std::memory_order_acquire)&&
+        !inputHostExitFenceRaised()&&g_inputReady.load(std::memory_order_acquire)&&
+        hardwareWriteAllowed()&&sgVirtualWriterAllowedNow();
+}
+
+static void runWin5PsReclaim(Win5PsReclaimWork& work) {
+    namespace reclaim=duty::psReclaimPnp;
+    namespace claim=duty::psReclaimClaim;
+    namespace legacy=duty::psLegacyHistory;
+    const auto& group=work.ledger.obligations[work.groupIndex];
+    const bool legacyRoute=work.route==reclaim::Route::Legacy;
+    struct RestoreExecutionContext {
+        std::uint64_t deadline=g_inputHostSwitchRecoveryStartDeadline,request=g_inputHostSwitchRecoveryStartRequestId,
+            power=g_inputHostSwitchRecoveryStartPower;
+        ~RestoreExecutionContext(){g_inputHostSwitchRecoveryStartDeadline=deadline;
+            g_inputHostSwitchRecoveryStartRequestId=request;g_inputHostSwitchRecoveryStartPower=power;}
+    } restore;
+    g_inputHostSwitchRecoveryStartDeadline=work.deadline;
+    g_inputHostSwitchRecoveryStartRequestId=work.ticket;
+    g_inputHostSwitchRecoveryStartPower=work.power;
+    ColdEnvironment env{work.ticket,work.power,work.persona,work.intent};
+    const auto currentLocked=[&]{
+        if(work.liveQuarantine){
+            if(win5PsReclaimWork.get()!=&work || !win5PsLiveReclaimAllowed(work.power,work.intent) ||
+               inputHostStartProtectionNow()>=work.deadline)return false;
+            const auto* live=env.record();
+            if(!live||live->revision!=work.ledger.revision||live->machineBinding!=work.ledger.machineBinding)return false;
+            const auto* exact=win5PsCurrentQuarantineGroup(*live);
+            return exact&&duty::sameOrigin(exact->origin,group.origin)&&physicalWritersQuiescent()&&
+                win5PsLiveReclaimAllowed(work.power,work.intent)&&inputHostStartProtectionNow()<work.deadline;
+        }
+        if(win5PsReclaimWork.get()!=&work || !env.current() || !hardwareWriteAllowed() ||
+           !duty::coldExecution::win5PsTargetReclaimRequest(work.persona,nativeForegroundIsExactWin5()) ||
+           g_inputHostVirtualIntentWriters.load(std::memory_order_acquire))return false;
+        const auto* live=env.record();
+        if(!live || live->revision!=work.ledger.revision || live->machineBinding!=work.ledger.machineBinding ||
+           live->obligations.size()!=1)return false;
+        const auto& existing=live->obligations.front();
+        return existing.targetMayExist && existing.paths.empty() && existing.acceptedPsPin &&
+            duty::sameOrigin(existing.origin,group.origin) && duty::detail::samePin(*existing.acceptedPsPin,*group.acceptedPsPin) &&
+            (!legacyRoute||(env.nativeDead(group.origin.parent)&&env.hostDead(group.origin.host))) &&
+            env.writersQuiet() && env.current();
+    };
+    // Do not wait for a foreground transaction to finish indefinitely. No
+    // InputHost lock is held during claim acquisition, PnP calls or scans.
+    const auto lockCurrent=[&]{
+        std::unique_lock<InputHostMutex> lock(g_inputHostMx,std::defer_lock);
+        const auto now=inputHostStartProtectionNow();
+        const auto waitUntil=(std::min)(now+50,work.deadline);
+        while(inputHostStartProtectionNow()<waitUntil){
+            if(g_exitRequested.load(std::memory_order_acquire))break;
+            if(lock.try_lock()){
+                if(!currentLocked())lock.unlock();
+                break;
+            }
+            Sleep(1);
+        }
+        return lock;
+    };
+    const auto current=[&]{return lockCurrent().owns_lock();};
+    if(!current())return;
+    claim::ProductionPort claimPort;
+    const auto lease=claim::Lease<claim::ProductionPort>::acquire(claimPort,group,current);
+    if(!lease)return;
+    const auto exclusive=[&]{return current() && lease->legacyPipeAbsent();};
+    auto witness=duty::Session::openPsWitness(work.witnessPath,work.ledger.machineBinding);
+    reclaim::ProductionPort pnp;
+    const auto absent=[&]{return duty::pnpAbsence::verify(work.ids).absent();};
+    reclaim::Result result;
+    auto completion=reclaim::Completion::Unconfirmed;
+    if(legacyRoute){
+        if(!witness.ready()||!witness.historyBindingMatched()||!reclaim::noInstallWitness(witness.openedFrom(),witness.record()))return;
+        auto fence=duty::Session::openPsLegacyFence(work.legacyFencePath,work.ledger.machineBinding);
+        legacy::SystemLogPort history;
+        legacy::FixedZoneUtc utc;
+        const duty::psOwnerEvidence::Binding binding{work.ledger.revision,group.origin,*group.acceptedPsPin};
+        const auto scope=duty::psOwnerEvidence::rootIdentity(binding.pin.sdkRootInstanceId);
+        const auto owner=[&]{
+            if(!duty::psOwnerEvidence::rootTransportMatches(binding,scope))return legacy::OwnerState::Unknown;
+            return legacy::classifyOwnerObservation(binding,duty::psOwnerEvidence::observe(binding,&scope));
+        };
+        result=reclaim::runLegacyUninstall(pnp,history,utc,fence,work.ledger,group,work.boot,exclusive,owner);
+        completion=reclaim::finishLegacyUninstall(result,fence,work.ledger,group,work.boot,exclusive,absent,[&]{
+            const auto lock=lockCurrent();
+            return lock.owns_lock()&&lease->legacyPipeAbsent()&&env.consumeOrigin(group.origin);
+        });
+    }else{
+        const auto legacyFence=duty::load(work.legacyFencePath,work.ledger.machineBinding,duty::RecordRole::PsLegacyFence);
+        if(!reclaim::legacyFenceAllowsSettlement(work.ledger,group,legacyFence.state,
+                legacyFence.record?&*legacyFence.record:nullptr,work.boot))return;
+        // Keep the quarantine fenced if the worker unwinds or the OS reply is
+        // uncertain. Only a definite no-issue or two proved reads can release it.
+        if(work.liveQuarantine)work.pnpMayHaveIssued.store(true,std::memory_order_release);
+        result=reclaim::runWitnessedUninstall(pnp,witness,work.ledger,group,work.boot,exclusive);
+        if(work.liveQuarantine&&!result.uninstall.issued&&result.outcome!=reclaim::Outcome::FenceCommitFailed)
+            work.pnpMayHaveIssued.store(false,std::memory_order_release);
+        completion=reclaim::finishWitnessedUninstall(result,exclusive,absent,[&]{
+            const auto lock=lockCurrent();
+            if(!lock.owns_lock()||!lease->legacyPipeAbsent())return false;
+            if(result.retryFenceClear &&
+               (!witness.setPsReclaimBoot(work.ledger,group,work.boot,false) || !currentLocked() || !lease->legacyPipeAbsent()))return false;
+            if(!work.liveQuarantine)return env.consumeOrigin(group.origin);
+            // The existing quarantine consumer still owns physical readback
+            // and the canonical commit. This receipt grants neither new Start nor OFF.
+            work.witnessedAbsent.store(true,std::memory_order_release);
+            return true;
+        });
+        if(work.liveQuarantine)work.recheckAcceptedReceipt=reclaim::liveReceiptMayBeRechecked(result,completion);
+    }
+    try{appendNativeLifecycleLog("input-host-win5-ps-reclaim",{
+        {"requestId",work.ticket},{"powerGeneration",work.power},{"ledgerRevision",work.ledger.revision},
+        {"originKey",group.origin.transactionId},{"issued",result.uninstall.issued},
+        {"accepted",result.uninstall.accepted},{"restartRequired",result.uninstall.restartRequired},
+        {"win32Error",result.uninstall.win32},{"outcome",static_cast<int>(result.outcome)},
+        {"completion",static_cast<int>(completion)},{"settled",!work.liveQuarantine&&reclaim::settled(completion)},
+        {"sameNativeQuarantine",work.liveQuarantine},{"twoAbsenceReadsAccepted",work.witnessedAbsent.load(std::memory_order_acquire)},
+        {"readOnlyRecheckAdmitted",work.recheckAcceptedReceipt},
+        {"installProvenance",legacyRoute?"legacy-setupapi":"creation-witness"},
+        {"fenceClearRetryAdmitted",result.retryFenceClear},
+        {"gameInputVerified",false}});}catch(...){}
+}
+
+static bool submitWin5PsReclaim(std::shared_ptr<Win5PsReclaimWork> work) {
+    auto context=std::make_unique<std::shared_ptr<Win5PsReclaimWork>>(work);
+    const auto callback=[](PTP_CALLBACK_INSTANCE,void* argument){
+        const std::unique_ptr<std::shared_ptr<Win5PsReclaimWork>> value(static_cast<std::shared_ptr<Win5PsReclaimWork>*>(argument));
+        try{runWin5PsReclaim(**value);}catch(...){}
+        (*value)->done.store(true,std::memory_order_release); // PnP/sidecar claims already released.
+    };
+    auto* raw=context.release();
+    win5PsReclaimWork=work;
+    if(!TrySubmitThreadpoolCallback(callback,raw,nullptr)){
+        delete raw;
+        if(work->liveQuarantine)work->done.store(true,std::memory_order_release);
+        else win5PsReclaimWork.reset();
+        return false;
+    }
+    return true;
+}
+
+static bool win5PsRuntimeAbsenceMaySettle(const ymcc::psEndpointOwnership::Retirement& debt) {
+    const auto& work=win5PsReclaimWork;
+    if(!work||!work->liveQuarantine||!samePsQuarantineTuple(work->ledger.obligations[work->groupIndex].origin,debt))return true;
+    const bool done=work->done.load(std::memory_order_acquire);
+    if(duty::psReclaimPnp::liveQuarantineMaySettle(done,work->pnpMayHaveIssued.load(std::memory_order_relaxed),
+        work->witnessedAbsent.load(std::memory_order_relaxed)))return true;
+    if(!done||!work->recheckAcceptedReceipt)return false;
+
+    const auto power=currentPowerGeneration(),demand=g_inputHostRecoveryIntent.revision();
+    const auto& original=work->ledger.obligations[work->groupIndex];
+    const auto* ledger=state.session&&state.session->ready()?state.session->record():nullptr;
+    const auto* group=ledger&&ledger->machineBinding==work->ledger.machineBinding?
+        win5PsCurrentQuarantineGroup(*ledger):nullptr;
+    const bool exact=group&&original.acceptedPsPin&&duty::sameOrigin(group->origin,original.origin)&&
+        duty::detail::samePin(*group->acceptedPsPin,*original.acceptedPsPin);
+    const bool complete=work->recheck.sample(power,demand,[&]{return exact&&win5PsLiveReclaimAllowed(power,demand);},[&]{
+        // Only the witnessed root and child. NORMAL reads the present tree;
+        // all results other than definite absence veto the fresh proof.
+        for(const auto& id:work->ids){
+            auto path=U2W(id);DEVINST node=0;
+            if(path.empty()||CM_Locate_DevNodeW(&node,path.data(),CM_LOCATE_DEVNODE_NORMAL)!=CR_NO_SUCH_DEVNODE)return false;
+        }
+        return work->ids.size()==2;
+    });
+    if(complete){
+        work->witnessedAbsent.store(true,std::memory_order_release);
+        try{appendNativeLifecycleLog("input-host-win5-ps-reclaim-recheck",{
+            {"powerGeneration",power},{"intentRevision",demand},{"hostEpoch",debt.owner.epoch},
+            {"originKey",original.origin.transactionId},{"twoAbsenceReadsAccepted",true},{"hardwareWrites",false}});}catch(...){}
+    }
+    // The existing PS proof and visibility/durable commit still run on this owner.
+    return complete;
+}
+
+static void offerWin5PsLiveQuarantineReclaim() {
+    if(win5PsReclaimRunningLocked()||!state.session||!state.session->ready())return;
+    const auto power=currentPowerGeneration();
+    const auto demand=g_inputHostRecoveryIntent.revision();
+    if(!win5PsLiveReclaimAllowed(power,demand))return;
+    const auto* live=state.session->record();
+    if(!live||live->machineBinding.rfind("windows-machine-guid:",0)!=0)return;
+    const auto* group=win5PsCurrentQuarantineGroup(*live);
+    if(!group||!duty::psReclaimClaim::names(*group)||!physicalWritersQuiescent())return;
+    if(win5PsReclaimWork&&win5PsReclaimWork->liveQuarantine&&
+       duty::sameOrigin(win5PsReclaimWork->ledger.obligations[win5PsReclaimWork->groupIndex].origin,group->origin)&&
+       ((win5PsReclaimWork->power==power&&win5PsReclaimWork->intent==demand)||
+        win5PsReclaimWork->pnpMayHaveIssued.load(std::memory_order_acquire)))return;
+    const auto dir=fspath::path(state.path).parent_path();
+    const auto witnessPath=(dir/L"ps-install-witness.json").wstring();
+    const auto fencePath=(dir/L"ps-legacy-reclaim-fence.json").wstring();
+    const auto boot=bootModeStartupIdentity();
+    const auto saved=duty::load(witnessPath,live->machineBinding,duty::RecordRole::PsWitness);
+    const auto fence=duty::load(fencePath,live->machineBinding,duty::RecordRole::PsLegacyFence);
+    if(duty::psReclaimPnp::selectRoute(*live,*group,saved,fence,boot)!=duty::psReclaimPnp::Route::Witness||
+       !win5PsLiveReclaimAllowed(power,demand))return;
+    auto ids=group->acceptedPsPin->hidInstanceIds;ids.push_back(group->acceptedPsPin->sdkRootInstanceId);
+    constexpr std::uint64_t workerDeadlineMs=5000; // Limited admission, not a new Start budget.
+    const auto index=static_cast<std::size_t>(group-live->obligations.data());
+    (void)submitWin5PsReclaim(std::shared_ptr<Win5PsReclaimWork>(new Win5PsReclaimWork{
+        0,power,demand,inputHostStartProtectionNow()+workerDeadlineMs,"dualsense-edge",boot,witnessPath,fencePath,
+        *live,std::move(ids),duty::psReclaimPnp::Route::Witness,true,index}));
+}
+
+duty::coldExecution::ReclaimDispatch ColdEnvironment::dispatchWin5PsReclaim(const duty::Obligation& group,
+                                                                              const std::vector<std::string>& ids) {
+    using Dispatch=duty::coldExecution::ReclaimDispatch;
+    if(!current() || !hardwareWriteAllowed() ||
+       !duty::coldExecution::win5PsTargetReclaimRequest(persona,nativeForegroundIsExactWin5()) ||
+       g_inputHostVirtualIntentWriters.load(std::memory_order_acquire) ||
+       !g_inputHostSwitchRecoveryStartDeadline || !duty::psReclaimClaim::names(group))return Dispatch::NotAdmitted;
+    if(win5PsReclaimRunningLocked())return Dispatch::Pending;
+    if(win5PsReclaimWork && win5PsReclaimWork->ticket==ticket && win5PsReclaimWork->power==power)
+        return Dispatch::Unconfirmed;
+    const auto* live=record();
+    if(!live || live->obligations.size()!=1 || !state.session->historyBindingMatched())return Dispatch::NotAdmitted;
+    const auto path=(fspath::path(state.path).parent_path()/L"ps-install-witness.json").wstring();
+    const auto saved=duty::load(path,live->machineBinding,duty::RecordRole::PsWitness);
+    const auto fencePath=(fspath::path(state.path).parent_path()/L"ps-legacy-reclaim-fence.json").wstring();
+    const auto fence=duty::load(fencePath,live->machineBinding,duty::RecordRole::PsLegacyFence);
+    const auto boot=bootModeStartupIdentity();
+    const auto route=duty::psReclaimPnp::selectRoute(*live,group,saved,fence,boot);
+    if(route==duty::psReclaimPnp::Route::None || !current())return Dispatch::NotAdmitted;
+    return submitWin5PsReclaim(std::shared_ptr<Win5PsReclaimWork>(new Win5PsReclaimWork{
+        ticket,power,intent,g_inputHostSwitchRecoveryStartDeadline,persona,boot,path,fencePath,*live,ids,route}))
+        ? Dispatch::Pending:Dispatch::Unconfirmed;
+}
 }
 // VC-MSI-COLD-ENTRY-20261024-R1: queue only the original Elite Start so its
 // cold-return consumer can run before source discovery. No BUS IO or admission.
@@ -367,6 +721,7 @@ static ymcc::targetReturn::coldExecution::Result inputHostTargetReturnColdPassLo
     using namespace ymcc::inputHost::targetReturnRuntime;
     using namespace ymcc::targetReturn::coldExecution;
     if(!g_inputHostMx.ownedByCurrentThread())return {ymcc::targetReturn::coldExecution::State::Deferred,Reason::ContextRetired};
+    if(win5PsReclaimRunningLocked())return {ymcc::targetReturn::coldExecution::State::Deferred,Reason::ContextRetired};
     // Loading history is read-only with respect to the device. A clean policy
     // return/idempotent Start needs no cold work and may have no active player
     // period. Require the original R3 period only when historical duties exist.
@@ -429,6 +784,7 @@ static ymcc::targetReturn::coldExecution::Result inputHostTargetReturnColdPassLo
         {"targetAbsenceScannedNodes",environment.absenceResult.scannedNodes},
         {"targetAbsenceWin32Error",environment.absenceResult.win32Error},
         {"targetAbsenceConfigurationReturn",environment.absenceResult.configurationReturn},
+        {"targetAbsenceMatchedHistoricalInstance",environment.absenceResult.matchedHistoricalInstanceId},
         {"targetAbsenceFailedInstance",environment.absenceResult.failedInstanceId},
         {"targetAbsenceDeviceIdChars",environment.absenceResult.deviceIdChars},
         {"targetAbsenceDeviceIdHead",environment.absenceResult.deviceIdHead},

@@ -1444,6 +1444,7 @@ static bool inputHostStart() {
         }
     }
     const bool neutralized = prepared && inputHostRequestLocked("SUBMIT_NEUTRAL", json::object(), "neutral-accepted", 2000);
+    if(prepared)inputHostTargetReturnRetryPsWitnessLocked();
     g_inputHostNeutralized = neutralized;
     if (neutralized) g_inputHostLifecycle = "neutralized";
     // Completed remote ownership remains with its original lifecycle. A late

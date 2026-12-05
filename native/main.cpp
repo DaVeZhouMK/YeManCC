@@ -12141,6 +12141,8 @@ struct InputFrameSubmission {
             axisCalibrationPublished->load(std::memory_order_acquire)==axisCalibrationExpected;
     }
     bool physicalSourceAdmitted=false,rejected=false,sourceNeutralized=false;
+    const char* localPowerOfferFailureStage=nullptr;
+    bool localPowerOfferPeerExited=false;
     ymcc::input::frameSubmission::Verdict reason=ymcc::input::frameSubmission::Verdict::Allowed;
     ymcc::input::frameSubmission::AssemblyCause assemblyCause=ymcc::input::frameSubmission::AssemblyCause::None;
 };
@@ -30953,6 +30955,7 @@ struct InputHostSwitchRecoveryRequest {
     std::vector<std::string> localTargets;
     std::uint64_t localConfigurationRevision=0, localIntentRevision=0, localStageDeadline=0;
     DWORD error=ERROR_SUCCESS;
+    std::uint64_t psFrameDisconnectSequence=0;
     bool pending=false,queued=false,spent=false,awaitingCleanup=false,stopInvoked=false;
     bool executionCleanup=false; // Mandatory fault Stop is execution, not a fallback attempt.
 };
@@ -30985,7 +30988,7 @@ struct InputHostDeferredPhysicalHide;
 static bool inputHostSwitchRootRefreshSnapshotLocked(std::uint64_t,InputHostDeferredPhysicalHide&);
 static bool inputHostSwitchRootRefreshOfferCurrentLocked(const InputHostSwitchRecoveryRequest&,InputHostDeferredPhysicalHide* = nullptr);
 static void inputHostSwitchRecoveryOfferLocked(std::uint64_t,std::uint64_t,DWORD,bool tupleFault=false,
-    InputHostSwitchLocalFault localFault=InputHostSwitchLocalFault::None);
+    InputHostSwitchLocalFault localFault=InputHostSwitchLocalFault::None,const InputHostTupleRecoveryToken* issuedPsFrame=nullptr);
 static void inputHostSwitchRecoveryMaintenanceLocked();
 static void inputHostPerformSwitchRecovery(std::uint64_t);
 static bool inputHostConsumeSwitchFaultCleanup(std::uint64_t);
@@ -35401,6 +35404,7 @@ static HidHideVisibilityJournal g_hidHideVisibilityJournal;
 static bool inputHostTargetReturnBeforeHideLocked(
     const std::vector<HidHidePhysicalIdentity>&,const HidHideVisibilitySnapshot&,
     const HidHideVisibilitySnapshot&,const std::string&,const std::string&,bool*,bool);
+static bool inputHostTargetReturnRememberWin5PsRootHideLocked(const HidHideVisibilitySnapshot&,const std::string&);
 static bool inputHostNativeVisibilityColdReturnLocked(const char*);
 static bool inputHostNativeVisibilityColdReturnOrQueueLocked(const char*);
 static bool inputHostTargetReturnNativeHandoffDurableLocked(const std::string&,const std::vector<std::wstring>&);
@@ -38709,6 +38713,7 @@ static bool hidHideApplyPhysicalTransaction(const std::string& transactionId, bo
         });
         return false;
     }
+    if(!inputHostTargetReturnRememberWin5PsRootHideLocked(after,transactionId))return false;
     // HC parity（Hide(true) 主路径，IController.cs:536-545）：HideHID 之后必须
     // CyclePort() 强制物理源重枚举（Hub port power-cycle）。XInput 兼容层
     // (xusb) 暴露的物理 360 槽不会因 HidHide（仅挡 HID 集合）消失；HC 正是
@@ -40053,6 +40058,8 @@ struct InputChainCounters {
     bool nonNeutralEmittedForCountScope = false;
     std::mutex rejectMx;
     std::string lastRejectDetail;
+    const char* lastLocalPowerOfferFailureStage=nullptr;
+    bool lastLocalPowerOfferPeerExited=false;
     unsigned long long rejectRows = 0;
 };
 static InputChainCounters g_inputChain;
@@ -40062,7 +40069,8 @@ static constexpr unsigned long long kWakeChainRejectRowMax = 8;
 static void inputChainCountFrame(bool attempted, bool accepted, bool firstFrame,
                                  bool semanticNeutral, const std::string& rejectDetail,
                                  unsigned long long wireSequence,
-                                 const ymcc::inputChainAck::View& ackIdentity = {}) {
+                                 const ymcc::inputChainAck::View& ackIdentity,
+                                 const char* localPowerOfferFailureStage, bool localPowerOfferPeerExited) {
     if (!attempted) return;
     const unsigned long long gen = currentPowerGeneration();
     const unsigned long long sampledEpoch = inputHostEpochToken();
@@ -40184,14 +40192,18 @@ static void inputChainCountFrame(bool attempted, bool accepted, bool firstFrame,
     unsigned long long rows = 0;
     {
         std::lock_guard<std::mutex> guard(g_inputChain.rejectMx);
-        if (g_inputChain.lastRejectDetail != rejectDetail) {
+        if (g_inputChain.lastRejectDetail != rejectDetail ||
+            g_inputChain.lastLocalPowerOfferFailureStage != localPowerOfferFailureStage ||
+            g_inputChain.lastLocalPowerOfferPeerExited != localPowerOfferPeerExited) {
             g_inputChain.lastRejectDetail = rejectDetail;
+            g_inputChain.lastLocalPowerOfferFailureStage = localPowerOfferFailureStage;
+            g_inputChain.lastLocalPowerOfferPeerExited = localPowerOfferPeerExited;
             rows = ++g_inputChain.rejectRows;
             emit = rows <= kWakeChainRejectRowMax;       // 转折即落（≤8 行）；持续同因不刷屏
         }
     }
     if (emit) {
-        appendNativeLifecycleLog("input-host-frame-reject", {
+        json detail = {
             {"generation", gen}, {"detail", rejectDetail}, {"rowIndex", rows},
             {"inputChainEvidenceSchema", 3}, {"countPowerGeneration", gen},
             {"sampledHostEpoch", sampledEpoch},
@@ -40208,7 +40220,12 @@ static void inputChainCountFrame(bool attempted, bool accepted, bool firstFrame,
             {"neutralGate", physicalReleaseWindowActive()},
             {"borrowStage", g_physicalReleaseWindowStage.load(std::memory_order_relaxed)},
             {"policy", "reject-transition-bounded"}
-        });
+        };
+        if (localPowerOfferFailureStage) {
+            detail["localPowerOfferFailureStage"] = localPowerOfferFailureStage;
+            detail["localPowerOfferPeerExitObserved"] = localPowerOfferPeerExited;
+        }
+        appendNativeLifecycleLog("input-host-frame-reject", detail);
     }
 }
 // GP-926R17 §4：IntentHost 侧最小聚合回执（只绑当前 tuple）——唤醒/借用结算各取一次，非周期。
@@ -47122,7 +47139,30 @@ static bool inputHostRequestPreparedLocked(const char* command, const json& payl
         if(!transport||!g_inputHostRemotePowerOffers.prepare(sharedNativeRemotePowerProvider(),*transport,
             t_inputHostRequestPower,g_inputHostProcess,g_inputHostRunId,g_inputHostEpoch,g_inputHostStartupNonce,
             purpose,publicPowerOfferHeader,publicPowerOfferTicket)){
+            const bool frameOffer=purpose==ymcc::sleeppower::remote::Purpose::InputFrame;
+            const bool peerExited=frameOffer && g_inputHostProcess && WaitForSingleObject(g_inputHostProcess,0)==WAIT_OBJECT_0;
+            if (frameOffer) {
+                if (auto* frame=localFrameSubmission?localFrameSubmission:t_inputFrameSubmission) {
+                    frame->localPowerOfferFailureStage=transport?publicPowerOfferTicket.failureStage:"transport-unavailable";
+                    frame->localPowerOfferPeerExited=peerExited;
+                }
+            }
+            if(peerExited){
+                // A signalled held process is authoritative even with no wire attempt.
+                if(g_inputHostServerPipe){
+                    inputHostPipeCloseOwned(g_inputHostServerPipe);
+                    g_inputHostServerPipe=nullptr;
+                }
+                g_inputHostPipeConnected=false;
+                g_inputHostTransportFault=true;
+                g_inputHostSwitchRecoveryTransportError=ERROR_BROKEN_PIPE;
+                try{inputHostRuntimeRecoveryOfferLocked(command,0,ERROR_BROKEN_PIPE);}catch(...){}
+                if(responseOut)*responseOut={{"status","transport-unavailable"},
+                    {"detail","authenticated-Host-exited-before-frame-issue"},{"deviceWriteAttempted",false}};
+                return false;
+            }
             if(responseOut)*responseOut={{"status","power-context-retired"},{"detail","authenticated-Host-power-offer-unavailable"},{"deviceWriteAttempted",false}};
+            noteLocalFramePowerRejection();
             return false;
         }
     }
@@ -47450,6 +47490,16 @@ static bool inputHostRequestPreparedLocked(const char* command, const json& payl
         // Normal-use incidents are independent of the already-final player cycle.
         // Capture only classified wire failure; cleanup stays on the serial owner.
         try {inputHostRuntimeRecoveryOfferLocked(command,sequenceValue,lastError);}catch(...){}
+        // Bind a protected PS activation fault to the actual issued frame,
+        // before its existing serialized fault Stop consumes the old Host.
+        if(written && rejectedReceiptOwner.protectedCycle && g_inputHostBoundPersona=="dualsense-edge" &&
+                std::strcmp(command,"SUBMIT_FRAME")==0 && delayedReadContext.demand &&
+                delayedReadContext.demand==g_inputHostRecoveryIntent.revision() &&
+                !g_inputHostVirtualIntentWriters.load(std::memory_order_acquire) &&
+                (!t_inputHostRequestPower||t_inputHostRequestPower->current())){
+            try{inputHostSwitchRecoveryOfferLocked(rejectedReceiptOwner.requestId,rejectedReceiptOwner.power,lastError,
+                false,InputHostSwitchLocalFault::None,&rejectedReceiptOwner);}catch(...){}
+        }
         ymcc::screenpads::observeNativeTransport(g_inputHostEpoch,false,ymcc::screenpads::NativeTransportReason::PipeFault);
         writeLog("WARN", json({
             {"event", "input-host.pipe-transport-fault"}, {"command", command},
@@ -52231,6 +52281,7 @@ static bool inputHostRecreatePreparedTarget(bool* ownedNegativeReceipt = nullptr
                 neutralRevoked = allowNeutralAfterRecreate && !allowNeutralAfterRecreate();
                 neutralized = !neutralRevoked && inputHostRequestLocked(
                     "SUBMIT_NEUTRAL", json::object(), "neutral-accepted", 2000);
+                if(!neutralRevoked)inputHostTargetReturnRetryPsWitnessLocked();
                 g_inputHostNeutralized = neutralized;
                 if (neutralized) {
                     g_inputHostLifecycle = "neutralized";
@@ -54310,6 +54361,8 @@ static void inputHostReconcileQuarantineOnLifecycleThread() {
     const bool quarantineTupleKnown = !g_inputHostRunId.empty() && g_inputHostEpoch != 0 &&
         !g_inputHostHostInstanceId.empty();
     const bool quarantineMsiDebt = g_msiSteamDeckReleaseDebt.required();
+    if(psReturnRequired&&!virtualEndpointAbsent&&!quarantineMsiDebt)
+        ymcc::inputHost::targetReturnRuntime::offerWin5PsLiveQuarantineReclaim();
     const char* quarantineScope = pipeOnlyReturn ? "no-target-command-no-independent-duty" :
         quarantineMsiDebt ? "MSI-SD-owned-PnP-endpoints" : psReturnRequired ? "PS-retired-target-PnP" :
         msiOwnedOffEndpointAbsent ? "MSI-OFF-same-owned-fresh-XInput" :
@@ -57697,7 +57750,8 @@ static json inputHostSubmitPad(bool physicalSourceAdmitted, const XINPUT_GAMEPAD
             }
             // GP-926R17 §4：帧段计数与唤醒链证据（事件级/转折级；逐帧零 JSON、零周期开销）。
             inputChainCountFrame(true, accepted, firstFrame, semanticNeutral, lastRejectDetail,
-                                 frameSequence, chainAck);
+                                 frameSequence, chainAck, frameSubmission.localPowerOfferFailureStage,
+                                 frameSubmission.localPowerOfferPeerExited);
         }
         hostActive = g_inputHostActive;
         lifecycle = g_inputHostLifecycle;
@@ -111260,7 +111314,16 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         (void)sgCleanupBeforeExit(true, false);
         return TRUE;
     case WM_ENDSESSION:
-        if (w) {g_deckySidebarRuntime.requestExitFence();closeScreenTouchpadsForExit("end-session");inputEvidenceFlushForExit();(void)sgCleanupBeforeExit(true);}
+        if (w) {g_deckySidebarRuntime.requestExitFence();
+            // Only a confirmed session end seals input. Give the existing
+            // ordered exit worker a chance to return the Host and devices;
+            // do not wait here or treat worker dispatch as a return receipt.
+            inputCaptureBeginExitOwner(0,"end-session");
+            closeScreenTouchpadsForExit("end-session");
+            (void)tryStartExitCleanupWorker(h);
+            inputEvidenceFlushForExit();
+            (void)sgCleanupBeforeExit(true);
+        }
         else g_sgCleanupDone = false; // 会话结束被取消，允许后续真正退出再次执行恢复
         return 0;
     case WM_NCDESTROY:
