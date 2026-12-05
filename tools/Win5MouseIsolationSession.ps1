@@ -1,0 +1,158 @@
+[CmdletBinding(DefaultParameterSetName='Capture')]
+param(
+    [Parameter(Mandatory, ParameterSetName='Capture')][ValidateSet('ymcc','joyxoff')][string]$Backend,
+    [Parameter(ParameterSetName='Capture')][ValidateRange(30,180)][int]$Duration=120,
+    [Parameter(ParameterSetName='Capture')][int]$NativeProcessId,
+    [Parameter(ParameterSetName='Capture')][string]$OutputRoot=$env:TEMP,
+    [Parameter(Mandatory, ParameterSetName='Read')][string]$SessionDirectory,
+    [Parameter(Mandatory, ParameterSetName='Read')][string]$LogZip,
+    [string]$PackageDirectory=(Split-Path (Split-Path $PSScriptRoot))
+)
+$ErrorActionPreference='Stop'
+
+function Require([bool]$Condition,[string]$Reason){if(!$Condition){throw $Reason}}
+function Read-JsonFile([string]$Path){Get-Content -LiteralPath $Path -Raw -Encoding UTF8 | ConvertFrom-Json}
+function Is-Unsigned($Value){($Value -is [int] -or $Value -is [long] -or $Value -is [uint64]) -and $Value -ge 0}
+function Get-ProcessIdentity([int]$Id){
+    $process=Get-Process -Id $Id -ErrorAction Stop
+    try {
+        Require (!$process.HasExited -and !!$process.Path) 'native-process-path-unavailable'
+        $birth=[string]$process.StartTime.ToUniversalTime().ToFileTimeUtc()
+        $hash=(Get-FileHash -LiteralPath $process.Path -Algorithm SHA256).Hash
+        Require (!$process.HasExited) 'native-process-exited-during-check'
+        [pscustomobject]@{pid=$process.Id;birth=$birth;exeSha256=$hash;path=$process.Path}
+    } finally {$process.Dispose()}
+}
+function Same-Process($A,$B){
+    $A.pid -eq $B.pid -and [string]$A.birth -ceq [string]$B.birth -and
+        $A.exeSha256 -eq $B.exeSha256 -and $A.path -ieq $B.path
+}
+function Read-ExportOperation([string]$Path){
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $zip=[IO.Compression.ZipFile]::OpenRead((Get-Item -LiteralPath $Path).FullName)
+    try {
+        $entries=@($zip.Entries | Where-Object FullName -CEQ 'YeManCC-export-manifest.txt')
+        Require ($entries.Count -eq 1 -and $entries[0].Length -le 1MB) 'missing-export-manifest'
+        $reader=[IO.StreamReader]::new($entries[0].Open())
+        try {
+            $operations=@(while($null -ne ($line=$reader.ReadLine())){
+                if($line.StartsWith('exportOperation=',[StringComparison]::Ordinal)){$line.Substring(16) | ConvertFrom-Json}
+            })
+        } finally {$reader.Dispose()}
+        Require ($operations.Count -eq 1) 'missing-export-operation'
+        $operations[0]
+    } finally {$zip.Dispose()}
+}
+function Get-ClockAnchor {
+    $low=[Win5MouseSessionClock]::GetTickCount64()
+    $utc=[DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+    $high=[Win5MouseSessionClock]::GetTickCount64()
+    [pscustomobject]@{low=$low;high=$high;utcMs=$utc}
+}
+
+$offline=Join-Path $PackageDirectory 'Offline'
+$crossing=Join-Path $offline 'Crossing'
+$package=Read-JsonFile (Join-Path $PackageDirectory 'PACKAGE-READBACK.json')
+$hash=[string]$package.archiveFiles.'YeManCC.exe'.sha256
+Require ($package.status -ceq 'LOCAL_TEST_EXPORT_VERIFIED' -and $hash -match '^[0-9a-f]{64}$' -and
+    $package.nativeBuildId -cmatch '^[0-9a-f]{64}$') 'invalid-package-receipt'
+
+if($PSCmdlet.ParameterSetName -eq 'Capture'){
+    if(!('Win5MouseSessionClock' -as [type])){
+        Add-Type -TypeDefinition @"
+using System.Runtime.InteropServices;
+public static class Win5MouseSessionClock {
+    [DllImport("kernel32.dll", ExactSpelling=true)]
+    public static extern ulong GetTickCount64();
+}
+"@
+    }
+    if(!$NativeProcessId){
+        $matches=@(Get-Process -Name YeManCC -ErrorAction SilentlyContinue)
+        try {
+            Require ($matches.Count -eq 1) 'Start only the YeManCC.exe from this package, or specify -NativeProcessId.'
+            $NativeProcessId=$matches[0].Id
+        } finally {foreach($match in $matches){$match.Dispose()}}
+    }
+    $start=Get-ProcessIdentity $NativeProcessId
+    Require ($start.exeSha256 -eq $hash) 'Different YeManCC.exe. Exit the old process and start the EXE from this test package.'
+    $folder=Join-Path (Get-Item -LiteralPath $OutputRoot).FullName ('ymcc-session-'+[guid]::NewGuid().ToString('N'))
+    $null=New-Item -ItemType Directory -Path $folder
+    Write-Host "Session directory: $folder"
+    $before=Get-ClockAnchor
+    & (Join-Path $crossing 'Measure-Win5MouseCrossing.ps1') -Backend $Backend -Duration $Duration -OutputRoot $folder
+    $after=Get-ClockAnchor
+    $end=Get-ProcessIdentity $NativeProcessId
+    Require (Same-Process $start $end) 'native-process-or-exe-changed-during-capture'
+    $captures=@(Get-ChildItem -LiteralPath $folder -Directory -Filter 'ymcc-cross-*')
+    Require ($captures.Count -eq 1) 'expected-one-capture-directory'
+    $phases=Read-JsonFile (Join-Path $captures[0].FullName 'phases.json')
+    Require ($phases.status -ceq 'CROSSING_CAPTURED') 'capture-incomplete'
+    [ordered]@{schema=1;nativeBuildId=$package.nativeBuildId;commit=$package.commit;backend=$Backend;
+        nativeProcess=$start;nativeProcessAfter=$end;before=$before;after=$after;capture=$captures[0].Name} |
+        ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $folder 'session.json') -Encoding UTF8
+    Write-Host 'Capture completed. Export YMCC logs before closing this same YMCC process.'
+    return
+}
+
+$session=Read-JsonFile (Join-Path $SessionDirectory 'session.json')
+Require ($session.schema -eq 1 -and $session.nativeBuildId -ceq $package.nativeBuildId -and $session.commit -ceq $package.commit -and
+    $session.capture -cmatch '^ymcc-cross-(ymcc|joyxoff)-[a-f0-9]{32}$' -and $session.backend -cin @('ymcc','joyxoff') -and
+    (Is-Unsigned $session.nativeProcess.pid) -and $session.nativeProcess.pid -gt 0 -and
+    [string]$session.nativeProcess.birth -cmatch '^[1-9][0-9]{0,18}$' -and !!$session.nativeProcess.path -and
+    $session.nativeProcess.exeSha256 -eq $hash -and (Same-Process $session.nativeProcess $session.nativeProcessAfter)) 'session-package-or-process-mismatch'
+$capture=Join-Path $SessionDirectory $session.capture
+$observation=& (Join-Path $crossing 'Read-Win5MouseCrossing.ps1') -CaptureDirectory $capture | ConvertFrom-Json
+Require ($observation.status -ceq 'CAPTURE_PARSED' -and $observation.backend -ceq $session.backend -and
+    $observation.expectedNativeBuild -ceq $package.nativeBuildId) 'crossing-capture-mismatch'
+$native=& (Join-Path $offline 'Read-Win5MouseLog.ps1') -LogZip $LogZip | ConvertFrom-Json
+Require ($native.exportExeMatches -eq $true -and $native.expectedCommit -ceq $package.commit -and
+    $native.pid -eq $session.nativeProcess.pid -and [string]$native.writerProcessCreation100ns -ceq [string]$session.nativeProcess.birth) 'log-is-not-from-the-captured-process'
+
+foreach($anchor in @($session.before,$session.after)){
+    Require ((Is-Unsigned $anchor.low) -and (Is-Unsigned $anchor.high) -and (Is-Unsigned $anchor.utcMs) -and
+        $anchor.high -ge $anchor.low -and ($anchor.high-$anchor.low) -le 50) 'invalid-clock-anchor'
+}
+$before=$observation.phases.'before-off'
+$auto=$observation.phases.'desktop-auto'
+$after=$observation.phases.'after-off'
+Require ($session.before.high -le $before.startTick -and $session.after.low -ge $after.endTick) 'phases-outside-session-anchors'
+$op=Read-ExportOperation $LogZip
+$exportTick=0L
+Require ($op.schema -eq 1 -and $op.writerPid -eq $native.pid -and
+    [string]$op.writerProcessCreation100ns -ceq [string]$native.writerProcessCreation100ns -and
+    [long]::TryParse([string]$op.startedTickMs,[ref]$exportTick) -and $exportTick -ge $after.endTick) 'log-export-precedes-capture-end'
+# UTC is used only for correlation. Refuse to place rows near an edge or when
+# the sampled wall and monotonic clocks disagree appreciably across capture.
+$offsetLow=[Math]::Min(($session.before.utcMs-$session.before.high),($session.after.utcMs-$session.after.high))
+$offsetHigh=[Math]::Max(($session.before.utcMs-$session.before.low),($session.after.utcMs-$session.after.low))
+$report=@{state='CLOCK_UNQUALIFIED';rows=@();knownOn=0;exclusiveClaimed=0;knownOff=0}
+if($offsetHigh-$offsetLow -le 100 -and $null -ne $native.timeZoneBiasMinutes -and
+    [string]$native.timeZoneBiasMinutes -match '^-?[0-9]{1,4}$'){
+    $bias=[int]$native.timeZoneBiasMinutes
+    Require ([Math]::Abs($bias) -le 840) 'invalid-log-time-zone-bias'
+    $rows=@(foreach($row in $native.mouseContexts){
+        if($row.backend -cne $session.backend -or $row.mode -cne 'auto'){continue}
+        if($row.time -is [datetime]){$local=$row.time}
+        else {
+            $local=[datetime]::MinValue
+            if(![datetime]::TryParseExact([string]$row.time,'yyyy-MM-ddTHH:mm:ss.fff',
+                [Globalization.CultureInfo]::InvariantCulture,[Globalization.DateTimeStyles]::None,[ref]$local)){continue}
+        }
+        $ms=([DateTimeOffset]::new([datetime]::SpecifyKind($local,[DateTimeKind]::Unspecified),[timespan]::FromMinutes(-$bias))).ToUnixTimeMilliseconds()
+        if($ms-$offsetHigh -ge $auto.startTick+32 -and $ms-$offsetLow -lt $auto.endTick-32){$row}
+    })
+    $report.rows=$rows
+    $report.knownOn=@($rows | Where-Object {$_.stateKnown -eq $true -and $_.on -eq $true}).Count
+    $report.knownOff=@($rows | Where-Object {$_.stateKnown -eq $true -and $_.on -eq $false}).Count
+    $report.exclusiveClaimed=@($rows | Where-Object {$_.stateKnown -eq $true -and $_.on -eq $true -and
+        $_.desktopIsolationTrialSupported -eq $true -and $_.desktopIsolationRequestInput -eq 2}).Count
+    $report.state=if($report.exclusiveClaimed){'EXCLUSIVE_ON_ROW_IN_AUTO_WINDOW'}
+        elseif($report.knownOn){'ON_ROW_WITHOUT_EXCLUSIVE_CLAIM_IN_AUTO_WINDOW'}
+        elseif($report.knownOff){'OFF_ROW_IN_AUTO_WINDOW'}
+        else{'NO_KNOWN_PROVIDER_STATE_ROW_IN_AUTO_WINDOW'}
+}
+[ordered]@{status='SAME_PROCESS_CAPTURE_AND_LOG';commit=$package.commit;pid=$native.pid;provider=$report;
+    xinput=$observation.xinput;rawInput=$observation.rawInput;operatorObservation=$observation.operatorObservation;
+    externalSuppression='NOT_DETERMINED';scope='Same process, on-disk EXE identity and window-level observations; not continuous provider state, gesture attribution or hardware isolation proof.'} |
+    ConvertTo-Json -Depth 8
