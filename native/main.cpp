@@ -63146,6 +63146,7 @@ static ymcc::libraryfeedback::Pending g_libraryLaunchFileFeedback(ymcc::libraryf
 static ymcc::libraryfeedback::Pending g_libraryScanRootRemovalFeedback(ymcc::libraryfeedback::Action::ScanRootRemoval);
 static ymcc::libraryfeedback::Pending g_libraryManualScanFeedback(ymcc::libraryfeedback::Action::ManualScan);
 static ymcc::libraryfeedback::Pending g_libraryPathWriteFeedback(ymcc::libraryfeedback::Action::PathWrite);
+static ymcc::libraryfeedback::Pending g_libraryGameRemovalFeedback(ymcc::libraryfeedback::Action::GameRemoval);
 static ymcc::libraryfeedback::Pending g_librarySteamCardCommitFeedback(ymcc::libraryfeedback::Action::SteamCardCommit);
 static std::atomic<std::uint64_t> g_libraryFeedbackPolicy{1};
 
@@ -110494,6 +110495,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
                   data->dwData==ymcc::libraryfeedback::scanRootRemovalBeginTag||data->dwData==ymcc::libraryfeedback::scanRootRemovalResultTag||
                   data->dwData==ymcc::libraryfeedback::manualScanBeginTag||data->dwData==ymcc::libraryfeedback::manualScanResultTag||
                   data->dwData==ymcc::libraryfeedback::pathWriteBeginTag||data->dwData==ymcc::libraryfeedback::pathWriteArmTag||data->dwData==ymcc::libraryfeedback::pathWriteResultTag||
+                  data->dwData==ymcc::libraryfeedback::gameRemovalBeginTag||data->dwData==ymcc::libraryfeedback::gameRemovalResultTag||
                   data->dwData==ymcc::libraryfeedback::steamCardCommitBeginTag||data->dwData==ymcc::libraryfeedback::steamCardCommitResultTag)){
             using namespace ymcc::libraryfeedback;
             const HWND child=reinterpret_cast<HWND>(w);
@@ -110504,7 +110506,8 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             const bool manualScan=data->dwData==manualScanBeginTag||data->dwData==manualScanResultTag;
             const bool pathWrite=data->dwData==pathWriteBeginTag||data->dwData==pathWriteResultTag;
             const bool pathWriteArm=data->dwData==pathWriteArmTag;
-            const bool begin=data->dwData==playbackBeginTag||data->dwData==editorSaveBeginTag||data->dwData==launchFileBeginTag||data->dwData==scanRootRemovalBeginTag||data->dwData==steamCardCommitBeginTag||data->dwData==manualScanBeginTag;
+            const bool gameRemoval=data->dwData==gameRemovalBeginTag||data->dwData==gameRemovalResultTag;
+            const bool begin=data->dwData==playbackBeginTag||data->dwData==editorSaveBeginTag||data->dwData==launchFileBeginTag||data->dwData==scanRootRemovalBeginTag||data->dwData==steamCardCommitBeginTag||data->dwData==manualScanBeginTag||data->dwData==gameRemovalBeginTag;
             const bool local=data->dwData==localActionTag;
             if(h!=g_hwnd||!child||g_exitRequested.load(std::memory_order_acquire)||
                 data->cbData!=(begin||local||pathWriteArm||data->dwData==pathWriteBeginTag?sizeof(Request):sizeof(Receipt))||!data->lpData||
@@ -110540,14 +110543,15 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             if(begin){
                 Request request;
                 std::memcpy(&request,data->lpData,sizeof(request));
-                if(request.id||request.reserved||request.action!=(manualScan?Action::ManualScan:steamCardCommit?Action::SteamCardCommit:scanRootRemoval?Action::ScanRootRemoval:launchFile?Action::LaunchFile:editorSave?Action::EditorSave:Action::Playback)||!customSteamLibraryProcessMatches(child)||
+                if(request.id||request.reserved||request.action!=(gameRemoval?Action::GameRemoval:manualScan?Action::ManualScan:steamCardCommit?Action::SteamCardCommit:scanRootRemoval?Action::ScanRootRemoval:launchFile?Action::LaunchFile:editorSave?Action::EditorSave:Action::Playback)||!customSteamLibraryProcessMatches(child)||
                     GetForegroundWindow()!=child)return FALSE;
-                auto& tracker=manualScan?g_libraryManualScanFeedback:steamCardCommit?g_librarySteamCardCommitFeedback:scanRootRemoval?g_libraryScanRootRemovalFeedback:launchFile?g_libraryLaunchFileFeedback:editorSave?g_libraryEditorSaveFeedback:g_libraryPlaybackFeedback;
+                auto& tracker=gameRemoval?g_libraryGameRemovalFeedback:manualScan?g_libraryManualScanFeedback:steamCardCommit?g_librarySteamCardCommitFeedback:scanRootRemoval?g_libraryScanRootRemovalFeedback:launchFile?g_libraryLaunchFileFeedback:editorSave?g_libraryEditorSaveFeedback:g_libraryPlaybackFeedback;
                 return static_cast<LRESULT>(tracker.issue(request.action,scope,GetTickCount64()).id);
             }
             Receipt receipt;
             std::memcpy(&receipt,data->lpData,sizeof(receipt));
             if(pathWrite)return enqueue(g_libraryPathWriteFeedback.take(receipt,scope,GetTickCount64()));
+            if(gameRemoval)return enqueue(g_libraryGameRemovalFeedback.take(receipt,scope,GetTickCount64()));
             auto& tracker=manualScan?g_libraryManualScanFeedback:steamCardCommit?g_librarySteamCardCommitFeedback:scanRootRemoval?g_libraryScanRootRemovalFeedback:launchFile?g_libraryLaunchFileFeedback:editorSave?g_libraryEditorSaveFeedback:data->dwData==playbackResultTag?g_libraryPlaybackFeedback:g_libraryKeyFeedback;
             return enqueue(tracker.take(receipt,scope,GetTickCount64()));
         }

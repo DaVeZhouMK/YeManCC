@@ -5109,6 +5109,25 @@ static json readManualGameChange(const ProcessResult& worker,const fs::path& dir
     return receipt;
 }
 
+static bool gameRemovalFeedbackConfirmed(const ProcessResult& worker,const fs::path& directory,
+                                         const json* expectedPrimary,bool manualList) {
+    constexpr std::string_view prefix="LIBRARY_GAME_REMOVAL_JSON: ";
+    const auto start=worker.output.find(prefix);
+    if(worker.exitCode||worker.output.find("WORKER_OUTPUT_TRUNCATED")!=std::string::npos||start==std::string::npos||
+       (start&&worker.output[start-1]!='\n')||worker.output.find(prefix,start+prefix.size())!=std::string::npos)return false;
+    const auto payload=start+prefix.size(),end=worker.output.find('\n',payload);
+    if(end==std::string::npos||end-payload>32768)return false;
+    const auto receipt=json::parse(worker.output.begin()+payload,worker.output.begin()+end,nullptr,false);
+    if(!receipt.is_object()||!receipt.contains("schemaVersion")||!receipt["schemaVersion"].is_number_integer()||
+       receipt["schemaVersion"]!=1||!receipt.contains("expectedPrimary")||
+       receipt["expectedPrimary"]!=(expectedPrimary?*expectedPrimary:json(nullptr)))return false;
+    const fs::path reportedRoot(toWide(jsonStringOr(receipt,"dataRoot"))),reportedDirectory(toWide(jsonStringOr(receipt,"gameDirectory")));
+    if(!reportedRoot.is_absolute()||!reportedDirectory.is_absolute()||!samePath(reportedRoot,g_dataRoot)||
+       !samePath(reportedDirectory,directory))return false;
+    const auto changed=receipt.find(manualList?"manualDirectoryRemoved":"inventoryRecordRemoved");
+    return changed!=receipt.end()&&changed->is_boolean()&&changed->get<bool>();
+}
+
 static json changeWorkspaceScanRoot(const json& arguments, bool adding) {
     namespace policy=custom_steam_library::config;
     const auto text=jsonStringOr(arguments,"path");
@@ -5594,7 +5613,8 @@ static json executeWorkspaceCommand(
     const std::string& command,
     const json& arguments,
     const BackgroundJob& backgroundJob = nullptr,
-    std::shared_ptr<const ymcc::steaminfo::DeliveryWitness>* steamReadWitness = nullptr) {
+    std::shared_ptr<const ymcc::steaminfo::DeliveryWitness>* steamReadWitness = nullptr,
+    const std::function<void()>& gameRemovalCommitted = {}) {
     if(auto diagnostic=admitHostDataRootCommand(command))return *diagnostic;
     if (command == "closeWorkspace") {
         // The old entry page used B to return to the first-level menu.  The
@@ -6158,7 +6178,14 @@ static json executeWorkspaceCommand(
                 remove.push_back(toWide(expected->get<std::string>()));
             }
             try {
-                requireSuccess(runWorker(remove));
+                const auto removal=runWorker(remove);
+                requireSuccess(removal);
+                if(gameRemovalCommitted&&!g_cancelRequested.load()){
+                    try{
+                        if(gameRemovalFeedbackConfirmed(removal,fs::path(directory),fromCard||combined?&*expected:nullptr,!fromCard))
+                            gameRemovalCommitted();
+                    }catch(...){ /* Feedback must not change a completed removal. */ }
+                }
             } catch (const std::exception& error) {
                 if (!combined) throw;
                 throw std::runtime_error("Steam 快捷方式已确认移除，但本地记录删除未确认。请刷新核对本地记录，无需再次从 Steam 移除。\n" + std::string(error.what()));
@@ -6723,6 +6750,7 @@ static json executeWorkspaceCommand(
 
 struct AsyncResult {
     json message;
+    uint64_t gameRemovalReply = 0;
     bool refreshWatchers = false;
     ULONGLONG steamPreflightDeadline = 0;
     std::shared_ptr<const ymcc::steaminfo::DeliveryWitness> steamReadWitness;
@@ -10321,8 +10349,18 @@ static void beginCommand(uint64_t id, std::string command, json arguments = json
                 auto result=std::make_unique<AsyncResult>();
                 result->steamPreflightDeadline=item.steamPreflightDeadline;
                 try{
+                    std::function<void()> gameRemovalCommitted;
+                    if(item.command=="removeGame"&&item.id&&item.arguments.contains("feedbackSequence")){
+                        gameRemovalCommitted=[&item]{
+                            auto receipt=std::make_unique<AsyncResult>();
+                            receipt->gameRemovalReply=item.id;
+                            receipt->message={{"kind","event"},{"event","library-game-removal-committed"},
+                                {"sequence",item.arguments.at("feedbackSequence")},{"dataRoot",toUtf8(g_dataRoot.wstring())}};
+                            enqueueWorkspaceResult(std::move(receipt));
+                        };
+                    }
                     result->message={{"kind","response"},{"id",item.id},{"ok",true},{"result",executeWorkspaceCommand(item.command,item.arguments,nullptr,
-                        item.steamPreflightDeadline ? &result->steamReadWitness : nullptr)}};
+                        item.steamPreflightDeadline ? &result->steamReadWitness : nullptr,gameRemovalCommitted)}};
                     result->refreshWatchers=item.command=="startup"||item.command=="setEnabled"||
                         ((item.command=="addRoot"||item.command=="removeRoot")&&
                          jsonBoolOr(result->message["result"].at("scanRootChange"),"changed",false));
@@ -10480,8 +10518,11 @@ struct LibrarySaveFeedbackTicket {
     uint64_t sequence{}, ticket{}, binding{}, document{}, focus{}, started{};
     HWND parent{};
     ymcc::libraryfeedback::Action action{};
+    uint64_t gameRemovalReply{};
+    bool gameRemovalCommitted{};
 };
 static LibrarySaveFeedbackTicket g_libraryPlaybackFeedbackTicket;
+static LibrarySaveFeedbackTicket g_libraryGameRemovalFeedbackTicket;
 struct LibraryPathWriteTicket {
     uint64_t pickReply{}, writeReply{}, ticket{}, binding{}, document{}, focus{}, armedAt{};
     HWND parent{};
@@ -10585,31 +10626,52 @@ static void handleLibrarySaveFeedback(const json& arguments,uint64_t binding,ymc
     const bool editorSave=action==Action::EditorSave,launchFile=action==Action::LaunchFile;
     const bool scanRootRemoval=action==Action::ScanRootRemoval;
     const bool steamCardCommit=action==Action::SteamCardCommit,manualScan=action==Action::ManualScan;
-    const auto capabilityName=(launchFile||scanRootRemoval||steamCardCommit||manualScan)?interactionCapability:editorSave?editorSaveCapability:playbackCapability;
+    const bool gameRemoval=action==Action::GameRemoval;
+    auto& pending=gameRemoval?g_libraryGameRemovalFeedbackTicket:g_libraryPlaybackFeedbackTicket;
+    const auto capabilityName=(launchFile||scanRootRemoval||steamCardCommit||manualScan||gameRemoval)?interactionCapability:editorSave?editorSaveCapability:playbackCapability;
     const bool current=libraryFeedbackDocumentCurrent(window,binding);
     if(!arguments["committed"].get<bool>()){
-        g_libraryPlaybackFeedbackTicket={};
+        pending={};
         if(!current)return;
         const auto parent=librarySaveFeedbackParent(capabilityName);
         if(!parent)return;
         Request request{0,action};
-        COPYDATASTRUCT data{manualScan?manualScanBeginTag:steamCardCommit?steamCardCommitBeginTag:scanRootRemoval?scanRootRemovalBeginTag:launchFile?launchFileBeginTag:editorSave?editorSaveBeginTag:playbackBeginTag,sizeof(request),&request};
+        COPYDATASTRUCT data{gameRemoval?gameRemovalBeginTag:manualScan?manualScanBeginTag:steamCardCommit?steamCardCommitBeginTag:scanRootRemoval?scanRootRemovalBeginTag:launchFile?launchFileBeginTag:editorSave?editorSaveBeginTag:playbackBeginTag,sizeof(request),&request};
         DWORD_PTR ticket=0;
         if(SendMessageTimeoutW(parent,WM_COPYDATA,reinterpret_cast<WPARAM>(window),reinterpret_cast<LPARAM>(&data),
             SMTO_ABORTIFHUNG|SMTO_BLOCK,25,&ticket)&&ticket)
-            g_libraryPlaybackFeedbackTicket={sequence,ticket,binding,document,focus,now,parent,action};
+            pending={sequence,ticket,binding,document,focus,now,parent,action};
         return;
     }
-    if(g_libraryPlaybackFeedbackTicket.sequence!=sequence||g_libraryPlaybackFeedbackTicket.action!=action)return;
-    const auto saved=std::exchange(g_libraryPlaybackFeedbackTicket,{});
+    if(pending.sequence!=sequence||pending.action!=action||(gameRemoval&&!pending.gameRemovalCommitted))return;
+    const auto saved=std::exchange(pending,{});
     if(!current||saved.binding!=binding||saved.document!=document||saved.focus!=focus||now-saved.started>receiptLifetime(action))return;
     DWORD pid=0;GetWindowThreadProcessId(saved.parent,&pid);
     if(!pid||pid!=g_launchOptions.parentPid||!GetPropW(saved.parent,capabilityName))return;
     Receipt receipt{saved.ticket,Result::Confirm};
-    COPYDATASTRUCT data{manualScan?manualScanResultTag:steamCardCommit?steamCardCommitResultTag:scanRootRemoval?scanRootRemovalResultTag:launchFile?launchFileResultTag:editorSave?editorSaveResultTag:playbackResultTag,sizeof(receipt),&receipt};
+    COPYDATASTRUCT data{gameRemoval?gameRemovalResultTag:manualScan?manualScanResultTag:steamCardCommit?steamCardCommitResultTag:scanRootRemoval?scanRootRemovalResultTag:launchFile?launchFileResultTag:editorSave?editorSaveResultTag:playbackResultTag,sizeof(receipt),&receipt};
     DWORD_PTR ignored=0;
     (void)SendMessageTimeoutW(saved.parent,WM_COPYDATA,reinterpret_cast<WPARAM>(window),reinterpret_cast<LPARAM>(&data),
         SMTO_ABORTIFHUNG|SMTO_BLOCK,25,&ignored);
+}
+
+static void bindGameRemovalFeedback(uint64_t id,uint64_t binding,json& arguments) {
+    auto& pending=g_libraryGameRemovalFeedbackTicket;
+    const auto sequence=arguments.find("feedbackSequence");
+    if(sequence==arguments.end())return;
+    if(id&&sequence->is_number_unsigned()&&*sequence==pending.sequence&&pending.ticket&&!pending.gameRemovalReply&&
+       pending.binding==binding&&pending.document==g_libraryFeedbackDocument&&pending.focus==g_libraryFeedbackFocusEpoch&&
+       libraryFeedbackDocumentCurrent(g_window.load(),binding))pending.gameRemovalReply=id;
+    else arguments.erase(sequence);
+}
+
+static bool admitGameRemovalFeedback(const AsyncResult& result) {
+    auto& pending=g_libraryGameRemovalFeedbackTicket;
+    if(!result.gameRemovalReply||pending.gameRemovalReply!=result.gameRemovalReply||pending.gameRemovalCommitted||
+       result.message.at("sequence")!=pending.sequence||pending.document!=g_libraryFeedbackDocument||
+       pending.focus!=g_libraryFeedbackFocusEpoch||!libraryFeedbackDocumentCurrent(g_window.load(),pending.binding))return false;
+    pending.gameRemovalCommitted=true;
+    return true;
 }
 
 static void dispatchWorkspaceFeedback(HWND window,HWND parent,const ymcc::libraryfeedback::Request& request) {
@@ -11326,6 +11388,7 @@ static void handleWorkspaceNavigationCompleted(
     g_libraryFeedbackDocument = navigationId;
     g_libraryPlaybackFeedbackTicket = {};
     g_libraryPathWriteTicket = {};
+    g_libraryGameRemovalFeedbackTicket = {};
     if(librarySaveFeedbackParent(ymcc::libraryfeedback::playbackCapability))postWebMessageNoThrow({{"kind","event"},{"event","library-playback-feedback"}});
     if(librarySaveFeedbackParent(ymcc::libraryfeedback::editorSaveCapability))postWebMessageNoThrow({{"kind","event"},{"event","library-editor-save-feedback"}});
     if(librarySaveFeedbackParent(ymcc::libraryfeedback::interactionCapability))postWebMessageNoThrow({{"kind","event"},{"event","library-interaction-feedback"}});
@@ -11396,7 +11459,7 @@ static bool bindWorkspaceWebView(ICoreWebView2Controller* controller) {
                 try {
                     const auto request = json::parse(toUtf8(text));
                     const auto command = request.value("command", std::string{});
-                    const auto arguments = request.value("arguments", json::object());
+                    auto arguments = request.value("arguments", json::object());
                     const auto browserId=request.value("id",uint64_t{0});
                     if(!browserId&&command=="libraryManagementFeedback"){
                         handleLibraryLocalFeedback(binding,ymcc::libraryfeedback::Action::ManagementPage);
@@ -11414,6 +11477,10 @@ static bool bindWorkspaceWebView(ICoreWebView2Controller* controller) {
                         confirmLibraryPathWrite(binding,arguments);
                         return S_OK;
                     }
+                    if(!browserId&&command=="libraryGameRemovalFeedback"){
+                        handleLibrarySaveFeedback(arguments,binding,ymcc::libraryfeedback::Action::GameRemoval);
+                        return S_OK;
+                    }
                     if(!browserId&&(command=="libraryPlaybackFeedback"||command=="libraryEditorSaveFeedback"||command=="libraryLaunchFileFeedback"||command=="libraryScanRootRemovalFeedback"||command=="librarySteamCardCommitFeedback")){
                         using ymcc::libraryfeedback::Action;
                         handleLibrarySaveFeedback(arguments,binding,command=="librarySteamCardCommitFeedback"?Action::SteamCardCommit:command=="libraryScanRootRemovalFeedback"?Action::ScanRootRemoval:command=="libraryLaunchFileFeedback"?Action::LaunchFile:
@@ -11424,7 +11491,8 @@ static bool bindWorkspaceWebView(ICoreWebView2Controller* controller) {
                     if(command=="pickDirectory"||command=="pickExecutable")
                         beginLibraryPathWritePicker(id,binding,command=="pickDirectory",jsonBoolOr(arguments,"keyFeedback",false));
                     if(command=="addRoot"||command=="addGame")armLibraryPathWrite(id,binding,command=="addRoot",arguments);
-                    beginCommand(id, command, arguments);
+                    if(command=="removeGame")bindGameRemovalFeedback(id,binding,arguments);
+                    beginCommand(id, command, std::move(arguments));
                 } catch (const std::exception& error) {
                     if(id)postWebMessageNoThrow({{"kind","response"},{"id",id},{"ok",false},{"error",error.what()}});
                     else postWebMessageNoThrow({{"kind", "event"}, {"event", "host-error"}, {"error", error.what()}});
@@ -11718,6 +11786,10 @@ static LRESULT CALLBACK windowProcedure(HWND window, UINT message, WPARAM wParam
             try {
                 if (result && result->refreshWatchers) refreshDirectoryWatchers();
                 if (result) {
+                    if (result->gameRemovalReply) {
+                        if(admitGameRemovalFeedback(*result))postWebMessageNoThrow(result->message);
+                        return 0;
+                    }
                     if (result->steamPreflightDeadline && GetTickCount64() >= result->steamPreflightDeadline)
                         (void)consumeWorkspaceReply(result->message.at("id").get<uint64_t>());
                     else if (result->steamReadWitness && !result->steamReadWitness->current())

@@ -4,6 +4,7 @@ let libraryPlaybackFeedbackAvailable = false, libraryPlaybackFeedbackSequence = 
 let libraryEditorSaveFeedbackAvailable = false, libraryEditorSaveFeedbackSequence = 0, libraryEditorSaveFeedback = null;
 let libraryInteractionFeedbackAvailable = false, libraryLaunchFileFeedbackSequence = 0;
 let libraryScanRootRemovalSequence = 0, libraryScanRootRemovalFeedback = null;
+let libraryGameRemovalSequence = 0, libraryGameRemovalFeedback = null;
 let librarySteamCardCommitSequence = 0, librarySteamCardCommitFeedback = null;
 let snapshot = { config: {}, manualOverrides: { items: {} }, library: { games: [] }, steamPlan: { items: [], summary: {} } };
 let activeTab = 'not-in-steam';
@@ -719,6 +720,7 @@ async function cancelActiveTask() {
   if (identitySearchInFlight) return cancelIdentitySearch();
   if (cancelInFlight || busy.classList.contains('hidden')) return;
   libraryScanRootRemovalFeedback = null;
+  libraryGameRemovalFeedback = null;
   retireLibraryPathPicker();
   const owner = busyOwner;
   cancelInFlight = true;
@@ -933,8 +935,9 @@ function askConfirm(title, message, confirmLabel = '确认', options = {}) {
   });
 }
 function closeConfirm(result,userAccepted=false) {
-  if(result===true&&confirmReturnFocus?.onUserAccept&&activeWorkspaceModal()!==$('#confirm-modal'))return;
-  const fromCurrentDialog=userAccepted&&result===true&&libraryRenderAllowed()&&workspaceFeedbackTarget($('#confirm-confirm'));
+  const acceptControl=result===true?$('#confirm-confirm'):result==='alternative'?$('#confirm-alternative'):null;
+  if(acceptControl&&confirmReturnFocus?.onUserAccept&&activeWorkspaceModal()!==$('#confirm-modal'))return;
+  const fromCurrentDialog=userAccepted&&acceptControl&&libraryRenderAllowed()&&workspaceFeedbackTarget(acceptControl);
   $('#confirm-modal').classList.add('hidden');const resolve=confirmResolver;confirmResolver=null;
   const owner=confirmReturnFocus;confirmReturnFocus=null;
   if(!resolve)return;
@@ -1669,6 +1672,32 @@ async function removeScanRoot(root) {
     });
   }finally{if(intent&&libraryScanRootRemovalFeedback===intent)libraryScanRootRemovalFeedback=null;}
 }
+function createLibraryGameRemovalFeedback(context,originCurrent) {
+  const page=librarySidebarState()?.page;
+  const intent={context,current:()=>librarySidebarState()?.page===page&&originCurrent(),sequence:0,owner:null,
+    accept(){
+      intent.retire();
+      if(!context.dataRoot||!intent.current())return;
+      const sequence=++libraryGameRemovalSequence;
+      if(libraryInteractionMessage('libraryGameRemovalFeedback',{sequence,committed:false})){
+        intent.sequence=sequence;libraryGameRemovalFeedback=intent;
+      }
+    },
+    retire(){if(libraryGameRemovalFeedback===intent)libraryGameRemovalFeedback=null;}
+  };
+  return intent;
+}
+
+function finishLibraryGameRemovalFeedback(message) {
+  const intent=libraryGameRemovalFeedback;
+  if(!intent?.owner||message.sequence!==intent.sequence||typeof message.dataRoot!=='string'||
+     normalizedUiPath(message.dataRoot)!==intent.context.dataRoot)return;
+  intent.retire();
+  if(busyOwner!==intent.owner||cancelInFlight||!intent.current()||!steamActionContextCurrent(intent.context)||
+     !libraryRenderAllowed()||activeWorkspaceModal()!==busy)return;
+  libraryInteractionMessage('libraryGameRemovalFeedback',{sequence:intent.sequence,committed:true});
+}
+
 function renderManualGameDirectories() {
   const list = $('#manual-game-list');
   if (!list) return;
@@ -1692,15 +1721,17 @@ function renderManualGameDirectories() {
           normalizedUiPath(typeof item === 'string' ? item : (item?.path || item?.gameDirectory)) === normalizedUiPath(directory));
       const canCombine = () => current() && canCombineRecordAndSteamRemoval(game, false);
       const joined = canCombine();
+      const feedback = createLibraryGameRemovalFeedback(context,()=>steamActionContextCurrent(context));
+      try {
       const choice = await askConfirm('删除单独添加的游戏', `${directory}\n\n${joined ? '也可以移除各 Steam 账户里与此游戏匹配的非 Steam 快捷方式。Steam 正在运行时会另行确认退出。\n' : ''}不会删除游戏文件。`,
-        joined ? '仅从游戏库移除' : '删除', { current, alternativeLabel: joined ? '同时从 Steam 移除' : '' });
+        joined ? '仅从游戏库移除' : '删除', { current, alternativeLabel: joined ? '同时从 Steam 移除' : '',onUserAccept:feedback.accept });
       if (!choice || !current()) return;
       const together = choice === 'alternative';
       const args = { gameDirectory: directory };
       if (together) {
         if (!canCombine()) return;
         try {
-          const authorization = await confirmCombinedRemovalSteamExit(canCombine);
+          const authorization = await confirmCombinedRemovalSteamExit(canCombine,feedback);
           if (!authorization || !canCombine()) return;
           Object.assign(args, authorization, {removeSteamShortcut:true,expectedPrimaryExecutable:game.primaryExecutable});
         } catch (error) {
@@ -1709,7 +1740,8 @@ function renderManualGameDirectories() {
         }
       }
       await runBusy('removeGame', together ? '正在移除游戏和 Steam 快捷方式' : '正在删除单独添加的游戏', directory, args,
-        together ? '游戏库记录与对应的 Steam 快捷方式已移除。' : '单独添加的游戏已移除。');
+        together ? '游戏库记录与对应的 Steam 快捷方式已移除。' : '单独添加的游戏已移除。',undefined,feedback);
+      } finally { feedback.retire(); }
     });
     list.appendChild(row);
   }
@@ -2507,9 +2539,9 @@ function handleModalGamepadKey(event) {
     return moveContainerFocus(modal, key);
   }
   if (key === 'Enter' || key === ' ') {
-    if(event.workspaceAction&&modal.id==='confirm-modal'&&active?.id==='confirm-confirm'&&confirmReturnFocus?.onUserAccept){
+    if(event.workspaceAction&&modal.id==='confirm-modal'&&active?.matches('#confirm-confirm,#confirm-alternative')&&confirmReturnFocus?.onUserAccept){
       event.preventDefault();event.stopPropagation();
-      closeConfirm(true,true);
+      if(workspaceInputTarget(active))closeConfirm(active.id==='confirm-confirm'?true:'alternative',event.acceptFeedback);
       return true;
     }
     if(event.workspaceAction&&modal.id==='edit-launch-modal'&&active?.id==='edit-launch-main'&&editLaunchMenu?.fileState==='missing'){
@@ -2914,7 +2946,7 @@ function canCombineRecordAndSteamRemoval(game,allowConflict) {
   // A malformed same-EXE record is an explicit refusal in the Worker.
   return state==='joined'||(allowConflict&&state==='conflict'&&editorSteamPlanRow(game)?.reason!=='incomplete-steam-shortcut-record');
 }
-async function confirmCombinedRemovalSteamExit(current) {
+async function confirmCombinedRemovalSteamExit(current,feedback) {
   const preflight=await invoke('steamCommitPreflight');
   if(!current())return null;
   const running=preflight?.steamRunning,client=captureSteamClient(preflight);
@@ -2922,9 +2954,10 @@ async function confirmCombinedRemovalSteamExit(current) {
   if(running===false)return {};
   if(running!==true||!client)throw new Error('无法确认 Steam 运行状态或当前实例，本次未删除。');
   const canClose=()=>current()&&steamClientCurrent(client);
+  feedback.retire();
   const confirmed=await askConfirm('关闭 Steam 并删除',
     '确认后会先正常退出 Steam，再删除匹配的快捷方式和本地库记录。不会删除游戏文件。',
-    '关闭 Steam 并删除',{current:canClose});
+    '关闭 Steam 并删除',{current:canClose,onUserAccept:feedback.accept});
   return confirmed&&canClose()?{forceCloseSteam:true,steamClient:client}:null;
 }
 async function requestEditorRecordRemoval() {
@@ -2935,8 +2968,10 @@ async function requestEditorRecordRemoval() {
   const current=()=>stillEditing()&&canRemoveEditorRecord();
   const withSteam=canCombineEditorRecordAndSteamRemoval();
   const text=`${gameDisplayName(original)}\n${original.gameDirectory}\n\n删除自定义游戏库记录及本地配置，保留恢复备份。不会删除游戏文件或启动脚本。`;
+  const feedback=createLibraryGameRemovalFeedback(context,stillEditing);
+  try {
   const choice=await askConfirm('删除游戏库记录',text+(withSteam?'\n也可同时移除各账户明确匹配的非 Steam 快捷方式。Steam 正在运行时会另行确认退出。':'\n不会修改 Steam。'),
-    '仅删库记录',{current,alternativeLabel:withSteam?'同时从 Steam 移除':''});
+    '仅删库记录',{current,alternativeLabel:withSteam?'同时从 Steam 移除':'',onUserAccept:feedback.accept});
   if(!choice||!current())return;
   if(choice==='alternative'&&!canCombineEditorRecordAndSteamRemoval()){
     showNotice('Steam 状态已变化，未删除任何记录。请重新确认。',true,libraryNotice);
@@ -2947,14 +2982,15 @@ async function requestEditorRecordRemoval() {
   if(args.removeSteamShortcut){
     const canProceed=()=>current()&&canCombineEditorRecordAndSteamRemoval();
     try {
-      const authorization=await confirmCombinedRemovalSteamExit(canProceed);
+      const authorization=await confirmCombinedRemovalSteamExit(canProceed,feedback);
       if(!authorization||!canProceed())return;
       Object.assign(args,authorization);
     }catch(error){if(stillEditing())showSteamRemovalNotice(error?.message||String(error),true,context.dataRoot);return;}
   }
   await runBusy('removeGame','正在删除游戏库记录',original.gameDirectory,args,'已删除游戏库记录。',()=>{
     if(stillEditing())closeEdit();
-  });
+  },feedback);
+  } finally { feedback.retire(); }
 }
 function joinedArtworkCardKey(row) {
   const grid=normalizedUiPath(row?.gridDirectory),shortId=row?.shortAppId,longId=row?.longAppId;
@@ -4419,7 +4455,7 @@ function presentSteamAdd(result, directories, dataRoot, gameName = '', singleTas
   presentLibraryAction(()=>showSteamAddNotice(message,Boolean(warning||counts.failed||counts.skipped||counts.partial||counts.unknown||!outcomes.size),dataRoot), 'steam-commit-notice-presentation');
   return {outcomes,accountStates};
 }
-async function runBusy(command, title, detail, args = {}, success = '', onSnapshot) {
+async function runBusy(command, title, detail, args = {}, success = '', onSnapshot, gameRemovalFeedback) {
   const context = captureSteamActionContext(), owner = { kind: 'command', context };
   const combinedSteamRemoval = command==='removeGame'&&args.removeSteamShortcut===true;
   const scanRootOperation=command==='addRoot'?'add':command==='removeRoot'?'remove':null;
@@ -4428,6 +4464,11 @@ async function runBusy(command, title, detail, args = {}, success = '', onSnapsh
   const current = () => busyOwner === owner && steamActionContextCurrent(context);
   const matches = result => typeof result?.dataRoot !== 'string' || normalizedUiPath(result.dataRoot) === context.dataRoot;
   const present = action => { try { action(); } catch (error) { silentRenderPending = true; reportUiError('busy-command-presentation', error, { command }); } };
+  if(command==='removeGame'&&gameRemovalFeedback&&libraryGameRemovalFeedback===gameRemovalFeedback&&
+     gameRemovalFeedback.current()&&libraryRenderAllowed()){
+    gameRemovalFeedback.owner=owner;
+    args={...args,feedbackSequence:gameRemovalFeedback.sequence};
+  }
   clearNotice();setBusy(true, title, detail, owner);
   try {
     let result = await invoke(command, args);
@@ -5060,7 +5101,7 @@ async function requestEditorSteamRemoval() {
 }
 $('#edit-remove-from-steam').addEventListener('click',requestEditorSteamRemoval);
 $('#confirm-cancel').addEventListener('click', () => closeConfirm(false)); $('#confirm-confirm').addEventListener('click', event => closeConfirm(true,Boolean(confirmReturnFocus?.onUserAccept)&&workspaceTouchFeedback(event,event.currentTarget))); $('#confirm-close').addEventListener('click', () => closeConfirm(false));
-$('#confirm-alternative').addEventListener('click', () => { if (confirmReturnFocus?.alternativeLabel) closeConfirm('alternative'); });
+$('#confirm-alternative').addEventListener('click', event => { if (confirmReturnFocus?.alternativeLabel) closeConfirm('alternative',Boolean(confirmReturnFocus.onUserAccept)&&workspaceTouchFeedback(event,event.currentTarget)); });
 function routeWorkspaceKey(event) {
   // Native form controls must keep Enter/Space/arrows for text entry,
   const isBack = event.key === 'Escape' || event.key === 'Esc' || event.code === 'Escape';
@@ -5336,8 +5377,9 @@ function resumeSilentRefresh(){
   else if(silentRenderPending)renderSilentSnapshot();
 }
 window.addEventListener('focus',resumeSilentRefresh);
-document.addEventListener('visibilitychange',()=>{if(document.hidden){retireLibraryPathPicker();libraryPlaybackFeedback=null;libraryEditorSaveFeedback=null;libraryScanRootRemovalFeedback=null;manualScanFeedback=null;librarySteamCardCommitFeedback=null;if(editLaunchMenu)editLaunchMenu.feedback=null;suspendCardOperationState();cancelEditReturnFocus();}resumeSilentRefresh();});
+document.addEventListener('visibilitychange',()=>{if(document.hidden){retireLibraryPathPicker();libraryPlaybackFeedback=null;libraryEditorSaveFeedback=null;libraryScanRootRemovalFeedback=null;libraryGameRemovalFeedback=null;manualScanFeedback=null;librarySteamCardCommitFeedback=null;if(editLaunchMenu)editLaunchMenu.feedback=null;suspendCardOperationState();cancelEditReturnFocus();}resumeSilentRefresh();});
 document.addEventListener('focusin',()=>{
+  if(libraryGameRemovalFeedback?.owner&&activeWorkspaceModal()!==busy)libraryGameRemovalFeedback=null;
   if(libraryEditorSaveFeedback&&!editorSaveFeedbackCurrent())libraryEditorSaveFeedback=null;
   if(librarySteamCardCommitFeedback&&!steamCardCommitInputCurrent(librarySteamCardCommitFeedback))librarySteamCardCommitFeedback=null;
   if(manualScanFeedback&&activeWorkspaceModal())manualScanFeedback=null;
@@ -5348,6 +5390,7 @@ document.addEventListener('focusin',()=>{
   if(editLaunchMenu?.busy&&editLaunchMenu.feedback&&activeWorkspaceModal()!==$('#edit-launch-modal'))editLaunchMenu.feedback=null;
 });
 window.addEventListener('blur',()=>{
+  libraryGameRemovalFeedback=null;
   if(libraryPathPickerOwner&&!libraryPathPickerOwner.picking)retireLibraryPathPicker();
   manualScanFeedback=null;
   libraryPlaybackFeedback=null;
@@ -5362,6 +5405,7 @@ window.addEventListener('blur',()=>{
   refreshAfterScrapeTimer=0;
 });
 window.addEventListener('pagehide',()=>{
+  libraryGameRemovalFeedback=null;
   retireLibraryPathPicker();
   manualScanFeedback=null;
   libraryPlaybackFeedback=null;
@@ -5398,6 +5442,10 @@ window.chrome.webview.addEventListener('message', event => {
   }
   if(message.kind==='event'&&message.event==='library-interaction-feedback'){
     libraryInteractionFeedbackAvailable=true;
+    return;
+  }
+  if(message.kind==='event'&&message.event==='library-game-removal-committed'){
+    finishLibraryGameRemovalFeedback(message);
     return;
   }
   if (message.kind === 'response') {
@@ -6361,7 +6409,7 @@ function librarySidebarCurrentGame(){
 function librarySidebarPage(page='library',restore=true){
  const state=librarySidebarState();if(!state)return;
  const previous=state.page;state.page=page;
- if(previous!==page){retireLibraryPathPicker();libraryScanRootRemovalFeedback=null;manualScanFeedback=null;}
+ if(previous!==page){retireLibraryPathPicker();libraryScanRootRemovalFeedback=null;libraryGameRemovalFeedback=null;manualScanFeedback=null;}
  const management=$('#library-management-page'),main=$('#library-main-page');
  main.classList.toggle('hidden',page!=='library');management.classList.toggle('hidden',page==='library');
  for(const [id,kind] of [['directory-settings-panel','sources'],['manual-game-panel','manual']])$('#'+id).classList.toggle('hidden',page!==kind);

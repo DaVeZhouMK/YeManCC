@@ -17892,6 +17892,7 @@ int wmain(int argc, wchar_t** argv) {
             if (!gameDirectory) throw std::runtime_error("--game-dir is required");
             DataTransactionMutex removalTransaction;
             json removalInventory=json::object();
+            bool inventoryRecordRemoved = false;
             if (!restore) {
                 // Removal may revoke an exact user-selected row, but a damaged
                 // catalog is not an empty writable inventory. Preserve the raw
@@ -17934,6 +17935,7 @@ int wmain(int argc, wchar_t** argv) {
                             const auto path = jsonStringOr(row, "gameDirectory");
                             if (!libraryScanPathText(path) || canonicalPathKey(fs::path(toWide(path))) != selected)
                                 retained.push_back(row);
+                            else inventoryRecordRemoved = true;
                         }
                         document[name] = std::move(retained);
                     }
@@ -17978,6 +17980,7 @@ int wmain(int argc, wchar_t** argv) {
 
             config["manualGameDirectories"] = withoutConfiguredDirectory(
                 config.value("manualGameDirectories", json::array()), *gameDirectory);
+            const bool manualDirectoryRemoved = config["manualGameDirectories"] != configBaseline.value("manualGameDirectories", json::array());
             const auto key = canonicalPathKey(*gameDirectory);
             config["manualPrimary"].erase(key);
             const auto buckets = removedGameBuckets(config, *gameDirectory, retainedDirectories);
@@ -18025,6 +18028,12 @@ int wmain(int argc, wchar_t** argv) {
                 {"gameInstallFilesDeleted", false}
             });
             std::cout << "LIBRARY_GAME_REMOVED: " << toUtf8(gameDirectory->wstring()) << "\n";
+            std::cout << "LIBRARY_GAME_REMOVAL_JSON: " << json{
+                {"schemaVersion", 1}, {"dataRoot", toUtf8(dataRoot.wstring())},
+                {"gameDirectory", toUtf8(gameDirectory->wstring())},
+                {"expectedPrimary", expectedPrimary ? json(toUtf8(expectedPrimary->wstring())) : json(nullptr)},
+                {"inventoryRecordRemoved", inventoryRecordRemoved}, {"manualDirectoryRemoved", manualDirectoryRemoved}
+            }.dump() << "\n";
             std::cout << "RECOVERY_PACKAGE: " << toUtf8(recovery.wstring()) << "\n";
             std::cout << "PERSISTED_DATA_ENTRIES_REMOVED: " << removedEntries << "\n";
             std::cout << "GAME_FILES_DELETED: false\n";

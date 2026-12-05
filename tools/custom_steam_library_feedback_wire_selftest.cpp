@@ -335,6 +335,51 @@ int child(const fs::path& root,DWORD parent) {
     checkEditorWrites(root);
     check(hostDataRootReadiness().ready,"expected isolated root to be ready");
     {
+        const auto directory=root/L"RemovedGame";
+        const json primary=toUtf8((directory/L"Game.exe").wstring());
+        const json receipt={{"schemaVersion",1},{"dataRoot",toUtf8(g_dataRoot.wstring())},
+            {"gameDirectory",toUtf8(directory.wstring())},{"expectedPrimary",primary},
+            {"inventoryRecordRemoved",true},{"manualDirectoryRemoved",false}};
+        const auto encode=[](const json& value){return "LIBRARY_GAME_REMOVAL_JSON: "+value.dump()+"\r\n";};
+        ProcessResult worker{0,encode(receipt)};
+        check(gameRemovalFeedbackConfirmed(worker,directory,&primary,false),"Expected editor removal receipt denied");
+        check(!gameRemovalFeedbackConfirmed(worker,directory,&primary,true),"Wrong removal source accepted");
+        check(!gameRemovalFeedbackConfirmed(worker,directory,nullptr,false),"Unexpected primary was accepted");
+        check(!gameRemovalFeedbackConfirmed(worker,root/L"OtherGame",&primary,false),"Wrong directory receipt was accepted");
+        auto modified=receipt;modified["expectedPrimary"]=nullptr;modified["manualDirectoryRemoved"]=true;
+        worker.output=encode(modified);
+        check(gameRemovalFeedbackConfirmed(worker,directory,nullptr,true),"Expected manual removal receipt denied");
+        modified["dataRoot"]=toUtf8((root/L"OtherRoot").wstring());worker.output=encode(modified);
+        check(!gameRemovalFeedbackConfirmed(worker,directory,nullptr,true),"Wrong root receipt was accepted");
+        modified=receipt;modified["inventoryRecordRemoved"]=false;
+        for(const auto& text:{encode(modified),encode(receipt)+encode(receipt),std::string("LIBRARY_GAME_REMOVED: old marker\n")}){
+            worker.output=text;
+            check(!gameRemovalFeedbackConfirmed(worker,directory,&primary,false),"Noncommitted or ambiguous removal was accepted");
+        }
+        worker={1,encode(receipt)};
+        check(!gameRemovalFeedbackConfirmed(worker,directory,&primary,false),"Failed Worker removal accepted");
+
+        const auto binding=g_webviewBindingEpoch.load();
+        const auto trial=[&](uint64_t sequence,uint64_t reply,bool committed,bool changeFocus){
+            handleLibrarySaveFeedback({{"sequence",sequence},{"committed",false}},binding,Action::GameRemoval);
+            check(g_libraryGameRemovalFeedbackTicket.ticket!=0,"Game removal grant missing");
+            json wrong={{"feedbackSequence",sequence+1}};bindGameRemovalFeedback(reply,binding,wrong);
+            check(!wrong.contains("feedbackSequence"),"Wrong removal sequence was bound");
+            json args={{"feedbackSequence",sequence}};bindGameRemovalFeedback(reply,binding,args);
+            check(args.contains("feedbackSequence"),"Expected removal binding refused");
+            AsyncResult progress;progress.gameRemovalReply=reply+1;progress.message={{"sequence",sequence}};
+            check(!admitGameRemovalFeedback(progress),"Unrelated removal reply was admitted");
+            handleLibrarySaveFeedback({{"sequence",sequence},{"committed",true}},binding,Action::GameRemoval);
+            if(!committed)return;
+            progress.gameRemovalReply=reply;
+            check(admitGameRemovalFeedback(progress)&&!admitGameRemovalFeedback(progress),"Removal completion not admitted exactly once");
+            if(changeFocus)advanceLibraryFeedbackFocus(g_window.load());
+            handleLibrarySaveFeedback({{"sequence",sequence},{"committed",true}},binding,Action::GameRemoval);
+            handleLibrarySaveFeedback({{"sequence",sequence},{"committed",true}},binding,Action::GameRemoval);
+        };
+        trial(901,911,true,false);trial(902,912,false,false);trial(903,913,true,true);trial(904,914,true,false);
+    }
+    {
         const auto directory=root/L"CaseGame", executable=directory/L"Game.exe";
         const json receipt={{"schemaVersion",1},{"operation","add"},{"dataRoot",toUtf8(g_dataRoot.wstring())},
             {"gameDirectory",toUtf8(directory.wstring())},{"executable",toUtf8(executable.wstring())},{"changed",true}};
@@ -373,6 +418,7 @@ Pending scanRootGrants(Action::ScanRootRemoval);
 Pending steamCardGrants(Action::SteamCardCommit);
 Pending manualScanGrants(Action::ManualScan);
 Pending pathWriteGrants(Action::PathWrite);
+Pending gameRemovalGrants(Action::GameRemoval);
 std::vector<uint64_t> reached,accepted;
 std::vector<uint64_t> editorReached,editorAccepted;
 std::vector<uint64_t> launchReached,launchAccepted;
@@ -387,6 +433,8 @@ uint64_t scanRootStarts{};
 uint64_t steamCardStarts{};
 uint64_t manualScanStarts{};
 uint64_t pathWriteStarts{};
+uint64_t gameRemovalStarts{};
+std::vector<uint64_t> gameRemovalReached,gameRemovalAccepted;
 std::vector<uint64_t> pathWriteArmed,pathWriteReached,pathWriteAccepted;
 std::uintptr_t preReentryEpoch{};
 bool parentRetiredReenteredReceipt{};
@@ -400,6 +448,19 @@ LRESULT CALLBACK receive(HWND window,UINT msg,WPARAM w,LPARAM l) {
     if(pid!=childPid||!data||!data->lpData)return FALSE;
     parentScope.focusEpoch=ymcc::keyfeedback::windowEpoch(source);
     if(!parentScope.focusEpoch)return FALSE;
+    if(data->dwData==gameRemovalBeginTag&&data->cbData==sizeof(Request)){
+        Request request{};std::memcpy(&request,data->lpData,sizeof(request));
+        if(request.id||request.reserved||request.action!=Action::GameRemoval)return FALSE;
+        parentScope.child=reinterpret_cast<uintptr_t>(source);parentScope.pid=pid;
+        const auto grant=gameRemovalGrants.issue(request.action,parentScope,GetTickCount64());
+        if(++gameRemovalStarts==4)++parentScope.power.suspendSerial;
+        return static_cast<LRESULT>(grant.id);
+    }
+    if(data->dwData==gameRemovalResultTag&&data->cbData==sizeof(Receipt)){
+        Receipt receipt{};std::memcpy(&receipt,data->lpData,sizeof(receipt));gameRemovalReached.push_back(receipt.id);
+        if(gameRemovalGrants.take(receipt,parentScope,GetTickCount64()).cue!=L"DefaultOk")return FALSE;
+        gameRemovalAccepted.push_back(receipt.id);return TRUE;
+    }
     if((data->dwData==pathWriteBeginTag||data->dwData==pathWriteArmTag)&&data->cbData==sizeof(Request)){
         Request request{};std::memcpy(&request,data->lpData,sizeof(request));
         if(request.reserved||request.action!=Action::PathWrite)return FALSE;
@@ -535,7 +596,8 @@ int parent(const fs::path& root) {
         {"scanRootStarts",scanRootStarts},{"scanRootReached",scanRootReached},{"scanRootAccepted",scanRootAccepted},
         {"steamCardStarts",steamCardStarts},{"steamCardReached",steamCardReached},{"steamCardAccepted",steamCardAccepted},
         {"manualScanStarts",manualScanStarts},{"manualScanReached",manualScanReached},{"manualScanAccepted",manualScanAccepted},
-        {"pathWriteStarts",pathWriteStarts},{"pathWriteArmed",pathWriteArmed},{"pathWriteReached",pathWriteReached},{"pathWriteAccepted",pathWriteAccepted}}.dump()<<'\n';
+        {"pathWriteStarts",pathWriteStarts},{"pathWriteArmed",pathWriteArmed},{"pathWriteReached",pathWriteReached},{"pathWriteAccepted",pathWriteAccepted},
+        {"gameRemovalStarts",gameRemovalStarts},{"gameRemovalReached",gameRemovalReached},{"gameRemovalAccepted",gameRemovalAccepted}}.dump()<<'\n';
     check(exit==0,"child failed; see child-failure.txt");
     check(parentRetiredReenteredReceipt,"parent missed same-HWND focus epoch change");
     check(starts==6&&reached==std::vector<uint64_t>{1,3,4,6}&&accepted==std::vector<uint64_t>{1,6},"unexpected wire receipt sequence");
@@ -551,6 +613,8 @@ int parent(const fs::path& root) {
         localCue(Action::ManualScan).empty(),"invalid manual scan feedback sequence");
     check(pathWriteStarts==7&&pathWriteArmed==std::vector<uint64_t>{1,4,5,6,7}&&pathWriteReached==std::vector<uint64_t>{1,4,6}&&
         pathWriteAccepted==std::vector<uint64_t>{1,4}&&localCue(Action::PathWrite).empty(),"Invalid path write feedback sequence");
+    check(gameRemovalStarts==4&&gameRemovalReached==std::vector<uint64_t>{1,4}&&
+        gameRemovalAccepted==std::vector<uint64_t>{1}&&localCue(Action::GameRemoval).empty(),"Invalid removal feedback sequence");
     DestroyWindow(window);
     until([&]{JOBOBJECT_BASIC_ACCOUNTING_INFORMATION stats{};return QueryInformationJobObject(job.value,JobObjectBasicAccountingInformation,&stats,sizeof(stats),nullptr)&&!stats.ActiveProcesses;},"fixture left a WebView process",10000);
     std::cout<<"PLAYBACK_FEEDBACK_NATIVE_WIRE_OK\n";
