@@ -372,6 +372,7 @@ function openWorkspaceDropdown(state, fromGamepad = false, initialDirection = 0)
   if (openWorkspaceDropdownState && openWorkspaceDropdownState !== state) closeWorkspaceDropdown(false);
   if (state.open) return true;
   state.open = true;
+  if (libraryPlaybackFeedback?.modal.id === 'edit-modal') libraryPlaybackFeedback = null;
   libraryEditorSaveFeedback=null;
   manualScanFeedback=null;
   retireLibraryPathPicker();
@@ -1464,6 +1465,7 @@ function applyLibrarySnapshot(next, options = {}) {
   if (!next || typeof next !== 'object') return;
   const previousDataRoot=snapshot.dataRoot;
   const rootChanged=typeof next.dataRoot==='string'&&normalizedUiPath(next.dataRoot)!==normalizedUiPath(previousDataRoot);
+  if(rootChanged)libraryPlaybackFeedback=null;
   const preserveWaiting = !rootChanged&&(options.preserveWaiting === true || snapshotLooksDegraded(next));
   const previousTab = activeTab;
   const previousGames = mergedGames();
@@ -2577,6 +2579,11 @@ function handleModalGamepadKey(event) {
     if(event.workspaceAction&&modal.id==='edit-modal'&&active?.id==='edit-repair-steam-artwork'){
       event.preventDefault();event.stopPropagation();
       void requestEditorSteamArtworkRepair(false,event.acceptFeedback&&workspaceFeedbackTarget(active));
+      return true;
+    }
+    if (event.workspaceAction && modal.id === 'edit-modal' && active?.matches('[data-shared-wallpaper-mode]')) {
+      event.preventDefault(); event.stopPropagation();
+      void selectSharedWallpaperMode(active, event.acceptFeedback && workspaceFeedbackTarget(active));
       return true;
     }
     if (modal.id === 'edit-modal' && active?.matches?.('.artwork-dropzone[data-artwork-editable="true"]')) {
@@ -4382,6 +4389,7 @@ async function persistEditDraft(onArtworkSaved,withFeedback=false) {
 }
 function setBucketOptions(value) { const select = $('#edit-bucket-select'); if (select) { select.value = value || 'auto'; refreshWorkspaceDropdown(select); } }
 function closeEdit() {
+  libraryPlaybackFeedback=null;
   libraryEditorSaveFeedback=null;
   librarySteamCardCommitFeedback=null;
   ++editPresentationEpoch;nativeArtworkRefreshOwner=null;editorArtworkRenderPending=false;
@@ -6154,19 +6162,24 @@ function sendLibraryPlaybackFeedback(sequence,committed){
     return true;
   }catch{return false;}
 }
-function beginLibraryPlaybackFeedback(event,owner){
+function libraryPlaybackInputCurrent(intent){
+  return intent.epoch === editPresentationEpoch && intent.draft === editDraft && libraryRenderAllowed() &&
+    activeWorkspaceModal() === intent.modal && (intent.modal.id !== 'edit-modal' || !workspaceDropdownCurrent(openWorkspaceDropdownState)) &&
+    (!intent.owner.target.key || sameWallpaperPlaybackBinding(intent.owner.target,selectedActionGame?.gameMedia)) &&
+    sameWallpaperWriteOwner(intent.owner, { key:keyFor(selectedActionGame), executable:normalizedUiPath(selectedActionGame?.primaryExecutable),
+      dataRoot:normalizedUiPath(snapshot.dataRoot) });
+}
+function beginLibraryPlaybackFeedback(withFeedback,owner,modal){
   libraryPlaybackFeedback=null;
-  if(!libraryPlaybackFeedbackAvailable||!event?.workspaceUserSelection||!libraryRenderAllowed()||
-     activeWorkspaceModal()!==$('#shared-wallpaper-playback-modal'))return null;
-  const intent={sequence:++libraryPlaybackFeedbackSequence,draft:editDraft,owner};
+  if(!libraryPlaybackFeedbackAvailable||!withFeedback)return null;
+  const intent={sequence:++libraryPlaybackFeedbackSequence,draft:editDraft,owner,modal,epoch:editPresentationEpoch};
+  if(!libraryPlaybackInputCurrent(intent))return null;
   return sendLibraryPlaybackFeedback(intent.sequence,false)?libraryPlaybackFeedback=intent:null;
 }
 function finishLibraryPlaybackFeedback(intent,saved){
   if(!intent||libraryPlaybackFeedback!==intent)return;
   libraryPlaybackFeedback=null;
-  if(saved&&intent.draft===editDraft&&libraryRenderAllowed()&&activeWorkspaceModal()===$('#shared-wallpaper-playback-modal')&&
-    sameWallpaperWriteOwner(intent.owner,{key:keyFor(selectedActionGame||{}),executable:normalizedUiPath(selectedActionGame?.primaryExecutable),
-      dataRoot:normalizedUiPath(snapshot.dataRoot)}))sendLibraryPlaybackFeedback(intent.sequence,true);
+  if(saved&&libraryPlaybackInputCurrent(intent))sendLibraryPlaybackFeedback(intent.sequence,true);
 }
 function queueSharedWallpaperPlayback(event){
   const owner=captureSharedWallpaperWrite();if(!owner)return;
@@ -6179,7 +6192,7 @@ function queueSharedWallpaperPlayback(event){
   if(sameWallpaperPlayback(previous,playback))return;
   const active=sharedWallpaperActivePlayback;
   const predecessor=sameWallpaperWriteOwner(active?.owner,owner)?active:null;
-  const feedback=beginLibraryPlaybackFeedback(event,owner);
+  const feedback=beginLibraryPlaybackFeedback(event?.workspaceUserSelection,owner,$('#shared-wallpaper-playback-modal'));
   sharedWallpaperPendingPlayback.set(owner.key,{owner,playback,predecessor,feedback});
   presentSharedWallpaperEditor();
   void flushSharedWallpaperPlayback();
@@ -6216,30 +6229,53 @@ async function flushSharedWallpaperPlayback(){
     void flushSharedWallpaperPlayback();
   }
 }
-async function updateSharedWallpaper(action,extra={},owner=captureSharedWallpaperWrite()){
+async function selectSharedWallpaperMode(button,withFeedback=false){
+  const modal=$('#edit-modal'),mode=button?.dataset.sharedWallpaperMode;
+  if((mode!=='static'&&mode!=='dynamic')||sharedWallpaperBusy||!selectedActionGame||!libraryRenderAllowed()||
+     activeWorkspaceModal()!==modal||button.closest('.modal')!==modal||!workspaceInputTarget(button)||
+     workspaceDropdownCurrent(openWorkspaceDropdownState))return;
+  const owner=captureSharedWallpaperWrite(),changed=sharedWallpaperMode()!==mode;
+  // A legacy inferred mode can still be explicitly saved, but is not a change of selection.
+  if(!changed&&owner.entry?.modeExplicit===true)return;
+  const feedback=beginLibraryPlaybackFeedback(withFeedback&&changed,owner,modal);
+  const choice=sharedWallpaperPreviewChoice={key:owner.key,mode};
+  presentSharedWallpaperEditor();
+  const committed=await updateSharedWallpaper('mode',{mode},owner,choice);
+  finishLibraryPlaybackFeedback(feedback,committed);
+}
+async function updateSharedWallpaper(action,extra={},owner=captureSharedWallpaperWrite(),modeChoice=null){
   if(sharedWallpaperBusy||!owner)return false;sharedWallpaperBusy=true;
-  const choice=action==='mode'&&sharedWallpaperPreviewChoice?.key===owner.key?sharedWallpaperPreviewChoice:null,epoch=editPresentationEpoch;
+  const epoch=editPresentationEpoch;
   try{
     const entry=owner.entry||await invoke('mediaCreate',owner.target);
     const next=await invoke('mediaEdit',{...entry,...extra,action});
+    const live=snapshot.gameMedia?.entries?.[entry.key];
+    const sameModeRevision=action==='mode'&&live?.bindingRevision===next?.bindingRevision;
+    if(action==='mode'&&(!sameWallpaperPlaybackBinding(entry,next)||!Number.isSafeInteger(entry.bindingRevision)||
+      !Number.isSafeInteger(next.bindingRevision)||next.bindingRevision!==entry.bindingRevision+1||next.wallpaperMode!==extra.mode||
+      (next.modeExplicit!==undefined&&next.modeExplicit!==true)||
+      sameModeRevision&&(!sameWallpaperPlaybackBinding(next,live)||live.wallpaperMode!==next.wallpaperMode||
+        (live.modeExplicit===true)!==(next.modeExplicit===true))))
+      throw new Error('壁纸模式未返回匹配的保存结果。');
     if(action==='playback'){
       const expected={...extra,startMode:extra.startMode??entry.playback?.startMode};
-      const live=snapshot.gameMedia?.entries?.[entry.key];
       if(!sameWallpaperPlaybackBinding(entry,next)||!Number.isSafeInteger(entry.bindingRevision)||
         !Number.isSafeInteger(next.bindingRevision)||next.bindingRevision!==entry.bindingRevision+1||
         !sameWallpaperPlayback(expected,next.playback)||live?.bindingRevision===next.bindingRevision&&
         !sameWallpaperPlayback(expected,live.playback))throw new Error('播放设置未返回匹配的保存结果。');
     }
-    const settled=settleSharedWallpaperWrite(owner,next,entry);
+    const settled=settleSharedWallpaperWrite(owner,sameModeRevision?live:next,entry);
     if(settled)renderCardOperationLibrary('shared-wallpaper-update-presentation');
     // A newer observed state may be useful for rendering, but is not the
-    // receipt of this playback edit and cannot authorize a dependent write.
+    // receipt of this edit and cannot authorize feedback or a dependent write.
+    if(modeChoice)return settled&&owner.entry.bindingRevision===next.bindingRevision&&owner.entry.wallpaperMode===modeChoice.mode&&
+      owner.entry.modeExplicit===true&&sameWallpaperPlaybackBinding(owner.entry,selectedActionGame?.gameMedia);
     return action!=='playback'||settled&&owner.entry.bindingRevision===next.bindingRevision&&sameWallpaperPlayback(next.playback,owner.entry.playback);
   }catch(error){showError(error,libraryNotice);return false;}
   finally{
     // The optimistic mode belongs only to this submitted choice. Both an
     // accepted save and a rejection settle back onto the current media model.
-    if(choice&&sharedWallpaperPreviewChoice===choice){
+    if(modeChoice&&sharedWallpaperPreviewChoice===modeChoice){
       sharedWallpaperPreviewChoice=null;
       if(epoch===editPresentationEpoch&&selectedActionGame&&keyFor(selectedActionGame)===owner.key&&normalizedUiPath(selectedActionGame.primaryExecutable||'')===owner.executable)presentSharedWallpaperEditor();
     }
@@ -6528,12 +6564,12 @@ function closeSharedWallpaperPlayback(restoreFocus=true){
   status.querySelector('button').addEventListener('click',event=>{if(sharedWallpaperBusy)return;const owner=captureSharedWallpaperWrite();if(owner)void searchSharedWallpaperVideos(owner,event.currentTarget);});preview.after(status);
   const aside=document.createElement('aside');aside.className='shared-wallpaper-settings';aside.setAttribute('aria-label','壁纸设置');
   const choice=document.createElement('div');choice.className='shared-wallpaper-modes';choice.setAttribute('aria-label','壁纸类型');
-  for(const mode of ['static','dynamic']){const button=document.createElement('button');button.type='button';button.className='button';button.dataset.sharedWallpaperMode=mode;button.textContent=mode==='static'?'静态壁纸':'动态壁纸';button.addEventListener('click',()=>{if(sharedWallpaperBusy||!selectedActionGame)return;sharedWallpaperPreviewChoice={key:keyFor(selectedActionGame),mode};presentSharedWallpaperEditor();void updateSharedWallpaper('mode',{mode});});choice.appendChild(button);}
+  for(const mode of ['static','dynamic']){const button=document.createElement('button');button.type='button';button.className='button';button.dataset.sharedWallpaperMode=mode;button.textContent=mode==='static'?'静态壁纸':'动态壁纸';button.addEventListener('click',event=>selectSharedWallpaperMode(button,workspaceTouchFeedback(event,button)));choice.appendChild(button);}
   const playbackButton=document.createElement('button');playbackButton.type='button';playbackButton.className='button hidden';playbackButton.id='shared-wallpaper-playback-open';playbackButton.textContent='播放设置';playbackButton.setAttribute('aria-haspopup','dialog');playbackButton.setAttribute('aria-controls','shared-wallpaper-playback-modal');playbackButton.setAttribute('aria-expanded','false');choice.appendChild(playbackButton);
   aside.appendChild(choice);pane.appendChild(aside);
   const modal=$('#shared-wallpaper-playback-modal'),tools=$('#shared-wallpaper-playback');
   document.addEventListener('focusin',()=>{
-    if(libraryPlaybackFeedback&&activeWorkspaceModal()!==modal)libraryPlaybackFeedback=null;
+    if(libraryPlaybackFeedback&&!libraryPlaybackInputCurrent(libraryPlaybackFeedback))libraryPlaybackFeedback=null;
   });
   const startMode=tools.querySelector('#shared-wallpaper-start-mode'),skips=tools.querySelector('#shared-wallpaper-skip'),lengths=tools.querySelector('#shared-wallpaper-length');
   for(const value of [0,3,5,8,10,15,20,30]){const option=document.createElement('option');option.value=String(value);option.textContent=value===0?'不跳过':value===8?'8 秒（推荐）':value+' 秒';skips.appendChild(option);}
@@ -6542,6 +6578,7 @@ function closeSharedWallpaperPlayback(restoreFocus=true){
   for(const select of [startMode,skips,lengths]){select.addEventListener('change',queueSharedWallpaperPlayback);const dropdown=upgradeWorkspaceSelect(select);if(select===lengths)dropdown.trigger.setAttribute('aria-describedby','shared-wallpaper-duration-hint');}
   playbackButton.addEventListener('click',()=>{
     if(!selectedActionGame||sharedWallpaperMode()!=='dynamic'||activeWorkspaceModal()?.id!=='edit-modal')return;
+    libraryPlaybackFeedback=null;
     showSharedWallpaperPlaybackFeedback('');
     closeWorkspaceDropdown(false);
     modal.classList.remove('hidden');
