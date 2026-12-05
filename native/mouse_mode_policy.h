@@ -240,6 +240,7 @@ class Runtime {
  }
  void run(){
   Context previous{};Mode priorMode=Mode::Off;bool first=true;Json confirmedState=Json::object();std::uint64_t confirmedStateEpoch=0;
+  bool joyHoldOnly=false;
   bool focusRetry=false;
   bool releasePending=false;unsigned releaseDelay=ReleaseRetryInitialMs;Json releaseReceipt=Json::object();
   std::chrono::steady_clock::time_point releaseDue{};
@@ -329,12 +330,21 @@ class Runtime {
     const bool changed=!confirmedState.empty()&&(!confirmedReceipt(last)||
       confirmedState.value("on",false)!=last.value("on",false)||
       confirmedState.value("backend",std::string{})!=last.value("backend",std::string{}));
-    confirmedState=confirmedReceipt(last)?last:Json::object();
+    // An unreadable process probe does not revoke a running JoyXoff session
+    // while Auto is still classifying focus. Keep the public readback UNKNOWN.
+    joyHoldOnly=waitingForForeground&&!guard&&confirmedState.value("on",false)&&
+      confirmedState.value("backend",std::string{})=="joyxoff"&&last.value("backend",std::string{})=="joyxoff"&&
+      last.value("provider",std::string{})==confirmedState.value("provider",std::string{})&&
+      last.value("controlAllowed",false)&&!last.value("desktopVirtualBlocked",false)&&!last.value("stateKnown",false);
+    if(!joyHoldOnly)confirmedState=confirmedReceipt(last)?last:Json::object();
     // A fresh physical OFF completes an outstanding release even when the
     // original command failed. Other readbacks do not refund its backoff.
     if(releasePending&&knownOff(last))clearRelease();
     if(releasePending&&releaseReceipt.value("backend",std::string{})!=last.value("backend",std::string{})){clearRelease();first=true;}
     if(changed)first=true;
+   }
+   if(joyHoldOnly&&(!waitingForForeground||guard)){
+    joyHoldOnly=false;confirmedState=Json::object();first=true;
    }
    if(waitingForForeground){
     // The grace bounds a cold enable, not a JoyXoff session already running
@@ -344,6 +354,7 @@ class Runtime {
        deps.retainConfirmedState(confirmedState)){
      if(first||m!=priorMode||forced.load()){
       auto retained=confirmedState;
+      if(joyHoldOnly){std::lock_guard lock(mx);retained=last;}
       retained["backendReadbackFresh"]=false;
       if(publish(retained,m,context,rev,{true,"unknown","foreground_pending_retained"},confirmedStateEpoch,false,focusRev)){
        previous=context;priorMode=m;first=false;focusRetry=false;
@@ -466,7 +477,7 @@ class Runtime {
    const bool keepJoyReceipt=!stillCurrent&&unchangedJoy&&confirmedStateEpoch==readEpoch&&
     confirmedState.value("backend",std::string{})=="joyxoff"&&confirmedState.value("on",false)&&
     (result.value("on",false)||(!result.value("stateKnown",false)&&!result.value("mutated",true)));
-   if(!keepJoyReceipt)confirmedState=Json::object();
+   if(!keepJoyReceipt){confirmedState=Json::object();joyHoldOnly=false;}
    // Acquisition has not enabled a provider. Its post-refresh read can race
    // this receipt; reconcile that new observation without undoing the hide.
    // An unchanged feed did not start a new provider. Reconcile it against

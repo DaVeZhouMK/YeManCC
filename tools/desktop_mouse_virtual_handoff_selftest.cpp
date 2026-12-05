@@ -954,6 +954,46 @@ static void testJoyModeReadbackRace(bool beforeApply,bool newerOff){
     }
     worker.stop();
 }
+static void testJoyUnknownReadbackDuringPendingFocus(bool knownOff){
+    using namespace std::chrono;
+    Context desktop;desktop.window=1;desktop.pid=2;desktop.created=3;desktop.identityKnown=desktop.desktop=true;
+    std::atomic<int> phase{0};
+    std::atomic<unsigned> starts{0},stops{0},pendingReads{0};
+    std::atomic<bool> running{false};
+    Runtime worker;
+    Deps deps;
+    const auto receipt=[](bool on,bool known=true){return Json{{"ok",true},{"controlAllowed",true},
+        {"stateKnown",known},{"on",on},{"backend","joyxoff"},{"provider","ymcc"}};};
+    deps.observe=[&]{
+        auto focus=desktop;
+        const auto step=phase.load();
+        if(step==1){++pendingReads;focus.window=4;focus.identityKnown=focus.desktop=false;focus.foregroundPending=true;}
+        if(step==2){focus.window=4;focus.game=true;focus.desktop=false;}
+        return focus;
+    };
+    deps.apply=[&](bool on,const auto& valid){
+        if(valid()&&running.exchange(on)!=on)++(on?starts:stops);
+        return receipt(running);
+    };
+    deps.retainConfirmedState=[](const Json&){return true;};
+    worker.start(std::move(deps),Mode::Auto);
+    need(until([&]{return worker.state().value("on",false);})&&starts==1,"JoyXoff is running before process readback becomes uncertain");
+    phase=1;worker.foregroundChanged();
+    need(until([&]{return pendingReads>=1;}),"the current foreground is unresolved before process readback");
+    if(knownOff)running=false;
+    const auto observed=worker.acceptBackendReadback(receipt(false,knownOff));
+    worker.desktopProviderAvailable();
+    std::this_thread::sleep_for(milliseconds(ForegroundTransientGraceMs+75));
+    const auto state=worker.state();
+    need(pendingReads>=2&&starts==1&&!stops&&running!=knownOff,
+        "unknown same-provider readback cannot stop JoyXoff while focus is unresolved");
+    need(state.value("stateKnown",!knownOff)==knownOff&&!state.value("on",true)&&
+        state.value("sequence",std::uint64_t{})>=observed.value("sequence",std::uint64_t{}),
+        "preserving input does not override UNKNOWN or a confirmed OFF readback");
+    phase=2;worker.foregroundChanged();
+    need(until([&]{return worker.state().value("policyReason",std::string{})=="game_foreground";})&&
+        !running&&starts==1&&stops==(knownOff?0u:1u),"confirmed game stops only the process still running");
+}
 static void testExclusiveModeReadbackRace(bool leaveDesktop,bool changedOutput){
     Context base;
     base.desktopOnly=base.exclusiveDesktop=base.desktopDeckKnown=true;base.exclusiveInput=2;
@@ -1498,6 +1538,7 @@ static void testRelease(bool joy,bool steam){
 #include "fixtures/desktop_mouse_focus_identity_cases.inc"
 
 int main(){try{
+    testJoyUnknownReadbackDuringPendingFocus(false);testJoyUnknownReadbackDuringPendingFocus(true);
     testNativeStopReturnsWithPendingUp();
     mousePresentationFixture::test();
     focusIdentityFixture::test();
