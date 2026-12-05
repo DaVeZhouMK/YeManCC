@@ -4472,6 +4472,8 @@ function presentSteamAdd(result, directories, dataRoot, gameName = '', singleTas
 }
 async function runBusy(command, title, detail, args = {}, success = '', onSnapshot, gameRemovalFeedback) {
   const context = captureSteamActionContext(), owner = { kind: 'command', context };
+  const artworkReturn = command === 'refreshSteamArtwork' && editorOpen() && activeWorkspaceModal() === $('#edit-modal')
+    ? { context, epoch: editPresentationEpoch, page: librarySidebarState()?.page, tab: activeTab } : null;
   const combinedSteamRemoval = command==='removeGame'&&args.removeSteamShortcut===true;
   const scanRootOperation=command==='addRoot'?'add':command==='removeRoot'?'remove':null;
   let scanRootCommitted=false;
@@ -4565,7 +4567,7 @@ async function runBusy(command, title, detail, args = {}, success = '', onSnapsh
           const headline = repaired > 0 ? incomplete
             ? `已写入并校验 ${repaired} 个素材文件${partial ? '，部分账户未完成' : ''}。`
             : success : alreadyCurrent ? 'Steam 卡片素材已是当前状态，无需写入。' : '';
-          showSteamArtworkNotice([headline, warning].filter(Boolean).join('\n') || '没有确认写入新的 Steam 素材。', incomplete || !(repaired > 0 || alreadyCurrent), context.dataRoot);
+          showSteamArtworkNotice([headline, warning].filter(Boolean).join('\n') || '没有确认写入新的 Steam 素材。', incomplete || !(repaired > 0 || alreadyCurrent), context.dataRoot, artworkReturn);
           if(result.steamArtworkViewStale===true||result.steamWriteViewUnavailable===true)scheduleSilentRefresh({advisory:true,steamPlan:true});
         } else {
           const headline=command==='deleteFromSteam'&&result.steamRemovalPartial===true?'仅已读取的 Steam 账户完成处理，本地记录保留。':
@@ -4603,7 +4605,7 @@ async function runBusy(command, title, detail, args = {}, success = '', onSnapsh
     });
     if (cancelled) present(() => {
       if (command === 'commit') showSteamAddNotice('已取消加入 Steam。', false, context.dataRoot);
-      else if (command === 'refreshSteamArtwork') showSteamArtworkNotice('已取消素材同步。', true, context.dataRoot);
+      else if (command === 'refreshSteamArtwork') showSteamArtworkNotice('已取消素材同步。', true, context.dataRoot, artworkReturn);
       else if (steamRemoval) showSteamRemovalNotice('移出操作已取消，请刷新核对 Steam 状态。',true,context.dataRoot);
       else showNotice(/搜索游戏|搜索候选|识别真实游戏/.test(title) ? '已取消搜索，返回当前游戏。' : '已取消当前任务。', false, $('#library-view').classList.contains('hidden') ? notice : libraryNotice);
       if (searchReturnToEdit && selectedActionGame) { searchReturnToEdit = false;$('#identity-search-modal')?.classList.add('hidden');openEdit(selectedActionGame); }
@@ -4617,7 +4619,7 @@ async function runBusy(command, title, detail, args = {}, success = '', onSnapsh
       }
       if (current()) present(() => {
         if (command === 'commit') showSteamAddNotice(text, true, context.dataRoot);
-        else if (command === 'refreshSteamArtwork') showSteamArtworkNotice(text, true, context.dataRoot);
+        else if (command === 'refreshSteamArtwork') showSteamArtworkNotice(text, true, context.dataRoot, artworkReturn);
         else if (steamRemoval) showSteamRemovalNotice(text,true,context.dataRoot);
         else showError(error, $('#library-view').classList.contains('hidden') ? notice : libraryNotice);
       });
@@ -4777,13 +4779,14 @@ for(const target of [$('#pick-root-button'),$('#pick-game-button')])
   target.addEventListener('click',event=>startLibraryPathPicker(target,workspaceTouchFeedback(event,target)));
 const steamAddNotices = [];
 let steamAddNoticeReturnFocus = null;
-function showSteamAddNotice(message, error = false, dataRoot = normalizedUiPath(snapshot.dataRoot), title = error ? '加入 Steam 未完成' : '加入 Steam') {
+let steamAddNoticeArtworkReturn = null;
+function showSteamAddNotice(message, error = false, dataRoot = normalizedUiPath(snapshot.dataRoot), title = error ? '加入 Steam 未完成' : '加入 Steam', artworkReturn = null) {
   if (dataRoot !== normalizedUiPath(snapshot.dataRoot)) return;
-  steamAddNotices.push({ message: String(message), title, dataRoot });
+  steamAddNotices.push({ message: String(message), title, dataRoot, artworkReturn });
   presentSteamAddNotice();
 }
-function showSteamArtworkNotice(message, error, dataRoot) {
-  showSteamAddNotice(message, error, dataRoot, error ? 'Steam 素材同步未完成' : 'Steam 素材同步');
+function showSteamArtworkNotice(message, error, dataRoot, artworkReturn) {
+  showSteamAddNotice(message, error, dataRoot, error ? 'Steam 素材同步未完成' : 'Steam 素材同步', artworkReturn);
 }
 function showSteamRemovalNotice(message, incomplete, dataRoot) {
   showSteamAddNotice(message,incomplete,dataRoot,incomplete?'移出 Steam：请核对':'已移出 Steam');
@@ -4799,18 +4802,37 @@ function presentSteamAddNotice() {
   if (!next) return;
   closeWorkspaceDropdown(false);
   steamAddNoticeReturnFocus = document.activeElement;
+  steamAddNoticeArtworkReturn = next.artworkReturn
+    ? { ...next.artworkReturn, coveredLayer: activeWorkspaceModal() } : null;
   $('#steam-add-notice-title').textContent = next.title;
   $('#steam-add-notice-message').textContent = next.message;
   modal.classList.remove('hidden');
   focusWorkspaceElement($('#steam-add-notice-confirm'));
 }
 function closeSteamAddNotice() {
-  $('#steam-add-notice-modal').classList.add('hidden');
+  const modal = $('#steam-add-notice-modal');
+  const artwork = steamAddNoticeArtworkReturn;
+  if (artwork && activeWorkspaceModal() !== modal) return;
+  const hadFocus = modal.contains(document.activeElement) || document.activeElement === document.body;
+  modal.classList.add('hidden');
   const trigger = steamAddNoticeReturnFocus;
   steamAddNoticeReturnFocus = null;
-  const fallback = $('#edit-modal').classList.contains('hidden') ? $('#commit-button') : $('#edit-add-to-steam');
-  if (trigger?.matches?.('button,input,select,textarea,[tabindex]') && isVisuallyPresent(trigger)) focusWorkspaceElement(trigger);
-  else if (!fallback.disabled) focusWorkspaceElement(fallback);
+  steamAddNoticeArtworkReturn = null;
+  if (artwork) {
+    const editor = $('#edit-modal');
+    if (hadFocus && libraryRenderAllowed() && artwork.coveredLayer === editor && activeWorkspaceModal() === editor &&
+        steamActionContextCurrent(artwork.context) && artwork.epoch === editPresentationEpoch &&
+        artwork.page === librarySidebarState()?.page && artwork.tab === activeTab) {
+      // The worker can leave repair disabled while its Steam plan is read back.
+      const valid = target => target?.closest('.modal') === editor && workspaceInputTarget(target);
+      const target = [trigger, $('#artwork-long-preview'), $('#edit-back-button')].find(valid);
+      if (target) focusWorkspaceElement(target);
+    }
+  } else {
+    const fallback = $('#edit-modal').classList.contains('hidden') ? $('#commit-button') : $('#edit-add-to-steam');
+    if (trigger?.matches?.('button,input,select,textarea,[tabindex]') && isVisuallyPresent(trigger)) focusWorkspaceElement(trigger);
+    else if (!fallback.disabled) focusWorkspaceElement(fallback);
+  }
   presentSteamAddNotice();
   presentQueuedConfirmations();
 }
@@ -5181,7 +5203,9 @@ function routeWorkspaceKey(event) {
         controllerBackResetTimer = 0;
       }, CONTROLLER_B_DOUBLE_MS + 40);
     }
-    if (!$('#steam-add-notice-modal').classList.contains('hidden')) return closeSteamAddNotice();
+    const steamNotice = $('#steam-add-notice-modal');
+    if (!steamNotice.classList.contains('hidden') &&
+        (!steamAddNoticeArtworkReturn || activeWorkspaceModal() === steamNotice)) return closeSteamAddNotice();
     if (closeArtworkActionMenu(true)) return;
     if (!busy.classList.contains('hidden')) return cancelActiveTask();
     if (!$('#identity-search-modal').classList.contains('hidden')) return cancelIdentitySearch();

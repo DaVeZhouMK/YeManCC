@@ -840,7 +840,7 @@ try {
     } finally {delete fixtureSnapshot.manualOverrides.items[fixtureExec];}
   `);
   await command('Emulation.setDeviceMetricsOverride',{width:1280,height:720,deviceScaleFactor:1,mobile:false});
-  await test('joined-editor-artwork-sync-result-owns-visible-dialog', `
+  const joinedArtworkResult = `
     const key=await openJoinedArtworkFixture(),button=$('#edit-repair-steam-artwork');
     const modal=$('#steam-add-notice-modal'),ok=$('#steam-add-notice-confirm');
     const cases=[
@@ -854,21 +854,42 @@ try {
         Object.assign(fixtureSnapshot,{steamArtworkFilesRepaired:outcome.count??0,steamArtworkPartial:!!outcome.partial,steamAccountWriteWarning:outcome.warning??''});
         fixtureFailures.refreshSteamArtwork=outcome.failure;
         fixtureFailures.steamCommitPreflight=outcome.preflightFailure;
+        window.fixtureHoldPlan=Boolean(outcome.failure);window.fixturePlanReleases=[];
         focusWorkspaceElement(button);routeWorkspaceAction('accept');
         await waitFor(()=>!steamArtworkRequestInFlight&&$('#busy').classList.contains('hidden'));
         check(activeWorkspaceModal()===modal&&document.activeElement===ok,'Sync result was hidden by the card editor');
         check($('#steam-add-notice-title').textContent===outcome.title&&$('#steam-add-notice-message').textContent.includes(outcome.text),'Wrong static-artwork result');
         const r=ok.getBoundingClientRect();check(r.height>=44&&r.top>=0&&r.bottom<=innerHeight,'Result confirmation is clipped');
-        routeWorkspaceAction('accept');await frames();
-        check(editorOpen()&&keyFor(selectedActionGame)===key&&activeWorkspaceModal()===$('#edit-modal')&&document.activeElement===button,'Confirm did not return to the same card and action');
+        const preview=$('#artwork-long-preview');
+        const expected=outcome.failure?preview:button;
+        const input=outcome.partial?'back':'accept';
+        check(routeWorkspaceAction(input,true)===4,'Result dismissal did not use exactly the close cue');
+        await frames();
+        check(editorOpen()&&keyFor(selectedActionGame)===key&&activeWorkspaceModal()===$('#edit-modal')&&document.activeElement===expected,
+          'Wrong result return '+JSON.stringify({outcome,input,focus:document.activeElement.id,disabled:button.disabled}));
+        if(outcome.failure){
+          check(button.disabled&&snapshot.steamPlanReadPending,'An uncertain write was made immediately retryable');
+          button.click();check(fixtureCalls.filter(call=>call.command==='refreshSteamArtwork').length===3,'Disabled repair replayed a write');
+          await waitFor(()=>fixturePlanReleases.length===1);
+          window.fixtureHoldPlan=false;fixturePlanReleases.shift()();
+          await waitFor(()=>!snapshot.steamPlanReadPending&&!button.disabled);await frames();
+          check(document.activeElement===preview,'Silent readback stole focus');
+          lastDirectionalActionAt=0;
+          check(routeWorkspaceAction('navigate-down',true)===1&&document.activeElement===button,'Repair is not directionally reachable after readback');
+        }
       }
       check(fixtureCalls.filter(call=>call.command==='refreshSteamArtwork').length===3&&!fixtureCalls.some(call=>call.command==='closeSteam'||call.command==='commit'),'Acknowledging or a failed preflight performed an extra Steam operation');
     } finally {
+      window.fixtureHoldPlan=false;window.fixturePlanReleases?.splice(0).forEach(release=>release());
       for(const field of ['steamArtworkFilesRepaired','steamArtworkPartial','steamAccountWriteWarning'])delete fixtureSnapshot[field];
       delete fixtureFailures.refreshSteamArtwork;delete fixtureFailures.steamCommitPreflight;
       if(!modal.classList.contains('hidden'))closeSteamAddNotice();
     }
-  `);
+  `;
+  await test('joined-editor-artwork-sync-result-owns-visible-dialog', joinedArtworkResult);
+  await command('Emulation.setDeviceMetricsOverride',{width:1280,height:800,deviceScaleFactor:1,mobile:false});
+  await test('joined-editor-artwork-sync-result-owns-visible-dialog-800', joinedArtworkResult);
+  await command('Emulation.setDeviceMetricsOverride',{width:1280,height:720,deviceScaleFactor:1,mobile:false});
   await test('joined-editor-artwork-repair-rejects-stale-close-confirmation', `
     const key=await openJoinedArtworkFixture();
     const button=$('#edit-repair-steam-artwork');check(button&&!button.disabled,'Joined editor lacks a usable Steam artwork action');
@@ -952,10 +973,16 @@ try {
   await test('joined-editor-repair-refuses-unverified-or-cross-account-preview', `
     const {row,original}=await seedEditorRepairPreview();
     const button=$('#edit-repair-steam-artwork');
-    const run=async()=>{button.click();await waitFor(()=>!steamArtworkRequestInFlight&&$('#busy').classList.contains('hidden'));check(artworkDraft.cover.asset?.url===original,'Unverified result replaced the original editor preview');};
-    fixtureCalls.length=0;fixtureSnapshot.steamArtworkViewStale=true;await run();
-    fixtureSnapshot.steamArtworkViewStale=false;row.gridDirectory='G:/FixtureSteam/userdata/1001/config/grid';await run();
-    check(fixtureCalls.filter(call=>call.command==='refreshSteamArtwork').length===2,'Skipped an original repair result');
+    const run=async expectedWrites=>{
+      check(!activeWorkspaceModal()||activeWorkspaceModal()===$('#edit-modal'),'Another modal owns the next repair');
+      focusWorkspaceElement(button);button.click();
+      await waitFor(()=>!steamArtworkRequestInFlight&&activeWorkspaceModal()===$('#steam-add-notice-modal'));
+      check(fixtureCalls.filter(call=>call.command==='refreshSteamArtwork').length===expectedWrites,'Skipped an original repair result');
+      check(artworkDraft.cover.asset?.url===original,'Unverified result replaced the original editor preview');
+      check(routeWorkspaceAction('accept',true)===4,'Each result must be dismissed before the next repair');
+    };
+    fixtureCalls.length=0;fixtureSnapshot.steamArtworkViewStale=true;await run(1);
+    fixtureSnapshot.steamArtworkViewStale=false;row.gridDirectory='G:/FixtureSteam/userdata/1001/config/grid';await run(2);
   `);
   await test('single-card-new-account-import-distinguishes-untouched-old-card', `
     await resetCommitFixture();const key=keyFor(selectedActionGame),row=fixtureSnapshot.steamPlan.items.find(game=>keyFor(game)===key);
