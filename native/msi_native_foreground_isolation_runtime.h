@@ -2623,12 +2623,19 @@ static bool nativeDesktopMouseCompleteRefreshLocked() {
         // snapshot could erase the sole wake for a concurrent filter change.
         request->topologyDirty.exchange(false,std::memory_order_acq_rel);
         notice=request->topologyNotice.load(std::memory_order_acquire);
-        failure=nativeDesktopMouseVisibilityFailureLocked(*request,true,&verified);
         std::vector<NativeForegroundRefreshTarget> targets;
-        leaf=failure?std::nullopt:nativeDesktopMouseNewLeafLocked(targets,&late);
+        if(lease.desktopRefreshProofRetries){
+            // The first pass already checked visibility. While the topology
+            // is still incomplete another snapshot cannot admit this lease.
+            leaf=nativeDesktopMouseNewLeafLocked(targets,&late);
+            failure=leaf?nativeDesktopMouseVisibilityFailureLocked(*request,true,&verified):nullptr;
+        }else{
+            failure=nativeDesktopMouseVisibilityFailureLocked(*request,true,&verified);
+            leaf=failure?std::nullopt:nativeDesktopMouseNewLeafLocked(targets,&late);
+        }
         retryTopology=!failure && !leaf;
         if(retryTopology)failure="desktop-refresh-topology-unverified";
-        if(leaf && leaf->empty())failure=nativeDesktopMouseFilterStackFailure(targets);
+        if(!failure && leaf && leaf->empty())failure=nativeDesktopMouseFilterStackFailure(targets);
         // A newer notice supersedes both positive and negative observations.
         if(notice!=request->topologyNotice.load(std::memory_order_acquire) ||
            request->topologyDirty.load(std::memory_order_acquire)){

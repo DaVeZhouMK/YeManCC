@@ -1938,13 +1938,24 @@ static void testRefreshReadback(){
     const auto originalDue=g_desktopRefreshProofDue.load();
     deferred(1); // plain lifecycle work before the deadline must not read again
     noteTopology(*request);g_sleepPowerDispatch.pending=true;deferred(1);
-    g_sleepPowerDispatch.pending=false;deferred(2);
-    noteTopology(*request);deferred(2);
+    g_sleepPowerDispatch.pending=false;deferred(1);
+    noteTopology(*request);deferred(1);
     need(g_desktopRefreshProofDue==originalDue && g_msiNativeForegroundLease.desktopRefreshProofRetries==1 && lateActions.empty(),
         "an inconclusive early read spends no timed retry and does not spin on later events");
     topologyComplete=true;due();
-    need(nativeDesktopMouseCompleteRefreshLocked() && configReads==3 && g_nativeDesktopMouseRefreshed.load()==request,
+    need(nativeDesktopMouseCompleteRefreshLocked() && configReads==2 && g_nativeDesktopMouseRefreshed.load()==request,
         "the original retry deadline still completes proof after an inconclusive notice");
+
+    request=reset(false);topologyComplete=false;deferred(1);
+    due();deferred(1);due();deferred(1);due();
+    reject("desktop-refresh-topology-unverified",1);
+    need(leafPlanReads==4 && !g_desktopRefreshProofDue && refreshedTargets.empty(),
+        "incomplete topology wastes no visibility read during its original three timed retries");
+
+    request=reset(false);topologyComplete=false;deferred(1);
+    observedConfig.cloaking=false;
+    due();deferred(1);
+    topologyComplete=true;due();reject("desktop-refresh-filter-not-active",2);
 
     request=reset(false);topologyComplete=false;deferred(1);
     topologyComplete=true;newLeaf="HID-new";noteTopology(*request);
