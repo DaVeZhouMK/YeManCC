@@ -21,6 +21,37 @@ function Read-Text($Entry) {
 function Is-UInt($Value) {
     ($Value -is [long] -or $Value -is [int] -or $Value -is [uint64]) -and $Value -ge 0
 }
+function Read-FirstMove($Route,$Op,[long]$ExportTick) {
+    if(!$Route -or !$Route.PSObject.Properties['firstExclusiveMove']){return 'NOT_IN_ARCHIVE'}
+    $evidence=$Route.firstExclusiveMove
+    $capture=$Route.capturedAtTickMs
+    if($Route.schemaVersion -ne 2 -or !(Is-UInt $Route.writerPid) -or $Route.writerPid -ne $Op.writerPid -or
+       [string]$Route.writerProcessCreation100ns -cne [string]$Op.writerProcessCreation100ns -or
+       !(Is-UInt $capture) -or $capture -lt $ExportTick -or $evidence.schemaVersion -ne 1 -or
+       $evidence.capacity -ne 16 -or $evidence.rows -isnot [array] -or $evidence.rows.Count -gt 16){
+        throw 'First mouse submission identity or snapshot is not qualified.'
+    }
+    $samples=[Collections.Generic.List[object]]::new()
+    $previous=0L
+    foreach($row in $evidence.rows){
+        foreach($key in @('requestTickMs','refreshProvedTickMs','feedArmedTickMs','frameTickMs','submittedTickMs')){
+            if(!(Is-UInt $row.$key) -or !$row.$key){throw 'First mouse submission clock is not qualified.'}
+        }
+        if($row.requestTickMs -lt $previous -or $row.requestTickMs -gt $row.refreshProvedTickMs -or
+           $row.refreshProvedTickMs -gt $row.feedArmedTickMs -or $row.feedArmedTickMs -gt $row.frameTickMs -or
+           $row.frameTickMs -gt $row.submittedTickMs -or $row.submittedTickMs -gt $capture -or
+           $row.api -cnotin @('SendInput','SetCursorPos')){throw 'First mouse submission order or API is not qualified.'}
+        $previous=$row.submittedTickMs
+        $samples.Add([ordered]@{requestTickMs=$row.requestTickMs;refreshProvedTickMs=$row.refreshProvedTickMs;
+            feedArmedTickMs=$row.feedArmedTickMs;frameTickMs=$row.frameTickMs;submittedTickMs=$row.submittedTickMs;api=$row.api;
+            requestToRefreshMs=($row.refreshProvedTickMs-$row.requestTickMs);refreshToArmMs=($row.feedArmedTickMs-$row.refreshProvedTickMs);
+            armToFirstMovingFrameMs=($row.frameTickMs-$row.feedArmedTickMs);frameToSubmitMs=($row.submittedTickMs-$row.frameTickMs);
+            requestToSubmitMs=($row.submittedTickMs-$row.requestTickMs);afterExportStarted=($row.submittedTickMs -gt $ExportTick)})
+    }
+    [ordered]@{status=if($samples.Count){'OBSERVED'}else{'NO_OBSERVED_OUTPUT'};
+        scope='Win5 Auto cold exclusive feed. First accepted distinct-point submission, not cursor visibility or gesture-to-output time.';
+        capturedAtTickMs=$capture;exportStartedTickMs=$ExportTick;capacity=$evidence.capacity;samples=$samples}
+}
 function Read-Event($Zip,[string[]]$Names,[string]$Name) {
     foreach($member in $Names){
         $entry=Read-Member $Zip $member 16MB -Optional
@@ -54,7 +85,8 @@ try {
     $disk=@($manifest | Where-Object { $_.StartsWith('nativeSha256=',[StringComparison]::Ordinal) })
     if($operations.Count -ne 1 -or $disk.Count -ne 1 -or $disk[0].Substring(13) -ine $exeHash){throw 'Log and package disk identities do not match.'}
     $op=$operations[0].Substring(16) | ConvertFrom-Json
-    $marker=(Read-Text (Read-Member $log 'log-export-availability.json' 4MB) | ConvertFrom-Json).runningNativeBuild
+    $availability=Read-Text (Read-Member $log 'log-export-availability.json' 4MB) | ConvertFrom-Json
+    $marker=$availability.runningNativeBuild
     if($op.schema -ne 1 -or !(Is-UInt $op.writerPid) -or !$op.writerPid -or
        [string]$op.writerProcessCreation100ns -cnotmatch '^[1-9][0-9]{0,18}$' -or
        [string]$op.startedTickMs -cnotmatch '^[1-9][0-9]{0,17}$' -or !$marker.markerKnown -or $marker.schemaVersion -ne 1 -or
@@ -110,7 +142,7 @@ try {
         writerPid=$op.writerPid;writerProcessCreation100ns=[string]$op.writerProcessCreation100ns;exportOperation=$op.id;
         acquisition=[ordered]@{scope='Auto: first observed pending row to first exclusive provider claimed row. Wall-clock log timing, not a gesture, complete isolation, or first mouse output.';
             completed=$elapsed.Count;unpairedPending=$unpaired;minMs=$summary.Minimum;maxMs=$summary.Maximum;meanMs=$summary.Average;episodes=$elapsed};
-        firstMouseOutput='NOT_IN_ARCHIVE';
+        firstMouseOutput=(Read-FirstMove $availability.desktopMouseRouteEvidence $op $exportTick);
         cpu=[ordered]@{scope='Whole Native process only. Selected diagnostic intervals; not mouse-only, coverage outside samples unknown.';
             selectedStartTick=$CpuStartTick;selectedEndTick=$limit;samples=$count;excluded=$discarded;coveredMs=$wall;
             msPerSec=if($wall){[double]($cpu100ns/(10*$wall))}else{$null}}} | ConvertTo-Json -Depth 7

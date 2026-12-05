@@ -9,12 +9,13 @@
 #include <optional>
 #include <string>
 #include "desktop_mouse_diagnostics.h"
+#include "json.hpp"
 
 namespace ymcc::desktopMouse {
 constexpr std::uint64_t InputSilenceLimitMs=400;
 enum Action { LeftClick, RightClick, MiddleClick };
 struct Event {enum Kind { Move, Wheel, Down, Up }; Kind kind; Action action; int x,y; bool positionOnly;};
-struct Frame {bool fresh(ULONGLONG)const{return true;}};
+struct Frame {std::uint64_t tick=0;bool fresh(ULONGLONG)const{return true;}};
 }
 namespace ymcc::mousePolicy { constexpr unsigned ForegroundTransientGraceMs=250; }
 using namespace ymcc::desktopMouse;
@@ -29,6 +30,8 @@ static unsigned buttonOutputs=0;
 static POINT pos{20,20};
 static HWND active=window(1),targetWindow=window(1),originWindow=window(1),capture=nullptr,foreground=window(1);
 static std::atomic<int> g_mousePolicyMode{1};
+static std::atomic<bool> g_domainLogEnabled[2]{false,true};
+static RouteFacts g_desktopMouseRouteFacts;
 static std::atomic<bool> g_desktopMouseCursorEvents{true};
 static std::atomic<std::uint64_t> g_desktopMouseCursorEpoch{1};
 static std::optional<ULONGLONG> g_desktopMousePendingFocusSince;
@@ -218,6 +221,42 @@ int main(){
     check(positions==61&&!wakes&&guiReads==2&&reads==3,"menu capture does not lead to per-frame wake probes");
     reset(1,"CabinetWClass");sourceCurrent=false;
     check(!unboundMove()&&!rightClick()&&!positions&&!buttonOutputs,"fallback rejects a revoked physical input source");
+
+    const auto rows=[] {return g_desktopMouseRouteFacts.firstMoveSnapshot<nlohmann::json>(now)["rows"];};
+    const auto arm=[] {g_desktopMouseRouteFacts.armFirstMove(now-20,now-10,now);};
+    const auto unbound=[&](int dx,bool positionOnly){return desktopMouseDispatchUnbound({Event::Move,LeftClick,dx,0,positionOnly},{now});};
+    reset(1,"CabinetWClass");arm();pos.x=999;flags=CURSOR_SUPPRESSED;
+    check(unbound(2,false)&&rows().empty(),"clipped no-op does not become first distinct-point submission");
+    pos.x=20;sourceCurrent=false;
+    check(!unbound(2,true)&&rows().empty(),"refused physical source publishes nothing");
+    sourceCurrent=true;now+=8;
+    check(unbound(2,true)&&unbound(2,true)&&rows().size()==1&&rows()[0]["submittedTickMs"]==now&&
+        rows()[0]["requestTickMs"]==now-28&&rows()[0]["api"]=="SetCursorPos",
+        "only the first accepted position publishes its startup and output clocks");
+    reset(1,"CabinetWClass");arm();
+    check(desktopMouseDispatch({Event::Move,LeftClick,2,0,false},{now})&&rows().size()==2&&rows()[1]["api"]=="SendInput",
+        "accepted wake can be the first distinct-point submission");
+    reset(1,"CabinetWClass");arm();g_desktopMouseRouteFacts.cancelFirstMove();
+    check(unbound(2,true)&&rows().size()==2,"stopped feed cannot publish a first move");
+    arm();g_domainLogEnabled[1]=false;
+    check(unbound(2,true),"output still works with detail disabled");
+    g_domainLogEnabled[1]=true;
+    check(unbound(2,true)&&rows().size()==2,"later diagnostic opt-in does not relabel the first move");
+    unsigned clockReads=0;
+    RouteFacts bounded;
+    const auto clock=[&]{++clockReads;return now;};
+    bounded.armFirstMove(now-20,0,now);
+    bounded.recordMove(RouteFact::PositionSubmitted,true,true,now,clock);
+    check(clockReads==0,"missing refresh proof does not arm first move diagnostics");
+    for(unsigned i=0;i<20;++i){
+        bounded.armFirstMove(now-20,now-10,now);
+        bounded.recordMove(RouteFact::PositionSubmitted,true,true,now-1,clock);
+        bounded.recordMove(RouteFact::PositionSubmitted,true,true,now,clock);
+        bounded.recordMove(RouteFact::PositionSubmitted,true,true,now,clock);
+    }
+    check(clockReads==16&&bounded.firstMoveSnapshot<nlohmann::json>(now)["rows"].size()==16&&
+        bounded.firstMoveSnapshot<nlohmann::json>(now-1)["rows"].empty(),
+        "bounded snapshot takes no clocks on steady motion and hides unpublished-at-cutoff rows");
     std::cout<<total<<" checks, "<<failed<<" failed\n";
     return failed?1:0;
 }

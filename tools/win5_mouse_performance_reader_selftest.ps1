@@ -38,14 +38,15 @@ function Cost-Window([int]$Begin,[int]$End,[int]$Cpu,[string]$Birth=$birth) {
         schemaVersion=1;cpuCounterSource='GetProcessTimes';cpuCounterUnit='100ns';cpuRateAvailable=$true;cpuStatus='observed';pid=800;
         processCreation100ns=$Birth;intervalBeginTick=$Begin;sampleTick=$End;intervalMs=($End-$Begin);kernelDelta100ns=0;userDelta100ns=$Cpu}}
 }
-function New-Log([string]$Name,[string]$Build,[switch]$Overlap,[switch]$NoSamples) {
+function New-Log([string]$Name,[string]$Build,[switch]$Overlap,[switch]$NoSamples,[hashtable]$Route) {
     $cost=@((Cost-Window 1000 2000 100000),(Cost-Window 2000 3500 300000),(Cost-Window 3500 4000 100000 '123'),(Cost-Window 4500 5500 999999))
     if($Overlap){$cost+=Cost-Window 3499 4499 100000}
     if($NoSamples){$cost=@()}
     $availability=@{runningNativeBuild=@{schemaVersion=1;markerKnown=$true;writerPid=800;writerProcessCreation100ns=$birth;
-        compiledMarker="YMCC-NATIVE-BUILD:v1:$Build"}} | ConvertTo-Json -Compress
+        compiledMarker="YMCC-NATIVE-BUILD:v1:$Build"}}
+    if($Route){$availability.desktopMouseRouteEvidence=$Route}
     Write-Zip $Name @{
-        'YeManCC-export-manifest.txt'=$manifest;'log-export-availability.json'=$availability;
+        'YeManCC-export-manifest.txt'=$manifest;'log-export-availability.json'=($availability | ConvertTo-Json -Depth 7 -Compress);
         'native-lifecycle.log.1'=(To-Jsonl @((Mouse-Context 1 1 0),(Mouse-Context 8 1 2 7 '123')));
         'native-lifecycle.log'=(To-Jsonl @((Mouse-Context 2 2 2),(Mouse-Context 3 3 0),(Mouse-Context 4 4 2 8),
             (Mouse-Context 5 5 0 8),(Mouse-Context 7 7 2 8),(Mouse-Context 8 8 0 8)));
@@ -63,9 +64,28 @@ $r=& $reader -LogZip $good -PackageZip $package -CpuStartTick 1500 -CpuEndTick 4
 Check ($r.cpu.samples -eq 1 -and $r.cpu.coveredMs -eq 1500 -and $r.cpu.msPerSec -eq 20) 'operator window uses only complete intervals'
 $r=& $reader -LogZip (New-Log 'no-samples.zip' $build -NoSamples) -PackageZip $package | ConvertFrom-Json
 Check ($r.cpu.samples -eq 0 -and $null -eq $r.cpu.msPerSec) 'no sample does not become zero CPU'
+$move=@{requestTickMs=3300;refreshProvedTickMs=4800;feedArmedTickMs=4900;frameTickMs=5010;submittedTickMs=5020;api='SendInput'}
+function New-Route($Rows=@(),[int]$Writer=800,[int]$Capture=5100) {
+    @{schemaVersion=2;writerPid=$Writer;writerProcessCreation100ns=$birth;capturedAtTickMs=$Capture;
+        firstExclusiveMove=@{schemaVersion=1;capacity=16;rows=@($Rows)}}
+}
+$r=& $reader -LogZip (New-Log 'first-move.zip' $build -Route (New-Route @($move))) -PackageZip $package | ConvertFrom-Json
+$sample=$r.firstMouseOutput.samples[0]
+Check ($r.firstMouseOutput.status -ceq 'OBSERVED' -and $sample.requestToRefreshMs -eq 1500 -and $sample.refreshToArmMs -eq 100 -and
+    $sample.armToFirstMovingFrameMs -eq 110 -and $sample.frameToSubmitMs -eq 10 -and $sample.requestToSubmitMs -eq 1720) 'first submission stages remain separate'
+Check ($sample.afterExportStarted -and $r.firstMouseOutput.capturedAtTickMs -eq 5100 -and $r.cpu.selectedEndTick -eq 5000) 'snapshot and export operation have distinct cutoffs'
+$r=& $reader -LogZip (New-Log 'no-motion.zip' $build -Route (New-Route)) -PackageZip $package | ConvertFrom-Json
+Check ($r.firstMouseOutput.status -ceq 'NO_OBSERVED_OUTPUT' -and !$r.firstMouseOutput.samples.Count) 'empty first submission evidence is not a speed sample'
+$invalidMove=$move.Clone();$invalidMove.frameTickMs=4899
 foreach($scenario in @(
     @{log=New-Log 'wrong-marker.zip' ('b'*64);reason='Log does not identify the matching executing build and writer.'},
-    @{log=New-Log 'overlap.zip' $build -Overlap;reason='CPU sample intervals overlap or are out of order.'}
+    @{log=New-Log 'overlap.zip' $build -Overlap;reason='CPU sample intervals overlap or are out of order.'},
+    @{log=New-Log 'foreign-motion.zip' $build -Route (New-Route @($move) 801);reason='First mouse submission identity or snapshot is not qualified.'},
+    @{log=New-Log 'early-snapshot.zip' $build -Route (New-Route @() 800 4999);reason='First mouse submission identity or snapshot is not qualified.'},
+    @{log=New-Log 'future-motion.zip' $build -Route (New-Route @($move) 800 5019);reason='First mouse submission order or API is not qualified.'},
+    @{log=New-Log 'stale-motion.zip' $build -Route (New-Route @($invalidMove));reason='First mouse submission order or API is not qualified.'},
+    @{log=New-Log 'duplicate-motion.zip' $build -Route (New-Route @($move,$move));reason='First mouse submission order or API is not qualified.'},
+    @{log=New-Log 'oversized-motion.zip' $build -Route (New-Route (@($move)*17));reason='First mouse submission identity or snapshot is not qualified.'}
 )){
     $evidence=$null
     try { & $reader -LogZip $scenario.log -PackageZip $package | Out-Null } catch { $evidence=$_.Exception.Message }

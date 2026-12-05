@@ -10,7 +10,7 @@ const text=fs.readFileSync(process.argv[3]??path.join(root,'native/main.cpp'),'u
 const cursor=text.match(/^enum class DesktopCursor \{[^\r\n]+\};/m);
 assert.ok(cursor);
 const definitions=[extract(text,'DesktopCursorObservation','struct'),
-  ...['desktopMouseCanBridgeFocus','desktopMouseWindowPermitted','desktopMouseShellChromeRoot','desktopMouseCursorVisibility',
+  ...['desktopMouseRecordMoveSubmission','desktopMouseCanBridgeFocus','desktopMouseWindowPermitted','desktopMouseShellChromeRoot','desktopMouseCursorVisibility',
     'desktopMousePrepareCursorWake','desktopMousePopup','desktopMouseDispatchPendingFocus','desktopMouseDispatch','desktopMouseDispatchUnbound',
     'desktopMouseSilenceRemainingMs','desktopMouseDeadline']
     .map(name=>extract(text,name))];
@@ -18,7 +18,7 @@ fs.mkdirSync(out,{recursive:true});
 fs.writeFileSync(path.join(out,'consumer.inc'),[cursor[0],...definitions.map(x=>x.code)].join('\n'));
 const preamble=calibrationToolchainPreamble('C:/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools/VC/Auxiliary/Build/vcvars64.bat');
 const cmd=path.join(out,'compile.cmd'),exe=path.join(out,'test.exe');
-fs.writeFileSync(cmd,preamble+`cl /nologo /W4 /std:c++20 /utf-8 /EHsc /O2 /I"${out}" /I"${root}/native" "${root}/tools/desktop_mouse_first_move_selftest.cpp" /Fo"${out}/test.obj" /Fe"${exe}"\r\nexit /b %errorlevel%\r\n`);
+fs.writeFileSync(cmd,preamble+`cl /nologo /W4 /std:c++20 /utf-8 /EHsc /O2 /I"${out}" /I"${root}/native" /I"${root}/deps/json" "${root}/tools/desktop_mouse_first_move_selftest.cpp" /Fo"${out}/test.obj" /Fe"${exe}"\r\nexit /b %errorlevel%\r\n`);
 const options={cwd:out,encoding:'utf8',windowsHide:true,timeout:90000};
 const build=spawnSync('cmd.exe',['/d','/c',cmd],options);
 fs.writeFileSync(path.join(out,'compile.log'),(build.stdout??'')+(build.stderr??''));

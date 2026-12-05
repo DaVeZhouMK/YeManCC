@@ -70139,6 +70139,11 @@ static bool desktopMouseSetCursorDemand(bool wanted) noexcept {
 static void desktopMouseRecordRouteFact(ymcc::desktopMouse::RouteFact fact) noexcept {
     if(g_domainLogEnabled[1].load(std::memory_order_relaxed))g_desktopMouseRouteFacts.record(fact);
 }
+static void desktopMouseRecordMoveSubmission(ymcc::desktopMouse::RouteFact api,const ymcc::desktopMouse::Frame& frame,
+                                              bool differentPoint=true) noexcept {
+    g_desktopMouseRouteFacts.recordMove(api,g_domainLogEnabled[1].load(std::memory_order_relaxed),differentPoint,
+        frame.tick,[]{return GetTickCount64();});
+}
 struct DesktopMouseFocusResume {
     std::optional<ymcc::desktopMouse::Mapper::PointerContinuation> pointer;
     ymcc::desktopMouse::DeckProof::PowerStamp power;
@@ -70377,6 +70382,7 @@ static int desktopMouseSend(const ymcc::desktopMouse::Event& e) {
 }
 
 static bool desktopMouseDisarm() {
+    g_desktopMouseRouteFacts.cancelFirstMove();
     g_desktopMouseFocusResume={};
     g_desktopMousePendingFocusSince.reset();
     g_desktopMouseFeeding.store(false,std::memory_order_release);
@@ -70992,7 +70998,7 @@ static int desktopMouseDispatchPendingFocus(const ymcc::desktopMouse::Event& e,c
     // During the unknown interval never wake by injection or query visibility.
     if(target.x==start.x&&target.y==start.y)return 1;
     if(!SetCursorPos(target.x,target.y))return 0;
-    desktopMouseRecordRouteFact(RouteFact::PositionSubmitted);
+    desktopMouseRecordMoveSubmission(RouteFact::PositionSubmitted,frame);
     return 1;
 }
 
@@ -71300,7 +71306,7 @@ static int desktopMouseDispatch(const ymcc::desktopMouse::Event& e,const ymcc::d
                 // Use active motion for confirmation; never schedule extra wakes.
                 cursorObservation->submitted(nextWakeAt);
                 if(SendInput(1,&*input,sizeof(INPUT))==1){
-                    desktopMouseRecordRouteFact(RouteFact::WakeSubmitted);
+                    desktopMouseRecordMoveSubmission(RouteFact::WakeSubmitted,frame,target.x!=start.x||target.y!=start.y);
                     if(firstMoveWake)desktopMouseRecordRouteFact(RouteFact::FirstMoveWakeSubmitted);
                     return 1;
                 }
@@ -71316,7 +71322,7 @@ static int desktopMouseDispatch(const ymcc::desktopMouse::Event& e,const ymcc::d
         }
         if(target.x==start.x&&target.y==start.y){desktopMouseRecordRouteFact(RouteFact::PositionNoop);return 1;}
         if(!SetCursorPos(target.x,target.y))return deny(RouteFact::PositionRejected);
-        desktopMouseRecordRouteFact(RouteFact::PositionSubmitted);
+        desktopMouseRecordMoveSubmission(RouteFact::PositionSubmitted,frame);
         return 1;
     }
     return desktopMouseSend(e);
@@ -71367,7 +71373,7 @@ static int desktopMouseDispatchUnbound(const ymcc::desktopMouse::Event& e,const 
                cursorEpoch==g_desktopMouseCursorEpoch.load(std::memory_order_acquire)){
                 auto packet=*input;
                 if(SendInput(1,&packet,sizeof(INPUT))==1){
-                    desktopMouseRecordRouteFact(RouteFact::WakeSubmitted);
+                    desktopMouseRecordMoveSubmission(RouteFact::WakeSubmitted,frame,target.x!=start.x||target.y!=start.y);
                     if(first)desktopMouseRecordRouteFact(RouteFact::FirstMoveWakeSubmitted);
                     return 1;
                 }
@@ -71379,7 +71385,7 @@ static int desktopMouseDispatchUnbound(const ymcc::desktopMouse::Event& e,const 
     if(!GetCursorPos(&last)||last.x!=start.x||last.y!=start.y||!current())return 0;
     if(start.x==target.x&&start.y==target.y)return 1;
     if(!SetCursorPos(target.x,target.y))return 0;
-    desktopMouseRecordRouteFact(RouteFact::PositionSubmitted);
+    desktopMouseRecordMoveSubmission(RouteFact::PositionSubmitted,frame);
     return 1;
 }
 
@@ -72064,6 +72070,8 @@ static json mouseModeApplyState(bool enabled,const std::function<bool()>& stillV
             g_desktopMouseRepeatInterest.store(ymcc::desktopMouse::repeatInterest(g_desktopMouseActiveProfile),std::memory_order_relaxed);
             g_desktopMouseContext=std::move(context);
             g_desktopMousePower=power;g_desktopMousePowerCancellation=std::move(cancellation);
+            const bool observeFirstMove=g_domainLogEnabled[1].load(std::memory_order_relaxed)&&exclusiveClaim&&exclusiveClaim->mode==1&&
+                exclusiveClaim->input.load(std::memory_order_acquire)==NativeDesktopMouseRequest::kFresh;
             if(!desktopMouseCurrent()||!nativeDesktopMouseClaimOutput()){
                 desktopMouseDisarm();
                 // A topology notice can cross the first claim. Do not undo
@@ -72087,6 +72095,8 @@ static json mouseModeApplyState(bool enabled,const std::function<bool()>& stillV
             const auto armedAt=GetTickCount64();
             desktopMouseResumePointer(focusResume,armedAt);
             g_desktopMouseArmedAt.store(armedAt,std::memory_order_relaxed);
+            if(observeFirstMove)
+                g_desktopMouseRouteFacts.armFirstMove(exclusiveClaim->started,exclusiveClaim->refreshedAt.load(std::memory_order_acquire),armedAt);
             g_desktopMouseFeedSession.fetch_add(1,std::memory_order_release);
             g_desktopMouseFeedBootProfileEpoch=bootProfileEpoch;
             g_desktopMouseFeeding.store(true,std::memory_order_release);
