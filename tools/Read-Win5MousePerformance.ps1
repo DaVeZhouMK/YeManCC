@@ -1,0 +1,117 @@
+#requires -Version 7.5
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory)][string]$LogZip,
+    [Parameter(Mandatory)][string]$PackageZip,
+    [ValidateRange(0,[long]::MaxValue)][long]$CpuStartTick=0,
+    [ValidateRange(0,[long]::MaxValue)][long]$CpuEndTick=0
+)
+$ErrorActionPreference='Stop'
+
+function Read-Member($Zip,[string]$Name,[long]$Limit,[switch]$Optional) {
+    $entries=@($Zip.Entries | Where-Object { $_.FullName.Replace('\','/') -ceq $Name })
+    if(!$entries.Count -and $Optional){return}
+    if($entries.Count -ne 1 -or $entries[0].Length -gt $Limit){throw "Invalid or missing ZIP member: $Name"}
+    $entries[0]
+}
+function Read-Text($Entry) {
+    $reader=[IO.StreamReader]::new($Entry.Open())
+    try {$reader.ReadToEnd()} finally {$reader.Dispose()}
+}
+function Is-UInt($Value) {
+    ($Value -is [long] -or $Value -is [int] -or $Value -is [uint64]) -and $Value -ge 0
+}
+function Read-Event($Zip,[string[]]$Names,[string]$Name) {
+    foreach($member in $Names){
+        $entry=Read-Member $Zip $member 16MB -Optional
+        if(!$entry){continue}
+        $reader=[IO.StreamReader]::new($entry.Open())
+        try {
+            while($null -ne ($line=$reader.ReadLine())){
+                if(!$line.Contains('"'+$Name+'"',[StringComparison]::Ordinal)){continue}
+                $row=$line | ConvertFrom-Json -DateKind String
+                if($row.event -ceq $Name){$row}
+            }
+        } finally {$reader.Dispose()}
+    }
+}
+
+if(($CpuStartTick -or $CpuEndTick) -and $CpuEndTick -le $CpuStartTick){throw 'Invalid CPU tick interval.'}
+$package=[IO.Compression.ZipFile]::OpenRead((Get-Item -LiteralPath $PackageZip).FullName)
+try {
+    $identity=Read-Text (Read-Member $package 'YeManCC/native-build-identity.json' 16KB) | ConvertFrom-Json
+    $exe=Read-Member $package 'YeManCC/YeManCC.exe' 128MB
+    $stream=$exe.Open()
+    try {$exeHash=(Get-FileHash -InputStream $stream -Algorithm SHA256).Hash.ToLowerInvariant()} finally {$stream.Dispose()}
+    if($identity.schema -cne 'ymcc.native-build-identity.v1' -or $identity.nativeBuildId -cnotmatch '^[a-f0-9]{64}$' -or
+       $identity.nativeSha256 -cne $exeHash -or $identity.nativeBytes -ne $exe.Length){throw 'Package native identity mismatch.'}
+} finally {$package.Dispose()}
+
+$log=[IO.Compression.ZipFile]::OpenRead((Get-Item -LiteralPath $LogZip).FullName)
+try {
+    $manifest=(Read-Text (Read-Member $log 'YeManCC-export-manifest.txt' 1MB)) -split '\r?\n'
+    $operations=@($manifest | Where-Object { $_.StartsWith('exportOperation=',[StringComparison]::Ordinal) })
+    $disk=@($manifest | Where-Object { $_.StartsWith('nativeSha256=',[StringComparison]::Ordinal) })
+    if($operations.Count -ne 1 -or $disk.Count -ne 1 -or $disk[0].Substring(13) -ine $exeHash){throw 'Log and package disk identities do not match.'}
+    $op=$operations[0].Substring(16) | ConvertFrom-Json
+    $marker=(Read-Text (Read-Member $log 'log-export-availability.json' 4MB) | ConvertFrom-Json).runningNativeBuild
+    if($op.schema -ne 1 -or !(Is-UInt $op.writerPid) -or !$op.writerPid -or
+       [string]$op.writerProcessCreation100ns -cnotmatch '^[1-9][0-9]{0,18}$' -or
+       [string]$op.startedTickMs -cnotmatch '^[1-9][0-9]{0,17}$' -or !$marker.markerKnown -or $marker.schemaVersion -ne 1 -or
+       $marker.compiledMarker -cne "YMCC-NATIVE-BUILD:v1:$($identity.nativeBuildId)" -or
+       $marker.writerPid -ne $op.writerPid -or [string]$marker.writerProcessCreation100ns -cne [string]$op.writerProcessCreation100ns){
+        throw 'Log does not identify the matching executing build and writer.'
+    }
+    function Same-Writer($Row) {
+        $writer=$Row.writerPid ?? $Row.pid
+        $writer -eq $op.writerPid -and ($null -eq $Row.pid -or $Row.pid -eq $writer) -and
+            [string]$Row.writerProcessCreation100ns -ceq [string]$op.writerProcessCreation100ns
+    }
+    $cycles=@(Read-Event $log @('native-lifecycle.log.1','native-lifecycle.log') 'mouse-mode-context' | Where-Object { Same-Writer $_ })
+    $elapsed=[Collections.Generic.List[object]]::new()
+    $start=$null;$last=0L;$unpaired=0
+    foreach($row in $cycles){
+        if(!(Is-UInt $row.sequence) -or $row.sequence -le $last){throw 'Mouse context order is not qualified.'}
+        $adjacent=$row.sequence -eq ($last+1)
+        $last=$row.sequence
+        $inScope=$row.backend -ceq 'ymcc' -and $row.mode -ceq 'auto' -and $row.policyReason -ceq 'desktop_foreground' -and
+            $row.powerLifecycle -ceq 'ready' -and $row.requestedOn -eq $true -and $row.desktopIsolationTrialSupported -eq $true
+        $pending=$inScope -and $row.desktopInputPending -eq $true -and $row.on -eq $false -and $null -ne $row.desktopIsolationRequestInput -and $row.desktopIsolationRequestInput -eq 0
+        $claimed=$inScope -and $row.stateKnown -eq $true -and $row.on -eq $true -and $row.desktopIsolationRequestInput -eq 2
+        if($start -and (!$adjacent -or $row.powerGeneration -ne $start.powerGeneration -or (!$pending -and !$claimed))){++$unpaired;$start=$null}
+        if($pending -and !$start){$start=$row;continue}
+        if(!$claimed -or !$start){continue}
+        $begin=[datetime]::ParseExact($start.time,'yyyy-MM-ddTHH:mm:ss.fff',[Globalization.CultureInfo]::InvariantCulture)
+        $end=[datetime]::ParseExact($row.time,'yyyy-MM-ddTHH:mm:ss.fff',[Globalization.CultureInfo]::InvariantCulture)
+        if($end -ge $begin){$elapsed.Add([pscustomobject]@{pendingAt=$start.time;claimedAt=$row.time;ms=($end-$begin).TotalMilliseconds;firstSequence=$start.sequence;claimSequence=$row.sequence})}
+        else{++$unpaired}
+        $start=$null
+    }
+    if($start){++$unpaired}
+    $exportTick=[long]$op.startedTickMs
+    $limit=if($CpuEndTick){[Math]::Min($CpuEndTick,$exportTick)}else{$exportTick}
+    $cpuRows=@(Read-Event $log @('virtual-gamepad.log.1','virtual-gamepad.log') 'input-idle-window' | Where-Object { Same-Writer $_ })
+    $wall=0L;$cpu100ns=0D;$count=0;$discarded=0;$lastEnd=0L
+    foreach($row in $cpuRows){
+        $p=$row.nativeProcessCost
+        if(!$p -or $p.cpuRateAvailable -ne $true -or $p.cpuStatus -cne 'observed' -or
+           $p.schemaVersion -ne 1 -or $p.cpuCounterSource -cne 'GetProcessTimes' -or $p.cpuCounterUnit -cne '100ns' -or
+           $p.pid -ne $op.writerPid -or [string]$p.processCreation100ns -cne [string]$op.writerProcessCreation100ns -or
+           !(Is-UInt $p.intervalBeginTick) -or !(Is-UInt $p.sampleTick) -or !(Is-UInt $p.intervalMs) -or
+           !(Is-UInt $p.kernelDelta100ns) -or !(Is-UInt $p.userDelta100ns) -or
+           $p.intervalMs -le 0 -or $p.intervalMs -gt 3000 -or $p.sampleTick-$p.intervalBeginTick -ne $p.intervalMs -or
+           $p.intervalBeginTick -lt $CpuStartTick -or $p.sampleTick -gt $limit){++$discarded;continue}
+        if($p.intervalBeginTick -lt $lastEnd){throw 'CPU sample intervals overlap or are out of order.'}
+        $lastEnd=$p.sampleTick
+        $wall+=$p.intervalMs;$cpu100ns+=([decimal]$p.kernelDelta100ns+[decimal]$p.userDelta100ns);++$count
+    }
+    $summary=$elapsed | Measure-Object -Property ms -Minimum -Maximum -Average
+    [ordered]@{status='MATCHED_BUILD_LOG';nativeBuildId=$identity.nativeBuildId;nativeSha256=$exeHash;
+        writerPid=$op.writerPid;writerProcessCreation100ns=[string]$op.writerProcessCreation100ns;exportOperation=$op.id;
+        acquisition=[ordered]@{scope='Auto: first observed pending row to first exclusive provider claimed row. Wall-clock log timing, not a gesture, complete isolation, or first mouse output.';
+            completed=$elapsed.Count;unpairedPending=$unpaired;minMs=$summary.Minimum;maxMs=$summary.Maximum;meanMs=$summary.Average;episodes=$elapsed};
+        firstMouseOutput='NOT_IN_ARCHIVE';
+        cpu=[ordered]@{scope='Whole Native process only. Selected diagnostic intervals; not mouse-only, coverage outside samples unknown.';
+            selectedStartTick=$CpuStartTick;selectedEndTick=$limit;samples=$count;excluded=$discarded;coveredMs=$wall;
+            msPerSec=if($wall){[double]($cpu100ns/(10*$wall))}else{$null}}} | ConvertTo-Json -Depth 7
+} finally {$log.Dispose()}
