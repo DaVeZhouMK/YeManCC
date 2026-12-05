@@ -5829,13 +5829,33 @@ async function musicVolumeFeedback(page,input,expected){
   assert.equal(await mute.getAttribute('aria-checked'),'true','A later explicit mute survives the volume receipt');
   assert.equal(await slider.inputValue(),String(value+2));
   assert.deepEqual(await sounds(),expected('ToggleOn'));
+
+  await slider.focus();await input('confirm');await input('nav-right');await input('confirm');
+  await page.waitForFunction(()=>document.querySelector('.vol-slider input').disabled);
+  await mute.focus();
+  await page.evaluate(()=>{
+    const cover=document.createElement('div');cover.dataset.gpModal='';cover.id='music-mute-cover';
+    cover.style.cssText='position:fixed;inset:0;z-index:99999';
+    cover.append(document.createElement('button'));document.body.append(cover);
+  });
+  assert.deepEqual(await input('confirm'),[]);
+  await mute.press('Space');
+  assert.equal(await mute.getAttribute('aria-checked'),'true','Covered keyboard input cannot toggle mute');
+  assert.deepEqual(await sounds(),[]);
+  await page.evaluate(()=>window.__fixture.musicFeedback.releaseVolume());
+  await page.waitForFunction(()=>!document.querySelector('.vol-slider input').disabled);
+  assert.equal(await mute.getAttribute('aria-checked'),'false','Blocked input is not a newer mute intent');
+  assert.equal(await slider.inputValue(),String(value+3));
+  assert.deepEqual(await sounds(),[]);
+  await page.locator('#music-mute-cover').evaluate(el=>el.remove());
+
   await page.evaluate(()=>{window.__fixture.musicFeedback.holdVolume=false;window.__sectionFeedback.setSound(false);});
   assert.deepEqual(await input('nav-right'),[]);
   assert.equal(await slider.evaluate(el=>el===document.activeElement),true);
   for(const action of ['confirm','nav-right','confirm'])assert.deepEqual(await input(action),[]);
   await page.waitForFunction(()=>!document.querySelector('.vol-slider input').disabled);
-  assert.equal(await slider.inputValue(),String(value+3),'Disabling feedback does not change the volume operation');
-  assert.deepEqual(await writes(),[value/100,...Array(3).fill((value+1)/100),(value+2)/100,(value+3)/100]);
+  assert.equal(await slider.inputValue(),String(value+4),'Disabling feedback does not change the volume operation');
+  assert.deepEqual(await writes(),[value/100,...Array(3).fill((value+1)/100),(value+2)/100,(value+3)/100,(value+4)/100]);
   assert.deepEqual(await input('nav-left'),[]);
   assert.equal(await mute.evaluate(el=>el===document.activeElement),true);
 }

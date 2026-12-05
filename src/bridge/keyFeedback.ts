@@ -204,12 +204,13 @@ export function feedbackOnGamepadReturn(target: HTMLElement | null, focus: (targ
 
 export function feedbackOnChange<T>(event: MouseEvent, cue: 'ChangeTabs' | 'InnerTabs' | 'DefaultOk' | 'switch', expected: T,
   read: () => T, apply: () => void | Promise<void>): void | Promise<void> {
+  const owner = controlChangeOwner(event);
+  if (!owner) return;
   const power = captureKeyFeedbackActivationPower(event);
-  const target = event.currentTarget as HTMLElement;
-  if (!power || read() === expected || !ownsVisibleFeedback(target)) return apply();
+  if (!power || read() === expected) return apply();
   const finish = () => {
-    if (read() === expected && ownsVisibleFeedback(target)) {
-      sendKeyFeedback(cue === 'switch' ? expected ? 'ToggleOn' : 'ToggleOff' : cue, target, power);
+    if (read() === expected && stillOwnsControlChange(owner)) {
+      sendKeyFeedback(cue === 'switch' ? expected ? 'ToggleOn' : 'ToggleOff' : cue, owner.target, power);
     }
   };
   const pending = apply();
@@ -221,8 +222,18 @@ function visibleFeedbackTarget(target: HTMLElement): boolean {
   return target.getClientRects().length > 0 && getComputedStyle(target).visibility === 'visible';
 }
 
-function ownsVisibleFeedback(target: HTMLElement): boolean {
-  return target.isConnected && visibleFeedbackTarget(target) && gamepadTargetInCurrentLayer(target);
+function controlChangeOwner(event: MouseEvent) {
+  const target = event.currentTarget;
+  if (!(target instanceof HTMLElement) || !target.isConnected || !isControlAvailable(target)) return;
+  const root = target.getRootNode() as Document | ShadowRoot;
+  const modal = topGamepadModal(root);
+  // Keyboard activation can still reach a covered control with old DOM focus.
+  if (gamepadTargetInCurrentLayer(target, modal)) return { target, root, modal };
+}
+
+function stillOwnsControlChange({ target, root, modal }: NonNullable<ReturnType<typeof controlChangeOwner>>): boolean {
+  return target.getRootNode() === root && visibleFeedbackTarget(target) &&
+    topGamepadModal(root) === modal && gamepadTargetInCurrentLayer(target, modal);
 }
 
 // A teleported popup cannot inherit the opener's DOM feedback exclusions.
@@ -254,20 +265,16 @@ export function captureKeyFeedbackAction(event: MouseEvent, cue: 'DefaultOk' | '
 
 export function feedbackOnSwitch(event: MouseEvent, expected: boolean, read: () => boolean,
   commit: KeyFeedbackSwitchCommit): void | Promise<void> {
-  const target = event.currentTarget;
-  if (!(target instanceof HTMLElement) || !target.isConnected || !isControlAvailable(target)) return;
-  const root = target.getRootNode() as Document | ShadowRoot;
-  const modal = topGamepadModal(root);
-  // Keyboard activation can still reach a covered control with old DOM focus.
-  if (!gamepadTargetInCurrentLayer(target, modal)) return;
+  const owner = controlChangeOwner(event);
+  if (!owner) return;
+  const { target } = owner;
   const power = target.closest(silentFeedbackTarget) ? null : captureKeyFeedbackActivationPower(event);
   let pending = !!power && read() !== expected;
   return commit(expected, () => {
     if (!pending) return;
     pending = false;
     void nextTick(() => {
-      if (read() === expected && target.getRootNode() === root && visibleFeedbackTarget(target) &&
-          topGamepadModal(root) === modal && gamepadTargetInCurrentLayer(target, modal)) {
+      if (read() === expected && stillOwnsControlChange(owner)) {
         sendKeyFeedback(expected ? 'ToggleOn' : 'ToggleOff', target, power);
       }
     });

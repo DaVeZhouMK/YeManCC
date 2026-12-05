@@ -167,6 +167,40 @@ try {
       }, { selector, event });
     }
     const uncover = () => page.locator('#direction-cover').evaluate(el => el.remove());
+
+    const fitSize = modal.locator('[data-preview-fit="fit"]');
+    await fitSize.focus();
+    assert.deepEqual(await input('nav-right'), cue('BasicNav'));
+    assert.equal(await active(originalSize), true);
+    await addCover(null);
+    assert.deepEqual(await input('confirm'), []);
+    await originalSize.press('Space');
+    assert.equal(await originalSize.getAttribute('aria-pressed'), 'false', 'A covered title cannot change through stale keyboard focus');
+    assert.deepEqual(await page.evaluate(() => window.__sectionFeedback.sounds.slice()), []);
+    await uncover();
+
+    await picture.focus();
+    assert.deepEqual(await input('confirm'), cue('DefaultOk'));
+    await list.waitFor();
+    await originalSize.evaluate(el => el.focus({ preventScroll: true }));
+    await originalSize.press('Space');
+    assert.equal(await originalSize.getAttribute('aria-pressed'), 'false', 'An open dropdown owns input ahead of a stale title');
+    assert.equal(await list.count(), 1);
+    assert.deepEqual(await input('back'), cue('DefaultOk'));
+    await list.waitFor({ state: 'hidden' });
+
+    await fitSize.focus();
+    assert.deepEqual(await input('nav-right'), cue('BasicNav'));
+    assert.equal(await active(originalSize), true);
+    assert.deepEqual(await input('confirm'), cue('InnerTabs'));
+    assert.equal(await originalSize.getAttribute('aria-pressed'), 'true');
+    assert.deepEqual(await input('confirm'), []);
+    await fitSize.tap();
+    assert.equal(await originalSize.getAttribute('aria-pressed'), 'false');
+    assert.deepEqual(await page.evaluate(() => window.__sectionFeedback.sounds.slice()), cue('InnerTabs'));
+    assert.equal(await writes(), priorWrites);
+    cases.push({ height, path: 'local title switches only on the active layer and sounds once after actual change' });
+
     await selected.focus();
     await addCover(null);
     const coveredInput = await input('nav-down');

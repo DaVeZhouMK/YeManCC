@@ -1202,8 +1202,10 @@ async function toggleMusicMode(event: MouseEvent) {
 let musicMuteRevision = 0;
 function onMusicMute(event: MouseEvent) {
   if (!quickPageActive) return;
-  ++musicMuteRevision;
-  feedbackOnChange(event, 'switch', !muted.value, () => muted.value, toggleMute);
+  feedbackOnChange(event, 'switch', !muted.value, () => muted.value, () => {
+    ++musicMuteRevision;
+    toggleMute();
+  });
 }
 
 const musicVolumeSaving = ref(false);
