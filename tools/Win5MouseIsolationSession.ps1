@@ -52,15 +52,36 @@ function Get-ClockAnchor {
 }
 function Read-ProviderWindow($Rows,[long]$Start,[long]$End,[long]$OffsetLow,[long]$OffsetHigh){
     $matched=@(foreach($item in $Rows){
-        if($item.utcMs-$OffsetHigh -ge $Start+32 -and $item.utcMs-$OffsetLow -lt $End-32){$item.row}
+        if($item.utcMs-$OffsetHigh -ge $Start+32 -and $item.utcMs-$OffsetLow -lt $End-32){$item}
     })
-    $on=@($matched | Where-Object {$_.stateKnown -eq $true -and $_.on -eq $true})
-    $off=@($matched | Where-Object {$_.stateKnown -eq $true -and $_.on -eq $false})
+    $on=@($matched | Where-Object {$_.row.stateKnown -eq $true -and $_.row.on -eq $true})
+    $off=@($matched | Where-Object {$_.row.stateKnown -eq $true -and $_.row.on -eq $false})
+    $claims=@($on | Where-Object {$_.row.desktopIsolationTrialSupported -eq $true -and $_.row.desktopIsolationRequestInput -eq 2})
+    $firstClaim=$claims | Sort-Object utcMs | Select-Object -First 1
     @{
-        state='CLOCK_QUALIFIED';rows=$matched;knownOn=$on.Count;knownOff=$off.Count;
-        exclusiveClaimed=@($on | Where-Object {$_.desktopIsolationTrialSupported -eq $true -and $_.desktopIsolationRequestInput -eq 2}).Count;
-        confirmedGameYield=@($off | Where-Object {$_.policyReason -ceq 'game_foreground'}).Count
+        state='CLOCK_QUALIFIED';rows=@($matched | ForEach-Object row);knownOn=$on.Count;knownOff=$off.Count;
+        exclusiveClaimed=$claims.Count;
+        firstClaimLatestTick=if($firstClaim){$firstClaim.utcMs-$OffsetLow+32};
+        confirmedGameYield=@($off | Where-Object {$_.row.policyReason -ceq 'game_foreground'}).Count
     }
+}
+
+function Read-DesktopExternalInput($Window,$Provider,$Before,$After,[bool]$SameCollection){
+    $claim=$Provider.firstClaimLatestTick
+    $x=$Window.xinput.lastActiveRecordTick
+    $raw=$Window.rawInput.lastReportTick
+    $carried=!!$Window.xinput.carriedActiveSlots.Count
+    $controls=$SameCollection -and $Before.xinput.gestureSlots.Count -eq 1 -and $After.xinput.gestureSlots.Count -eq 1 -and
+        $Before.xinput.activeRecordSlots.Count -eq 1 -and $After.xinput.activeRecordSlots.Count -eq 1
+    $state=if($null -eq $claim){'NO_CLOCK_QUALIFIED_CLAIM'}
+        elseif($x -gt $claim -or $raw -gt $claim){'EXTERNAL_RECORD_AFTER_CLAIM'}
+        elseif($x -or $raw -or $carried){'ACTIVITY_WITHOUT_ORDERED_POST_CLAIM_RECORD'}
+        elseif(!$controls){'NO_MATCHED_INPUT_CONTROLS'}
+        elseif($claim -gt $Window.startTick){'CLAIM_OBSERVED_DURING_GESTURE_WINDOW'}
+        elseif($Provider.knownOff){'OFF_ALSO_OBSERVED'}
+        else{'NO_EXTERNAL_ACTIVITY_IN_SAMPLED_WINDOW'}
+    @{state=$state;firstClaimLatestTick=$claim;lastActiveXInputRecordTick=$x;lastRawReportTick=$raw;
+        carriedXInputState=$carried;matchedInputControls=$controls}
 }
 
 function Get-LogUtcMs($Time,[int]$Bias){
@@ -382,5 +403,14 @@ if($handoffScenario){
     $result.leaseReturn=$leaseReturn
     $result.physicalReturn='NOT_DETERMINED'
     $result.scope='Operator-marked backend handoff. Raw Input may verify a Windows collection after returned configuration; it does not prove use by JoyXoff or bind the XInput slot.'
+}
+if(($gameScenario -or $handoffScenario) -and $session.backend -ceq 'ymcc'){
+    $sameCollection=$observation.rawCollections.phases.$finalPhase.comparedToBeforeOff -ceq 'SAME_WINDOWS_COLLECTION_OBSERVED'
+    $result.desktopExternalInput=[ordered]@{
+        initial=Read-DesktopExternalInput $auto $report $before $after $sameCollection
+    }
+    if($gameScenario){
+        $result.desktopExternalInput.returned=Read-DesktopExternalInput $observation.phases.'desktop-return' $returnReport $before $after $sameCollection
+    }
 }
 $result | ConvertTo-Json -Depth 10

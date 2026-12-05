@@ -106,6 +106,7 @@ $cases=@(
     @{name='restarted-during-capture';captureBirth='134408771825053997';reject='session-package-or-process-mismatch'},
     @{name='log-before-end';exportTick=26000;reject='log-export-precedes-capture-end'},
     @{name='game-matched';game=$true;crossing='game-yield';expected='EXCLUSIVE_ON_ROW_IN_AUTO_WINDOW';yieldCount=1;returnCount=1},
+    @{name='game-post-claim-return-leak';game=$true;crossing='game-return-leak';expected='EXCLUSIVE_ON_ROW_IN_AUTO_WINDOW';yieldCount=1;returnCount=1;returnRaw='CHANGED_GAME_HID_REPORTS_IN_AUTO';returnSuppression='EXTERNAL_RECORD_AFTER_CLAIM'},
     @{name='game-ymcc-pause';game=$true;crossing='game-yield';expected='EXCLUSIVE_ON_ROW_IN_AUTO_WINDOW';gameReason='ymcc_foreground_paused';yieldCount=0;returnCount=1},
     @{name='game-misaligned';game=$true;crossing='game-yield';expected='EXCLUSIVE_ON_ROW_IN_AUTO_WINDOW';gameTick=21405;yieldCount=0;returnCount=1},
     @{name='game-unqualified-clock';game=$true;crossing='game-yield';expected='CLOCK_UNQUALIFIED';clockStep=650;yieldCount=0;returnCount=0},
@@ -123,11 +124,14 @@ $cases=@(
     @{name='lease-different-collection';lease=$true;crossing='identity-different-path';leaseState='NO_MATCHED_RAW_COLLECTION'},
     @{name='round-trip';roundTrip=$true;roundTripState='MATCHED_CONFIG_ROUND_TRIP_WITH_RAW_REPORTS'},
     @{name='round-trip-before-ack';roundTrip=$true;firstHideTick=9700;rowTick=9750;roundTripState='MATCHED_CONFIG_ROUND_TRIP_WITH_RAW_REPORTS'},
+    @{name='round-trip-post-claim-report';roundTrip=$true;crossing='identity-desktop-post-claim-report';raw='CHANGED_GAME_HID_REPORTS_IN_AUTO';suppression='EXTERNAL_RECORD_AFTER_CLAIM';roundTripState='MATCHED_CONFIG_ROUND_TRIP_WITH_RAW_REPORTS'},
+    @{name='round-trip-near-claim-report';roundTrip=$true;crossing='identity-desktop-near-claim-report';raw='CHANGED_GAME_HID_REPORTS_IN_AUTO';suppression='ACTIVITY_WITHOUT_ORDERED_POST_CLAIM_RECORD';roundTripState='MATCHED_CONFIG_ROUND_TRIP_WITH_RAW_REPORTS'},
+    @{name='round-trip-post-claim-xinput';roundTrip=$true;crossing='identity-desktop-post-claim-xinput';x='ACTIVE_RECORD_IN_AUTO';suppression='EXTERNAL_RECORD_AFTER_CLAIM';roundTripState='MATCHED_CONFIG_ROUND_TRIP_WITH_RAW_REPORTS'},
     @{name='round-trip-before-off-control-ends';roundTrip=$true;firstHideTick=7900;rowTick=7950;
         expected='NO_KNOWN_PROVIDER_STATE_ROW_IN_AUTO_WINDOW';leaseState='NO_UNIQUE_LEASE_PAIR';roundTripState='NO_UNIQUE_ROUND_TRIP'},
     @{name='round-trip-auto-start-clock-overlap';roundTrip=$true;firstHideTick=8005;rowTick=8010;
         expected='NO_KNOWN_PROVIDER_STATE_ROW_IN_AUTO_WINDOW';leaseState='LEASE_TIME_AMBIGUOUS';roundTripState='LEASE_TIME_AMBIGUOUS'},
-    @{name='round-trip-final-collection-changed';roundTrip=$true;crossing='identity-final-different-instance';roundTripState='NO_MATCHED_FINAL_RAW_COLLECTION'},
+    @{name='round-trip-final-collection-changed';roundTrip=$true;crossing='identity-final-different-instance';roundTripState='NO_MATCHED_FINAL_RAW_COLLECTION';suppression='NO_MATCHED_INPUT_CONTROLS'},
     @{name='round-trip-duplicate-edge';roundTrip=$true;secondEdge=45;roundTripState='LEASE_IDENTITY_UNQUALIFIED'},
     @{name='round-trip-power-changed';roundTrip=$true;secondPower=13;roundTripState='LEASE_IDENTITY_UNQUALIFIED'},
     @{name='round-trip-root-changed';roundTrip=$true;secondRoot=$true;roundTripState='LEASE_IDENTITY_UNQUALIFIED'},
@@ -181,12 +185,14 @@ foreach($case in $cases){
     if($code){throw "Reader failed $($case.name): $actual"}
     $result=($actual -join "`n") | ConvertFrom-Json
     if($result.status -ne 'SAME_PROCESS_CAPTURE_AND_LOG' -or $result.provider.state -ne $case.expected -or
-        $result.externalSuppression -ne 'NOT_DETERMINED' -or ($case.raw -and $result.rawInput -ne $case.raw)){
+        $result.externalSuppression -ne 'NOT_DETERMINED' -or ($case.raw -and $result.rawInput -ne $case.raw) -or
+        ($case.x -and $result.xinput -cne $case.x)){
         throw "Unexpected readback $($case.name): $actual"
     }
     if($case.game -and ($result.scenario -cne 'game' -or $result.gameForeground.provider.confirmedGameYield -ne $case.yieldCount -or
         $result.desktopReturn.provider.exclusiveClaimed -ne $case.returnCount -or $result.gameForeground.xinput -cne 'UNIQUE_GESTURE_SLOT' -or
-        $result.desktopReturn.rawInput -cne 'NO_GAME_HID_REPORTS_IN_AUTO_WITH_OFF_CONTROLS' -or $result.physicalReturn -cne 'NOT_DETERMINED')){
+        $result.desktopReturn.rawInput -cne ($case.returnRaw ?? 'NO_GAME_HID_REPORTS_IN_AUTO_WITH_OFF_CONTROLS') -or
+        $result.physicalReturn -cne 'NOT_DETERMINED')){
         throw "Unexpected game readback $($case.name): $actual"
     }
     if($case.lease -and ($result.leaseReturn.state -cne $case.leaseState -or $result.physicalIdentity -cne 'NOT_BOUND' -or
@@ -197,6 +203,19 @@ foreach($case in $cases){
     }
     if($case.roundTripState -and $result.leaseRoundTrip.state -cne $case.roundTripState){
         throw "Unexpected round trip $($case.name): $actual"
+    }
+    $expectedSuppression=switch($case.name){
+        'round-trip' {'CLAIM_OBSERVED_DURING_GESTURE_WINDOW'}
+        'round-trip-before-ack' {'NO_EXTERNAL_ACTIVITY_IN_SAMPLED_WINDOW'}
+        'round-trip-auto-start-clock-overlap' {'NO_CLOCK_QUALIFIED_CLAIM'}
+        default {$case.suppression}
+    }
+    if($expectedSuppression -and $result.desktopExternalInput.initial.state -cne $expectedSuppression){
+        throw "Unexpected desktop samples $($case.name): $actual"
+    }
+    $expectedReturn=if($case.name -ceq 'round-trip-before-ack'){'NO_EXTERNAL_ACTIVITY_IN_SAMPLED_WINDOW'}else{$case.returnSuppression}
+    if($expectedReturn -and $result.desktopExternalInput.returned.state -cne $expectedReturn){
+        throw "Unexpected returned desktop samples: $actual"
     }
     if($case.roundTripState -ceq 'MATCHED_CONFIG_ROUND_TRIP_WITH_RAW_REPORTS'){
         $trip=$result.leaseRoundTrip

@@ -16,7 +16,9 @@
 
 读取器分开报告 `gameForeground` 的外部手柄样本和 `game_foreground` 关闭记录，以及 `desktopReturn` 的外部手柄样本和再次独占的记录。阶段名称由操作者标记，不证明窗口一直在前台。请保留原始记录以便核对。
 
-`leaseRoundTrip` 核对首次独占、游戏前台归还、切回资源管理器后重新独占、最后关闭归还。`MATCHED_CONFIG_ROUND_TRIP_WITH_RAW_REPORTS` 要求两次归还之后都观察到与同一隔离设备匹配的变动报告。还要单独检查桌面段有无外部输入，以及游戏是否实际响应。
+`leaseRoundTrip` 核对首次独占、游戏前台归还、切回资源管理器后重新独占、最后关闭归还。`MATCHED_CONFIG_ROUND_TRIP_WITH_RAW_REPORTS` 要求两次归还之后都观察到与同一隔离设备匹配的变动报告。它本身不代表桌面段无泄漏。
+
+`desktopExternalInput` 单独报告首次进入桌面自动和切回桌面两段。`EXTERNAL_RECORD_AFTER_CLAIM` 表示接管记录之后仍收到外部 XInput 活动记录或 Raw Input 报告；该记录不绑定到具体 XInput 槽的物理身份，也不证明接管在整个阶段连续有效。`ACTIVITY_WITHOUT_ORDERED_POST_CLAIM_RECORD` 表示只看到较早的、无法和接管可靠排序的记录，或沿用的 XInput 状态。`NO_EXTERNAL_ACTIVITY_IN_SAMPLED_WINDOW` 要求接管记录早于手势采样、前后对照匹配，且手势段没有观察到外部活动。还需记录实际鼠标移动和游戏响应。
 
 新版采集器在每个 Raw Input 设备首次出现时记录 Windows 接口路径和 PnP 实例 ID。`rawCollections` 比较各阶段是否观察到同一个 Windows 输入集合。`leaseReturn` 只有在同一个 YMCC 进程的隔离记录匹配该实例、HidHide 配置已读回归还，且之后采集器收到变动报告时才给出匹配结果。它不验证 XInput 槽号对应的设备、游戏是否收到了输入，也不计算精确归还延迟。旧采集仍可读取，但没有这项身份记录。原始 JSONL 含设备标识，请勿公开上传。
 

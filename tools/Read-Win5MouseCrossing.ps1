@@ -28,6 +28,7 @@ function Read-XInputWindow($Phase, [object[]]$Samples) {
     $newActive = [bool[]]::new(4)
     $button = [bool[]]::new(4)
     $stick = [bool[]]::new(4)
+    $lastActiveRecordTick = $null
     foreach ($row in $Samples) {
         if ($row.tick -ge $Phase.endTick) { break }
         $i = $row.slot
@@ -35,6 +36,7 @@ function Read-XInputWindow($Phase, [object[]]$Samples) {
         if ($row.tick -le $Phase.startTick) { $atOpen[$i] = $active }
         if ($row.tick -lt $Phase.startTick) { $carry[$i] = $active; continue }
         if (!$active) { continue }
+        $lastActiveRecordTick = $row.tick
         $newActive[$i] = $true
         $button[$i] = $button[$i] -or (($row.controls[0] -band 0x5000) -ne 0)
         $stick[$i] = $stick[$i] -or ([Math]::Abs($row.controls[3]) -gt 16000 -or [Math]::Abs($row.controls[4]) -gt 16000)
@@ -43,6 +45,7 @@ function Read-XInputWindow($Phase, [object[]]$Samples) {
         carriedActiveSlots = @(0..3 | Where-Object { $carry[$_] -and $atOpen[$_] })
         activeRecordSlots = @(0..3 | Where-Object { $newActive[$_] })
         gestureSlots = @(0..3 | Where-Object { $button[$_] -and $stick[$_] })
+        lastActiveRecordTick = $lastActiveRecordTick
     }
 }
 
@@ -172,7 +175,7 @@ try {
         $output[$phase.name] = [ordered]@{
             modeAcknowledgedTick = $phase.modeAcknowledgedTick; startTick = $phase.startTick; endTick = $phase.endTick
             xinput = Read-XInputWindow $phase $samples
-            rawInput = [ordered]@{ messages = 0L; reports = 0L; comparisons = 0L; changes = 0L; deviceCounts = [ordered]@{} }
+            rawInput = [ordered]@{ messages = 0L; reports = 0L; comparisons = 0L; changes = 0L; lastReportTick = $null; deviceCounts = [ordered]@{} }
         }
     }
     $ms = $registered.ms
@@ -223,6 +226,7 @@ try {
             if ($tick -lt $phase.startTick -or $tick -ge $phase.endTick) { continue }
             $counts = $phase.rawInput
             ++$counts.messages
+            $counts.lastReportTick = $tick
             foreach ($key in @('reports','comparisons','changes')) { $counts[$key] += $row.$key }
             $id = [string]$row.device
             if (!$counts.deviceCounts.Contains($id)) { $counts.deviceCounts[$id] = [ordered]@{ reports = 0L; changes = 0L } }

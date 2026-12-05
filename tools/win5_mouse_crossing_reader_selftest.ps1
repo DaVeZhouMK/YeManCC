@@ -28,6 +28,9 @@ $cases = @(
     @{ name = 'game-missing-return'; game = $true; rejects = $true }
     @{ name = 'game-overlap'; game = $true; rejects = $true }
     @{ name = 'identity-same'; game = $true; identity = $true; collection = 'SAME_WINDOWS_COLLECTION_OBSERVED' }
+    @{ name = 'identity-desktop-post-claim-report'; game = $true; identity = $true; collection = 'SAME_WINDOWS_COLLECTION_OBSERVED'; autoReportMs = 15000 }
+    @{ name = 'identity-desktop-near-claim-report'; game = $true; identity = $true; collection = 'SAME_WINDOWS_COLLECTION_OBSERVED'; autoReportMs = 13010 }
+    @{ name = 'identity-desktop-post-claim-xinput'; game = $true; identity = $true; collection = 'SAME_WINDOWS_COLLECTION_OBSERVED'; autoXInput = $true }
     @{ name = 'identity-different-path'; game = $true; identity = $true; collection = 'DIFFERENT_WINDOWS_COLLECTION_OBSERVED' }
     @{ name = 'identity-different-instance'; game = $true; identity = $true; collection = 'DIFFERENT_WINDOWS_COLLECTION_OBSERVED' }
     @{ name = 'identity-final-different-instance'; game = $true; identity = $true; collection = 'SAME_WINDOWS_COLLECTION_OBSERVED'; finalCollection = 'DIFFERENT_WINDOWS_COLLECTION_OBSERVED' }
@@ -100,6 +103,7 @@ foreach ($case in $cases) {
             if ($name -eq 'falsely-neutral') { $row.active = $false }
             $row
         }
+        if ($case.autoXInput) { Sample 0 15000 0 4096 22000; Sample 0 16200 1167 }
         if ($name -eq 'at-end-boundary') { Sample 0 17000 0 4096 22000 }
         if ($name -eq 'xinput-api-error') { Sample 0 15000 5 }
         if ($case.game) {
@@ -131,7 +135,14 @@ foreach ($case in $cases) {
         } elseif ($name -ne 'no-return') { Raw 21700 2 1 }
     )
     if ($case.identity) {
-        $inputs = @(Raw 3100 1 1; Raw 18600 2 1; if ($name -eq 'identity-multiple') { Raw 18610 3 0 }; Raw 26000 $(if ($name -eq 'identity-multiple') { 4 } else { 3 }) 1)
+        $inputs = @(
+            Raw 3100 1 1
+            $extra = [int][bool]$case.autoReportMs
+            if ($extra) { Raw $case.autoReportMs 2 1 }
+            Raw 18600 (2 + $extra) 1
+            if ($name -eq 'identity-multiple') { Raw 18610 3 0 }
+            Raw 26000 $(if ($name -eq 'identity-multiple') { 4 } else { 3 + $extra }) 1
+        )
     }
     $changes = ($inputs | ForEach-Object { $_.changes } | Measure-Object -Sum).Sum
     if ($name -eq 'summary-mismatch') { ++$changes }
