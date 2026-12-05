@@ -14,8 +14,13 @@ const definitions=[extract(text,'DesktopCursorObservation','struct'),
     'desktopMousePrepareCursorWake','desktopMousePopup','desktopMouseDispatchPendingFocus','desktopMouseDispatch','desktopMouseDispatchUnbound',
     'desktopMouseSilenceRemainingMs','desktopMouseDeadline']
     .map(name=>extract(text,name))];
+const pump=extract(text,'desktopMousePump').code;
+const routing=pump.match(/const bool routed=[^;]+;\s*if\(!g_desktopMouseMapper\.frame\(frame,p,[\s\S]*?\}\)\)\{/);
+assert.ok(routing,'Expected the production mapper routing inside the pump');
 fs.mkdirSync(out,{recursive:true});
-fs.writeFileSync(path.join(out,'consumer.inc'),[cursor[0],...definitions.map(x=>x.code)].join('\n'));
+const routeFixture='static bool mapFrame(const ymcc::desktopMouse::Frame& frame) {\n'+
+  'const auto& c=g_desktopMouseContext;const int p=0;\n'+routing[0]+'return false;} return true;\n}';
+fs.writeFileSync(path.join(out,'consumer.inc'),[cursor[0],...definitions.map(x=>x.code),routeFixture].join('\n'));
 const preamble=calibrationToolchainPreamble('C:/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools/VC/Auxiliary/Build/vcvars64.bat');
 const cmd=path.join(out,'compile.cmd'),exe=path.join(out,'test.exe');
 fs.writeFileSync(cmd,preamble+`cl /nologo /W4 /std:c++20 /utf-8 /EHsc /O2 /I"${out}" /I"${root}/native" /I"${root}/deps/json" "${root}/tools/desktop_mouse_first_move_selftest.cpp" /Fo"${out}/test.obj" /Fe"${exe}"\r\nexit /b %errorlevel%\r\n`);

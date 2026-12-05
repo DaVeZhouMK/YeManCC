@@ -71498,13 +71498,11 @@ static void desktopMousePump() {
             if(interest.pointing(sticks))g_desktopMouseRouteFacts.record(RouteFact::ConsumerPointerFrames);
         }
         if(observingCursor&&!interest.pointing(sticks))desktopMouseSetCursorDemand(false);
-        const bool routed=c.desktopFocusEpoch&&desktopMouseFocusCurrent(c);
-        if(!g_desktopMouseMapper.frame(frame,p,routed&&c.pointerOnly,[&](const Event& e){
-            if(routed){
-                const auto sent=desktopMouseDispatch(e,frame);
-                if(sent||e.kind==Event::Up||c.pointerOnly)return sent;
-            }
-            return desktopMouseDispatchUnbound(e,frame);
+        // Only Start menu surfaces need a bound route. Ordinary Windows
+        // delivery must not wait on active-window or mouse-capture checks.
+        const bool routed=c.pointerOnly&&c.desktopFocusEpoch&&desktopMouseFocusCurrent(c);
+        if(!g_desktopMouseMapper.frame(frame,p,routed,[&](const Event& e){
+            return routed?desktopMouseDispatch(e,frame):desktopMouseDispatchUnbound(e,frame);
         })){
             desktopMouseRecordRouteFact(RouteFact::MapperReset);
             g_desktopMouseInputActive=false;

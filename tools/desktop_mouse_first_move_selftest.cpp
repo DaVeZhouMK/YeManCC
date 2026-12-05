@@ -25,7 +25,7 @@ static ULONGLONG now=1000;
 static DWORD flags=CURSOR_SHOWING,guiFlags=0;
 static bool demand=false,gameClear=true,sourceCurrent=true,cursorKnown=true,shape=true,failSubmit=false;
 static bool menuAtSubmission=false,loseFocusAtSubmission=false,moveFocusAtSubmission=false,foregroundMatches=true;
-static unsigned reads=0,positions=0,wakes=0,firstWakes=0,guiReads=0;
+static unsigned reads=0,positions=0,wakes=0,firstWakes=0,guiReads=0,focusReads=0;
 static unsigned buttonOutputs=0;
 static POINT pos{20,20};
 static HWND active=window(1),targetWindow=window(1),originWindow=window(1),capture=nullptr,foreground=window(1);
@@ -42,13 +42,20 @@ static struct Context {bool desktop=true,pointerOnly=false,explorer=true; DWORD 
     UINT_PTR window=1; std::string foregroundClass="CabinetWClass"; unsigned desktopFocusEpoch=1;
 } g_desktopMouseContext;
 static struct Takeover { Takeover view() const{return *this;} bool owned()const{return false;} } g_desktopMouseTakeover;
-static struct Mapper { bool pointerContinuation()const{return true;} bool pointerButtonHeld()const{return false;} } g_desktopMouseMapper;
+static Event mappedEvent{Event::Move,LeftClick,2,0,true};
+static bool mappedPointerOnly=false;
+static struct Mapper {
+    bool pointerContinuation()const{return true;} bool pointerButtonHeld()const{return false;}
+    template<class Send> bool frame(const Frame&,int,bool pointerOnly,Send send) const {
+        mappedPointerOnly=pointerOnly;return send(mappedEvent)==1;
+    }
+} g_desktopMouseMapper;
 
 static void desktopMouseRecordRouteFact(RouteFact fact){if(fact==RouteFact::FirstMoveWakeSubmitted)++firstWakes;}
 static bool desktopMouseSetCursorDemand(bool wanted){const auto old=demand;demand=wanted;return old!=wanted;}
-static bool desktopMouseCurrent(){return gameClear&&foregroundMatches;}
+static bool desktopMouseCurrent(){return gameClear&&foreground!=window(9);}
 static bool desktopMouseSourceCurrent(const Frame&){return sourceCurrent;}
-static bool desktopMouseFocusCurrent(const Context&){return foregroundMatches;}
+static bool desktopMouseFocusCurrent(const Context&){++focusReads;return foregroundMatches;}
 static bool desktopMouseAuthorityCurrent(){return gameClear;}
 static bool desktopMouseYmccForeground(){return foreground==window(9);}
 static int desktopMouseSend(const Event&){++buttonOutputs;return 1;}
@@ -109,7 +116,7 @@ int main(){
         failSubmit=menuAtSubmission=loseFocusAtSubmission=moveFocusAtSubmission=false;foregroundMatches=true;
         g_desktopMousePendingFocusSince.reset();g_mousePolicyMode=1;
         g_desktopMouseCursorEvents=true;
-        reads=positions=wakes=firstWakes=guiReads=buttonOutputs=0;
+        reads=positions=wakes=firstWakes=guiReads=focusReads=buttonOutputs=0;
     };
     const auto move=[](bool positionOnly=false){guiReads=0;return desktopMouseDispatch({Event::Move,LeftClick,2,0,positionOnly},{});};
     reset(1,"CabinetWClass");
@@ -221,6 +228,28 @@ int main(){
     check(positions==61&&!wakes&&guiReads==2&&reads==3,"menu capture does not lead to per-frame wake probes");
     reset(1,"CabinetWClass");sourceCurrent=false;
     check(!unboundMove()&&!rightClick()&&!positions&&!buttonOutputs,"fallback rejects a revoked physical input source");
+
+    for(const int mode:{1,2}){
+        reset(1,"CabinetWClass");g_mousePolicyMode=mode;flags=CURSOR_SUPPRESSED;
+        capture=window(8);guiFlags=GUI_POPUPMENUMODE;
+        mappedEvent={Event::Move,LeftClick,2,0,true};
+        check(mapFrame({})&&!mappedPointerOnly&&positions==1&&!focusReads&&!guiReads&&!reads&&!wakes,
+            "ordinary click-frame motion skips foreground and menu routing in both enabled modes");
+        mappedEvent={Event::Down,RightClick,0,0,false};
+        check(mapFrame({})&&buttonOutputs==1&&!focusReads&&!guiReads,
+            "ordinary right click follows Windows capture without running the bound route");
+        mappedEvent={Event::Move,LeftClick,2,0,true};foregroundMatches=false;foreground=nullptr;
+        for(unsigned i=0;i<32;++i){now+=8;mapFrame({});}
+        check(positions==33&&!focusReads&&!guiReads,"unresolved ordinary focus does not interrupt held-stick movement");
+        foreground=window(9);
+        check(!mapFrame({})&&positions==33,"live YMCC foreground still blocks ordinary dispatch");
+        foreground=window(1);gameClear=false;
+        check(!mapFrame({})&&positions==33,"revoked output authority still blocks ordinary dispatch");
+    }
+    reset(1,"Start11");g_desktopMouseContext.pointerOnly=true;flags=CURSOR_SUPPRESSED;
+    mappedEvent={Event::Move,LeftClick,2,0,false};
+    check(mapFrame({})&&mappedPointerOnly&&positions==1&&focusReads&&guiReads&&!wakes,
+        "resolved Start11 keeps bound pointer-only routing and does not inject a wake");
 
     const auto rows=[] {return g_desktopMouseRouteFacts.firstMoveSnapshot<nlohmann::json>(now)["rows"];};
     const auto arm=[] {g_desktopMouseRouteFacts.armFirstMove(now-20,now-10,now);};
