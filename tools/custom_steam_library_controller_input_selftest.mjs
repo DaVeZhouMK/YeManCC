@@ -23,8 +23,9 @@ const steamCardFeedbackCases=[720,800].map(height=>'single-card-steam-feedback-'
 const cardSelectionCases=[720,800].map(height=>'card-selection-feedback-'+height);
 const densityCases=[720,800].map(height=>'cover-density-feedback-'+height);
 const manualScanCases=[720,800].map(height=>'manual-library-scan-feedback-'+height);
+const libraryPickerCases=['sources','manual'].flatMap(page=>[720,800].map(height=>'library-picker-ownership-'+page+'-'+height));
 const sidebarCaseNames=[[1280,720],[1280,800],[1920,1080]].map(([w,h])=>'single-card-action-row-and-controller-navigation-'+w+'x'+h).concat([...fs.readFileSync(fileURLToPath(import.meta.url),'utf8').matchAll(/await test\('([^']+)'\s*,/g)].map(match=>match[1]).filter(name=>!name.endsWith('-')));
-sidebarCaseNames.push(...editorSaveCases,...interactionCases,...scanRootCases,...steamCardFeedbackCases,...cardSelectionCases,...densityCases,...manualScanCases);
+sidebarCaseNames.push(...editorSaveCases,...interactionCases,...scanRootCases,...steamCardFeedbackCases,...cardSelectionCases,...densityCases,...manualScanCases,...libraryPickerCases);
 if(selectedSidebarCases)assert(Array.isArray(selectedSidebarCases)&&selectedSidebarCases.length>0&&new Set(selectedSidebarCases).size===selectedSidebarCases.length&&selectedSidebarCases.every(name=>sidebarCaseNames.includes(name)),'Unknown/empty/duplicate controller sidebar selection');
 const ui = process.env.YEMAN_LIBRARY_UI_DIRECTORY ? path.resolve(process.env.YEMAN_LIBRARY_UI_DIRECTORY) : path.join(repo, 'CustomSteamLibrary/workspace-ui');
 assert(ui === path.join(repo, 'CustomSteamLibrary/workspace-ui') || ui.startsWith(build + path.sep), 'UI override must be an isolated Build package');
@@ -54,13 +55,15 @@ const mock = `
       window.fixtureCalls.push(structuredClone(request));
       if(request.id===0)return;
       let result = structuredClone(window.fixtureSnapshot);
+      if(['pickDirectory','pickExecutable'].includes(request.command)&&window.fixturePickerReply)result=structuredClone(window.fixturePickerReply);
       if(request.command==='scan'&&window.fixtureManualScanReply)Object.assign(result,structuredClone(window.fixtureManualScanReply));
-      if(request.command==='removeRoot'&&!window.fixtureFailures.removeRoot) {
+      if(['addRoot','removeRoot'].includes(request.command)&&!window.fixtureFailures[request.command]) {
         const {path}=request.arguments, config=window.fixtureSnapshot.config;
-        const roots=config.roots.filter(root=>root!==path), changed=roots.length!==config.roots.length;
+        const adding=request.command==='addRoot',changed=adding!==config.roots.includes(path);
+        const roots=adding?(changed?[...config.roots,path]:config.roots):config.roots.filter(root=>root!==path);
         if(changed){config.roots=roots;config.scanRootsExplicitlyCleared=!roots.length;}
         result={dataRoot:window.fixtureSnapshot.dataRoot||'G:/Fixture/Data',
-          scanRootChange:{operation:'remove',path,changed,roots,explicitlyCleared:config.scanRootsExplicitlyCleared===true}};
+          scanRootChange:{operation:adding?'add':'remove',path,changed,roots,explicitlyCleared:config.scanRootsExplicitlyCleared===true}};
         if(window.fixtureScanRootReply)Object.assign(result,structuredClone(window.fixtureScanRootReply));
       }
       if(request.command==='rescanChangedRoots')result.dataRoot ||= 'G:/Fixture/Data';
@@ -85,6 +88,7 @@ const mock = `
       if(request.command==='updateLaunchFile'&&window.fixtureHoldLaunchUpdate){window.fixtureReleaseLaunchUpdate=complete;return;}
       if(['removeRoot','rescanChangedRoots'].includes(request.command)&&window.fixtureHoldScanRoot===request.command){window.fixtureReleaseScanRoot=complete;return;}
       if(request.command==='scan'&&window.fixtureHoldManualScan){window.fixtureReleaseManualScan=complete;return;}
+      if(['pickDirectory','pickExecutable'].includes(request.command)&&window.fixtureHoldPicker){window.fixtureReleasePicker=complete;return;}
       if(request.command==='plan'&&window.fixtureHoldPlan){(window.fixturePlanReleases||=[]).push(complete);return;}
       if(request.command==='commit'&&window.fixtureHoldCommit){(window.fixtureCommitReleases||=[]).push(complete);return;}
       if(request.command==='refreshSteamArtwork'&&window.fixtureHoldArtworkRepair){window.fixtureReleaseArtworkRepair=complete;return;}
@@ -1360,6 +1364,54 @@ try {
       });
     }
     await command('Emulation.setTouchEmulationEnabled',{enabled:false});
+    await command('Emulation.setFocusEmulationEnabled',{enabled:false});
+  }
+  if(!selectedSidebarCases||libraryPickerCases.some(name=>selectedSidebarCases.includes(name))){
+    await command('Emulation.setFocusEmulationEnabled',{enabled:true});
+    for(const name of libraryPickerCases){
+      if(selectedSidebarCases&&!selectedSidebarCases.includes(name))continue;
+      const height=Number(name.split('-').at(-1)), sources=name.includes('-sources-');
+      await command('Emulation.setDeviceMetricsOverride',{width:1280,height,deviceScaleFactor:1,mobile:false});
+      await test(name,`
+        if(editorOpen())closeEdit();
+        steamAddNotices.length=0;if(activeWorkspaceModal()===$('#steam-add-notice-modal'))closeSteamAddNotice();
+        const action=key=>{lastDirectionalActionAt=0;controllerBackLastAt=0;const e=new CustomEvent('workspace-action',{detail:key});e.ymccFeedback=0;window.dispatchEvent(e);return e.ymccFeedback;};
+        const count=command=>fixtureCalls.filter(call=>call.command===command).length;
+        const [page,id,pick,save,path]=${sources} ? ['sources','pick-root-button','pickDirectory','addRoot','G:/Fixture/Selected']
+          : ['manual','pick-game-button','pickExecutable','addGame','G:/Fixture/Games/Chosen/game.exe'];
+        {
+          const button=$('#'+id),other=page==='sources'?'manual':'sources';
+          const stage=async(reply={cancelled:false,path})=>{
+            fixtureSnapshot.dataRoot='G:/Fixture/Picker';fixtureSnapshot.config.roots=['G:/Fixture/Games'];
+            applyLibrarySnapshot(structuredClone(fixtureSnapshot));librarySidebarPage(page);await frames();
+            fixtureCalls.length=0;fixtureFailures={};window.fixturePickerReply=reply;window.fixtureHoldPicker=true;window.fixtureReleasePicker=null;
+          };
+          const open=()=>{
+            check(document.activeElement===button,'Wrong picker entry focus');
+            check(action('accept')===0&&count(pick)===1,'A did not open one picker silently');
+          };
+          const release=async()=>{await waitFor(()=>window.fixtureReleasePicker);fixtureReleasePicker();await waitFor(()=>!libraryPathPickerOwner);await frames();};
+          await stage();open();librarySidebarPage(other);librarySidebarPage(page);await release();
+          check(count(save)===0,'Stale '+pick+' reply wrote config after leaving and returning');
+          await stage();open();
+          const cover=askConfirm('Fixture cover','Retire pending picker');await frames();
+          closeConfirm(false);check(await cover===false,'Picker accepted the cover');await release();
+          check(count(save)===0,'Covered '+pick+' reply wrote config');
+          await stage({cancelled:true});open();await release();check(count(save)===0,'Cancelled picker wrote config');
+          await stage({cancelled:false,path:{invalid:true}});open();await release();check(count(save)===0,'Invalid path wrote config');
+          await stage();open();applyLibrarySnapshot({...structuredClone(fixtureSnapshot),dataRoot:'G:/Fixture/Other'});
+          await release();check(count(save)===0,'Picker from a different data root wrote config');
+          await stage();open();applyLibrarySnapshot({...structuredClone(fixtureSnapshot),readOnly:true});
+          await release();check(count(save)===0,'Read-only root admitted the picker write');
+          await stage();open();action('accept');check(count(pick)===1,'Repeated A opened a second picker');
+          window.dispatchEvent(new Event('blur'));window.dispatchEvent(new Event('focus'));
+          await release();check(count(save)===1,'An owned picker focus round trip lost a valid selection');
+          check(fixtureCalls.find(call=>call.command===save).arguments.path===path,'A different path was submitted');
+          if(page==='sources')check(count('rescanChangedRoots')===1,'Accepted directory did not start its original rescan');
+        }
+        delete window.fixturePickerReply;delete window.fixtureHoldPicker;delete window.fixtureReleasePicker;
+      `);
+    }
     await command('Emulation.setFocusEmulationEnabled',{enabled:false});
   }
   if(!selectedSidebarCases||scanRootCases.some(name=>selectedSidebarCases.includes(name))){

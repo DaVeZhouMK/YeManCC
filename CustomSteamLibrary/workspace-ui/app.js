@@ -372,6 +372,7 @@ function openWorkspaceDropdown(state, fromGamepad = false, initialDirection = 0)
   state.open = true;
   libraryEditorSaveFeedback=null;
   manualScanFeedback=null;
+  retireLibraryPathPicker();
   const revision = state.openRevision = (state.openRevision || 0) + 1;
   openWorkspaceDropdownState = state;
   state.wrapper.classList.add('is-open');
@@ -4615,15 +4616,23 @@ $('#page-select-all').addEventListener('click', event => applyLibrarySelection(e
 $('#page-invert-selection').addEventListener('click', event => applyLibrarySelection(event, () => setPageSelection('invert')));
 $('#directory-settings-toggle').addEventListener('click', event => { if(librarySidebarState()){librarySidebarPageClick('sources',event,event.currentTarget);return;}const panel = $('#directory-settings-panel'); if (!panel) return; const open = panel.classList.toggle('hidden') === false; if (open) closeLibraryMenuPanels('directory-settings-panel'); $('#directory-settings-toggle').setAttribute('aria-expanded', String(open)); });
 $('#manual-game-settings-toggle').addEventListener('click', event => { if(librarySidebarState()){librarySidebarPageClick('manual',event,event.currentTarget);return;}const panel = $('#manual-game-panel'); if (!panel) return; const open = panel.classList.toggle('hidden') === false; if (open) closeLibraryMenuPanels('manual-game-panel'); $('#manual-game-settings-toggle').setAttribute('aria-expanded', String(open)); });
-async function pickAndAddLibraryPath(command, addCommand, busyTitle, busyDetail, successMessage) {
-  if (libraryPathPickerOwner && steamActionContextCurrent(libraryPathPickerOwner)) return;
-  const context = captureSteamActionContext();libraryPathPickerOwner = context;
+function retireLibraryPathPicker() {
+  if (libraryPathPickerOwner) libraryPathPickerOwner.retired = true;
+}
+async function pickAndAddLibraryPath(target, page, command, addCommand, busyTitle, successMessage) {
+  const available = () => librarySidebarState()?.page === page && !document.hidden && snapshot.readOnly !== true &&
+    workspaceInputTarget(target) && !activeWorkspaceModal() && !workspaceDropdownCurrent(openWorkspaceDropdownState);
+  if (libraryPathPickerOwner || !available()) return;
+  const owner = {context:captureSteamActionContext(),retired:false,picking:true};
+  libraryPathPickerOwner = owner;
+  const current = () => libraryPathPickerOwner === owner && !owner.retired && steamActionContextCurrent(owner.context) && available();
   try {
     const result = await invoke(command);
-    if (libraryPathPickerOwner !== context || !steamActionContextCurrent(context) || result?.cancelled || !result?.path) return;
+    if (!current() || result?.cancelled !== false || typeof result.path !== 'string' || !result.path.trim()) return;
+    owner.picking = false;
     return await runBusy(addCommand, busyTitle, result.path, { path: result.path }, successMessage);
-  } catch (error) { if (libraryPathPickerOwner === context && steamActionContextCurrent(context)) showError(error, libraryNotice); }
-  finally { if (libraryPathPickerOwner === context) libraryPathPickerOwner = null; }
+  } catch (error) { if (current()) showError(error, libraryNotice); }
+  finally { if (libraryPathPickerOwner === owner) libraryPathPickerOwner = null; }
 }
 const scanLibraryButton = document.createElement('button');
 scanLibraryButton.id = 'scan-library-button';
@@ -4667,8 +4676,8 @@ async function startManualLibraryScan(target, withFeedback) {
   }
 }
 scanLibraryButton.addEventListener('click', event => startManualLibraryScan(scanLibraryButton,workspaceTouchFeedback(event,scanLibraryButton)));
-$('#pick-root-button').addEventListener('click', () => pickAndAddLibraryPath('pickDirectory', 'addRoot', '正在添加扫描目录', '正在保存所选文件夹并扫描游戏库。', '扫描目录已保存。'));
-$('#pick-game-button').addEventListener('click', () => pickAndAddLibraryPath('pickExecutable', 'addGame', '正在手动加入游戏', '正在读取所选 EXE 所在的游戏目录。', '游戏已加入，自动规则不会覆盖。'));
+$('#pick-root-button').addEventListener('click', event => pickAndAddLibraryPath(event.currentTarget, 'sources', 'pickDirectory', 'addRoot', '正在添加扫描目录', '扫描目录已保存。'));
+$('#pick-game-button').addEventListener('click', event => pickAndAddLibraryPath(event.currentTarget, 'manual', 'pickExecutable', 'addGame', '正在手动加入游戏', '游戏已加入，自动规则不会覆盖。'));
 const steamAddNotices = [];
 let steamAddNoticeReturnFocus = null;
 function showSteamAddNotice(message, error = false, dataRoot = normalizedUiPath(snapshot.dataRoot), title = error ? '加入 Steam 未完成' : '加入 Steam') {
@@ -5286,11 +5295,12 @@ function resumeSilentRefresh(){
   else if(silentRenderPending)renderSilentSnapshot();
 }
 window.addEventListener('focus',resumeSilentRefresh);
-document.addEventListener('visibilitychange',()=>{if(document.hidden){libraryPlaybackFeedback=null;libraryEditorSaveFeedback=null;libraryScanRootRemovalFeedback=null;manualScanFeedback=null;librarySteamCardCommitFeedback=null;if(editLaunchMenu)editLaunchMenu.feedback=null;suspendCardOperationState();cancelEditReturnFocus();}resumeSilentRefresh();});
+document.addEventListener('visibilitychange',()=>{if(document.hidden){retireLibraryPathPicker();libraryPlaybackFeedback=null;libraryEditorSaveFeedback=null;libraryScanRootRemovalFeedback=null;manualScanFeedback=null;librarySteamCardCommitFeedback=null;if(editLaunchMenu)editLaunchMenu.feedback=null;suspendCardOperationState();cancelEditReturnFocus();}resumeSilentRefresh();});
 document.addEventListener('focusin',()=>{
   if(libraryEditorSaveFeedback&&!editorSaveFeedbackCurrent())libraryEditorSaveFeedback=null;
   if(librarySteamCardCommitFeedback&&!steamCardCommitInputCurrent(librarySteamCardCommitFeedback))librarySteamCardCommitFeedback=null;
   if(manualScanFeedback&&activeWorkspaceModal())manualScanFeedback=null;
+  if(libraryPathPickerOwner?.picking&&!libraryPathPickerOwner.retired&&activeWorkspaceModal())retireLibraryPathPicker();
   if(editLaunchMenu?.busy&&editLaunchMenu.feedback&&activeWorkspaceModal()!==$('#edit-launch-modal'))editLaunchMenu.feedback=null;
 });
 window.addEventListener('blur',()=>{
@@ -5307,6 +5317,7 @@ window.addEventListener('blur',()=>{
   refreshAfterScrapeTimer=0;
 });
 window.addEventListener('pagehide',()=>{
+  retireLibraryPathPicker();
   manualScanFeedback=null;
   libraryPlaybackFeedback=null;
   libraryEditorSaveFeedback=null;
@@ -6305,7 +6316,7 @@ function librarySidebarCurrentGame(){
 function librarySidebarPage(page='library',restore=true){
  const state=librarySidebarState();if(!state)return;
  const previous=state.page;state.page=page;
- if(previous!==page){libraryScanRootRemovalFeedback=null;manualScanFeedback=null;}
+ if(previous!==page){retireLibraryPathPicker();libraryScanRootRemovalFeedback=null;manualScanFeedback=null;}
  const management=$('#library-management-page'),main=$('#library-main-page');
  main.classList.toggle('hidden',page!=='library');management.classList.toggle('hidden',page==='library');
  for(const [id,kind] of [['directory-settings-panel','sources'],['manual-game-panel','manual']])$('#'+id).classList.toggle('hidden',page!==kind);
