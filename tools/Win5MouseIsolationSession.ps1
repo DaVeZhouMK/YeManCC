@@ -4,8 +4,9 @@ param(
     [Parameter(ParameterSetName='Capture')][ValidateRange(30,180)][int]$Duration=120,
     [Parameter(ParameterSetName='Capture')][int]$NativeProcessId,
     [Parameter(ParameterSetName='Capture')][string]$OutputRoot=$env:TEMP,
+    [Parameter(ParameterSetName='Capture')][switch]$ExitCheck,
     [Parameter(Mandatory, ParameterSetName='Read')][string]$SessionDirectory,
-    [Parameter(Mandatory, ParameterSetName='Read')][string]$LogZip,
+    [Parameter(ParameterSetName='Read')][string]$LogZip,
     [string]$PackageDirectory=(Split-Path (Split-Path $PSScriptRoot))
 )
 $ErrorActionPreference='Stop'
@@ -13,15 +14,13 @@ $ErrorActionPreference='Stop'
 function Require([bool]$Condition,[string]$Reason){if(!$Condition){throw $Reason}}
 function Read-JsonFile([string]$Path){Get-Content -LiteralPath $Path -Raw -Encoding UTF8 | ConvertFrom-Json}
 function Is-Unsigned($Value){($Value -is [int] -or $Value -is [long] -or $Value -is [uint64]) -and $Value -ge 0}
-function Get-ProcessIdentity([int]$Id){
-    $process=Get-Process -Id $Id -ErrorAction Stop
-    try {
-        Require (!$process.HasExited -and !!$process.Path) 'native-process-path-unavailable'
-        $birth=[string]$process.StartTime.ToUniversalTime().ToFileTimeUtc()
-        $hash=(Get-FileHash -LiteralPath $process.Path -Algorithm SHA256).Hash
-        Require (!$process.HasExited) 'native-process-exited-during-check'
-        [pscustomobject]@{pid=$process.Id;birth=$birth;exeSha256=$hash;path=$process.Path}
-    } finally {$process.Dispose()}
+function Get-ProcessIdentity([Diagnostics.Process]$Process){
+    Require (!$Process.HasExited -and !!$Process.Path) 'native-process-path-unavailable'
+    $path=$Process.Path
+    $birth=[string]$Process.StartTime.ToUniversalTime().ToFileTimeUtc()
+    $hash=(Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash
+    Require (!$Process.HasExited) 'native-process-exited-during-check'
+    [pscustomobject]@{pid=$Process.Id;birth=$birth;exeSha256=$hash;path=$path}
 }
 function Same-Process($A,$B){
     $A.pid -eq $B.pid -and [string]$A.birth -ceq [string]$B.birth -and
@@ -74,49 +73,76 @@ public static class Win5MouseSessionClock {
             $NativeProcessId=$matches[0].Id
         } finally {foreach($match in $matches){$match.Dispose()}}
     }
-    $start=Get-ProcessIdentity $NativeProcessId
-    Require ($start.exeSha256 -eq $hash) 'Different YeManCC.exe. Exit the old process and start the EXE from this test package.'
-    $folder=Join-Path (Get-Item -LiteralPath $OutputRoot).FullName ('ymcc-session-'+[guid]::NewGuid().ToString('N'))
-    $null=New-Item -ItemType Directory -Path $folder
-    Write-Host "Session directory: $folder"
-    $before=Get-ClockAnchor
-    & (Join-Path $crossing 'Measure-Win5MouseCrossing.ps1') -Backend $Backend -Duration $Duration -OutputRoot $folder
-    $after=Get-ClockAnchor
-    $end=Get-ProcessIdentity $NativeProcessId
-    Require (Same-Process $start $end) 'native-process-or-exe-changed-during-capture'
-    $captures=@(Get-ChildItem -LiteralPath $folder -Directory -Filter 'ymcc-cross-*')
-    Require ($captures.Count -eq 1) 'expected-one-capture-directory'
-    $phases=Read-JsonFile (Join-Path $captures[0].FullName 'phases.json')
-    Require ($phases.status -ceq 'CROSSING_CAPTURED') 'capture-incomplete'
-    [ordered]@{schema=1;nativeBuildId=$package.nativeBuildId;commit=$package.commit;backend=$Backend;
-        nativeProcess=$start;nativeProcessAfter=$end;before=$before;after=$after;capture=$captures[0].Name} |
-        ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $folder 'session.json') -Encoding UTF8
-    Write-Host 'Capture completed. Export YMCC logs before closing this same YMCC process.'
+    Require (!$ExitCheck -or ($Backend -ceq 'ymcc' -and $Duration -ge 60)) 'ExitCheck requires YMCC and at least 60 seconds.'
+    $process=Get-Process -Id $NativeProcessId -ErrorAction Stop
+    try {
+        # Retain the same kernel process handle through capture, including after exit.
+        $null=$process.Handle
+        $start=Get-ProcessIdentity $process
+        Require ($start.exeSha256 -eq $hash) 'Different YeManCC.exe. Exit the old process and start the EXE from this test package.'
+        $folder=Join-Path (Get-Item -LiteralPath $OutputRoot).FullName ('ymcc-session-'+[guid]::NewGuid().ToString('N'))
+        $null=New-Item -ItemType Directory -Path $folder
+        Write-Host "Session directory: $folder"
+        $before=Get-ClockAnchor
+        $captureArgs=@{Backend=$Backend;Duration=$Duration;OutputRoot=$folder}
+        if($ExitCheck){$captureArgs.ExitProcess=$process}
+        & (Join-Path $crossing 'Measure-Win5MouseCrossing.ps1') @captureArgs
+        $after=Get-ClockAnchor
+        $captures=@(Get-ChildItem -LiteralPath $folder -Directory -Filter 'ymcc-cross-*')
+        Require ($captures.Count -eq 1) 'expected-one-capture-directory'
+        $phases=Read-JsonFile (Join-Path $captures[0].FullName 'phases.json')
+        Require ($phases.status -ceq 'CROSSING_CAPTURED') 'capture-incomplete'
+        $session=[ordered]@{schema=1;nativeBuildId=$package.nativeBuildId;commit=$package.commit;backend=$Backend;
+            nativeProcess=$start;before=$before;after=$after;capture=$captures[0].Name}
+        if($ExitCheck){
+            Require ($phases.scenario -ceq 'exit' -and $phases.nativeExit.pid -eq $start.pid -and
+                $process.HasExited -and $process.ExitCode -eq 0) 'exit-not-confirmed-for-held-process'
+            $session.schema=2
+        } else {
+            $end=Get-ProcessIdentity $process
+            Require (Same-Process $start $end) 'native-process-or-exe-changed-during-capture'
+            $session.nativeProcessAfter=$end
+        }
+        $session | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $folder 'session.json') -Encoding utf8
+        if(!$ExitCheck){Write-Host 'Capture completed. Export YMCC logs before closing this same YMCC process.'}
+    } finally {$process.Dispose()}
     return
 }
 
 $session=Read-JsonFile (Join-Path $SessionDirectory 'session.json')
-Require ($session.schema -eq 1 -and $session.nativeBuildId -ceq $package.nativeBuildId -and $session.commit -ceq $package.commit -and
+$exitScenario=$session.schema -eq 2
+Require ($session.schema -in @(1,2) -and $session.nativeBuildId -ceq $package.nativeBuildId -and $session.commit -ceq $package.commit -and
     $session.capture -cmatch '^ymcc-cross-(ymcc|joyxoff)-[a-f0-9]{32}$' -and $session.backend -cin @('ymcc','joyxoff') -and
     (Is-Unsigned $session.nativeProcess.pid) -and $session.nativeProcess.pid -gt 0 -and
     [string]$session.nativeProcess.birth -cmatch '^[1-9][0-9]{0,18}$' -and !!$session.nativeProcess.path -and
-    $session.nativeProcess.exeSha256 -eq $hash -and (Same-Process $session.nativeProcess $session.nativeProcessAfter)) 'session-package-or-process-mismatch'
+    $session.nativeProcess.exeSha256 -eq $hash -and
+    (($exitScenario -and $session.backend -ceq 'ymcc') -or (!$exitScenario -and (Same-Process $session.nativeProcess $session.nativeProcessAfter)))) 'session-package-or-process-mismatch'
 $capture=Join-Path $SessionDirectory $session.capture
 $observation=& (Join-Path $crossing 'Read-Win5MouseCrossing.ps1') -CaptureDirectory $capture | ConvertFrom-Json
 Require ($observation.status -ceq 'CAPTURE_PARSED' -and $observation.backend -ceq $session.backend -and
-    $observation.expectedNativeBuild -ceq $package.nativeBuildId) 'crossing-capture-mismatch'
-$native=& (Join-Path $offline 'Read-Win5MouseLog.ps1') -LogZip $LogZip | ConvertFrom-Json
-Require ($native.exportExeMatches -eq $true -and $native.expectedCommit -ceq $package.commit -and
-    $native.pid -eq $session.nativeProcess.pid -and [string]$native.writerProcessCreation100ns -ceq [string]$session.nativeProcess.birth) 'log-is-not-from-the-captured-process'
-
+    $observation.expectedNativeBuild -ceq $package.nativeBuildId) "crossing-capture-mismatch: $($observation.reason)"
 foreach($anchor in @($session.before,$session.after)){
     Require ((Is-Unsigned $anchor.low) -and (Is-Unsigned $anchor.high) -and (Is-Unsigned $anchor.utcMs) -and
         $anchor.high -ge $anchor.low -and ($anchor.high-$anchor.low) -le 50) 'invalid-clock-anchor'
 }
 $before=$observation.phases.'before-off'
 $auto=$observation.phases.'desktop-auto'
-$after=$observation.phases.'after-off'
+$finalPhase=if($exitScenario){'after-exit'}else{'after-off'}
+$after=$observation.phases.$finalPhase
+Require (($observation.scenario -ceq 'exit') -eq $exitScenario) 'session-crossing-scenario-mismatch'
 Require ($session.before.high -le $before.startTick -and $session.after.low -ge $after.endTick) 'phases-outside-session-anchors'
+if($exitScenario){
+    Require (!$LogZip -and $observation.nativeExit.pid -eq $session.nativeProcess.pid) 'exit-session-process-or-arguments-mismatch'
+    [ordered]@{status='SAME_PROCESS_EXIT_CAPTURE';commit=$package.commit;pid=$session.nativeProcess.pid;nativeExit=$observation.nativeExit;
+        xinput=$observation.xinput;rawInput=$observation.rawInput;phases=$observation.phases;operatorObservation=$observation.operatorObservation;
+        physicalIdentity='NOT_BOUND';externalSuppression='NOT_DETERMINED';physicalReturn='NOT_DETERMINED';
+        scope='External samples after observed process exit. Provider state, physical identity and return latency are not verified.'} | ConvertTo-Json -Depth 10
+    return
+}
+Require (!!$LogZip) 'Off capture requires a same-process LogZip.'
+$native=& (Join-Path $offline 'Read-Win5MouseLog.ps1') -LogZip $LogZip | ConvertFrom-Json
+Require ($native.exportExeMatches -eq $true -and $native.expectedCommit -ceq $package.commit -and
+    $native.pid -eq $session.nativeProcess.pid -and [string]$native.writerProcessCreation100ns -ceq [string]$session.nativeProcess.birth) 'log-is-not-from-the-captured-process'
 $op=Read-ExportOperation $LogZip
 $exportTick=0L
 Require ($op.schema -eq 1 -and $op.writerPid -eq $native.pid -and

@@ -84,4 +84,48 @@ foreach($case in $cases){
 }
 $wrongExe=& $shell -NoProfile -File $subject -Backend ymcc -NativeProcessId $PID -PackageDirectory $package 2>&1
 if(!$LASTEXITCODE -or ($wrongExe -join "`n") -notmatch 'Different YeManCC.exe'){throw "Wrong-EXE capture gate was not enforced: $wrongExe"}
-"WIN5_MOUSE_ISOLATION_SESSION_SELFTEST PASS ($($cases.Count+1)/$($cases.Count+1); no controller I/O)"
+$exitCases=@(
+    @{name='exit-quiet';expected='NO_ACTIVE_STATE_IN_AUTO_WITH_BEFORE_AND_AFTER_EXIT_CONTROLS'},
+    @{name='exit-no-return';crossing='no-return';expected='NO_UNIQUE_BEFORE_AND_AFTER_EXIT_GESTURE_CONTROLS'},
+    @{name='exit-raw-leak';crossing='raw-leak';expected='NO_ACTIVE_STATE_IN_AUTO_WITH_BEFORE_AND_AFTER_EXIT_CONTROLS';raw='CHANGED_GAME_HID_REPORTS_IN_AUTO'},
+    @{name='exit-wrong-process';pid=801;reject='exit-session-process-or-arguments-mismatch'},
+    @{name='exit-after-window';terminal=22500;reject='invalid-exit-observation'},
+    @{name='exit-not-alive-after-auto';alive=17800;reject='invalid-exit-observation'},
+    @{name='exit-nonzero';exitCode=1;reject='invalid-exit-observation'},
+    @{name='exit-labelled-off-capture';wrongScenario=$true;reject='session-crossing-scenario-mismatch'}
+)
+foreach($case in $exitCases){
+    $dir=Join-Path $OutputDirectory $case.name
+    $null=New-Item -ItemType Directory -Path $dir
+    $crossDir=Join-Path $dir $capture
+    Copy-Item -LiteralPath (Join-Path $crossings ($case.crossing ?? 'quiet')) -Destination $crossDir -Recurse
+    $markerPath=Join-Path $crossDir 'phases.json'
+    $p=Get-Content -LiteralPath $markerPath -Raw | ConvertFrom-Json -AsHashtable
+    if(!$case.wrongScenario){
+        $p.scenario='exit'
+        $p.phases[2].name='after-exit'
+        $p.nativeExit=@{pid=($case.pid ?? 800);lastObservedAliveTick=($case.alive ?? 18100);
+            observedExitedTick=($case.terminal ?? 19800);exitCode=($case.exitCode ?? 0)}
+    }
+    $p | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $markerPath -Encoding utf8
+    @{schema=2;nativeBuildId=$build;commit=$commit;backend='ymcc';nativeProcess=$identity;
+        before=@{low=898;high=900;utcMs=$base+900};after=@{low=32000;high=32002;utcMs=$base+32000};capture=$capture} |
+        ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $dir 'session.json') -Encoding utf8
+    $actual=& $shell -NoProfile -File $subject -SessionDirectory $dir -PackageDirectory $package 2>&1
+    $code=$LASTEXITCODE
+    $actual | Set-Content -LiteralPath (Join-Path $dir 'readback.txt') -Encoding utf8
+    $text=$actual -join [Environment]::NewLine
+    if($case.reject){
+        if(!$code -or $text -notmatch [regex]::Escape($case.reject)){throw "Did not reject $($case.name): $actual"}
+        continue
+    }
+    if($code){throw "Reader failed $($case.name): $actual"}
+    $result=$text | ConvertFrom-Json
+    if($result.status -cne 'SAME_PROCESS_EXIT_CAPTURE' -or $result.xinput -cne $case.expected -or
+        $result.physicalReturn -cne 'NOT_DETERMINED' -or $result.physicalIdentity -cne 'NOT_BOUND' -or
+        ($case.raw -and $result.rawInput -cne $case.raw)){
+        throw "Unexpected exit readback $($case.name): $actual"
+    }
+}
+$total=$cases.Count+$exitCases.Count+1
+"WIN5_MOUSE_ISOLATION_SESSION_SELFTEST PASS ($total/$total; no controller I/O)"
