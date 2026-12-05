@@ -3,6 +3,7 @@
 #include <windows.h>
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cwchar>
 #include <iostream>
 #include <optional>
@@ -10,6 +11,7 @@
 #include "desktop_mouse_diagnostics.h"
 
 namespace ymcc::desktopMouse {
+constexpr std::uint64_t InputSilenceLimitMs=400;
 enum Action { LeftClick, RightClick, MiddleClick };
 struct Event {enum Kind { Move, Wheel, Down, Up }; Kind kind; Action action; int x,y; bool positionOnly;};
 struct Frame {bool fresh(ULONGLONG)const{return true;}};
@@ -30,6 +32,9 @@ static std::atomic<int> g_mousePolicyMode{1};
 static std::atomic<bool> g_desktopMouseCursorEvents{true};
 static std::atomic<std::uint64_t> g_desktopMouseCursorEpoch{1};
 static std::optional<ULONGLONG> g_desktopMousePendingFocusSince;
+static bool g_desktopMouseInputActive=false;
+static std::atomic<bool> g_desktopMouseFeeding{true};
+static std::atomic<std::uint64_t> g_desktopMouseLastHeldSeen{0};
 static struct Context {bool desktop=true,pointerOnly=false,explorer=true; DWORD pid=42;
     UINT_PTR window=1; std::string foregroundClass="CabinetWClass"; unsigned desktopFocusEpoch=1;
 } g_desktopMouseContext;
@@ -156,6 +161,15 @@ int main(){
     check(move()&&positions==2&&g_desktopMousePendingFocusSince==original,"another foreground change does not renew the movement grace");
     ++now;
     check(!move()&&positions==2&&!wakes,"unknown foreground motion ends at the original grace deadline");
+    using Clock=std::chrono::steady_clock;
+    check(desktopMouseDeadline()==Clock::time_point::max(),"spent foreground grace cannot spin the idle mouse worker");
+    g_desktopMouseInputActive=true;
+    g_desktopMouseLastHeldSeen.store(now);
+    const auto earliestSilenceDeadline=Clock::now()+std::chrono::milliseconds(InputSilenceLimitMs);
+    const auto deadline=desktopMouseDeadline();
+    check(deadline>=earliestSilenceDeadline&&deadline!=Clock::time_point::max(),
+        "spent foreground grace keeps the real active-input watchdog deadline");
+    g_desktopMouseInputActive=false;
     reset(1,"CabinetWClass");moveFocusAtSubmission=true;
     check(move()&&positions==1&&!wakes&&g_desktopMousePendingFocusSince==now,
         "foreground movement during cursor wake preparation becomes position-only");

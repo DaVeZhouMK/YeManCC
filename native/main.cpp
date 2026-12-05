@@ -71351,13 +71351,7 @@ static std::uint64_t desktopMouseSilenceRemainingMs() {
 
 static std::chrono::steady_clock::time_point desktopMouseDeadline() {
     using Clock=std::chrono::steady_clock;
-    if(g_desktopMousePendingFocusSince){
-        const auto now=GetTickCount64();
-        const auto end=*g_desktopMousePendingFocusSince+ymcc::mousePolicy::ForegroundTransientGraceMs;
-        const auto remaining=end>now?end-now:0;
-        const auto input=g_desktopMouseInputActive?desktopMouseSilenceRemainingMs():remaining;
-        return Clock::now()+std::chrono::milliseconds(std::min(input,remaining));
-    }
+    // Focus grace is checked on dispatch; its expiry does not need a wakeup.
     if(!g_desktopMouseInputActive||!g_desktopMouseFeeding.load(std::memory_order_acquire))
         return Clock::time_point::max();
     return Clock::now()+std::chrono::milliseconds(desktopMouseSilenceRemainingMs());
