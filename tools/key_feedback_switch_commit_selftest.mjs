@@ -19,6 +19,7 @@ const sleepProtectionOnly = process.argv.includes('--sleep-protection-only');
 const fanFeedbackOnly = process.argv.includes('--fan-feedback-only');
 const outputFeedbackOnly = process.argv.includes('--output-feedback-only');
 const receiptLayerOnly = process.argv.includes('--receipt-layer-only');
+const feedbackTiersOnly = process.argv.includes('--feedback-tiers-only');
 const rtssFeedbackOnly = process.argv.includes('--rtss-feedback-only');
 const wallpaperPositionOnly = process.argv.includes('--wallpaper-position-only');
 const dropdownOwnerCase = process.argv.find(arg => arg.startsWith('--dropdown-owner='))?.slice('--dropdown-owner='.length);
@@ -249,6 +250,20 @@ const mocks = {
     export const getSettingsRecoveryState=()=>({status:'ready'});
     export async function updateSettings(update){await window.fixture.effect('settings');update({ui:window.fixture.settings});}
     export async function updateSettingsWithReceipt(update,select){await updateSettings(update);return structuredClone(select({ui:window.fixture.settings}));}
+    export async function saveKeyFeedbackLevel(channel,expected,level){
+      const f=window.fixture;
+      await f.effect('settings');
+      const stored=f.settings.keyFeedback||={};
+      const {sound=true,volume=100,soundIntensity=1,vibration=false,intensity=1}=stored;
+      const live={sound,volume,soundIntensity,vibration,intensity};
+      const tier=channel==='sound'?'soundIntensity':'intensity';
+      if(live[channel]!==expected[channel]||live[tier]!==expected[tier]||(channel==='sound'&&volume!==expected.volume))
+        return {conflict:true,policy:live};
+      const policy={...live,[channel]:level>=0};
+      if(level>=0){policy[tier]=level;if(channel==='sound'&&volume===0)policy.volume=100;}
+      for(const key of Object.keys(live))if(live[key]!==policy[key])stored[key]=policy[key];
+      return {conflict:false,policy};
+    }
     export async function saveSettingsSection(_name,patch){await window.fixture.effect('settings');Object.assign(window.fixture.settings,patch)}
     export async function saveFanBootPreference(expected,enabled){
       if(expected===enabled)return {changed:false,enabled};
@@ -493,6 +508,7 @@ try {
     if (fanFeedbackOnly && !/^fan(?:&|$)/.test(pageName)) return;
     if (outputFeedbackOnly && !/^output(?:&|$)/.test(pageName)) return;
     if (receiptLayerOnly && pageName !== 'receipt-layer') return;
+    if (feedbackTiersOnly && !/^feedback(?:&|$)/.test(pageName)) return;
     if (rtssFeedbackOnly && pageName !== 'rtss') return;
     if (wallpaperPositionOnly && pageName !== 'wallpaper') return;
     if (dropdownOwnerCase && pageName !== 'dropdown-owner&case='+dropdownOwnerCase) return;
@@ -1966,14 +1982,15 @@ try {
     assert.deepEqual(await page.evaluate(()=>window.fixture.actions),['tab']);
     assert.deepEqual(await sounds(),[]);
   });
-  for (const [loaded, latest, output] of [[0,40,52],[40,0,130]]) {
-    await check('Sound tier preserves the current gain at save '+loaded+' → '+latest, 'feedback&base='+loaded, async () => {
+  for (const [loaded, latest] of [[0,40],[40,0]]) {
+    await check('Sound tier rejects a concurrent gain edit '+loaded+' → '+latest, 'feedback&base='+loaded, async () => {
       await set({hold:'settings'});
       await choose('声音强度','重'); await waitHeld();
       await page.evaluate(volume=>{window.fixture.settings.keyFeedback.volume=volume;},latest);
       await release();
-      assert.equal((await policy(1)).volume,output);
-      assert.equal(await page.evaluate(()=>window.fixture.settings.keyFeedback.volume),latest||100);
+      assert.equal((await policy(1)).volume,latest);
+      assert.equal(await page.evaluate(()=>window.fixture.settings.keyFeedback.volume),latest);
+      assert.match(await page.locator('.key-feedback-error').textContent(),/已在别处更改/);
       assert.deepEqual(await sounds(),[]);
     });
   }

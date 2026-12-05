@@ -1387,6 +1387,14 @@ async function settingsControlsFeedback(page,input,expected){
   assert.deepEqual(await sounds(),[]);
 
   await diagnosticControlsFeedback(page,input,expected);
+  await keyFeedbackTierControls(page,input,expected);
+}
+async function keyFeedbackTierControls(page,input,expected){
+  const fixture=patch=>page.evaluate(patch=>Object.assign(window.__settingsFeedback,patch),patch);
+  const clear=()=>page.evaluate(()=>{window.__sectionFeedback.sounds.length=0;});
+  const sounds=()=>page.evaluate(()=>window.__sectionFeedback.sounds.slice());
+  const active=control=>control.evaluate(el=>el===document.activeElement);
+  const appearance=page.locator('[data-settings-section="appearance"]');
   const device=page.locator('[data-settings-section="device"]');
   await device.focus();
   assert.deepEqual(await input('confirm'),expected('InnerTabs'));
@@ -1420,9 +1428,9 @@ async function settingsControlsFeedback(page,input,expected){
     await page.waitForFunction(n=>window.__sectionFeedback.policies.length===n,n);
     return page.evaluate(()=>window.__sectionFeedback.policies.at(-1));
   };
-  await fixture({latePolicyDelta:{vibration:true,intensity:0,volume:33,future:{keep:42}}});
+  await fixture({latePolicyDelta:{vibration:true,intensity:0,future:{keep:42}}});
   await clear();await sound.tap();await page.getByRole('option',{name:'重',exact:true}).tap();
-  assert.deepEqual(await nextPolicy(1),{sound:true,volume:43,vibration:true,intensity:0,document:'section-feedback',revision:1});
+  assert.deepEqual(await nextPolicy(1),{sound:true,volume:130,vibration:true,intensity:0,document:'section-feedback',revision:1});
   assert.match(await vibration.textContent(),/轻/);
   assert.deepEqual(await sounds(),[]);
   await menuClosed();
@@ -1433,13 +1441,13 @@ async function settingsControlsFeedback(page,input,expected){
   assert.deepEqual(await input('nav-down'),expected('BasicNav'));
   assert.equal(await active(option('重')),true);
   assert.deepEqual(await input('confirm',undefined,true),[]);
-  assert.deepEqual(await nextPolicy(2),{sound:true,volume:43,vibration:true,intensity:2,document:'section-feedback',revision:2});
+  assert.deepEqual(await nextPolicy(2),{sound:true,volume:130,vibration:true,intensity:2,document:'section-feedback',revision:2});
   assert.deepEqual(await page.evaluate(()=>window.__sectionFeedback.confirms),[],'Neither the opener nor the teleported option may preview vibration');
-  assert.deepEqual(await page.evaluate(()=>window.__settingsFeedback.policyFields),[['sound','soundIntensity'],['intensity']]);
+  assert.deepEqual(await page.evaluate(()=>window.__settingsFeedback.policyFields),[['soundIntensity'],['intensity']]);
   assert.deepEqual(await sounds(),[]);
   await menuClosed();
   await sound.tap();await option('关闭').tap();
-  const muted={sound:false,volume:43,vibration:true,intensity:2,document:'section-feedback'};
+  const muted={sound:false,volume:130,vibration:true,intensity:2,document:'section-feedback'};
   // The immediate safety mute precedes the policy publication after persistence.
   assert.deepEqual(await nextPolicy(4),{...muted,revision:4});
   assert.deepEqual(await page.evaluate(()=>window.__sectionFeedback.policies[2]),{...muted,revision:3});
@@ -1461,7 +1469,7 @@ async function settingsControlsFeedback(page,input,expected){
   assert.deepEqual(await input('nav-down'),[]);
   assert.equal(await active(option('轻')),true);
   assert.deepEqual(await input('confirm'),[]);
-  assert.deepEqual(await nextPolicy(5),{...muted,sound:true,volume:0,revision:5},'Keep the newly committed zero gain');
+  assert.deepEqual(await nextPolicy(5),{...muted,volume:0,revision:5},'The stale enable must not change the persisted off or new zero gain');
   await menuClosed();
   assert.match(await sound.textContent(),/关闭/);
   assert.match(await page.locator('.key-feedback-error').textContent({timeout:1000}),/已在别处更改/,
@@ -1473,10 +1481,19 @@ async function settingsControlsFeedback(page,input,expected){
   assert.equal(await page.locator('.key-feedback-error').count(),0);
   assert.deepEqual(await sounds(),[],'Explicit retry does not preview a sound');
   assert.deepEqual(await page.evaluate(()=>window.__settingsFeedback.policyFields),
-    [['sound','soundIntensity'],['intensity'],['sound'],['sound','soundIntensity'],['volume']]);
+    [['soundIntensity'],['intensity'],['sound'],['sound','soundIntensity','volume']]);
+  assert.deepEqual(await page.evaluate(()=>window.__settingsFeedback.policyRequests),['sound','vibration','sound','sound','sound'],
+    'Only explicit choices write; the conflict is not retried and B does not write');
   await sound.focus();
   assert.deepEqual(await input('nav-down'),expected('BasicNav'),'The first valid action after enabling can play');
   assert.equal(await active(vibration),true);
+
+  await fixture({policyReply:'mismatch'});
+  await sound.tap();await option('重').tap();
+  assert.match(await page.locator('.key-feedback-error').textContent({timeout:1000}),/未能保存/);
+  assert.match(await sound.textContent(),/轻/);
+  assert.equal(await page.evaluate(()=>window.__sectionFeedback.policies.length),6,'A wrong success receipt is not published');
+  assert.deepEqual(await sounds(),expected('BasicNav'),'The rejected choice must not play a cue');
 }
 async function mousePolicyFeedback(page,input,expected){
   const controls=mode=>page.locator(`[data-mouse-policy="${mode}"]`);
@@ -6353,7 +6370,7 @@ async function wallpaperPositionFeedback(page,input,expected){
 }
 try{
   browser=await chromium.launch({headless:true,executablePath:process.env.YMCC_UI_BROWSER_EXE||'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'});
-  const settingsSwitchCases=[['/settings','diagnostic-preferences'],['/settings','switch-receipts'],['/settings','appearance-preferences'],['/settings','appearance-tuning'],['/settings','ccd-settings']];
+  const settingsSwitchCases=[['/settings','feedback-tiers'],['/settings','diagnostic-preferences'],['/settings','switch-receipts'],['/settings','appearance-preferences'],['/settings','appearance-tuning'],['/settings','ccd-settings']];
   for(const height of [720,800])for(const [route,mode] of [['/fan'],['/sleep'],['/settings'],...settingsSwitchCases,['/settings','update-actions'],['/settings','device-actions'],['/settings','undervolt-actions'],['/settings','wallpaper-position'],['/settings','wallpaper-selection'],['/settings','theme-covered'],['/settings','top-music-notice'],['/settings','top-music-notice-late'],['/button-mapping'],['/button-mapping','shortcuts'],['/button-mapping','shortcut-pager'],['/button-mapping','shortcut-editor-draft'],['/button-mapping','shortcut-card-sync'],['/button-mapping','calibration'],['/button-mapping','manual-vibration'],['/button-mapping','lighting-tuning'],['/touch-mouse'],['/touch-mouse','mouse-rules'],['/touch-mouse','custom-touch-ranges'],['/gyro-motion'],['/gyro-motion','ranges'],['/schedule','dedicated'],['/schedule','undervolt-actions'],['/schedule','top'],['/schedule','profile-create'],['/schedule','rules'],['/schedule','rules-edit'],['/schedule','simulation'],['/schedule','choices'],['/schedule','choices-conflicts'],['/schedule','choices-ccd'],['/rtss'],['/radial'],['/steam'],['/steam','wallpaper'],['/steam','session-actions'],['/steam','library-handoff'],['/steam','linked-launch'],['/steam','linked-config'],['/quick','scanner'],['/quick','trainer-feedback'],['/quick','game-speed'],['/quick','game-refresh'],['/quick','game-menu'],['/quick','game-controls'],['/quick','shell-handoff'],['/quick','opti'],['/quick','lossless'],['/quick','music'],['/quick','music-transport'],['/quick','explicit-reads'],['/quick','music-volume'],['/quick','launch-menu'],['/quick','display-topology']]){
     if(routeFilter&&route!==routeFilter)continue;
     if(modeFilter&&mode!==modeFilter)continue;
@@ -6548,6 +6565,7 @@ try{
         else if(mode==='update-actions')await settingsUpdateActionsFeedback(page,input,expected);
         else if(mode==='diagnostic-preferences')await diagnosticPreferencesFeedback(page,input,expected);
         else if(mode==='switch-receipts')await settingsSwitchReceiptsFeedback(page,input,expected);
+        else if(mode==='feedback-tiers')await keyFeedbackTierControls(page,input,expected);
         else if(mode==='appearance-preferences')await appearancePreferenceFeedback(page,input,expected);
         else if(mode==='appearance-tuning')await appearanceTuningFeedback(page,input,expected,power);
         else if(mode==='device-actions')await deviceActionFeedback(page,input,expected);

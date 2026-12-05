@@ -14,6 +14,8 @@ const fanBootCas=process.argv.includes('--fan-boot-cas');
 if(fanBootCas&&process.argv.length!==3)throw Error('fan-boot-cas requires its own exclusive scope');
 const wallpaperPositionCas=process.argv.includes('--wallpaper-position-cas');
 if(wallpaperPositionCas&&process.argv.length!==3)throw Error('wallpaper-position-cas requires its own exclusive scope');
+const keyFeedbackCas=process.argv.includes('--key-feedback-cas');
+if(keyFeedbackCas&&process.argv.length!==3)throw Error('key-feedback-cas requires its own exclusive scope');
 if(fanPreset&&process.argv.length!==3)throw Error('fan-preset requires its own exclusive scope');
 const controllerLighting=process.argv.includes('--controller-lighting');
 if(controllerLighting&&process.argv.length!==3)throw Error('controller-lighting requires its own exclusive scope');
@@ -42,7 +44,7 @@ const setup=process.env.YMCC_BASELINE_ENV_CMD||'C:\\Program Files (x86)\\Microso
 if(!fs.existsSync(setup)||/["%\r\n]/.test(setup))throw Error('Invalid explicit compiler environment');
 for(const value of [root,out])if(/["%\r\n]/.test(value))throw Error('Unsupported shell path');
 // A referenced raw result is immutable. New attempts require a fresh output.
-if(virtualStartWriteFailure||quickAppList||fanPreset||controllerLighting||monitorUnderlay||monitorEditor||wallpaperPositionCas){fs.mkdirSync(out);}
+if(virtualStartWriteFailure||quickAppList||fanPreset||controllerLighting||monitorUnderlay||monitorEditor||wallpaperPositionCas||keyFeedbackCas){fs.mkdirSync(out);}
 else if((sourceMainCandidate||serialConfigOnly)&&fs.existsSync(out)&&fs.readdirSync(out).length)throw Error('Explicit candidate evidence directory must be empty');
 fs.mkdirSync(out,{recursive:true});
 // Keep future compiler/native temporary files under this explicit Evidence.
@@ -73,6 +75,76 @@ const built=runRecorded('compile',process.env.ComSpec||'cmd.exe',['/d','/c',driv
 fs.writeFileSync(path.join(out,'compile.log'),(built.stdout||'')+(built.stderr||''));
 if(built.status!==0)throw Error('NATIVE_BASELINE_COMPILE_FAILED '+(built.error?.message||built.status));
 const nativeArgs=[path.join(root,'PowerControl/settings-defaults-v1.json')];
+if(keyFeedbackCas){
+ const owned=path.join(out,'owned'),file=path.join(owned,'key-feedback-test.json'),backup=file+'.bak';
+ fs.mkdirSync(owned);
+ const mutex=crypto.randomBytes(16).toString('hex');
+ const policy={sound:true,volume:40,soundIntensity:1,vibration:false,intensity:1};
+ const seed={schemaVersion:1,ui:{keyFeedback:{...policy,future:{keep:true}},opaque:9},gamepad:{feedback:{vibrationStrength:37}}};
+ const snapshot=()=>[file,backup].map(name=>fs.readFileSync(name,'utf8'));
+ const set=value=>{
+  fs.writeFileSync(file,typeof value==='string'?value:JSON.stringify(value));
+  fs.writeFileSync(backup,'  '+JSON.stringify(seed)+'\n');
+ };
+ const assert=(value,message)=>{if(!value)throw Error(message);};
+ const program=path.join(out,'settings-baseline-native.exe'),cases=[];
+ const run=request=>new Promise((resolve,reject)=>{
+  const child=execFile(program,[...nativeArgs,'--key-feedback-cas',owned,mutex,JSON.stringify(request)],
+   {cwd:out,env:processEnvironment,windowsHide:true,timeout:10000},(error,stdout,stderr)=>{
+    if(error)return reject(new Error(stderr||error.message));
+    try{const row=JSON.parse(stdout);assert(row.pid===child.pid,'writer PID mismatch');resolve(row);}catch(error){reject(error);}
+   });
+ });
+ const request=(channel,level,expected=policy)=>({channel,level,expected});
+ const unchanged=async(name,call,status)=>{
+  const before=snapshot(),row=await run(call);
+  assert(row.receipt.status===status&&JSON.stringify(snapshot())===JSON.stringify(before),name);
+  cases.push({name,...row});
+  return row.receipt;
+ };
+ const disk=()=>JSON.parse(snapshot()[0]);
+ set(seed);
+ const same=await Promise.all([run(request('sound',0)),run(request('sound',2))]);
+ assert(new Set(same.map(row=>row.pid)).size===2,'distinct writers required');
+ const win=same.find(row=>row.receipt.status==='changed'),loss=same.find(row=>row.receipt.status==='conflict');
+ assert(win&&loss&&win.receipt.policy.soundIntensity===disk().ui.keyFeedback.soundIntensity&&
+  loss.receipt.policy.soundIntensity===win.receipt.policy.soundIntensity,'same channel must have exactly one winner');
+ cases.push({name:'same channel contention',writers:same});
+
+ set(seed);
+ const separate=await Promise.all([run(request('sound',2)),run(request('vibration',0))]);
+ const saved=disk();
+ assert(new Set(separate.map(row=>row.pid)).size===2&&separate.every(row=>row.receipt.status==='changed'), 'independent channels may merge');
+ assert(saved.ui.keyFeedback.soundIntensity===2&&saved.ui.keyFeedback.vibration===true&&saved.ui.keyFeedback.intensity===0&&
+  saved.ui.keyFeedback.future.keep&&saved.ui.opaque===9&&saved.gamepad.feedback.vibrationStrength===37,'must preserve the rest of the document');
+ cases.push({name:'independent channel contention',writers:separate});
+ await unchanged('stale shutdown does not touch main or backup',request('sound',-1),'conflict');
+ await unchanged('already settled tier does not touch main or backup',request('sound',2,{...policy,soundIntensity:2}),'unchanged');
+
+ set({...seed,ui:{...seed.ui,keyFeedback:{...seed.ui.keyFeedback,volume:0}}});
+ const zero=await unchanged('new zero gain is not a valid baseline for a stale write',request('sound',2),'conflict');
+ assert(zero.policy.volume===0,'conflict reports actual zero gain');
+ const enable=await run(request('sound',1,{...policy,volume:0}));
+ assert(enable.receipt.status==='changed'&&enable.receipt.policy.volume===100&&disk().ui.keyFeedback.volume===100,'explicit tier restores confirmed zero gain');
+ cases.push({name:'explicit enable from confirmed zero',...enable});
+
+ set({schemaVersion:1,ui:{keyFeedback:{future:4}}});
+ const omitted=await run(request('vibration',2,{...policy,volume:100}));
+ assert(omitted.receipt.status==='changed'&&disk().ui.keyFeedback.future===4&&!Object.hasOwn(disk().ui.keyFeedback,'sound'),'legacy omissions use defaults without materializing other keys');
+ cases.push({name:'legacy omissions',...omitted});
+ await unchanged('reject invalid channel',request('global',1),'invalid-request');
+ await unchanged('reject invalid level',request('sound',3),'invalid-request');
+ await unchanged('reject malformed baseline',request('sound',1,{...policy,volume:'40'}),'invalid-request');
+ set({...seed,ui:{...seed.ui,keyFeedback:{...seed.ui.keyFeedback,volume:'40'}}});
+ await unchanged('malformed stored field never written over',request('sound',2),'unavailable');
+ set('{broken');
+ await unchanged('broken main is not silently recovered by a tier change',request('sound',2),'unavailable');
+ verifyInputs();
+ fs.writeFileSync(path.join(out,'key-feedback-cas-result.json'),JSON.stringify({status:'PASS',cases,installedSettingsWritten:false,
+  generatedConsumerSha256:sha(before),executableSha256:sha(fs.readFileSync(program))},null,2),{flag:'wx'});
+ console.log(`PASS native key feedback CAS: ${cases.length} cases`);
+ process.exit(0);
+}
 if(wallpaperPositionCas){
  const owned=path.join(out,'owned'),file=path.join(owned,'wallpaper-position-test.json'),backup=file+'.bak';
  fs.mkdirSync(owned);

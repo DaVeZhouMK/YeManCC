@@ -1,6 +1,6 @@
 <script lang="ts">
 import { ref } from 'vue';
-import { readKeyFeedback, type KeyFeedbackSettings } from '@/bridge/keyFeedback';
+import { readKeyFeedback, type KeyFeedbackChannel, type KeyFeedbackLevel, type KeyFeedbackSettings } from '@/bridge/keyFeedback';
 
 const saved = ref(readKeyFeedback(undefined));
 const effective = ref({ ...saved.value });
@@ -17,7 +17,7 @@ function restricted(policy: KeyFeedbackSettings): KeyFeedbackSettings {
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted } from 'vue';
 import Dropdown from './Dropdown.vue';
-import { readKeyFeedbackConfig, updateSettingsWithReceipt } from '@/bridge/settingsRepository';
+import { readKeyFeedbackConfig, saveKeyFeedbackLevel } from '@/bridge/settingsRepository';
 import { publishKeyFeedbackSettings, recoverKeyFeedbackStartupPolicy } from '@/bridge/keyFeedback';
 
 const levels = [{value:-1,label:'关闭'}, {value:0,label:'轻'}, {value:1,label:'普通'}, {value:2,label:'重'}];
@@ -44,36 +44,28 @@ onMounted(async () => {
   }
 });
 
-async function commit(channel: 'sound' | 'vibration', patch: Partial<KeyFeedbackSettings>) {
+async function commit(channel: KeyFeedbackChannel, level: KeyFeedbackLevel) {
   if (!ready.value || saving.value || disposed) return;
   const prior = saved.value;
-  const entries = Object.entries(patch) as [keyof KeyFeedbackSettings, boolean | number][];
-  const wasMutedByGain = patch.sound === true && (prior.volume === 0 || effective.value.volume === 0);
-  if (!mute[channel] && !wasMutedByGain && entries.every(([key, value]) => prior[key] === value && effective.value[key] === value)) return;
+  const selected = channel === 'sound' ? prior.soundIntensity ?? 1 : prior.intensity;
+  const wasMutedByGain = channel === 'sound' && level >= 0 && (prior.volume === 0 || effective.value.volume === 0);
+  if (!mute[channel] && !wasMutedByGain && prior[channel] === (level >= 0) && (level === -1 || level === selected)) return;
   saving.value = true;
   ++editEpoch;
   saveError.value = '';
   const active = effective.value;
-  if (patch[channel] === false) mute[channel] = true;
+  if (level === -1) mute[channel] = true;
   const safe = restricted(active);
   if (safe.sound !== active.sound || safe.vibration !== active.vibration) {
     effective.value = safe;
     publishKeyFeedbackSettings(safe);
   }
   try {
-    const committed = await updateSettingsWithReceipt(settings => {
-      const raw = settings.ui.keyFeedback;
-      const next = { ...(raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {}), ...patch };
-      if (patch.sound === true && readKeyFeedback(raw).volume === 0) next.volume = 100;
-      settings.ui.keyFeedback = next;
-    }, settings => readKeyFeedback(settings.ui.keyFeedback));
-    saved.value = committed;
-    // A concurrent volume write can mute an otherwise matching enabled tier.
-    const matched = entries.every(([key, value]) => committed[key] === value) &&
-      (patch.sound !== true || committed.volume > 0);
-    if (matched) mute[channel] = false;
+    const { conflict, policy } = await saveKeyFeedbackLevel(channel, prior, level);
+    saved.value = policy;
+    if (!conflict) mute[channel] = false;
     else saveError.value = '按键反馈设置已在别处更改，请重试';
-    effective.value = restricted(committed);
+    effective.value = restricted(policy);
     publishKeyFeedbackSettings(effective.value);
   } catch {
     saveError.value = '未能保存按键反馈设置，请重试';
@@ -83,15 +75,11 @@ async function commit(channel: 'sound' | 'vibration', patch: Partial<KeyFeedback
 }
 
 function setSound(value: string | number) {
-  if (value === -1) void commit('sound', { sound: false });
-  else if (value === 0 || value === 1 || value === 2)
-    void commit('sound', { sound: true, soundIntensity: value });
+  if (value === -1 || value === 0 || value === 1 || value === 2) void commit('sound', value);
 }
 
 function setVibration(value: string | number) {
-  if (value === -1) void commit('vibration', { vibration: false });
-  else if (value === 0 || value === 1 || value === 2)
-    void commit('vibration', { vibration: true, intensity: value });
+  if (value === -1 || value === 0 || value === 1 || value === 2) void commit('vibration', value);
 }
 </script>
 

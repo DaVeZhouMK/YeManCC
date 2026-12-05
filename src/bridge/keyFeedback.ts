@@ -9,6 +9,8 @@ export type KeyFeedbackCue = 'ShowModal' | 'HideModal' | 'ToggleOn' | 'ToggleOff
 
 export type KeyFeedbackSwitchCommit = (value: boolean, accepted: () => void, origin: KeyFeedbackScope | null) => void | Promise<void>;
 export type KeyFeedbackTier = 0 | 1 | 2;
+export type KeyFeedbackLevel = -1 | KeyFeedbackTier;
+export type KeyFeedbackChannel = 'sound' | 'vibration';
 
 export interface KeyFeedbackSettings {
   sound: boolean;

@@ -57,7 +57,7 @@ const shortcutNativeState:Record<string,boolean>={enabled:true,bDoubleMinimize:t
 const shortcutFeedback = new URLSearchParams(location.search).get('shortcutFeedback') === '1';
 const settingsFeedback = new URLSearchParams(location.search).get('settingsFeedback') === '1'
  ? { placementWrites: [] as string[], themeWrites: undefined as string[]|undefined, themeReply:'match', accelWrites: 0, running: false,
-     policyFields: [] as string[][], latePolicyDelta: null as Record<string, unknown> | null,
+     policyFields: [] as string[][], policyRequests: [] as string[], policyReply: 'match', latePolicyDelta: null as Record<string, unknown> | null,
      placementReply: 'match', accelReply: 'match', hold: false, release: null as (() => void) | null,
      deleteCalls: 0, deleteReply: 'match', exportCalls: 0, exportReply: 'match', logGateReply: 'match' }
  : null;
@@ -707,6 +707,30 @@ export async function invoke(cmd:string,args:any={}){
   files.set(shortcutSettingsPath,JSON.stringify(current));stamp++;test.commits++;
   return {status:'changed',enabled:args.enabled};
  }
+ if(cmd==='settings.keyFeedback.write'){
+  if(!settingsFeedback)throw Error('Unexpected key feedback write');
+  settingsFeedback.policyRequests.push(args.channel);
+  const document=JSON.parse(files.get(shortcutSettingsPath)||'{}'),ui=document.ui??={};
+  const stored=ui.keyFeedback??={};
+  if(settingsFeedback.latePolicyDelta){
+   Object.assign(stored,settingsFeedback.latePolicyDelta);settingsFeedback.latePolicyDelta=null;
+   files.set(shortcutSettingsPath,JSON.stringify(document));stamp++;
+  }
+  const {sound=true,volume=100,soundIntensity=1,vibration=false,intensity=1}=stored;
+  const policy={sound,volume,soundIntensity,vibration,intensity};
+  const isSound=args.channel==='sound',channel=isSound?'sound':'vibration',tier=isSound?'soundIntensity':'intensity';
+  if(policy[channel]!==args.expected[channel]||policy[tier]!==args.expected[tier]||(isSound&&volume!==args.expected.volume))
+   return {status:'conflict',policy};
+  if(settingsFeedback.policyReply==='mismatch')return {status:'changed',policy};
+  const next={...policy,[channel]:args.level>=0};
+  if(args.level>=0){next[tier]=args.level;if(isSound&&volume===0)next.volume=100;}
+  const keys=(Object.keys(policy) as (keyof typeof policy)[]).filter(key=>next[key]!==policy[key]).sort();
+  if(!keys.length)return {status:'unchanged',policy};
+  settingsFeedback.policyFields.push(keys);
+  for(const key of keys)stored[key]=next[key];
+  files.set(shortcutSettingsPath,JSON.stringify(document));stamp++;
+  return {status:'changed',policy:next};
+ }
  if(cmd==='settings.wallpaperPosition.write'){
   const test=fixture()?.wallpaperPositionFeedback;
   if(!test)throw Error('Unexpected wallpaper position write');
@@ -792,20 +816,6 @@ export async function invoke(cmd:string,args:any={}){
     await holdSettingsFeedback();
     if(settingsFeedback.themeReply==='fail')return {ok:false,content:''};
     if(settingsFeedback.themeReply==='mismatch')return {ok:true,content:files.get(args.path)||JSON.stringify(args.baseline)};
-   }
-   const desiredPolicy=submitted.ui?.keyFeedback;
-   if(desiredPolicy&&JSON.stringify(desiredPolicy)!==JSON.stringify(args.baseline?.ui?.keyFeedback)){
-    const prior=args.baseline?.ui?.keyFeedback||{};
-    const keys=[...new Set([...Object.keys(prior),...Object.keys(desiredPolicy)])]
-     .filter(key=>JSON.stringify(prior[key])!==JSON.stringify(desiredPolicy[key]));
-    settingsFeedback.policyFields.push(keys.sort());
-    const document=JSON.parse(files.get(args.path)||args.content);
-    const diskPolicy=document.ui.keyFeedback||={};
-    Object.assign(diskPolicy,settingsFeedback.latePolicyDelta);
-    settingsFeedback.latePolicyDelta=null;
-    for(const key of keys){if(Object.hasOwn(desiredPolicy,key))diskPolicy[key]=desiredPolicy[key];else delete diskPolicy[key];}
-    const content=JSON.stringify(document);files.set(args.path,content);stamp++;
-    return {ok:true,content};
    }
    if((placement==='left'||placement==='right')&&placement!==args.baseline?.ui?.windowPlacement){
     settingsFeedback.placementWrites.push(placement);

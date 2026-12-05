@@ -12,6 +12,7 @@ import { HC_MIN_GYRO_THRESHOLD_DPS } from './hcInputUtils';
 import type { VirtualStartProtectionState } from './virtualOutputStatus';
 import type { AxisCalibrationConfig } from './controllerCalibrationContract';
 import type { BackgroundPosition } from './backgroundPosition';
+import type { KeyFeedbackChannel, KeyFeedbackLevel, KeyFeedbackSettings } from './keyFeedback';
 
 /**
  * One durable user-settings document for the whole application.
@@ -1382,6 +1383,42 @@ export function saveWallpaperPosition(expected: BackgroundPosition, position: Ba
           (result.status === 'conflict' && x === baseline.x && y === baseline.y)) throw Error('壁纸位置回执不一致');
       if (cache && recoveryState.persisted) cache = { ...cache, ui: { ...cache.ui, backgroundPositionX: x, backgroundPositionY: y } };
       return { changed: result.status === 'changed', position: { x, y } };
+    } finally {
+      if (generation === settingsGeneration) verifiedVersion = null;
+    }
+  });
+  writeQueue = run.then(() => {}, () => {});
+  return run;
+}
+
+/** Compare the displayed channel under the existing native lock, without a preflight read. */
+export function saveKeyFeedbackLevel(channel: KeyFeedbackChannel, prior: KeyFeedbackSettings, level: KeyFeedbackLevel) {
+  const generation = settingsGeneration, expected = { ...prior, soundIntensity: prior.soundIntensity ?? 1 };
+  const sameChannel = (policy: Required<KeyFeedbackSettings>) => channel === 'sound'
+    ? policy.sound === expected.sound && policy.volume === expected.volume && policy.soundIntensity === expected.soundIntensity
+    : policy.vibration === expected.vibration && policy.intensity === expected.intensity;
+  const run = writeQueue.then(async () => {
+    assertSettingsGeneration(generation);
+    try {
+      const result = await boundedSettingsIO(settingsStore.writeKeyFeedbackLevel(channel, expected, level), '按键反馈设置写入');
+      assertSettingsGeneration(generation);
+      if (!isObject(result) || !isObject(result.policy)) throw Error('按键反馈保存未确认');
+      const { sound, volume, soundIntensity, vibration, intensity } = result.policy;
+      const tier = (value: unknown): value is 0 | 1 | 2 => value === 0 || value === 1 || value === 2;
+      if (typeof sound !== 'boolean' || typeof vibration !== 'boolean' || !tier(soundIntensity) || !tier(intensity) ||
+          typeof volume !== 'number' || !Number.isInteger(volume) || volume < 0 || volume > 100) throw Error('按键反馈回执不合法');
+      const policy = { sound, volume, soundIntensity, vibration, intensity };
+      const matches = channel === 'sound' ? sound === (level >= 0) && soundIntensity === (level === -1 ? expected.soundIntensity : level) &&
+        volume === (level >= 0 && expected.volume === 0 ? 100 : expected.volume)
+        : vibration === (level >= 0) && intensity === (level === -1 ? expected.intensity : level);
+      const status = result.status;
+      if (status === 'conflict' ? sameChannel(policy) : !matches ||
+        (status !== (sameChannel(policy) ? 'unchanged' : 'changed'))) throw Error('按键反馈回执不一致');
+      if (cache && recoveryState.persisted) {
+        const known = isObject(cache.ui.keyFeedback) ? cache.ui.keyFeedback : {};
+        cache = { ...cache, ui: { ...cache.ui, keyFeedback: { ...known, ...policy } } };
+      }
+      return { conflict: status === 'conflict', policy };
     } finally {
       if (generation === settingsGeneration) verifiedVersion = null;
     }

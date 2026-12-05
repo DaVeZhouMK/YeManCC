@@ -114,6 +114,8 @@ export const settingsStore = {
     invoke<unknown>('settings.fanBoot.write', { expected, enabled }),
   writeWallpaperPosition: (expected: import('./backgroundPosition').BackgroundPosition, position: import('./backgroundPosition').BackgroundPosition) =>
     invoke<unknown>('settings.wallpaperPosition.write', { expected, position }),
+  writeKeyFeedbackLevel: (channel: import('./keyFeedback').KeyFeedbackChannel, expected: Required<import('./keyFeedback').KeyFeedbackSettings>, level: import('./keyFeedback').KeyFeedbackLevel) =>
+    invoke<unknown>('settings.keyFeedback.write', { channel, expected, level }),
 };
 
 export interface WakePasswordState {

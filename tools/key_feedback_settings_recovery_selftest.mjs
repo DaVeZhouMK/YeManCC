@@ -40,7 +40,7 @@ assert.match(native, /g_keyFeedbackDocument\.clear\(\);\s+g_keyFeedbackSettingsO
 const commit = native.slice(native.indexOf('static bool ymSettingsWriteDocument('), native.indexOf('// Explicit-read metadata validation;'));
 assert.match(commit, /SettingsFileGuard guard;\s+const bool ok = ymSettingsWriteDocumentUnlocked\([\s\S]*?\);[\s\S]*?\*feedbackCommitOrder = ok \? \+\+commitOrder : 0;/);
 const consumer = native.slice(native.indexOf('const auto settingsWrite ='), native.indexOf('ipc_on("settings.write",'));
-assert.match(consumer, /ymSettingsWriteDocument\([\s\S]*?&feedbackCommitOrder\);[\s\S]*?keyFeedbackUpdateBase\(\*strength, feedbackCommitOrder\);/);
+assert.match(consumer, /ymSettingsWriteDocument\([\s\S]*?&feedbackCommitOrder(?:,[\s\S]*?)?\);[\s\S]*?keyFeedbackUpdateBase\(\*strength, feedbackCommitOrder\);/);
 assert.match(native, /g_keyFeedbackVibration\.committedBase\(value, commitOrder\)/);
 
 const documentId = '9007199254741001';
@@ -135,6 +135,19 @@ function fixture({ boot = 'fallback', degraded = false, dropReady = false, holdS
       disk = settings.ui.keyFeedback;
       return select(settings);
     },
+    saveKeyFeedbackLevel: async (channel, expected, level) => {
+      writes++;
+      if (failWrite) throw new Error('write refused');
+      const live = feedback.readKeyFeedback(disk);
+      const fields = channel === 'sound' ? ['sound', 'volume', 'soundIntensity'] : ['vibration', 'intensity'];
+      if (fields.some(key => expected[key] !== live[key])) return { conflict: true, policy: live };
+      disk = { ...disk, [channel]: level >= 0 };
+      if (level >= 0) {
+        disk[channel === 'sound' ? 'soundIntensity' : 'intensity'] = level;
+        if (channel === 'sound' && live.volume === 0) disk.volume = 100;
+      }
+      return { conflict: false, policy: feedback.readKeyFeedback(disk) };
+    },
   };
   const Component = load(componentModule, { vue, './Dropdown.vue': 'feedback-dropdown', '@/bridge/keyFeedback': feedback,
     '@/bridge/settingsRepository': repo }).default;
@@ -157,6 +170,7 @@ function fixture({ boot = 'fallback', degraded = false, dropReady = false, holdS
     get bootReads() { return bootReads; },
     get writes() { return writes; },
     get disk() { return disk; },
+    peer(patch) { disk = { ...disk, ...patch }; },
     setFailWrite: value => { failWrite = value; },
     boot() {
       if (boot === 'rejected') firstRead.reject(new Error('startup read failed'));
@@ -316,4 +330,35 @@ for (const controls of [{ priorCommit: 19 }, { diskBase: 0 }]) {
   f.ack(); await f.run;
 }
 
-console.log('KEY_FEEDBACK_SETTINGS_RECOVERY_PASS (13 cases; real Vue, startup and IPC; in-memory settings and Native guard model)');
+{
+  const f = fixture({ boot: 'ready' });
+  f.boot(); await f.readyPost; f.mount(); await f.readPanel();
+  f.peer({ soundIntensity: 0, volume: 55 });
+  await f.choose(sound, 2);
+  assert.equal(f.disk.soundIntensity, 0, 'A stale sound tier must not overwrite a peer edit');
+  assert.equal(f.current.volume, 39, 'The current native policy follows the conflict receipt, without confirming the old request');
+  assert.equal(f.writes, 1, 'No retry on conflict');
+  await f.choose(sound, 2);
+  assert.equal(f.disk.soundIntensity, 2, 'An explicit new choice uses the conflict readback as its baseline');
+  assert.equal(f.current.volume, 72);
+  f.ack(); await f.run;
+}
+
+{
+  const f = fixture({ boot: 'ready' });
+  f.boot(); await f.readyPost; f.mount(); await f.readPanel();
+  f.peer({ soundIntensity: 2 });
+  await f.choose(sound, -1);
+  assert.equal(f.disk.sound, true, 'A stale off request must not overwrite storage');
+  assert.equal(f.current.sound, false, 'A conflicted off request is immediately and durably muted for this renderer');
+  f.unmount(); f.mount(); await f.readPanel();
+  await f.choose(vibration, 2);
+  assert.equal(f.disk.intensity, 2);
+  assert.equal(f.current.sound, false, 'A sibling save or remount must not unmute the failed off request');
+  await f.choose(sound, 2);
+  assert.equal(f.current.sound, true, 'An explicit choice can unmute after verifying an already-matching durable value');
+  assert.equal(f.writes, 3);
+  f.ack(); await f.run;
+}
+
+console.log('KEY_FEEDBACK_SETTINGS_RECOVERY_PASS (15 cases; real Vue, startup and IPC; in-memory settings and Native guard model)');

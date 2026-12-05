@@ -5050,6 +5050,51 @@ static json ymSettingsWriteWallpaperPosition(const json& args) {
     return {{"status","changed"},{"position",position}};
 }
 
+static json ymSettingsWriteKeyFeedbackLevel(const json& args) {
+    const auto validInt = [](const json& value, int minimum, int maximum) {
+        return value.is_number_integer() && value >= minimum && value <= maximum;
+    };
+    constexpr const char* fields[] = {"sound", "volume", "soundIntensity", "vibration", "intensity"};
+    const auto validPolicy = [&](const json& policy) {
+        return policy.is_object() && policy.contains("sound") && policy["sound"].is_boolean() &&
+            policy.contains("volume") && validInt(policy["volume"],0,100) &&
+            policy.contains("soundIntensity") && validInt(policy["soundIntensity"],0,2) &&
+            policy.contains("vibration") && policy["vibration"].is_boolean() &&
+            policy.contains("intensity") && validInt(policy["intensity"],0,2);
+    };
+    if (!args.is_object() || args.size() != 3 || !args.contains("channel") ||
+        (args["channel"] != "sound" && args["channel"] != "vibration") || !args.contains("level") ||
+        !validInt(args["level"],-1,2) || !args.contains("expected") || !validPolicy(args["expected"]) ||
+        args["expected"].size() != std::size(fields)) return {{"status","invalid-request"}};
+    const bool sound = args["channel"] == "sound";
+    const auto level = args["level"].get<int>();
+    const auto& expected = args["expected"];
+    SettingsFileGuard guard;
+    const auto raw = ymSettingsReadRaw(YM_SETTINGS_FILE);
+    const auto all = ymcc::settingsBaseline::parseDocument(raw);
+    if (!ymcc::settingsBaseline::supported(all)) return {{"status","unavailable"}};
+    const auto ui = all.value("ui", json::object());
+    if (!ui.is_object()) return {{"status","unavailable"}};
+    auto stored = ui.value("keyFeedback", json::object());
+    if (!stored.is_object()) return {{"status","unavailable"}};
+    // Legacy omission is valid; present but invalid values are not a write baseline.
+    json live = {{"sound",true},{"volume",100},{"soundIntensity",1},{"vibration",false},{"intensity",1}};
+    for (const auto* field : fields) if (stored.contains(field)) live[field] = stored[field];
+    if (!validPolicy(live)) return {{"status","unavailable"}};
+    const auto* enabled = sound ? "sound" : "vibration";
+    const auto* tier = sound ? "soundIntensity" : "intensity";
+    if (live[enabled] != expected[enabled] || live[tier] != expected[tier] ||
+        (sound && live["volume"] != expected["volume"])) return {{"status","conflict"},{"policy",live}};
+    auto next = live;
+    next[enabled] = level >= 0;
+    if (level >= 0) next[tier] = level;
+    if (sound && level >= 0 && live["volume"] == 0) next["volume"] = 100;
+    if (next == live) return {{"status","unchanged"},{"policy",live}};
+    for (const auto* field : fields) if (next[field] != live[field]) stored[field] = next[field];
+    if (!ymSettingsPatchSectionUnlocked("ui", {{"keyFeedback",stored}}, raw, all, ui)) return {{"status","write-failed"}};
+    return {{"status","changed"},{"policy",next}};
+}
+
 // ================================================================
 // Native monitor daemon
 // ================================================================
@@ -81167,7 +81212,7 @@ static bool ipc_cmd_async(const std::string& cmd) {
     if (cmd == "game.rules.set") return false; // Rule-edit receipt and change notice share the WebView owner.
     if (cmd == "settings.quickApps.write" || cmd == "settings.fanPreset.write" || cmd == "settings.controllerLighting.write" ||
         cmd == "settings.monitorUnderlay.write" || cmd == "settings.monitorEditor.write" ||
-        cmd == "settings.fanBoot.write" || cmd == "settings.wallpaperPosition.write") return true; // File IO must stay off the UI in every mode.
+        cmd == "settings.fanBoot.write" || cmd == "settings.wallpaperPosition.write" || cmd == "settings.keyFeedback.write") return true; // File IO must stay off the UI in every mode.
     if(cmd=="gamepad.setLed" && std::string(ymccFamilyName(g_machineIdentity.family))=="ayanero")return true;
     // Memory-only observation/cancel must retain one ordered WebView owner,
     // including timeout cleanup using the client-known exact watch token.
@@ -81358,7 +81403,7 @@ static bool aiIsolatedIpcAllowed(const std::string& cmd, const json& a) {
     static const std::set<std::string> safe = {
         "app.pid", "app.exeDir", "app.dataDir", "app.powerControlDir", "app.exit",
         "app.aiFanMockSession", "app.aiFanMockAcceptRequest", "app.aiCpuIsolatedSession", "app.fanStateDir", "app.fanActivity",
-        "settings.read", "settings.write", "settings.quickApps.write", "settings.fanPreset.write", "settings.controllerLighting.write", "settings.monitorUnderlay.write", "settings.monitorEditor.write", "settings.fanBoot.write", "settings.wallpaperPosition.write", "settings.reset", "settings.location", "settings.inputSnapshot", "summon.syncShortcutRules",
+        "settings.read", "settings.write", "settings.quickApps.write", "settings.fanPreset.write", "settings.controllerLighting.write", "settings.monitorUnderlay.write", "settings.monitorEditor.write", "settings.fanBoot.write", "settings.wallpaperPosition.write", "settings.keyFeedback.write", "settings.reset", "settings.location", "settings.inputSnapshot", "summon.syncShortcutRules",
         "monitor.start", "monitor.stop", "monitor.snapshot", "monitor.takeover", "monitor.releaseRelay",
         "power.lifecycle", "power.fanLifecycle", "power.activeScheme", "power.schemeExists", "power.setActiveScheme", "power.hibernateState", "power.resumeComplete", "power.fanManualWake",
         "proc.running", "proc.findExact", "process.identity", "input.gameOverride.session", "bootMode.startup.identity", "input.shortcutRuntime.clear", "input.shortcutRuntime.get",
@@ -85169,6 +85214,7 @@ static void reg_fs() {
     ipc_on("settings.monitorEditor.write", [settingsWrite](const json& a) { return settingsWrite(a, false, false, false, false, true); });
     ipc_on("settings.fanBoot.write", ymSettingsWriteFanBootPreference);
     ipc_on("settings.wallpaperPosition.write", ymSettingsWriteWallpaperPosition);
+    ipc_on("settings.keyFeedback.write", ymSettingsWriteKeyFeedbackLevel);
     // FAN-927 §2.2：部署边界只对少量清单文件取摘要；复用本进程已有的 SHA-256 实现，
     // 不再为每个依赖文件起一次 certutil 子进程，也不新增第二条校验体系。
     ipc_on("controller.axisCalibration.get", [](const json& a) -> json {return axisCalibrationRuntime::read(a);});
