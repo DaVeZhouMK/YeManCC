@@ -20,8 +20,9 @@ const editorSaveCases=[720,800].map(height=>'editor-save-feedback-'+height);
 const interactionCases=[720,800].map(height=>'vbs-and-management-feedback-'+height);
 const scanRootCases=[720,800].map(height=>'scan-root-removal-feedback-'+height);
 const steamCardFeedbackCases=[720,800].map(height=>'single-card-steam-feedback-'+height);
+const cardSelectionCases=[720,800].map(height=>'card-selection-feedback-'+height);
 const sidebarCaseNames=[[1280,720],[1280,800],[1920,1080]].map(([w,h])=>'single-card-action-row-and-controller-navigation-'+w+'x'+h).concat([...fs.readFileSync(fileURLToPath(import.meta.url),'utf8').matchAll(/await test\('([^']+)'\s*,/g)].map(match=>match[1]).filter(name=>!name.endsWith('-')));
-sidebarCaseNames.push(...editorSaveCases,...interactionCases,...scanRootCases,...steamCardFeedbackCases);
+sidebarCaseNames.push(...editorSaveCases,...interactionCases,...scanRootCases,...steamCardFeedbackCases,...cardSelectionCases);
 if(selectedSidebarCases)assert(Array.isArray(selectedSidebarCases)&&selectedSidebarCases.length>0&&new Set(selectedSidebarCases).size===selectedSidebarCases.length&&selectedSidebarCases.every(name=>sidebarCaseNames.includes(name)),'Unknown/empty/duplicate controller sidebar selection');
 const ui = process.env.YEMAN_LIBRARY_UI_DIRECTORY ? path.resolve(process.env.YEMAN_LIBRARY_UI_DIRECTORY) : path.join(repo, 'CustomSteamLibrary/workspace-ui');
 assert(ui === path.join(repo, 'CustomSteamLibrary/workspace-ui') || ui.startsWith(build + path.sep), 'UI override must be an isolated Build package');
@@ -625,10 +626,10 @@ try {
     };
 
     window.sidebarLayoutObservations=[];
-    window.prepareSidebarLayout=async()=>{
+    window.prepareSidebarLayout=async(count=36)=>{
       if(editorOpen())closeEdit();
       const image='data:image/svg+xml,'+encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="200" height="300"><rect width="200" height="300" fill="#1f8ac0"/><circle cx="105" cy="100" r="62" fill="#eebf4a"/><path d="M0 240L200 120V300H0Z" fill="#075768"/></svg>');
-      const games=Array.from({length:36},(_,i)=>({...structuredClone(fixtureGame),directoryName:'Sidebar Game '+String(i).padStart(2,'0'),primaryProductName:'Sidebar Game '+i,gameDirectory:'G:/Fixture/Sidebar/'+i,primaryExecutable:'G:/Fixture/Sidebar/'+i+'/Game.exe'}));
+      const games=Array.from({length:count},(_,i)=>({...structuredClone(fixtureGame),directoryName:'Sidebar Game '+String(i).padStart(2,'0'),primaryProductName:'Sidebar Game '+i,gameDirectory:'G:/Fixture/Sidebar/'+i,primaryExecutable:'G:/Fixture/Sidebar/'+i+'/Game.exe'}));
       const overrides={};for(const game of games)overrides[normalizedUiPath(game.primaryExecutable)]={cover:{url:image}};
       snapshot={...snapshot,library:{games},manualOverrides:{items:overrides},gameMedia:{entries:{}},steamPlan:{items:games.map(game=>({...game,status:'already-in-steam'})),summary:{}}};
       activeTab='in-steam';selectedSteamDirectories=null;renderLibrary();focusLibraryCard(libraryCards()[1]);await frames();await Promise.all([...document.querySelectorAll('.game-card img')].flatMap(image=>image.getAnimations().filter(animation=>animation.transitionProperty==='filter').map(animation=>animation.finished.catch(()=>{}))));
@@ -1183,6 +1184,65 @@ try {
     $('#confirm-confirm').click();await new Promise(resolve=>setTimeout(resolve,60));
     check(fixtureCalls.some(call=>call.command==='removeRoot' && call.arguments.path==='G:/Fixture/Games'),'Wrong root removal request');
     check(snapshot.config.roots.length===0 && document.querySelectorAll('.root-row').length===0,'Removed root stayed in UI');`);
+  if(!selectedSidebarCases||cardSelectionCases.some(name=>selectedSidebarCases.includes(name))){
+    await command('Emulation.setFocusEmulationEnabled',{enabled:true});
+    await command('Emulation.setTouchEmulationEnabled',{enabled:true,maxTouchPoints:1});
+    for(const [index,height] of [720,800].entries()){
+      const name=cardSelectionCases[index];
+      if(selectedSidebarCases&&!selectedSidebarCases.includes(name))continue;
+      await command('Emulation.setDeviceMetricsOverride',{width:1280,height,deviceScaleFactor:1,mobile:false});
+      await test(name,`
+        librarySidebarPage();await prepareSidebarLayout(2);
+        fixtureEmit({kind:'event',event:'library-interaction-feedback'});fixtureCalls.length=0;
+        const action=key=>{lastDirectionalActionAt=0;const e=new CustomEvent('workspace-action',{detail:key});e.ymccFeedback=0;window.dispatchEvent(e);return e.ymccFeedback;};
+        const first=libraryCards()[0].dataset.directory;
+        const selected=()=>pageSelectionKeys().has(first),dock=$('#library-dock-select');
+        const selectMessages=()=>fixtureCalls.filter(call=>call.command==='librarySelectionFeedback');
+        check(action('navigate-left')===1&&activeLibraryCard()?.dataset.directory===first,'Left did not reach the card with one navigation result');
+        const cardResult=action('accept');
+        check(!selected(),'A did not remove the card selection');
+        check(action('navigate-down')===1&&document.activeElement===$('#library-dock-edit'),'Down did not reach the footer');
+        check(action('navigate-left')===1&&document.activeElement===dock,'Left did not reach the footer selection button');
+        const dockResult=action('accept');
+        check(selected(),'Footer A did not restore card selection');
+        check(cardResult===5&&dockResult===5&&selectMessages().length===0,'Changed card/footer without exactly one A result: '+cardResult+'/'+dockResult+' local='+selectMessages().length);
+        dock.dataset.keyFeedbackSilent='';
+        check(action('accept')===0&&!selected(),'Explicitly silent selection lost the action or made sound');delete dock.dataset.keyFeedbackSilent;
+        const pending=askConfirm('Fixture cover','No selection under a modal');await frames();
+        focusWorkspaceElement(dock);dock.click();
+        check(action('accept')===0&&!selected()&&selectMessages().length===0,'Covered control selected a card or emitted feedback');
+        closeConfirm(false);check(await pending===false,'Covered selection resolved its unrelated confirmation');await frames();
+        dock.disabled=true;
+        check(action('accept')===0&&!selected(),'Disabled footer selection acted or produced a result');dock.disabled=false;
+        dock.click();check(selected()&&selectMessages().length===0,'Program click borrowed a user feedback result');
+        const all=$('#page-select-all'),invert=$('#page-invert-selection');focusWorkspaceElement(all);
+        check(action('accept')===0&&pageSelectionKeys().size===2,'Selecting all again produced a confirmation');
+        check(action('navigate-right')===1&&document.activeElement===invert,'Right did not reach invert with one navigation result');
+        check(action('accept')===5&&pageSelectionKeys().size===0,'Invert did not confirm an actual bulk change');
+        check(action('navigate-left')===1&&document.activeElement===all,'Left did not return to select-all with one navigation result');
+        check(action('accept')===5&&pageSelectionKeys().size===2&&selectMessages().length===0,'Select-all was silent or borrowed a second local result');
+        check(!fixtureCalls.some(call=>call.id>0),'Card selection sent a business IPC request');
+        window.checkSelectionTouch=(expected,number)=>{
+          check(selected()===expected&&selectMessages().length===number,'Trusted touch did not change selection with one local confirmation');
+          check(!fixtureCalls.some(call=>call.id>0),'Touch selection sent a business IPC request');
+        };
+        window.selectionTouchPoint=target=>{
+          const item=target==='card'?libraryCards().find(card=>card.dataset.directory===first):target==='all'?all:target==='invert'?invert:dock;
+          item.scrollIntoView({block:'nearest'});const r=item.getBoundingClientRect();return {x:r.x+r.width/2,y:r.y+r.height/2};
+        };
+      `,async()=>{
+        for(const [target,expected,total] of [['card',false,1],['dock',true,2],['all',true,2],['invert',false,3],['all',true,4]]){
+          const point=await evaluate(`selectionTouchPoint('${target}')`);
+          await command('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[point]});
+          await command('Input.dispatchTouchEvent',{type:'touchEnd',touchPoints:[]});
+          await evaluate(`checkSelectionTouch(${expected},${total})`);
+        }
+        await evaluate('delete window.checkSelectionTouch;delete window.selectionTouchPoint');
+      });
+    }
+    await command('Emulation.setTouchEmulationEnabled',{enabled:false});
+    await command('Emulation.setFocusEmulationEnabled',{enabled:false});
+  }
   if(!selectedSidebarCases||scanRootCases.some(name=>selectedSidebarCases.includes(name))){
     await command('Emulation.setFocusEmulationEnabled',{enabled:true});
     await command('Emulation.setTouchEmulationEnabled',{enabled:true,maxTouchPoints:1});

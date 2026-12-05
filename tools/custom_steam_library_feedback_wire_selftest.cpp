@@ -268,10 +268,12 @@ int child(const fs::path& root,DWORD parent) {
     begin(9,Action::EditorSave);begin(10,Action::EditorSave);post(9,true,Action::EditorSave);finish(10,Action::EditorSave);
     begin(11,Action::EditorSave);finish(11,Action::EditorSave); // policy retired in the parent
     const auto local=L"(chrome.webview.postMessage({id:0,command:'libraryManagementFeedback'}),true)";
+    const auto selection=L"(chrome.webview.postMessage({id:0,command:'librarySelectionFeedback'}),true)";
     execute(local);
+    execute(selection);
     begin(12,Action::LaunchFile);post(12,true,Action::EditorSave);finish(12,Action::LaunchFile);
     begin(13,Action::LaunchFile);finish(13,Action::LaunchFile); // power retired in the parent
-    fixtureForeground=nullptr;execute(local);post(14,false,Action::LaunchFile);
+    fixtureForeground=nullptr;execute(local);execute(selection);post(14,false,Action::LaunchFile);
     check(!g_libraryPlaybackFeedbackTicket.sequence,"background began a launch receipt");
     fixtureForeground=window;
     begin(15,Action::ScanRootRemoval);post(15,true,Action::LaunchFile);finish(15,Action::ScanRootRemoval);post(15,true,Action::ScanRootRemoval);
@@ -311,7 +313,7 @@ std::vector<uint64_t> steamCardReached,steamCardAccepted;
 DWORD childPid{};
 uint64_t starts{};
 uint64_t editorStarts{};
-uint64_t launchStarts{}, managementResults{};
+uint64_t launchStarts{}, managementResults{}, selectionResults{};
 uint64_t scanRootStarts{};
 uint64_t steamCardStarts{};
 std::uintptr_t preReentryEpoch{};
@@ -352,8 +354,11 @@ LRESULT CALLBACK receive(HWND window,UINT msg,WPARAM w,LPARAM l) {
     if(data->dwData==localActionTag&&data->cbData==sizeof(Request)){
         Request request{};
         std::memcpy(&request,data->lpData,sizeof(request));
-        if(request.id||request.reserved||request.action!=Action::ManagementPage||cue(request.action,Result::Section)!=L"InnerTabs")return FALSE;
-        ++managementResults;return TRUE;
+        if(request.id||request.reserved)return FALSE;
+        const auto selected=localCue(request.action);
+        if(request.action==Action::ManagementPage&&selected==L"InnerTabs") { ++managementResults;return TRUE; }
+        if(request.action==Action::CardSelection&&selected==L"DefaultOk") { ++selectionResults;return TRUE; }
+        return FALSE;
     }
     if((data->dwData==playbackBeginTag||data->dwData==editorSaveBeginTag||data->dwData==launchFileBeginTag||data->dwData==scanRootRemovalBeginTag)&&data->cbData==sizeof(Request)) {
         Request request{};
@@ -419,7 +424,7 @@ int parent(const fs::path& root) {
     std::cout<<json{{"childExit",exit},{"starts",starts},{"reached",reached},{"accepted",accepted},
         {"parentRetiredReenteredReceipt",parentRetiredReenteredReceipt},
         {"editorStarts",editorStarts},{"editorReached",editorReached},{"editorAccepted",editorAccepted},
-        {"launchStarts",launchStarts},{"launchReached",launchReached},{"launchAccepted",launchAccepted},{"managementResults",managementResults},
+        {"launchStarts",launchStarts},{"launchReached",launchReached},{"launchAccepted",launchAccepted},{"managementResults",managementResults},{"selectionResults",selectionResults},
         {"scanRootStarts",scanRootStarts},{"scanRootReached",scanRootReached},{"scanRootAccepted",scanRootAccepted},
         {"steamCardStarts",steamCardStarts},{"steamCardReached",steamCardReached},{"steamCardAccepted",steamCardAccepted}}.dump()<<'\n';
     check(exit==0,"child failed; see child-failure.txt");
@@ -428,6 +433,9 @@ int parent(const fs::path& root) {
     check(editorStarts==4&&editorReached==std::vector<uint64_t>{1,3,4}&&editorAccepted==std::vector<uint64_t>{1,3},"invalid editor receipt sequence");
     check(launchStarts==2&&launchReached==std::vector<uint64_t>{1,2}&&launchAccepted==std::vector<uint64_t>{1}&&managementResults==1,
         "invalid launch or local feedback sequence");
+    check(selectionResults==1&&cue(Action::Accept,Result::Confirm)==L"DefaultOk"&&cue(Action::CardSelection,Result::Section).empty()&&
+        localCue(Action::Accept).empty()&&localCue(Action::ScanRootRemoval).empty()&&localCue(static_cast<Action>(0xffff)).empty(),
+        "selection cue absent, duplicated, or accepted on the wrong route");
     check(scanRootStarts==3&&scanRootReached==std::vector<uint64_t>{1,2}&&scanRootAccepted==std::vector<uint64_t>{1},"invalid scan-root feedback sequence");
     check(steamCardStarts==4&&steamCardReached==std::vector<uint64_t>{1,2,3}&&steamCardAccepted==std::vector<uint64_t>{1},"invalid Steam card feedback sequence");
     DestroyWindow(window);

@@ -20,7 +20,7 @@ inline constexpr std::uint32_t scanRootRemovalBeginTag=0x594D4657, scanRootRemov
 inline constexpr std::uint32_t steamCardCommitBeginTag=0x594D4659, steamCardCommitResultTag=0x594D465A;
 inline constexpr std::uint64_t lifetimeMs=450;
 inline constexpr std::uint64_t playbackLifetimeMs=5000;
-enum class Action : std::uint32_t { None, Left, Right, Up, Down, Accept, Back, Previous, Next, Edit, Playback, EditorSave, LaunchFile, ManagementPage, ScanRootRemoval, SteamCardCommit };
+enum class Action : std::uint32_t { None, Left, Right, Up, Down, Accept, Back, Previous, Next, Edit, Playback, EditorSave, LaunchFile, ManagementPage, ScanRootRemoval, SteamCardCommit, CardSelection };
 inline constexpr std::uint64_t receiptLifetime(Action deferred) noexcept {
     return deferred==Action::None?lifetimeMs:deferred==Action::SteamCardCommit?30000:playbackLifetimeMs;
 }
@@ -41,6 +41,7 @@ inline constexpr Action action(std::wstring_view text) noexcept {
 inline constexpr std::wstring_view cue(Action a,Result result) noexcept {
     if(a==Action::Playback||a==Action::EditorSave||a==Action::LaunchFile||a==Action::ScanRootRemoval||a==Action::SteamCardCommit)return result==Result::Confirm?L"DefaultOk":L"";
     if(a==Action::ManagementPage)return result==Result::Section?L"InnerTabs":L"";
+    if(a==Action::CardSelection)return result==Result::Confirm?L"DefaultOk":L"";
     if(a>=Action::Left&&a<=Action::Down)return result==Result::Move?L"BasicNav":L"";
     if(a==Action::Previous||a==Action::Next)return result==Result::Section?L"InnerTabs":L"";
     if(a==Action::Back){
@@ -56,6 +57,11 @@ inline constexpr std::wstring_view cue(Action a,Result result) noexcept {
         if(result==Result::Close)return L"HideModal";
         if(a==Action::Accept&&result==Result::Confirm)return L"DefaultOk";
     }
+    return {};
+}
+inline constexpr std::wstring_view localCue(Action action) noexcept {
+    if(action==Action::ManagementPage)return cue(action,Result::Section);
+    if(action==Action::CardSelection)return cue(action,Result::Confirm);
     return {};
 }
 struct Scope {

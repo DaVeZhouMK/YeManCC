@@ -110509,8 +110509,9 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             if(local){
                 Request request;
                 std::memcpy(&request,data->lpData,sizeof(request));
-                if(request.id||request.reserved||request.action!=Action::ManagementPage||!customSteamLibraryProcessMatches(child))return FALSE;
-                return enqueue({cue(request.action,Result::Section),power});
+                const auto selected=localCue(request.action);
+                if(request.id||request.reserved||selected.empty()||!customSteamLibraryProcessMatches(child))return FALSE;
+                return enqueue({selected,power});
             }
             if(begin){
                 Request request;

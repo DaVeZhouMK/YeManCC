@@ -1974,6 +1974,24 @@ function toggleGameSelection(game, pointerActivated = false) {
   if (selected.has(key)) selected.delete(key); else selected.add(key);
   storePageSelection(page, selected, all);
   renderLibrary();
+  return true;
+}
+
+let workspaceSelectionAction = null;
+function applyLibrarySelection(event, apply) {
+  const target = event.currentTarget;
+  if (!target?.closest('#library-view') || !workspaceInputTarget(target) ||
+      activeWorkspaceModal() || workspaceDropdownCurrent(openWorkspaceDropdownState)) return;
+  const action = workspaceSelectionAction?.selectionTarget === target ? workspaceSelectionAction : null;
+  if (action) action.selectionTarget = null;
+  // The render can replace a card. Capture the input's owner before applying the selection.
+  const report = action ? workspaceFeedbackTarget(target) : workspaceTouchFeedback(event,target) && libraryRenderAllowed();
+  if (!apply() || !report) return;
+  if (action) action.selectionChanged = true;
+  else libraryInteractionMessage('librarySelectionFeedback');
+}
+function selectLibraryGame(event, game, pointerActivated = false) {
+  if (game) applyLibrarySelection(event, () => toggleGameSelection(game,pointerActivated));
 }
 
 function createCard(game) {
@@ -2049,7 +2067,7 @@ function createCard(game) {
     }
   });
   if (unconfirmed) return card;
-  card.addEventListener("click", event => { if (event.target.closest("button,input,select")) return; if (canSelect) toggleGameSelection(game, event.isTrusted && card.matches(":hover")); else if (!steamIdPending) openEdit(game); });
+  card.addEventListener("click", event => { if (event.target.closest("button,input,select")) return; if (canSelect) selectLibraryGame(event, game, event.isTrusted && card.matches(":hover")); else if (!steamIdPending) openEdit(game); });
   card.addEventListener("dblclick", event => { if (event.target === card || event.target.closest(".game-main")) openEdit(game); });
   card.addEventListener("keydown", event => {
     if (event.target !== card) return;
@@ -2062,7 +2080,7 @@ function createCard(game) {
       // navigation handler cannot click the same card a second time.
       event.preventDefault();
       event.stopPropagation();
-      if (canSelect) toggleGameSelection(game); else if (!steamIdPending) openEdit(game);
+      if (canSelect) selectLibraryGame(event, game); else if (!steamIdPending) openEdit(game);
     }
   });
   applyScrapeCardState(card, game);
@@ -2584,6 +2602,13 @@ function handleLibraryGamepadKey(event) {
   if (key === 'Enter' || key === ' ') {
     event.preventDefault(); event.stopPropagation();
     const active = document.activeElement;
+    if (event.selectionFeedback && active?.matches('.game-card.selection-enabled,#library-dock-select,#page-select-all,#page-invert-selection')) {
+      event.selectionTarget = active;
+      const prior = workspaceSelectionAction;
+      workspaceSelectionAction = event;
+      try { active.click(); } finally { workspaceSelectionAction = prior; }
+      return true;
+    }
     if (active?.matches?.('button,.game-card,summary')) { active.click(); return true; }
     return focusLibraryCard(cards[0]);
   }
@@ -2605,13 +2630,21 @@ function cycleLibraryTab(direction) {
 }
 function pageSelectableGames() { return mergedGames().filter(game => pageSelectable(game, activeTab) && librarySidebarMatches(game)); }
 function setPageSelection(mode) {
-  const keys = pageSelectableGames().map(keyFor); const current = pageSelectionKeys(activeTab);
+  const games = pageSelectableGames(), keys = games.map(keyFor);
+  if (!keys.length) return false;
+  let changed;
   if (mode === 'all') {
+    changed = games.some(game => !isPageSelected(game));
     if (activeTab === 'not-in-steam') selectedGameDirectories = null;
     else if (activeTab === 'in-steam') selectedSteamDirectories = null;
     else selectedCategoryDirectories[activeTab] = new Set(keys);
-  } else if (mode === 'invert') storePageSelection(activeTab, new Set(keys.filter(key => !current.has(key))), keys);
+  } else {
+    const current = pageSelectionKeys(activeTab), next = new Set(keys.filter(key => !current.has(key)));
+    changed = games.some((game,index) => isPageSelected(game) !== next.has(keys[index]));
+    storePageSelection(activeTab,next,keys);
+  }
   renderLibrary();
+  return changed;
 }
 function syncPageSelectionControls() {
   const selectable = ['not-in-steam', 'in-steam', 'unclassified', 'non-game'].includes(activeTab);
@@ -4569,8 +4602,8 @@ $('#busy-cancel').addEventListener('click', cancelActiveTask);
 $('#open-library-button').addEventListener('click', openLibraryView);
 $('#back-entry-button').addEventListener('click', () => { closeEdit(); invoke('closeWorkspace').catch(error => showError(error, libraryNotice)); });
 $('#refresh-artwork-button').addEventListener('click', startNonBlockingRefresh);
-$('#page-select-all').addEventListener('click', () => setPageSelection('all'));
-$('#page-invert-selection').addEventListener('click', () => setPageSelection('invert'));
+$('#page-select-all').addEventListener('click', event => applyLibrarySelection(event, () => setPageSelection('all')));
+$('#page-invert-selection').addEventListener('click', event => applyLibrarySelection(event, () => setPageSelection('invert')));
 $('#directory-settings-toggle').addEventListener('click', event => { if(librarySidebarState()){librarySidebarPageClick('sources',event,event.currentTarget);return;}const panel = $('#directory-settings-panel'); if (!panel) return; const open = panel.classList.toggle('hidden') === false; if (open) closeLibraryMenuPanels('directory-settings-panel'); $('#directory-settings-toggle').setAttribute('aria-expanded', String(open)); });
 $('#manual-game-settings-toggle').addEventListener('click', event => { if(librarySidebarState()){librarySidebarPageClick('manual',event,event.currentTarget);return;}const panel = $('#manual-game-panel'); if (!panel) return; const open = panel.classList.toggle('hidden') === false; if (open) closeLibraryMenuPanels('manual-game-panel'); $('#manual-game-settings-toggle').setAttribute('aria-expanded', String(open)); });
 async function pickAndAddLibraryPath(command, addCommand, busyTitle, busyDetail, successMessage) {
@@ -5131,10 +5164,12 @@ function routeWorkspaceAction(action, feedback = false) {
     key,
     code: key === 'Escape' ? 'Escape' : key,
     workspaceAction: true,
+    selectionFeedback: feedback && actionName === 'accept',
     preventDefault() {},
     stopPropagation() {}
   };
   routeWorkspaceKey(event);
+  if (event.selectionChanged) return workspaceFeedback.confirm;
   return before ? workspaceActionResult(actionName, before, directional) : true;
 }
 window.addEventListener('workspace-action', event => {
@@ -6355,7 +6390,7 @@ function installLibrarySidebar(){
  search.addEventListener('keydown',event=>{if(event.key==='Enter'&&search.readOnly)return;if(event.key==='ArrowDown'||event.key==='Enter'){event.preventDefault();event.stopPropagation();focusWorkspaceElement(libraryCards()[0]);}});
  tools.querySelectorAll('[data-library-density]').forEach(button=>button.addEventListener('click',()=>{const density=button.dataset.libraryDensity;root._sidebarState.density=density;root.dataset.libraryDensity=density;tools.querySelectorAll('[data-library-density]').forEach(item=>{item.classList.toggle('active',item===button);item.setAttribute('aria-pressed',String(item===button));});fitLibrarySidebarCards();}));
  $('#library-management-back').addEventListener('click',event=>librarySidebarPageClick('library',event,event.currentTarget));
- $('#library-dock-select').addEventListener('click',()=>{const game=librarySidebarCurrentGame();if(game)toggleGameSelection(game,true);});
+ $('#library-dock-select').addEventListener('click',event=>selectLibraryGame(event,librarySidebarCurrentGame(),true));
  $('#library-dock-edit').addEventListener('click',()=>{const game=librarySidebarCurrentGame();if(game)openEdit(game);});
  $('#library-dock-back').addEventListener('click',event=>{if(root._sidebarState.page!=='library')librarySidebarPageClick('library',event,event.currentTarget);else focusWorkspaceElement(aside.querySelector('.page-tab.active'));});
  root.addEventListener('focusin',event=>{const card=event.target.closest('.game-card');if(card){root._sidebarState.lastCard=card.dataset.directory;syncLibrarySidebarDock();}});

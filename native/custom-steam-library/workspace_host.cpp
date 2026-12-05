@@ -10460,13 +10460,13 @@ static bool libraryFeedbackDocumentCurrent(HWND window,uint64_t binding) {
         g_webviewMainDocumentReady.load()&&binding==g_webviewBindingEpoch.load();
 }
 
-static void handleLibraryManagementFeedback(uint64_t binding) {
+static void handleLibraryLocalFeedback(uint64_t binding,ymcc::libraryfeedback::Action action) {
     using namespace ymcc::libraryfeedback;
     const auto window=g_window.load();
     if(!libraryFeedbackDocumentCurrent(window,binding))return;
     const auto parent=librarySaveFeedbackParent(interactionCapability);
     if(!parent)return;
-    Request request{0,Action::ManagementPage};
+    Request request{0,action};
     COPYDATASTRUCT data{localActionTag,sizeof(request),&request};
     DWORD_PTR ignored=0;
     (void)SendMessageTimeoutW(parent,WM_COPYDATA,reinterpret_cast<WPARAM>(window),reinterpret_cast<LPARAM>(&data),SMTO_ABORTIFHUNG|SMTO_BLOCK,25,&ignored);
@@ -11298,7 +11298,11 @@ static bool bindWorkspaceWebView(ICoreWebView2Controller* controller) {
                     const auto arguments = request.value("arguments", json::object());
                     const auto browserId=request.value("id",uint64_t{0});
                     if(!browserId&&command=="libraryManagementFeedback"){
-                        handleLibraryManagementFeedback(binding);
+                        handleLibraryLocalFeedback(binding,ymcc::libraryfeedback::Action::ManagementPage);
+                        return S_OK;
+                    }
+                    if(!browserId&&command=="librarySelectionFeedback"){
+                        handleLibraryLocalFeedback(binding,ymcc::libraryfeedback::Action::CardSelection);
                         return S_OK;
                     }
                     if(!browserId&&(command=="libraryPlaybackFeedback"||command=="libraryEditorSaveFeedback"||command=="libraryLaunchFileFeedback"||command=="libraryScanRootRemovalFeedback"||command=="librarySteamCardCommitFeedback")){
