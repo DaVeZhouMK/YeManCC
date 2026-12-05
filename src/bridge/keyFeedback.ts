@@ -2,7 +2,7 @@ import { nextTick } from 'vue';
 import { emitNativeEvent } from './ipc';
 import { getSharedPowerLifecycle, sharedPowerWriteScope, type SharedPowerWriteScope } from './powerLifecycleState';
 import { isGamepadActivation } from '@/gamepad/activationEvidence';
-import { gamepadTargetInCurrentLayer, isGamepadFocusCandidate, topGamepadModal } from '@/gamepad/controlScope';
+import { gamepadTargetInCurrentLayer, isControlAvailable, isGamepadFocusCandidate, topGamepadModal } from '@/gamepad/controlScope';
 
 export type KeyFeedbackCue = 'ShowModal' | 'HideModal' | 'ToggleOn' | 'ToggleOff' |
   'SliderUp' | 'SliderDown' | 'ChangeTabs' | 'InnerTabs' | 'DefaultOk' | 'OpenSideMenu' | 'CloseSideMenu' | 'BasicNav' | 'FailedNav';
@@ -254,14 +254,20 @@ export function captureKeyFeedbackAction(event: MouseEvent, cue: 'DefaultOk' | '
 
 export function feedbackOnSwitch(event: MouseEvent, expected: boolean, read: () => boolean,
   commit: KeyFeedbackSwitchCommit): void | Promise<void> {
-  const target = event.currentTarget as HTMLElement;
-  const power = target?.closest(silentFeedbackTarget) ? null : captureKeyFeedbackActivationPower(event);
-  let pending = !!power && read() !== expected && ownsVisibleFeedback(target);
+  const target = event.currentTarget;
+  if (!(target instanceof HTMLElement) || !target.isConnected || !isControlAvailable(target)) return;
+  const root = target.getRootNode() as Document | ShadowRoot;
+  const modal = topGamepadModal(root);
+  // Keyboard activation can still reach a covered control with old DOM focus.
+  if (!gamepadTargetInCurrentLayer(target, modal)) return;
+  const power = target.closest(silentFeedbackTarget) ? null : captureKeyFeedbackActivationPower(event);
+  let pending = !!power && read() !== expected;
   return commit(expected, () => {
     if (!pending) return;
     pending = false;
     void nextTick(() => {
-      if (read() === expected && ownsVisibleFeedback(target)) {
+      if (read() === expected && target.getRootNode() === root && visibleFeedbackTarget(target) &&
+          topGamepadModal(root) === modal && gamepadTargetInCurrentLayer(target, modal)) {
         sendKeyFeedback(expected ? 'ToggleOn' : 'ToggleOff', target, power);
       }
     });

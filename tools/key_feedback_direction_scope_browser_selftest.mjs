@@ -414,6 +414,49 @@ try {
     await uncover();
     assert.equal(await writes(), priorWrites, 'Popup focus and dismissal do not write a new setting');
     cases.push({ height, path: 'cover during actual monitor editor close prevents feedback and underlay refocus' });
+
+    await monitorEntry.focus();assert.deepEqual(await input('confirm'), cue('ShowModal'));
+    await fields.focus();assert.deepEqual(await input('confirm'), cue('InnerTabs'));
+    const hideUnavailable = modal.getByRole('button', { name: '无数据自动隐藏', exact: true });
+    const resetFields = modal.locator('.monitor-fields-reset');
+    const initial = await hideUnavailable.getAttribute('aria-pressed');
+    const opposite = initial === 'true' ? 'false' : 'true';
+    const switchCue = opposite === 'true' ? 'ToggleOn' : 'ToggleOff';
+    await resetFields.focus();assert.deepEqual(await input('nav-right'), cue('BasicNav'));
+    assert.equal(await active(hideUnavailable), true);
+    await addCover(null);
+    assert.deepEqual(await input('confirm'), [], 'A cannot activate the covered switch');
+    await hideUnavailable.press('Space');
+    assert.deepEqual(await sounds(), []);
+    assert.equal(await writes(), priorWrites, 'Stale keyboard focus under a cover cannot write a switch');
+    assert.equal(await hideUnavailable.getAttribute('aria-pressed'), initial);
+    await uncover();
+
+    await page.evaluate(() => {
+      const f = window.__monitorWriteFixture;
+      f.nextSave = () => new Promise(resolve => window.__releaseSwitchSave = resolve);
+      f.mismatch = true;
+    });
+    await resetFields.focus();assert.deepEqual(await input('nav-right'), cue('BasicNav'));
+    assert.equal(await active(hideUnavailable), true);
+    assert.deepEqual(await input('confirm'), [], 'A must not sound before the save is acknowledged');
+    await page.waitForFunction(() => typeof window.__releaseSwitchSave === 'function');
+    assert.equal(await writes(), priorWrites + 1);
+    await page.evaluate(() => window.__releaseSwitchSave());
+    await page.waitForFunction(() => !document.querySelector('.monitor-fields-hide').disabled);
+    assert.equal(await hideUnavailable.getAttribute('aria-pressed'), initial);
+    assert.deepEqual(await sounds(), [], 'Inconsistent settings receipt cannot confirm the switch');
+
+    await hideUnavailable.tap();
+    await page.waitForFunction(value => document.querySelector('.monitor-fields-hide').getAttribute('aria-pressed') === value, opposite);
+    assert.deepEqual(await sounds(), cue(switchCue));
+    assert.equal(await writes(), priorWrites + 2);
+    await page.evaluate(() => window.__sectionFeedback.setSound(false));
+    await hideUnavailable.focus();assert.deepEqual(await input('confirm'), []);
+    await page.waitForFunction(value => document.querySelector('.monitor-fields-hide').getAttribute('aria-pressed') === value, initial);
+    assert.deepEqual(await sounds(), []);
+    assert.equal(await writes(), priorWrites + 3, 'Mute suppresses feedback, not the legitimate setting change');
+    cases.push({ height, path: 'switch actual direction, covered keyboard, inconsistent save, touch confirmation and muted A' });
     await page.close();
   }
   assert.deepEqual(errors, []);
