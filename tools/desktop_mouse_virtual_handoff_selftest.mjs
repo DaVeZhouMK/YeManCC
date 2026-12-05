@@ -13,6 +13,7 @@ const requestGuard=fs.readFileSync(process.argv[4]??path.join(root,'native/main.
 const consumer=['ascii_lower','inputHostLifecycleWorkIsCleanup','inputHostDeferForDesktopMouse',
   'inputHostDesktopMouseStopped','mousePolicyRelease','desktopMouseStopAndReturn','focusLightFallbackMatches',
   'desktopMouseRetireUnselectedLeaseLocked','desktopMouseRetireUnselectedLease',
+  'desktopMouseWaitToStartJoy',
   'desktopMouseGameProofRemaining','desktopMouseGameClear','nativeDesktopMouseClaimOutput',
   'nativeDesktopMouseColdFocusCurrent','nativeDesktopMouseCommitVisibility','desktopMouseRetainExclusiveFeed',
   'desktopMouseGameProofRenewed','nativeValveStoreObservation'].map(name=>extract(main,name).code)
@@ -27,6 +28,8 @@ const consumer=['ascii_lower','inputHostLifecycleWorkIsCleanup','inputHostDeferF
     .map(name=>extract(isolation,name).code)).join('\n');
 const refreshDispatch=extract(isolation,'msiNativeForegroundHandleWork').code;
 const physicalReturn=[extract(isolation,'nativeDesktopMouseSetRequest').code,
+  extract(isolation,'nativeDesktopMouseEndVisibilityLocked').code,
+  extract(isolation,'nativeDesktopMouseBeginVisibilityLocked').code,
   extract(main,'nativeDesktopMouseFail').code,extract(main,'nativeDesktopMouseReturn').code,
   extract(isolation,'msiNativeForegroundRestoreLocked').code]
   .join('\n').replaceAll('msiNativeForegroundRestoreLocked(', 'applyPhysicalReturn(')
@@ -57,17 +60,18 @@ assert.match(extract(main,'mousePolicySet').code,/if\(bootContext\)g_desktopMous
 assert.match(apply,/if\(!targetChanged&&!virtualChanged&&exclusiveFeedUnchanged&&desktopMouseRetainExclusiveFeed\(exclusiveClaim\)\)\{[^}]*\["exclusiveFeedUnchanged"\]=true;/);
 assert.equal(apply.includes('next->reader='),false);
 const joyStart=apply.slice(apply.indexOf('if (backend == "joyxoff") {'),apply.indexOf('auto context=mouseModeObserveForeground();'));
-assert.match(joyStart,/mouseProcess::set\(JOYXOFF_EXE, true,/);
-assert.doesNotMatch(joyStart,/nativeDesktopMouse/);
+assert.match(joyStart,/if\(const auto pending=desktopMouseWaitToStartJoy\(joy\.running\)\)return \*pending;\s*const auto started = ymcc::mouseProcess::set\(JOYXOFF_EXE, true,/);
+assert.doesNotMatch(joyStart,/nativeDesktopMouse(?:SetRequest|BeginVisibility)/);
 assert.match(extract(main,'mousePolicyStart').code,/if\(backend=="ymcc"&&nativeDesktopMouseSupported\(\)\)/);
 assert.ok(refreshDispatch.includes('!s.active && !desktop && facts.uiOwned && msiNativeForegroundWaitForLightDecision()'));
 const lastAdmission=refreshDispatch.indexOf('!s.desktopMouse && msiNativeForegroundWaitForLightDecision()');
 assert.ok(lastAdmission>0 && lastAdmission<refreshDispatch.indexOf('msiNativeForegroundDurableHide('));
-const coldFocusAdmission=refreshDispatch.indexOf('!nativeDesktopMouseCommitVisibility(');
+const coldFocusAdmission=refreshDispatch.indexOf('!nativeDesktopMouseBeginVisibilityLocked(');
 assert.ok(coldFocusAdmission>refreshDispatch.indexOf('msiNativeForegroundDurableHide(') &&
   coldFocusAdmission<refreshDispatch.indexOf('msiNativeForegroundCloak(true)') &&
   coldFocusAdmission<refreshDispatch.indexOf('msiNativeForegroundBeforeHideDispatch('));
 const returnScope=extract(isolation,'msiNativeForegroundRestoreLocked').code;
+assert.match(returnScope,/if\(!msiNativeForegroundDurableReturn\(returned\)\)\{[^}]*return false;\s*\}\s*s\.configurationReturned=true;[\s\S]*?nativeDesktopMouseEndVisibilityLocked\(\*s\.desktopMouse\)/);
 const unissuedReturn=returnScope.indexOf('"desktop-visibility-not-issued"');
 assert.ok(unissuedReturn>returnScope.indexOf('msiNativeForegroundDurableReturn(') &&
   unissuedReturn<returnScope.indexOf('nativeForegroundRefreshLocked(true)'));
@@ -75,6 +79,7 @@ assert.ok(returnScope.includes('g_desktopRefreshProofDue.store(0,std::memory_ord
 assert.match(extract(main,'mouseModeApplyState').code,/next->focus=focus;[\s\S]*nativeDesktopMouseRequestMatches\(\*next\)[\s\S]*nativeDesktopMouseSetRequest\(std::move\(next\)\)/);
 assert.ok(extract(main,'focusLightRecheckOnUi').code.includes('msiNativeForegroundResumeAfterLightDecision()'));
 const observe=extract(main,'mouseModeObserveForeground').code;
+assert.match(observe,/if\(enabled&&!desktopOnly&&exclusiveSupported\)\s*context\.joyVisibilityEpoch=g_nativeDesktopMouseVisibilityEpoch\.load\(std::memory_order_seq_cst\)/);
 const summon=observe.match(/^[ \t]*const bool summon=enabled&&[^;]+;/m)?.[0];
 assert.ok(summon,'Expected the production non-activating overlay observation');
 const presentation=[extract(main,'desktopMouseYmccPresentation').code,

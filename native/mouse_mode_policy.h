@@ -84,6 +84,7 @@ struct Context {
  bool foregroundPending=false;
  std::uint64_t desktopProofWaitUntil=0; // retain an already running Auto provider only
  std::uint64_t foregroundRetryAt=0; // one asynchronous retry of this identity stamp
+ std::uint64_t joyVisibilityEpoch=0; // a return completion changes the decision input even with the same foreground
  std::uint64_t desktopFocusEpoch=0;
  int exclusiveInput=0; // 0 outside scope, 1 awaiting, 2 admitted; negative means output must stop
  std::uint64_t exclusiveSource=0;
@@ -451,7 +452,13 @@ class Runtime {
    const auto current=[&](Context* latest=nullptr){
     if(!revisionCurrent())return false;
     auto live=deps.observe();
-    if(live!=context){
+    // Visibility return wakes the next decision, but cannot revoke the
+    // foreground authorization of a JoyXoff launch already in progress.
+    const auto visibilityEpoch=live.joyVisibilityEpoch;
+    live.joyVisibilityEpoch=context.joyVisibilityEpoch;
+    const bool contextChanged=live!=context;
+    live.joyVisibilityEpoch=visibilityEpoch;
+    if(contextChanged){
      if(m==Mode::Off){
       if(!sameExplicitOffRoute(context,live))return false;
       explicitOffFocusChanged=true;

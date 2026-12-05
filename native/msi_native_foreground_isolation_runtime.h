@@ -84,6 +84,7 @@ struct NativeDesktopMouseRequest {
 };
 static std::atomic<std::shared_ptr<const NativeDesktopMouseRequest>> g_nativeDesktopMouseRequest;
 static std::atomic<std::shared_ptr<const NativeDesktopMouseRequest>> g_nativeDesktopMouseRefreshed;
+static std::atomic<uint64_t> g_nativeDesktopMouseVisibilityEpoch{0}; // odd while built-in visibility may be changed
 static void nativeDesktopMouseInputChanged();
 static bool nativeDesktopMouseRequestMatches(const NativeDesktopMouseRequest&) noexcept;
 static bool nativeDesktopMouseCommitVisibility(const NativeDesktopMouseRequest&) noexcept;
@@ -644,10 +645,26 @@ static bool nativeDesktopMouseSupported() noexcept {
     return g_machineIdentity.deviceClass=="HandheldCompanion.Devices.GPDWin5";
 }
 static void nativeDesktopMouseSetRequest(std::shared_ptr<const NativeDesktopMouseRequest> request) noexcept {
-    const auto previous=g_nativeDesktopMouseRequest.exchange(request,std::memory_order_acq_rel);
+    const auto previous=g_nativeDesktopMouseRequest.exchange(request,std::memory_order_seq_cst);
     if(previous==request)return;
     g_msiNativeForegroundEdge.fetch_add(1,std::memory_order_acq_rel);
     try { msiNativeForegroundQueue(); } catch (...) { /* existing lifecycle wakes settle retained ownership */ }
+}
+static void nativeDesktopMouseEndVisibilityLocked(const NativeDesktopMouseRequest& request) noexcept {
+    if(!request.reader.empty()||!(g_nativeDesktopMouseVisibilityEpoch.load(std::memory_order_seq_cst)&1))return;
+    g_nativeDesktopMouseVisibilityEpoch.fetch_add(1,std::memory_order_seq_cst);
+    nativeDesktopMouseInputChanged();
+}
+static bool nativeDesktopMouseBeginVisibilityLocked(const NativeDesktopMouseRequest& request) noexcept {
+    if(!request.reader.empty())return nativeDesktopMouseCommitVisibility(request);
+    if(g_nativeDesktopMouseVisibilityEpoch.load(std::memory_order_seq_cst)&1)return false;
+    // Publish before rechecking the request. A switch either sees the odd
+    // epoch before launch or its request withdrawal wins before any hide.
+    g_nativeDesktopMouseVisibilityEpoch.fetch_add(1,std::memory_order_seq_cst);
+    if(g_nativeDesktopMouseRequest.load(std::memory_order_seq_cst).get()==&request&&
+       nativeDesktopMouseCommitVisibility(request))return true;
+    nativeDesktopMouseEndVisibilityLocked(request);
+    return false;
 }
 static void nativeDesktopMouseNoteTopologyChange() noexcept {
     const auto request=g_nativeDesktopMouseRequest.load(std::memory_order_acquire);
@@ -2054,7 +2071,10 @@ static bool msiNativeForegroundRestoreLocked(const char* reason,bool exitOwner=f
             msiNativeForegroundReceipt("restore-failed","durable-visibility-settlement-pending");return false;
         }
         s.configurationReturned=true;
-        if(s.desktopMouse)g_desktopReturnRetryDue.store(0,std::memory_order_release);
+        if(s.desktopMouse){
+            g_desktopReturnRetryDue.store(0,std::memory_order_release);
+            nativeDesktopMouseEndVisibilityLocked(*s.desktopMouse);
+        }
         msiNativeForegroundReceipt("config-returned",reason);
     }
     // Configuration can be returned during a live helper, including exit and
@@ -2882,7 +2902,7 @@ static void msiNativeForegroundHandleWork(const MsiNativeForegroundReadyWork* re
         if(s.nativeVisibilitySession)(void)msiNativeForegroundRestoreLocked("native-owner-retired-after-reservation");
         return;
     }
-    if(s.desktopMouse && !nativeDesktopMouseCommitVisibility(*s.desktopMouse)){
+    if(s.desktopMouse && !nativeDesktopMouseBeginVisibilityLocked(*s.desktopMouse)){
         if(s.nativeVisibilitySession)(void)msiNativeForegroundRestoreLocked("desktop-focus-retired-before-hide");
         return;
     }

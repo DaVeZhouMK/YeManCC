@@ -116,6 +116,7 @@ static std::atomic<std::uint64_t> g_msiNativeForegroundEdge{1};
 static std::atomic<std::uint64_t> g_desktopRefreshProofDue{0};
 static std::atomic<bool> g_msiNativeForegroundCyclePending{false},g_msiNativeForegroundPowerHold{false},g_inputReady{true};
 static std::atomic<std::shared_ptr<const NativeDesktopMouseRequest>> g_nativeDesktopMouseRequest,g_nativeDesktopMouseRefreshed;
+static std::atomic<std::uint64_t> g_nativeDesktopMouseVisibilityEpoch{0};
 static bool nativeDesktopMouseSupported(){return true;}
 static HidHideVisibilitySnapshot observedConfig;
 static bool snapshotOk=true,ownerCurrent=true,retireDuringSnapshot=false,topologyComplete=true,sourceFailed=false;
@@ -125,7 +126,8 @@ static bool restorePathAfterRead=false;
 static bool settleTopologyDuringInventory=false;
 static unsigned configReads=0,restoreCalls=0;
 static unsigned desktopProofWakes=0;
-static void nativeDesktopMouseInputChanged(){++desktopProofWakes;}
+static Runtime* visibilityWakeWorker=nullptr;
+static void nativeDesktopMouseInputChanged(){++desktopProofWakes;if(visibilityWakeWorker)visibilityWakeWorker->desktopProviderAvailable();}
 static void noteTopology(const NativeDesktopMouseRequest& request){++request.topologyNotice;request.topologyDirty=true;}
 namespace ymcc::controller::deviceStack {
 enum class HidHidePresence {Unknown, NotListed, Listed};
@@ -636,6 +638,66 @@ static bool until(auto test){
     const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(4);
     while(std::chrono::steady_clock::now()<deadline){if(test())return true;std::this_thread::sleep_for(std::chrono::milliseconds(2));}
     return false;
+}
+static void testJoyLaunchVisibilityReturn(bool finishDuringApply){
+    using R=NativeDesktopMouseRequest;
+    const auto initialQueued=queued,initialReads=configReads,initialWakes=desktopProofWakes;
+    const auto initialEdge=g_msiNativeForegroundEdge.load();
+    const auto epoch=g_nativeDesktopMouseVisibilityEpoch.load();
+    auto request=std::make_shared<R>();request->mode=2;
+    nativeDesktopMouseSetRequest(request);
+    need(nativeDesktopMouseBeginVisibilityLocked(*request)&&request->visibilityStarted&&
+        g_nativeDesktopMouseVisibilityEpoch==epoch+1,"built-in visibility is announced before hide dispatch");
+    auto& lease=g_msiNativeForegroundLease;lease={};lease.active=true;lease.desktopMouse=request;
+    lease.owned={L"HID",L"XUSB"};observedConfig.hidden={L"HID",L"XUSB",L"FOREIGN"};
+    g_msiNativeForegroundCyclePending=true;
+    queuePhysicalReturn();
+    need(!g_nativeDesktopMouseRequest.load()&&desktopMouseWaitToStartJoy(false)&&!desktopMouseWaitToStartJoy(true),
+        "queued request withdrawal waits only to start a new JoyXoff process");
+    snapshotOk=false;
+    need(!applyPhysicalReturn("configuration readback failure")&&!lease.configurationReturned&&desktopMouseWaitToStartJoy(false),
+        "failed visibility readback does not admit a new JoyXoff process");
+    snapshotOk=true;
+    const auto complete=[&]{return !applyPhysicalReturn("configuration returned")&&lease.active&&lease.configurationReturned&&
+        g_nativeDesktopMouseVisibilityEpoch==epoch+2&&observedConfig.hidden==std::vector<std::wstring>{L"FOREIGN"};};
+    std::atomic<unsigned> starts{0},withdrawals{0};
+    std::atomic<bool> completedInsideApply{false};
+    Runtime worker;
+    visibilityWakeWorker=&worker;
+    Deps deps;
+    deps.observe=[] {
+        Context c;c.window=1;c.pid=2;c.desktop=c.identityKnown=true;
+        c.joyVisibilityEpoch=g_nativeDesktopMouseVisibilityEpoch.load(std::memory_order_seq_cst);return c;
+    };
+    deps.apply=[&](bool on,const auto& valid){
+        if(!on||!valid())return Json{{"ok",false}};
+        if(finishDuringApply&&!starts)completedInsideApply=complete();
+        if(const auto pending=desktopMouseWaitToStartJoy(false))return *pending;
+        if(!starts)++starts;
+        return Json{{"ok",true},{"on",true},{"stateKnown",true},{"controlAllowed",true},
+            {"backend","joyxoff"},{"provider","ymcc"}};
+    };
+    deps.retainConfirmedState=[](const Json&){return true;};
+    deps.release=[&]{++withdrawals;return Json{{"ok",true},{"on",false}};};
+    worker.start(std::move(deps),Mode::Auto);
+    if(!finishDuringApply){
+        need(until([&]{return worker.state().value("desktopInputPending",false);})&&!starts&&!withdrawals,
+            "settled Explorer does not bypass the old visibility return");
+        need(complete(),"existing lifecycle returns configuration and wakes JoyXoff before the inverse refresh is finished");
+    }
+    const bool started=until([&]{return worker.state().value("on",false);});
+    worker.stop();visibilityWakeWorker=nullptr;
+    need(started&&starts==1&&!withdrawals&&(!finishDuringApply||completedInsideApply),
+        "visibility completion admits JoyXoff on the same HWND without undoing a newly started process");
+    const auto wakes=desktopProofWakes;
+    need(!applyPhysicalReturn("duplicate return")&&desktopProofWakes==wakes,"duplicate return is quiet");
+    // The lifecycle can hold an obsolete pointer while the request slot was withdrawn.
+    request->visibilityStarted=false;
+    need(!nativeDesktopMouseBeginVisibilityLocked(*request)&&!request->visibilityStarted&&!desktopMouseWaitToStartJoy(false),
+        "withdrawal before visibility admission prevents a late hide");
+    g_msiNativeForegroundLease={};g_msiNativeForegroundCyclePending=false;
+    queued=initialQueued;configReads=initialReads;desktopProofWakes=initialWakes;g_msiNativeForegroundEdge=initialEdge;
+    observedConfig={};lateActions.clear();
 }
 static void testUnselectedLeaseReturn(){
     using R=NativeDesktopMouseRequest;
@@ -1921,6 +1983,7 @@ int main(){try{
     testJoyUnknownReadbackDuringPendingFocus(false);testJoyUnknownReadbackDuringPendingFocus(true);
     testNativeStopReturnsWithPendingUp();
     testQueuedPhysicalReturnWithPendingUp();
+    testJoyLaunchVisibilityReturn(false);testJoyLaunchVisibilityReturn(true);
     testUnselectedLeaseReturn();
     testStaleEnableReturnsWithPendingUp();
     for(bool up:{true,false})for(bool joy:{false,true})testPostApplyFocusReturn(up,joy);
