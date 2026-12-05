@@ -1571,7 +1571,9 @@ async function mousePolicyFeedback(page,input,expected){
     await set(reply);await off.focus();assert.deepEqual(await input('confirm'),[]);
     await held();await release();
     await page.locator('.mouse-settings-error').filter({hasText:reply==='steam'?'Fixture Steam owns mouse mode':'Fixture refused mouse mode'}).waitFor();
-    assert.ok(await off.isDisabled());assert.ok(await listEntry.isDisabled());
+    assert.ok(await off.isDisabled());
+    if(reply==='steam')await listEntry.waitFor({state:'detached'});
+    else assert.ok(await listEntry.isDisabled(),`${reply} keeps the visible rule list disabled`);
     assert.deepEqual(await sounds(),[],`${reply} cannot confirm or admit another action`);
     assert.deepEqual(await input('confirm'),[]);
     await page.evaluate(previous=>{window.__fixture.mouseModeState={...previous,sequence:previous.sequence+2};},previous);
