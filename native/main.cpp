@@ -70109,7 +70109,7 @@ static void desktopMouseFocusBoundary() noexcept {
 
 static void desktopMouseNoteForeground() noexcept {
     const auto mode=g_mousePolicyMode.load(std::memory_order_relaxed);
-    if(mode!=1&&(mode!=2||(!g_desktopMouseBackendSelected.load(std::memory_order_relaxed)&&!nativeDesktopMouseSupported())))return;
+    if(mode==0)return;
     g_desktopMouseFocusEpoch.fetch_add(1,std::memory_order_release);
 }
 
@@ -72858,7 +72858,7 @@ static ymcc::mousePolicy::Context mouseModeObserveForeground() {
         stop.desktopBoundary=epochAtStart;stop.desktopSafety=safetyAtStart;
         return stop;
     }
-    const bool async=automatic&&!physicalDeck&&!summon&&powerReady&&!steam&&(!desktopOnly||deck==DeckState::Clear);
+    const bool async=enabled&&!physicalDeck&&!summon&&powerReady&&!steam&&(!desktopOnly||deck==DeckState::Clear);
     auto context=async?desktopMouseObserveIdentity(focusAtStart,epochAtStart,desktopOnly,mode):
         observeForeground(steam,false);
     context.powerReady=powerReady;
@@ -72895,6 +72895,14 @@ static ymcc::mousePolicy::Context mouseModeObserveForeground() {
             const auto candidate=nativeDesktopMouseCandidate(desktopPower.generation);
             if(candidate)context.exclusiveSource=candidate->ticket;
         }
+    }
+    if(!automatic&&async&&context.identityKnown&&!context.ymcc&&desktopMouseFocusCurrent(context)&&
+       epochAtStart==g_desktopMouseBoundary.load(std::memory_order_acquire)&&g_mousePolicy.current()==mode){
+        // On ignores games and user lists, but still yields to the exact platform list.
+        const auto executable=ymcc::gameApplications::base(U2W(context.foregroundImage));
+        const auto& platforms=ymcc::gameApplications::gameLibraries();
+        context.gameLibrary=std::find(platforms.begin(),platforms.end(),executable)!=platforms.end();
+        if(context.gameLibrary)context.applicationCategory="game-library";
     }
     if(!automatic||context.steam||context.ymcc||!context.identityKnown||g_mousePolicy.current()==Mode::Off){
         if(desktopOnly)desktopMouseObserveFocusVerdict(context);

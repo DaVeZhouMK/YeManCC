@@ -92,8 +92,10 @@ inline bool awaitForeground(Mode m,const Context& c){
  return m==Mode::Auto&&!c.desktopOnly&&c.foregroundPending&&c.exclusiveInput>=0&&!c.virtualController&&!c.steam&&!c.ymcc&&c.powerReady&&
   !c.physicalDeck&&c.desktopDeckKnown&&!c.game&&!c.gameRunning&&!c.emulator&&!c.gameLibrary;
 }
-inline bool hasConfirmedGameRelease(const Context& c){
- return ((!c.desktopOnly&&c.gameRunning)||(c.game&&c.identityKnown))&&c.powerReady&&!c.steam&&!c.ymcc&&!c.physicalDeck&&
+inline bool confirmedForegroundPlatform(const Context& c){return c.identityKnown&&!c.explorer&&c.gameLibrary;}
+inline bool hasConfirmedFocusRelease(Mode m,const Context& c){
+ return (confirmedForegroundPlatform(c)||(m==Mode::Auto&&
+  ((!c.desktopOnly&&c.gameRunning)||(c.game&&c.identityKnown&&(!c.desktopOnly||!c.explorer)))))&&c.powerReady&&!c.steam&&!c.ymcc&&!c.physicalDeck&&
   !c.virtualController&&!c.virtualStopPending;
 }
 inline bool sameForegroundReleaseOwner(const Context& before,const Context& now){
@@ -103,9 +105,9 @@ inline bool sameForegroundReleaseOwner(const Context& before,const Context& now)
   before.desktopDeckKnown==now.desktopDeckKnown&&before.desktopDeckToken==now.desktopDeckToken&&
   before.desktopInventory==now.desktopInventory&&before.exclusiveInput==now.exclusiveInput&&before.exclusiveSource==now.exclusiveSource;
 }
-// Both observations must still prove a game, but not the same HWND.
-inline bool sameConfirmedGameRelease(const Context& before,const Context& now){
- return hasConfirmedGameRelease(before)&&hasConfirmedGameRelease(now)&&sameForegroundReleaseOwner(before,now);
+// Both observations must still prove a game or platform that owns the focus.
+inline bool sameConfirmedFocusRelease(Mode m,const Context& before,const Context& now){
+ return hasConfirmedFocusRelease(m,before)&&hasConfirmedFocusRelease(m,now)&&sameForegroundReleaseOwner(before,now);
 }
 inline bool sameExpiredAutoRelease(const Context& before,const Context& now){
  return awaitForeground(Mode::Auto,before)&&awaitForeground(Mode::Auto,now)&&sameForegroundReleaseOwner(before,now);
@@ -136,13 +138,13 @@ inline Decision decide(Mode m,const Context& c){
  if(!c.powerReady)return {false,"unknown","power_not_ready"};
  if(c.exclusiveInput<0)return {false,"unknown","desktop_exclusive_input_lost"};
  if(c.desktopScoped()&&!c.desktopDeckKnown)return {false,"unknown","desktop_input_owner_unconfirmed"};
+ if(confirmedForegroundPlatform(c))return {false,"game-library","game_library_foreground"};
  if(m==Mode::On)return {true,"manual","manual_on"};
  if(c.desktopOnly){
-  if(c.game&&c.identityKnown)return {false,"game","game_foreground"};
+  if(c.game&&c.identityKnown&&!c.explorer)return {false,"game","game_foreground"};
   return {true,"desktop","desktop_foreground"};
  }
- // A compatible provider can lack an isolation lease, but is still a desktop
- // mouse. Neither a manual enable nor a mouse whitelist can override a game.
+ // JoyXoff Auto retains its existing application rules and game veto.
  if(c.game||c.gameRunning)return {false,"game","game_foreground"};
  if(c.emulator)return {false,"emulator","emulator_foreground"};
  if(c.gameLibrary)return {false,"game-library","game_library_foreground"};
@@ -322,7 +324,7 @@ class Runtime {
      deps.retainConfirmedState&&!deps.retainConfirmedState(releaseReceipt);
    const bool expiredAutoRelease=m==Mode::Auto&&focusExpired&&awaitForeground(m,context);
    const bool sameRelease=releasePending&&m==priorMode&&(m==Mode::Off?
-     sameExplicitOffRoute(previous,context):sameConfirmedGameRelease(previous,context)||
+     sameExplicitOffRoute(previous,context):sameConfirmedFocusRelease(m,previous,context)||
      (expiredAutoRelease&&sameExpiredAutoRelease(previous,context)));
    if(refresh||first||(context!=previous&&!sameRelease)||m!=priorMode||providerChanged){if(providerChanged)first=true;clearRelease();}
    // Only the unconfirmed legacy cleanup can defer a desktop enable. Reuse
@@ -339,7 +341,7 @@ class Runtime {
    // A new unresolved HWND cannot extend the spent Auto grace. The stop
    // still re-observes its owner and cancels if an allowed desktop arrives.
     const auto focusFence=(m!=Mode::Auto||context.virtualStopPending||(d.on&&context.desktopOnly)||
-      (!d.on&&(hasConfirmedGameRelease(context)||expiredAutoRelease)))?0:focusRev;
+      (!d.on&&(hasConfirmedFocusRelease(m,context)||expiredAutoRelease)))?0:focusRev;
    const auto focusFresh=[&]{return !focusFence||focusRevision.load()==focusFence;};
    const auto expired=[&](Json result=Json::object()){
     guard->expired.store(true);clearRelease();clearMigration();confirmedState=Json::object();
@@ -396,7 +398,7 @@ class Runtime {
       explicitOffFocusChanged=true;
       }else if(d.on){
        if((m!=Mode::On&&!context.desktopOnly)||!sameForegroundReleaseOwner(context,live)||!decide(m,live).on)return false;
-      }else if(!sameConfirmedGameRelease(context,live)&&
+      }else if(!sameConfirmedFocusRelease(m,context,live)&&
                !(expiredAutoRelease&&sameExpiredAutoRelease(context,live)))return false;
     }
     if((guard&&!guard->valid())||!revisionCurrent())return false;

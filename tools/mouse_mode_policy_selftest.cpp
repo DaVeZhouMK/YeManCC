@@ -41,6 +41,9 @@ static std::uint64_t GetTickCount64(){return 0;}
 static std::string mouseModeSelectedBackend(){return "joyxoff";}
 static bool desktopMousePhysicalDeck(){return applicationPhysicalDeck;}
 static bool desktopMouseYmccForeground(){return applicationForeground.ymcc;}
+static bool desktopMouseFocusCurrent(const ymcc::mousePolicy::Context& c){
+ return c.window&&c.window==applicationWindow&&c.pid==applicationForeground.pid;
+}
 static bool captureSharedPowerLifecycle(ymcc::sleeppower::SharedPowerV1&){return applicationPowerReady;}
 static bool applicationIsolationSupported=false;
 static bool nativeDesktopMouseSupported(){return applicationIsolationSupported;}
@@ -107,8 +110,8 @@ static void isolationStopCases(){
    need(first.compatibilityDesktop&&!first.exclusiveDesktop&&first.exclusiveInput==0,
         "joyxoff-does-not-consume-a-native-isolation-lease");
    const bool automatic=mode==Mode::Auto;
-   need(awaitForeground(mode,first)==automatic&&applicationForegroundReads==identityReads+static_cast<unsigned>(automatic),
-        "joyxoff-reads-asynchronous-focus-only-in-auto");
+  need(awaitForeground(mode,first)==automatic&&applicationForegroundReads==identityReads+1,
+        "joyxoff-only-holds-enable-for-unresolved-focus-in-auto");
    continue;
   }
   ++g_desktopMouseFocusEpoch;
@@ -369,8 +372,15 @@ static void applicationScopeCases(){
  g_mousePolicyMode=0;observe("c:\\apps\\ordinary.exe");
  need(applicationRuleReads==skippedReads&&applicationForegroundReads==skippedIdentityReads,"manual-off-does-not-query-foreground-or-load-categories");
  g_mousePolicyMode=2;const auto manualBrowser=observe("c:\\apps\\ordinary.exe");
- need(applicationForegroundReads==skippedIdentityReads&&decide(Mode::On,manualBrowser).on,"manual-on-skips-foreground-identity");
+ need(applicationForegroundReads==skippedIdentityReads+1&&decide(Mode::On,manualBrowser).on,"manual-on-allows-ordinary-resolved-focus");
  need(applicationRuleReads==skippedReads,"manual-on-skips-game-classification");
+ need(!decide(Mode::On,observe("c:\\Steam\\Steam.EXE")).on,"manual-on-yields-to-exact-platform-name");
+ need(!decide(Mode::On,observe("c:\\Steam\\steamwebhelper.exe")).on,"manual-on-yields-to-steam-webhelper");
+ need(decide(Mode::On,observe("c:\\Steam\\title.exe")).on,"manual-on-does-not-blacklist-the-steam-folder");
+ need(decide(Mode::On,observe("c:\\apps\\steam-game.exe")).on,"manual-on-does-not-blacklist-prefix-matches");
+ need(decide(Mode::On,observe("c:\\Windows\\explorer.exe")).on,"manual-on-allows-file-explorer");
+ applicationWindow=901;
+ need(decide(Mode::On,mouseModeObserveForeground()).on,"manual-on-keeps-output-for-replaced-focus");
  applicationPowerReady=false;
  need(std::string_view(decide(Mode::On,observe("c:\\apps\\ordinary.exe")).reason)=="power_not_ready","compatibility-manual-on-checks-shared-power");
  applicationPowerReady=true;applicationPhysicalDeck=true;
@@ -396,7 +406,7 @@ static void applicationScopeCases(){
   const std::string name(rule.begin(),rule.end());const auto c=observe("c:\\apps\\"+name+".exe");
   need(c.gameLibrary&&!decide(Mode::Auto,c).on,"shared-library-blacklist-is-mouse-blacklist");
  }
- auto platform=observe("c:\\Steam\\steam.exe");need(decide(Mode::On,platform).on,"manual-on-ignores-platform-blacklist");
+ auto platform=observe("c:\\Steam\\steam.exe");need(!decide(Mode::On,platform).on,"manual-on-yields-to-platform-blacklist");
  need(decide(Mode::On,observe("c:\\emu\\rpcs3.exe")).on,"manual-on-ignores-emulator-blacklist");
 
  need(decide(Mode::Auto,observe("c:\\apps\\steam-game.exe")).on,"platform-rules-do-not-block-similar-game-or-app-names");
@@ -427,7 +437,7 @@ static void applicationScopeCases(){
  overrides->overrides.blacklist={L"chrome.exe"};overrides->overrides.whitelist={L"title.exe",L"rpcs3.exe",L"steam.exe"};g_mouseAutoRules.store(overrides);
  need(!decide(Mode::Auto,observe("c:\\apps\\chrome.exe")).on,"dedicated-browser-blacklist-blocks-pending-foreground");
  for(const auto& c:{observe("c:\\games\\title.exe",20,200),observe("c:\\emu\\rpcs3.exe"),observe("c:\\Steam\\steam.exe")})
-  need(c.customRule==1&&!decide(Mode::Auto,c).on&&decide(Mode::On,c).on,"dedicated-whitelist-cannot-override-auto-system-exclusion");
+  need(c.customRule==1&&!decide(Mode::Auto,c).on&&decide(Mode::On,c).on==!c.gameLibrary,"platform-exclusion-precedes-whitelisting-in-both-modes");
  g_mouseAutoRules.store(savedOverrides);
  g_gameValveTarget.discoveryState=NativeGameDiscoveryState::Complete;
  // A busy new rule epoch must preserve both default allow and prior positive exclusions.
@@ -662,7 +672,9 @@ int main(int argc,char** argv){try{
  };
  auto blockedApp=desktop;blockedApp.window=101;blockedApp.customRule=-1;keepOn(blockedApp,"manual-on-keeps-running-in-custom-blacklist");
  auto blockedEmulator=desktop;blockedEmulator.window=102;blockedEmulator.emulator=true;keepOn(blockedEmulator,"manual-on-keeps-running-in-emulator");
- auto blockedLibrary=desktop;blockedLibrary.window=103;blockedLibrary.gameLibrary=true;keepOn(blockedLibrary,"manual-on-keeps-running-in-platform");
+ auto blockedLibrary=desktop;blockedLibrary.window=103;blockedLibrary.gameLibrary=true;blockedLibrary.identityKnown=true;
+ move(blockedLibrary);need(until([&]{return runtime.state().value("scene",std::string{})=="game-library"&&!on();}),"manual-on-yields-to-the-focused-platform");
+ move(full);need(until(on),"manual-on-resumes-in-a-game-after-platform-focus");
  keepOn(unknown,"manual-on-keeps-running-without-foreground-identity");
  need(!runtime.set(Mode::Off).value("on",true),"manual-off-confirmed");move(desktop);std::this_thread::sleep_for(std::chrono::milliseconds(220));need(!on(),"off-kept-on-desktop");
  // Reproduce the late-enable race inside actual policy consumer IO.

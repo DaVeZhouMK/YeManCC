@@ -725,7 +725,11 @@ static void testDesktopProviderGameBoundary(){
             blocked=desktop;blocked.emulator=true;
             need(decide(mode,blocked).on==(desktopOnly||mode==Mode::On),"an emulator alone is not a YMCC foreground game verdict");
             blocked=desktop;blocked.gameLibrary=true;
-            need(decide(mode,blocked).on==(desktopOnly||mode==Mode::On),"a library alone is not a YMCC foreground game verdict");
+            need(!decide(mode,blocked).on,"a confirmed platform pauses both modes");
+            auto folder=blocked;folder.explorer=true;folder.game=true;
+            if(desktopOnly)need(decide(mode,folder).on,"a verified Explorer window is not a platform or game");
+            blocked.identityKnown=false;
+            if(desktopOnly||mode==Mode::On)need(decide(mode,blocked).on,"unconfirmed platform does not pause input");
             blocked=desktop;blocked.physicalDeck=true;
             need(!decide(mode,blocked).on,"physical Steam Deck cannot fall through to the compatibility provider");
             blocked=desktop;blocked.powerReady=false;
