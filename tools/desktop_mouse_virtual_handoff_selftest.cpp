@@ -203,6 +203,10 @@ static std::atomic<std::uint64_t> g_desktopMouseGameLaunches{0},g_desktopMouseGa
 static std::atomic<std::shared_ptr<const NativeGameValveSnapshot>> g_gameValveObservation,g_focusLightFallbackObservation;
 static std::atomic<int> g_mousePolicyMode{0};
 static std::atomic<bool> g_desktopMouseFeeding{false};
+static std::atomic<bool> g_desktopMouseReleaseOwed{false},currentFeedAuthority{true};
+static std::atomic<std::uint64_t> g_desktopMouseBootProfileEpoch{0};
+static std::uint64_t g_desktopMouseFeedBootProfileEpoch=0;
+static bool desktopMouseCurrent(){return currentFeedAuthority.load();}
 static std::atomic<std::uint64_t> g_gameRulesEpoch{3};
 namespace ymcc::gameInventory { static std::atomic<std::uint64_t> invalidation{4}; }
 static unsigned gameVerdictWakes=0,gameProofRevocations=0;
@@ -272,6 +276,53 @@ static void testColdAutoFocus(){
             "manual On does not inherit the Auto cold focus gate");
     }
     g_mousePolicyMode=0;
+}
+static void testEnabledModeLeaseContinuity(){
+    using R=NativeDesktopMouseRequest;
+    g_desktopMouseBackendSelected=true;
+    for(int oldMode:{1,2}){
+        R request;
+        request.mode=oldMode;request.boundary=g_desktopMouseSafety.load();request.focus=g_desktopMouseFocusEpoch.load();
+        const int nextMode=3-oldMode;
+        g_mousePolicyMode=nextMode;
+        need(!testNativeDesktopMouseRequestMatches(request),"an uncommitted request cannot migrate between enabled modes");
+        request.visibilityStarted=true;
+        for(auto input:{0,R::kFresh,ExclusiveInputStopping,ExclusiveInputYielding,-1}){
+            request.input=input;
+            need(!testNativeDesktopMouseRequestMatches(request),"a request without an output claim cannot migrate modes");
+        }
+        request.input=R::kOutputClaimed;++g_desktopMouseFocusEpoch;
+        need(testNativeDesktopMouseRequestMatches(request),"the same claimed YMCC lease survives an enabled mode change");
+        g_mousePolicyMode=0;
+        need(!testNativeDesktopMouseRequestMatches(request),"explicit Off never inherits a claimed lease");
+        g_mousePolicyMode=nextMode;g_desktopMouseBackendSelected=false;
+        need(!testNativeDesktopMouseRequestMatches(request),"a switch to JoyXoff never inherits the YMCC claim");
+        g_desktopMouseBackendSelected=true;++g_desktopMouseSafety;
+        need(!testNativeDesktopMouseRequestMatches(request),"a hard boundary revokes the migrated claim");
+    }
+    g_mousePolicyMode=0;g_desktopMouseBackendSelected=false;
+}
+static void testExclusiveFeedReadback(){
+    using R=NativeDesktopMouseRequest;
+    auto claim=std::make_shared<R>();claim->input=R::kOutputClaimed;
+    g_nativeDesktopMouseRequest.store(claim);g_desktopMouseFeeding=true;
+    need(!desktopMouseRetainExclusiveFeed(claim),"a feed without matching visibility proof cannot be retained");
+    g_nativeDesktopMouseRefreshed.store(claim);
+    need(desktopMouseRetainExclusiveFeed(claim),"an armed exclusive feed can serve an idempotent enable readback");
+    ++g_desktopMouseBootProfileEpoch;
+    need(!desktopMouseRetainExclusiveFeed(claim),"a new boot profile intent must rebind the mapper");
+    g_desktopMouseFeedBootProfileEpoch=g_desktopMouseBootProfileEpoch.load();
+    g_desktopMouseReleaseOwed=true;
+    need(!desktopMouseRetainExclusiveFeed(claim),"pending held releases cannot be retained");
+    g_desktopMouseReleaseOwed=false;currentFeedAuthority=false;
+    need(!desktopMouseRetainExclusiveFeed(claim),"YMCC, sleep and virtual authority checks are still required");
+    currentFeedAuthority=true;claim->input=ExclusiveInputStopping;
+    need(!desktopMouseRetainExclusiveFeed(claim),"a revoked claim cannot serve an enable readback");
+    claim->input=R::kOutputClaimed;g_nativeDesktopMouseRequest.store(std::make_shared<R>());
+    need(!desktopMouseRetainExclusiveFeed(claim),"a replacement is not the original claimed owner");
+    g_nativeDesktopMouseRequest.store(claim);g_desktopMouseFeeding=false;
+    need(!desktopMouseRetainExclusiveFeed(claim),"an idle lease is not a running feed");
+    g_nativeDesktopMouseRequest.store({});g_nativeDesktopMouseRefreshed.store({});
 }
 static void testJoySourceCompetition(){
     using R=NativeDesktopMouseRequest;
@@ -830,6 +881,53 @@ static void testRunningJoyDuringUnresolvedFocus(int confirmed){
         !worker.state().value("on",true),"a real boundary stops JoyXoff once after unresolved focus");
     worker.stop();
 }
+static void testExclusiveModeReadbackRace(bool leaveDesktop,bool changedOutput){
+    Context base;
+    base.desktopOnly=base.exclusiveDesktop=base.desktopDeckKnown=true;base.exclusiveInput=2;
+    base.desktop=true;base.window=1;base.pid=2;base.created=3;base.identityKnown=true;
+    std::atomic<bool> active{false},race{false};
+    std::atomic<unsigned> starts{0},stops{0},releases{0},phase{0};
+    Runtime worker;
+    Deps deps;
+    deps.observe=[&] {
+        auto next=base;
+        if(phase){next.window=4;next.foregroundPending=true;next.identityKnown=false;}
+        if(phase>=2){next.game=next.identityKnown=true;next.foregroundPending=false;}
+        return next;
+    };
+    deps.apply=[&](bool on,const auto& valid){
+        if(!valid())return Json{{"ok",false}};
+        const bool wasOn=active.exchange(on);
+        if(on&&!wasOn)++starts;
+        if(!on&&wasOn)++stops;
+        auto result=Json{{"ok",true},{"on",on},{"backend","ymcc"},{"provider","ymcc"},
+            {"stateKnown",true},{"controlAllowed",true}};
+        if(on&&wasOn&&!changedOutput)result["exclusiveFeedUnchanged"]=true;
+        if(on&&race.exchange(false)){
+            phase=leaveDesktop?2:1;
+            if(!leaveDesktop)worker.wake(); // supersede the readback while the new foreground is pending
+        }
+        return result;
+    };
+    deps.release=[&]{++releases;active=false;return Json{{"ok",true},{"on",false}};};
+    worker.start(std::move(deps),Mode::On);
+    need(until([&]{return worker.state().value("on",false);})&&starts==1,"manual On starts one exclusive feed");
+    race=true;
+    const auto result=worker.set(Mode::Auto);
+    need(result.value("mode",std::string{})=="auto"&&!result.value("pending",true)&&
+        !result.contains("exclusiveFeedUnchanged"),"the direct mode request settles without exposing the internal marker");
+    if(changedOutput){
+        need(releases==1,"a superseded enable without unchanged proof still withdraws output");
+    }else if(leaveDesktop){
+        need(!releases&&stops==1&&!active&&result.value("policyReason",std::string{})=="game_foreground",
+            "Auto releases the same feed through the real focused-game decision");
+    }else{
+        need(!releases&&!stops&&starts==1&&active&&result.value("on",false)&&result.value("backendReadbackFresh",false),
+            "unresolved foreground cannot undo an unchanged exclusive feed on a mode switch");
+        need(!worker.set(Mode::Off).value("on",true)&&stops==1&&!active,"explicit Off still releases the retained feed");
+    }
+    worker.stop();
+}
 static void testExplicitOffDuringFocusChurn(bool joy){
     Context base;base.desktopOnly=!joy;base.exclusiveDesktop=true;base.exclusiveInput=2;
     base.window=1;base.pid=2;base.created=3;base.identityKnown=base.classificationKnown=base.desktop=true;
@@ -1330,6 +1428,8 @@ int main(){try{
     mousePresentationFixture::test();
     focusIdentityFixture::test();
     testColdAutoFocus();
+    testEnabledModeLeaseContinuity();
+    testExclusiveFeedReadback();
     testJoySourceCompetition();
     testMissingFirstExclusiveInput();
     testExactXusbRoot();
@@ -1349,6 +1449,9 @@ int main(){try{
         testForegroundRetryWakesBeforeRelease(joy,true,true);
     }
     for(int confirmed:{0,1,2})testRunningJoyDuringUnresolvedFocus(confirmed);
+    testExclusiveModeReadbackRace(false,false);
+    testExclusiveModeReadbackRace(true,false);
+    testExclusiveModeReadbackRace(false,true);
     testExplicitOffDuringFocusChurn(false);testExplicitOffDuringFocusChurn(true);
     testAutoForeground(false);testAutoForeground(true);testAutoForeground(true,false);
     std::cout<<json{{"status","PASS"},{"checks",checks},{"hardware","NOT_TOUCHED"}}.dump()<<'\n';return 0;

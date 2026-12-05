@@ -13,7 +13,7 @@ const requestGuard=fs.readFileSync(process.argv[4]??path.join(root,'native/main.
 const consumer=['ascii_lower','inputHostLifecycleWorkIsCleanup','inputHostDeferForDesktopMouse',
   'inputHostDesktopMouseStopped','mousePolicyRelease','focusLightFallbackMatches',
   'desktopMouseGameProofRemaining','desktopMouseGameClear','nativeDesktopMouseClaimOutput',
-  'nativeDesktopMouseColdFocusCurrent','nativeDesktopMouseCommitVisibility',
+  'nativeDesktopMouseColdFocusCurrent','nativeDesktopMouseCommitVisibility','desktopMouseRetainExclusiveFeed',
   'desktopMouseGameProofRenewed','nativeValveStoreObservation'].map(name=>extract(main,name).code)
   .concat([extract(requestGuard,'nativeDesktopMouseRequestMatches').code.replace('nativeDesktopMouseRequestMatches(', 'testNativeDesktopMouseRequestMatches(')])
   .concat([extract(sampler,'nativeDesktopMouseObserveXinput').code])
@@ -38,6 +38,10 @@ assert.match(refreshDispatch,/else if\(s.desktopRefreshProofDeadline\)\{\s*if\(n
 const apply=extract(main,'mouseModeApplyState').code;
 assert.match(apply,/const bool exclusive=backend=="ymcc"&&nativeDesktopMouseSupported\(\);/);
 assert.match(apply,/const bool prepare=enabled&&exclusive&&exclusiveState!=2;/);
+assert.match(apply,/else if\(!\(exclusiveFeedUnchanged=desktopMouseRetainExclusiveFeed\(exclusiveClaim\)\)\)\{[\s\S]*?desktopMouseDisarm\(\)/);
+assert.match(apply,/g_desktopMouseFeedBootProfileEpoch=bootProfileEpoch;\s*g_desktopMouseFeeding.store\(true/);
+assert.match(extract(main,'mousePolicySet').code,/if\(bootContext\)g_desktopMouseBootProfileEpoch.fetch_add\(1,std::memory_order_release\);/);
+assert.match(apply,/if\(!targetChanged&&!virtualChanged&&exclusiveFeedUnchanged&&desktopMouseRetainExclusiveFeed\(exclusiveClaim\)\)\{[^}]*\["exclusiveFeedUnchanged"\]=true;/);
 assert.equal(apply.includes('next->reader='),false);
 const joyStart=apply.slice(apply.indexOf('if (backend == "joyxoff") {'),apply.indexOf('auto context=mouseModeObserveForeground();'));
 assert.match(joyStart,/mouseProcess::set\(JOYXOFF_EXE, true,/);

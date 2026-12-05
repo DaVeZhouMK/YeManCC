@@ -453,6 +453,9 @@ class Runtime {
    const auto unchanged=result.find("joyEnableUnchanged");
    const bool unchangedJoy=m==Mode::Auto&&unchanged!=result.end()&&*unchanged==true;
    if(unchanged!=result.end())result.erase(unchanged);
+   const auto unchangedFeed=result.find("exclusiveFeedUnchanged");
+   const bool unchangedDesktop=context.exclusiveDesktop&&unchangedFeed!=result.end()&&*unchangedFeed==true;
+   if(unchangedFeed!=result.end())result.erase(unchangedFeed);
    // Re-observe after bounded provider IO. A late enable is withdrawn immediately.
    Context latest;
    const bool stillCurrent=current(&latest);
@@ -461,9 +464,9 @@ class Runtime {
    if(guard&&guard->expired.load()){expired(std::move(result));continue;}
    // Acquisition has not enabled a provider. Its post-refresh read can race
    // this receipt; reconcile that new observation without undoing the hide.
-   // A no-op did not start a process. Keep the previous Auto owner only until
-   // the next context decides; an explicit mode change still revokes normally.
-   if(d.on&&!stillCurrent&&!result.value("desktopInputPending",false)&&!(unchangedJoy&&selected.load()==Mode::Auto)){
+   // An unchanged feed did not start a new provider. Reconcile it against
+   // the next context rather than withdrawing it for a stale enable receipt.
+   if(d.on&&!stillCurrent&&!result.value("desktopInputPending",false)&&!unchangedDesktop&&!(unchangedJoy&&selected.load()==Mode::Auto)){
     try{const auto withdrawn=deps.release();if(!withdrawn.value("ok",false)){result=withdrawn;result["ok"]=false;result["reason"]="stale_enable_cleanup_failed";publish(result,m,context,rev,d,readEpoch,true,focusFence);}}catch(...){}
     previous={};first=true;wake();continue;
    }

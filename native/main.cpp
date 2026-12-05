@@ -70110,6 +70110,8 @@ static ymcc::mousePolicy::Context g_desktopMouseContext;
 static ymcc::sleeppower::SharedPowerV1 g_desktopMousePower;
 static ymcc::sleeppower::RevocationMirrors::Registration g_desktopMousePowerCancellation;
 static std::atomic<bool> g_desktopMouseReleaseOwed{false}; // written by the provider owner
+static std::atomic<uint64_t> g_desktopMouseBootProfileEpoch{0};
+static uint64_t g_desktopMouseFeedBootProfileEpoch=0; // provider worker only
 static std::atomic<std::uint64_t> g_desktopMouseArmedAt{0};
 static bool g_desktopMouseInputActive=false; // policy worker
 static bool g_desktopMouseOwnsJoyHandoff=false; // provider operation mutex
@@ -70176,9 +70178,14 @@ static bool nativeDesktopMouseColdFocusCurrent(const NativeDesktopMouseRequest& 
 }
 
 static bool nativeDesktopMouseRequestMatches(const NativeDesktopMouseRequest& request) noexcept {
+    const auto mode=g_mousePolicyMode.load(std::memory_order_acquire);
+    // Enabled mode changes keep a running claim, never a cold reservation.
+    const bool modeMatches=request.mode==mode || ((mode==1||mode==2)&&(request.mode==1||request.mode==2)&&
+        request.visibilityStarted.load(std::memory_order_acquire)&&
+        request.input.load(std::memory_order_acquire)==NativeDesktopMouseRequest::kOutputClaimed);
     return !g_exitRequested.load(std::memory_order_acquire)&&
         request.boundary==g_desktopMouseSafety.load(std::memory_order_acquire)&&
-        request.mode==g_mousePolicyMode.load(std::memory_order_acquire)&&
+        modeMatches&&
         request.reader.empty()&&g_desktopMouseBackendSelected.load(std::memory_order_acquire)&&
         (request.mode!=1 || request.visibilityStarted.load(std::memory_order_acquire) || nativeDesktopMouseColdFocusCurrent(request));
 }
@@ -70762,6 +70769,14 @@ static bool desktopMouseAuthorityCurrent() {
 
 static bool desktopMouseCurrent() {
     return desktopMouseAuthorityCurrent()&&!desktopMouseYmccForeground();
+}
+
+static bool desktopMouseRetainExclusiveFeed(const std::shared_ptr<const NativeDesktopMouseRequest>& claim) {
+    return claim&&g_desktopMouseFeeding.load(std::memory_order_acquire)&&!g_desktopMouseReleaseOwed.load()&&
+        g_desktopMouseFeedBootProfileEpoch==g_desktopMouseBootProfileEpoch.load(std::memory_order_acquire)&&
+        desktopMouseCurrent()&&g_nativeDesktopMouseRequest.load(std::memory_order_acquire)==claim&&
+        g_nativeDesktopMouseRefreshed.load(std::memory_order_acquire)==claim&&
+        claim->input.load(std::memory_order_acquire)==NativeDesktopMouseRequest::kOutputClaimed;
 }
 
 static bool desktopMouseCanBridgeFocus(ULONGLONG now) {
@@ -71963,6 +71978,7 @@ static json mouseModeApplyState(bool enabled,const std::function<bool()>& stillV
         return inputPending();
     }
     bool joyEnableUnchanged=false;
+    bool exclusiveFeedUnchanged=false;
     if (enabled) {
         if (g_desktopMouseTakeover.view().owned())return requestRetired();
         if (stillValid && !stillValid()) return failure("foreground_changed", "前台已变化，本次开启已取消。");
@@ -71974,7 +71990,8 @@ static json mouseModeApplyState(bool enabled,const std::function<bool()>& stillV
             }
             joyEnableUnchanged=started.known&&started.running&&std::string_view(started.reason)=="already-running"&&
                 g_mousePolicyMode.load(std::memory_order_acquire)==1;
-        } else {
+        } else if(!(exclusiveFeedUnchanged=desktopMouseRetainExclusiveFeed(exclusiveClaim))){
+            const auto bootProfileEpoch=g_desktopMouseBootProfileEpoch.load(std::memory_order_acquire);
             auto context=mouseModeObserveForeground();
             if(!context.desktopOnly||!ymcc::mousePolicy::decide(ymcc::mousePolicy::mode(g_mousePolicyMode.load()==2?"on":"auto"),context).on)
                 return requestRetired();
@@ -72014,6 +72031,7 @@ static json mouseModeApplyState(bool enabled,const std::function<bool()>& stillV
             desktopMouseResumePointer(focusResume,armedAt);
             g_desktopMouseArmedAt.store(armedAt,std::memory_order_relaxed);
             g_desktopMouseFeedSession.fetch_add(1,std::memory_order_release);
+            g_desktopMouseFeedBootProfileEpoch=bootProfileEpoch;
             g_desktopMouseFeeding.store(true,std::memory_order_release);
         }
     }
@@ -72023,6 +72041,9 @@ static json mouseModeApplyState(bool enabled,const std::function<bool()>& stillV
     const bool virtualChanged = g_desktopMouseTakeover.view().owned();
     const bool foregroundChanged = enabled && (virtualChanged || (stillValid && !stillValid()));
     if (enabled && (targetChanged || foregroundChanged)) {
+        if(!targetChanged&&!virtualChanged&&exclusiveFeedUnchanged&&desktopMouseRetainExclusiveFeed(exclusiveClaim)){
+            auto retired=requestRetired();retired["exclusiveFeedUnchanged"]=true;return retired;
+        }
         if(!targetChanged&&!virtualChanged&&joyEnableUnchanged&&g_mousePolicyMode.load(std::memory_order_acquire)==1){
             // No launch to withdraw. Let Auto decide whether the existing owner must stop.
             auto retired=requestRetired();retired["joyEnableUnchanged"]=true;return retired;
@@ -72040,6 +72061,7 @@ static json mouseModeApplyState(bool enabled,const std::function<bool()>& stillV
     }
     auto state = mouseModeStateLocked();
     if(joyEnableUnchanged)state["joyEnableUnchanged"]=true;
+    if(exclusiveFeedUnchanged)state["exclusiveFeedUnchanged"]=true;
     const bool actual = backend == "joyxoff" ? state.value("joyxoffOn", false) : state.value("ymccOn", false);
     if ((enabled && !state.value("controlAllowed", false)) || !state.value("stateKnown", false) ||
         (enabled ? !actual : state.value("on", true))) {
@@ -72209,6 +72231,7 @@ static json mousePolicySet(const std::string& mode,bool cycle=false,const std::f
             if(persisted.contains("error")){auto result=g_mousePolicy.state();result.update(persisted);result["ok"]=false;return result;}
         }
         if(selected==Mode::Off)desktopMouseBoundary();
+        if(bootContext)g_desktopMouseBootProfileEpoch.fetch_add(1,std::memory_order_release);
         const int nextMode=selected==Mode::Auto?1:selected==Mode::On?2:0;
         const int oldMode=g_mousePolicyMode.exchange(nextMode,std::memory_order_acq_rel);
         if(oldMode!=nextMode)g_desktopMouseFocusEpoch.fetch_add(1,std::memory_order_release);
