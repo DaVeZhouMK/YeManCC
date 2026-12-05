@@ -236,6 +236,18 @@ function stillOwnsControlChange({ target, root, modal }: NonNullable<ReturnType<
     topGamepadModal(root) === modal && gamepadTargetInCurrentLayer(target, modal);
 }
 
+/** Null rejects the action; a silent receipt still allows a valid action. */
+export function captureKeyFeedbackControlChange(event: MouseEvent): ((cue: KeyFeedbackCue) => void) | null {
+  const owner = controlChangeOwner(event);
+  if (!owner) return null;
+  let power = owner.target.closest(silentFeedbackTarget) ? null : captureKeyFeedbackActivationPower(event);
+  return cue => {
+    const origin = power;
+    power = null;
+    if (origin && stillOwnsControlChange(owner)) sendKeyFeedback(cue, owner.target, origin);
+  };
+}
+
 // A teleported popup cannot inherit the opener's DOM feedback exclusions.
 export function captureKeyFeedbackPopupActivation(event: MouseEvent): KeyFeedbackScope | null {
   const power = captureKeyFeedbackActivationPower(event);

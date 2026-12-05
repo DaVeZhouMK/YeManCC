@@ -1,11 +1,11 @@
 <script setup lang="ts">
-import { captureKeyFeedbackAction, captureKeyFeedbackPopupActivation, feedbackOnChange, sendKeyFeedback, type KeyFeedbackScope, type KeyFeedbackCue } from '@/bridge/keyFeedback';
+import { captureKeyFeedbackAction, captureKeyFeedbackControlChange, captureKeyFeedbackPopupActivation, feedbackOnChange, type KeyFeedbackScope, type KeyFeedbackCue } from '@/bridge/keyFeedback';
 // [AI:USER:PERFORMANCE] 调整参数→作用于当前编辑的AC/DC与公用/游戏专属范围；供电和游戏切换沿各自配置。
 // 切自动/手动→使用对应设置；保存成功、已下发上限与实测功耗分别呈现，不能互当成功证明。
 // 滑块先聚焦、按A再编辑；取消不误提交。UI最低1280×720/1280×800，具体执行读 bridge/performanceSchedule.ts。
 import GameProfileRemoveDialog from './GameProfileRemoveDialog.vue';
 import { focusGamepadElement } from '@/gamepad/focus';
-import { isControlAvailable, topGamepadModal } from '@/gamepad/controlScope';
+import { isControlAvailable } from '@/gamepad/controlScope';
 import { tryAcquireQuickAction } from '@/bridge/quickActionLock';
 import GameProfileModeBanner from '@/components/GameProfileModeBanner.vue';
 import { computed, nextTick, onMounted, onBeforeUnmount, onDeactivated, ref, watch } from 'vue';
@@ -287,25 +287,25 @@ function coreChoice(field: 'coreLow' | 'coreHigh' | 'coreMode', value: string | 
 }
 function savingLevel(value: number) { void commit({ auto: { saving: SAVING_LEVELS[Math.max(0, Math.min(4, value))] } }); }
 function selectSide(value: ControlSide) { if (props.summaryOnly || props.readonlyPreview || saving.value) return; editSide.value = value; note.value = ''; return load(true); }
-function buttonChoice(event: MouseEvent, cue: KeyFeedbackCue, patch: ContinuousSidePatch, matches: ChoiceMatch) {
+function buttonChoice(event: MouseEvent, cue: KeyFeedbackCue, patch: ContinuousSidePatch, matches: ChoiceMatch, resumeUnchanged = false) {
   const target = event.currentTarget as HTMLElement;
-  const power = captureKeyFeedbackPopupActivation(event);
+  const finish = captureKeyFeedbackControlChange(event);
+  if (!finish) return;
   const ticket = epoch;
-  if (snapshot.value && matches(snapshot.value)) return;
+  if (snapshot.value && matches(snapshot.value)) {
+    // A valid same-mode action may resume scheduling, but is not a title switch.
+    if (resumeUnchanged && !saving.value) return commit(patch);
+    return;
+  }
   return commitChoice(patch, matches, () => {
-    if (!power) return;
     void nextTick(() => {
       if (!alive || ticket !== epoch || !target.isConnected || !isControlAvailable(target) || !snapshot.value || !matches(snapshot.value)) return;
-      const modal = topGamepadModal(document);
-      if (!modal || modal.contains(target)) sendKeyFeedback(cue, target, power);
+      finish(cue);
     });
   });
 }
 function selectMode(value: 'auto' | 'manual', event: MouseEvent) {
-  // The existing same-mode action may resume a suspended schedule, but a
-  // resume is not an inner-tab change.
-  if (snapshot.value?.bank?.mode === value) return saving.value ? undefined : commit({mode:value});
-  return buttonChoice(event, 'InnerTabs', {mode:value}, next => next.bank?.mode === value);
+  return buttonChoice(event, 'InnerTabs', {mode:value}, next => next.bank?.mode === value, true);
 }
 function selectPowerScheme(value: ManualPowerScheme, event: MouseEvent) {
   return buttonChoice(event, 'DefaultOk', {powerScheme:value}, next => next.powerScheme === value);

@@ -957,7 +957,13 @@ async function diagnosticControlsFeedback(page,input,expected){
     assert.equal(await active(diagnostics),false,'Busy B must not return to the section title');
     assert.deepEqual(await sounds(),[]);
     if(mode==='leave'){
-      await appearance.evaluate(el=>el.click());await closed();
+      await appearance.evaluate(el=>el.click());
+      assert.equal(await diagnostics.getAttribute('aria-pressed'),'true','A programmatic click still cannot activate a covered title');
+      assert.equal(await modal.isVisible(),true);
+      await page.evaluate(()=>window.__navigate('/settings?section=device'));
+      await closed();
+      assert.equal(await page.locator('[data-settings-section="device"]').getAttribute('aria-pressed'),'true');
+      assert.deepEqual(await sounds(),[],'An explicit route-driven selection is not a key cue');
       await diagnostics.tap();await clear();
     }
     if(mode==='hidden')await page.evaluate(()=>{
@@ -2268,6 +2274,40 @@ async function performanceChoicesFeedback(page,input,expected){
   assert.deepEqual(await sounds(),expected('DefaultOk'));
   await lowPower.focus();assert.deepEqual(await input('confirm'),[]);
   await auto.focus();assert.deepEqual(await input('confirm'),expected('InnerTabs'));
+
+  const addCover=()=>page.evaluate(()=>{
+    const cover=document.createElement('div');cover.id='performance-mode-cover';cover.dataset.gpModal='';
+    cover.style.cssText='position:fixed;inset:0;z-index:99999';
+    cover.append(document.createElement('button'));document.body.append(cover);
+  });
+  const removeCover=()=>page.locator('#performance-mode-cover').evaluate(el=>el.remove());
+  await page.waitForFunction(()=>document.querySelector('.control-modes button[aria-pressed=true]:enabled')?.textContent==='自动模式');
+  const beforeCover=await read();
+  for(const key of [manual,auto]){
+    await key.focus();await addCover();
+    assert.deepEqual(await input('confirm'),[]);
+    await key.press('Space');
+    await page.evaluate(()=>new Promise(requestAnimationFrame));
+    assert.deepEqual(await read(),beforeCover,'A covered mode cannot change or resume the schedule');
+    assert.deepEqual(await sounds(),[]);
+    await removeCover();
+  }
+
+  await auto.focus();assert.deepEqual(await input('nav-right'),expected('BasicNav'));
+  assert.equal(await focus(manual),true);
+  await hold();assert.deepEqual(await input('confirm'),[]);await held();
+  await addCover();await release();
+  await page.waitForFunction(()=>document.querySelector('.control-modes button[aria-pressed=true]:enabled')?.textContent==='手动模式');
+  const acceptedCovered=await read();
+  assert.equal(acceptedCovered.controls.dc.mode,'manual');
+  assert.equal(acceptedCovered.writes.length,beforeCover.writes.length+1);
+  assert.deepEqual(acceptedCovered.controls.ac,beforeCover.controls.ac);
+  assert.deepEqual(await sounds(),[],'A formerly valid write can finish under a cover without a late title cue');
+  await removeCover();
+  await clear();await auto.tap();
+  await page.waitForFunction(()=>window.__sectionFeedback.sounds.length===1);
+  assert.deepEqual(await sounds(),expected('InnerTabs'));
+  assert.equal((await read()).writes.length,acceptedCovered.writes.length+1);
 }
 async function performanceChoiceConflicts(page,input,expected){
   const menu=page.locator('[role=listbox]:not([inert])');

@@ -337,7 +337,17 @@ try {
     const contrast = modal.getByRole('slider', { name: '文字对比度/饱和度', exact: true });
     const opacity = modal.getByRole('slider', { name: '背景不透明度', exact: true });
     await appearance.focus();
+    await addCover(null);
+    assert.deepEqual(await input('confirm'), []);
+    await appearance.press('Space');
+    assert.equal(await appearance.getAttribute('aria-pressed'), 'false', 'Covered section title cannot switch panels from stale keyboard focus');
+    assert.deepEqual(await page.evaluate(() => window.__sectionFeedback.sounds.slice()), []);
+    await uncover();
+    await appearance.focus();
     assert.deepEqual(await input('confirm'), cue('InnerTabs'));
+    assert.deepEqual(await input('confirm'), []);
+    assert.equal(await writes(), priorWrites);
+    cases.push({ height, path: 'shared section titles block stale keyboard activation and only sound on real changes' });
     await contrast.focus();
     assert.deepEqual(await input('nav-down'), cue('BasicNav'));
     assert.equal(await active(opacity), true, 'The second slider is reachable in the same panel');
