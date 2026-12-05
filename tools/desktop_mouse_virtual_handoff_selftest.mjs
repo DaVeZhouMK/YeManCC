@@ -20,7 +20,7 @@ const consumer=['ascii_lower','inputHostLifecycleWorkIsCleanup','inputHostDeferF
   .concat(['nativeDesktopMousePlanContains','nativeDesktopMouseExactXusbRoot','nativeDesktopMouseLateRefreshCurrent',
     'nativeDesktopMouseLateRefreshAdmitted','nativeForegroundRefreshLocked','nativeDesktopMouseNewLeafLocked','nativeDesktopMouseFilterStackFailure',
     'nativeDesktopMouseVisibilityFailureLocked','nativeDesktopMouseQueueLateLeafLocked','nativeDesktopMouseCompleteRefreshLocked',
-    'nativeDesktopMouseRecheckTopologyLocked','msiNativeForegroundLightOwnsFirstChoice',
+    'nativeDesktopMouseRecheckTopologyLocked','nativeDesktopMouseWakeRefreshProof','msiNativeForegroundLightOwnsFirstChoice',
     'msiNativeForegroundWaitForLightDecision','msiNativeForegroundResumeAfterLightDecision']
     .map(name=>extract(isolation,name).code)).join('\n');
 const refreshDispatch=extract(isolation,'msiNativeForegroundHandleWork').code;
@@ -31,6 +31,10 @@ const exactRootRefresh=refresh.indexOf('if(xusbCount!=1 || !nativeDesktopMouseEx
 assert.ok(exactRootRefresh>refresh.indexOf('if(lease.desktopMouse && !restoring)') &&
   exactRootRefresh<refresh.indexOf('lease.refreshSeriesActive=true;lease.cycleForRestore=restoring;'));
 assert.equal(refreshDispatch.match(/!nativeDesktopMouseCompleteRefreshLocked\(\)/g)?.length,2);
+assert.match(refreshDispatch,/else if\(s.desktopRefreshProofDeadline\)\{\s*if\(nativeDesktopMouseCompleteRefreshLocked\(\)\)/);
+const joyReject=refreshDispatch.indexOf('"desktop-joyxoff-reader-not-exempt"');
+assert.ok(joyReject>refreshDispatch.indexOf('facts.readerExempt=nativeReaderExempt&&!extraReaderMissing;') &&
+  joyReject<refreshDispatch.indexOf('msiNativeForegroundDurableHide('));
 assert.ok(refreshDispatch.includes('!s.active && !desktop && facts.uiOwned && msiNativeForegroundWaitForLightDecision()'));
 const lastAdmission=refreshDispatch.indexOf('!s.desktopMouse && msiNativeForegroundWaitForLightDecision()');
 assert.ok(lastAdmission>0 && lastAdmission<refreshDispatch.indexOf('msiNativeForegroundDurableHide('));
@@ -42,6 +46,7 @@ const returnScope=extract(isolation,'msiNativeForegroundRestoreLocked').code;
 const unissuedReturn=returnScope.indexOf('"desktop-visibility-not-issued"');
 assert.ok(unissuedReturn>returnScope.indexOf('msiNativeForegroundDurableReturn(') &&
   unissuedReturn<returnScope.indexOf('nativeForegroundRefreshLocked(true)'));
+assert.ok(returnScope.includes('g_desktopRefreshProofDue.store(0,std::memory_order_release)'));
 assert.match(extract(main,'mouseModeApplyState').code,/next->focus=focus;[\s\S]*nativeDesktopMouseRequestMatches\(\*next\)[\s\S]*nativeDesktopMouseSetRequest\(std::move\(next\)\)/);
 assert.ok(extract(main,'focusLightRecheckOnUi').code.includes('msiNativeForegroundResumeAfterLightDecision()'));
 const observe=extract(main,'mouseModeObserveForeground').code;

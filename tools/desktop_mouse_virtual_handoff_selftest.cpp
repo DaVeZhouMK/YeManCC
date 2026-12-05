@@ -75,10 +75,13 @@ struct MsiNativeForegroundLease {
     bool desktopLateLeafSpent=false,nativeRootPortCycle=false,refreshSeriesActive=false,cycleAccepted=true,cycleForRestore=false;
     bool refreshPlanForRestore=false;
     std::uint64_t refreshPlanAttemptEdge=0,desktopLateRefreshNotice=0;
+    std::uint64_t desktopRefreshProofDeadline=0;
+    unsigned desktopRefreshProofRetries=0;
     ymcc::nativeForeground::Profile profile=ymcc::nativeForeground::Profile::Gpd;
 } g_msiNativeForegroundLease;
 static auto nativeForegroundProfile(){return ymcc::nativeForeground::Profile::Gpd;}
 static std::atomic<std::uint64_t> g_msiNativeForegroundEdge{1};
+static std::atomic<std::uint64_t> g_desktopRefreshProofDue{0};
 static bool g_msiNativeForegroundCyclePending=false,g_inputReady=true,g_msiNativeForegroundPowerHold=false;
 static std::atomic<std::shared_ptr<const NativeDesktopMouseRequest>> g_nativeDesktopMouseRequest,g_nativeDesktopMouseRefreshed;
 static bool nativeDesktopMouseSupported(){return true;}
@@ -721,6 +724,7 @@ static void testRefreshReadback(){
         auto request=std::make_shared<NativeDesktopMouseRequest>();
         if(joy)request->reader=L"JoyXoff.exe";
         g_msiNativeForegroundLease={request,{"HID","XUSB"},{}};
+        testTick=900;g_desktopRefreshProofDue=0;
         g_nativeDesktopMouseRefreshed.store({});
         observedConfig={};snapshotOk=ownerCurrent=true;retireDuringSnapshot=removePathAfterRead=false;
         topologyComplete=true;restorePathAfterRead=settleTopologyDuringInventory=false;
@@ -750,7 +754,12 @@ static void testRefreshReadback(){
     reset();observedConfig.valid=false;reject("desktop-refresh-visibility-unverified",1);
     reset();ownerCurrent=false;reject("desktop-refresh-owner-retired",0);
     reset();retireDuringSnapshot=true;reject("desktop-refresh-owner-retired",1);
-    reset();topologyComplete=false;reject("desktop-refresh-topology-unverified",1);topologyComplete=true;
+    const auto deferred=[&](unsigned reads){
+        need(!nativeDesktopMouseCompleteRefreshLocked() && !g_nativeDesktopMouseRefreshed.load() && !restoreCalls &&
+            configReads==reads && g_desktopRefreshProofDue>testTick && refreshedTargets.empty(),
+            "unstable or incomplete proof waits without output, return, or a second refresh");
+    };
+    const auto due=[] {testTick=g_desktopRefreshProofDue.load();nativeDesktopMouseWakeRefreshProof();};
     for(const bool joy:{false,true}){
         request=reset(joy);newLeaf="HID-new";
         need(!nativeDesktopMouseCompleteRefreshLocked()&&!restoreCalls&&!g_nativeDesktopMouseRefreshed.load(),
@@ -781,7 +790,7 @@ static void testRefreshReadback(){
     need(lateActions.empty(),"a changed XUSB route cannot add a late hide");
     request=reset();newLeaf="HID-new";movedRoot=true;reject("desktop-refresh-new-game-interface",1);
     need(lateActions.empty(),"changed physical location cannot add a late hide");
-    request=reset();newLeaf="HID-new";g_sleepPowerDispatch.pending=true;reject("desktop-refresh-new-game-interface",1);
+    request=reset();newLeaf="HID-new";g_sleepPowerDispatch.pending=true;reject("desktop-refresh-owner-retired",0);
     need(lateActions.empty(),"sleep admission preempts the late hide");
     request=reset();newLeaf="HID-new";retireDuringReserve=true;reject("desktop-refresh-new-game-interface",1);
     need(lateActions==std::vector<std::string>{"reserve:XUSB:HID-new"},"retired owner never dispatches a late hide");
@@ -822,8 +831,8 @@ static void testRefreshReadback(){
         request=reset(joy);observedConfig.hidden={L"HID"};lateNotices=1;
         reject("desktop-refresh-path-not-hidden",2);
         request=reset(joy);observedConfig.hidden={L"HID"};lateNotices=3;
-        reject("desktop-refresh-topology-unstable",2);
-        need(lateNotices==1&&request->topologyDirty,"repeated stale negative reads are also bounded");
+        deferred(2);
+        lateNotices=0;due();reject("desktop-refresh-path-not-hidden",3);
         request=reset(joy);observedConfig.hidden={L"HID"};restorePathAfterRead=true;
         reject("desktop-refresh-path-not-hidden",1);
         request=reset(joy);request->topologyDirty=true;lateNotices=1;removePathAfterRead=true;
@@ -832,10 +841,29 @@ static void testRefreshReadback(){
         need(nativeDesktopMouseCompleteRefreshLocked()&&configReads==2&&!request->topologyDirty&&
              g_nativeDesktopMouseRefreshed.load()==request&&!restoreCalls&&request->topologyChecked==1,
              "one late device notice is rechecked before either provider receives a refresh fence");
-        request=reset(joy);lateNotices=3;reject("desktop-refresh-topology-unstable",2);
-        need(lateNotices==1&&request->topologyDirty,"continuous device events cannot extend startup rechecks");
+        request=reset(joy);lateNotices=2;deferred(2);deferred(2);
+        nativeDesktopMouseWakeRefreshProof();
+        need(lateActions.empty(),"early device notices cannot spin the worker");
+        due();nativeDesktopMouseWakeRefreshProof();
+        need(lateActions==std::vector<std::string>{"queue:msi-native-foreground"},"one existing lifecycle wake per due check");
+        need(nativeDesktopMouseCompleteRefreshLocked() && configReads==3 && g_nativeDesktopMouseRefreshed.load()==request &&
+            request->topologyChecked==2 && request->input==0 && refreshedTargets.empty(),"late device-notice burst settles without replaying the helper");
+        request=reset(joy);topologyComplete=false;deferred(1);
+        testTick=g_desktopRefreshProofDue.load();g_sleepPowerDispatch.pending=true;nativeDesktopMouseWakeRefreshProof();
+        need(lateActions.empty()&&g_desktopRefreshProofDue==testTick,"sleep suppresses the proof wake");
+        g_sleepPowerDispatch.pending=false;topologyComplete=true;due();
+        need(nativeDesktopMouseCompleteRefreshLocked() && configReads==2 && g_nativeDesktopMouseRefreshed.load()==request &&
+            refreshedTargets.empty(),"incomplete enumeration recovers on the same lease after a delayed read");
+        request=reset(joy);lateNotices=10;deferred(2);due();deferred(3);due();deferred(4);due();
+        reject("desktop-refresh-topology-unstable",5);
+        need(g_desktopRefreshProofDue==0 && refreshedTargets.empty(),"device storm consumes only three delayed reads");
+        request=reset(joy);topologyComplete=false;deferred(1);
+        testTick=g_msiNativeForegroundLease.desktopRefreshProofDeadline;
+        reject("desktop-refresh-topology-timeout",1);
+        request=reset(joy);topologyComplete=false;deferred(1);due();ownerCurrent=false;
+        reject("desktop-refresh-owner-retired",1);
     }
-    lateNotices=0;
+    testTick=900;lateNotices=0;
 }
 static void testLiveFilterReadback(){
     const auto setup=[](bool joy=true){

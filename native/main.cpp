@@ -71461,7 +71461,7 @@ static json mouseModeStateLocked() {
     const bool virtualBlocked=takeover.owned();
     const bool nativeOn=g_desktopMouseFeeding.load(std::memory_order_acquire);
     const auto joy=ymcc::mouseProcess::observe(JOYXOFF_EXE);
-    return {{"ok", true}, {"backend", backend},
+    json state={{"ok", true}, {"backend", backend},
         {"provider", "ymcc"}, {"controlAllowed", !virtualBlocked}, {"desktopVirtualBlocked",virtualBlocked},
         {"on", backend=="ymcc"?nativeOn&&!virtualBlocked:joy.running}, {"joyxoffOn", joy.running},
         {"ymccOn",nativeOn},{"ymccAvailable",!desktopMousePhysicalDeck()},
@@ -71469,6 +71469,14 @@ static json mouseModeStateLocked() {
         {"stateKnown", !takeover.pending()&&(backend=="ymcc"||joy.known)&&!g_legacyGamebarMouseRetirement.load()&&!g_desktopMouseReleaseOwed.load()},
         {"mappingVerified", false},
         {"verification", backend=="joyxoff"&&joy.running ? "process-liveness" : "backend-state"}};
+    if(backend=="joyxoff" && !joy.running && !virtualBlocked){
+        const auto request=g_nativeDesktopMouseRequest.load(std::memory_order_acquire);
+        if(request && request->joyReaderMissing.load(std::memory_order_acquire) && nativeDesktopMouseRequestMatches(*request)){
+            state["reason"]="desktop-joyxoff-reader-not-exempt";
+            state["error"]="HidHide 未放行 C:\\SOFT\\Joyxoff\\Joyxoff.exe，JoyXoff 未启动。";
+        }
+    }
+    return state;
 }
 
 static json mouseModeGetState() {
