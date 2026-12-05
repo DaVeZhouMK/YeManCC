@@ -145,12 +145,14 @@ if(gpdLiveSdTransferSelected&&(suite!=='persona-lifecycle'||family||mutation||in
 if(inputRequests!==null&&suite!=="input-application"||suite==="input-application"&&(!inputRequests||!managedDll||!selectedDotnet||mutation||family||selectedCase||productBefore||coldRecord||reuseSuite))throw Error("INPUT_APPLICATION_REQUIRES_EXACT_REQUESTS_MANAGED_AND_DOTNET");
 if(selectedDotnet&&!managedDll)throw Error("EXPLICIT_DOTNET_REQUIRES_MANAGED_CONSUMER");
 const selectedToolchain=selectedDotnet&&!(planOnly&&(gpdExpiredFirstOnFullCycleSelected||sourceWakeSelected||sdOffSourceLostSelected))?relocatedToolchain(repo,path.dirname(selectedDotnet)):null;
-const runtimeFaultSelection=/^runtime-after-final:(msi|rog|gpd|onex|aya|lenovo):(steamdeck|dualsense-edge|elite)(?::(off-before-stop|off-after-stop|power-before-stop|power-after-stop|power-wake-after-stop|exit-before-stop|exit-after-stop|persistent-budget|persistent-off|persistent-start-failure|persistent-prepared-failure|persistent-repeat-before-observer|persistent-repeat-after-observer|delayed-same-period-successor|wall-gap-5s|wall-gap-10s|terminal-exhausted-physical-return))?$/.exec(selectedCase??'');
+const runtimeFaultSelection=/^runtime-after-final:(msi|rog|gpd|onex|aya|lenovo):(steamdeck|dualsense-edge|elite)(?::(off-before-stop|off-after-stop|query-no-data|query-no-data-off-after-stop|power-before-stop|power-after-stop|power-wake-after-stop|exit-before-stop|exit-after-stop|persistent-budget|persistent-off|persistent-start-failure|persistent-prepared-failure|persistent-repeat-before-observer|persistent-repeat-after-observer|delayed-same-period-successor|wall-gap-5s|wall-gap-10s|terminal-exhausted-physical-return))?$/.exec(selectedCase??'');
 if(runtimeFaultSelection?.[3]?.startsWith('persistent-')&&(runtimeFaultSelection[1]!=='gpd'||runtimeFaultSelection[2]!=='elite'))throw Error('PERSISTENT_REQUIRES_EXISTING_GPD_ELITE_CONSUMER');
 if(runtimeFaultSelection?.[3]&&!terminalFallbackSelected){
  const [,board,persona,edge]=runtimeFaultSelection;
- if(!(edge==='power-wake-after-stop'?board==='msi'&&persona==='steamdeck':
+ if(!(edge.startsWith('query-no-data')?board==='gpd'&&persona==='dualsense-edge':
+  edge==='power-wake-after-stop'?board==='msi'&&persona==='steamdeck':
   (board==='rog'&&persona==='steamdeck')||(board==='gpd'&&persona==='elite')||
+  (board==='gpd'&&persona==='dualsense-edge'&&edge==='off-after-stop')||
   (board==='msi'&&persona==='steamdeck'&&edge==='power-after-stop')))throw Error('RUNTIME_CANCEL_REPRESENTATIVE_SCOPE_REQUIRED');
 }
 if(selectedCase?.startsWith('runtime-after-final:')&&(!runtimeFaultSelection||suite!=='family-lifecycle'||!managedDll||!selectedDotnet||family||mutation||coldRecord||productBefore||reuseSuite||reuseBudgetMs!==null))throw Error('RUNTIME_FAULT_EXACT_MANAGED_SELECTION_REQUIRED');
@@ -1604,7 +1606,11 @@ function inspectFamilyCaseSelection(selection, results) {
  if(expected){
   const expectedNames=new Set(expected);
   if(expected.length!==selection.expectedCount||expectedNames.size!==expected.length||names.some(name=>!expectedNames.has(name)))issues.push('canonical-case-set');
-  if(selection.scope==='runtime-after-final-exact'){if(rows.some(row=>row?.realManagedPipe!==true))issues.push('case-producer-scope');}
+  if(selection.scope==='runtime-after-final-exact'){
+   const win5Ps=/^runtime-after-final\/gpd\/dualsense-edge(?:\/(?:off-after-stop|query-no-data|query-no-data-off-after-stop))?$/.test(expected[0]);
+   if(rows.some(row=>row?.realManagedPipe!==true||(win5Ps&&(row?.controlledFamily!=='GPD'||
+      row?.controlledDmi?.runtimeDeviceClass!=='HandheldCompanion.Devices.GPDWin5'))))issues.push('case-producer-scope');
+  }
   else if(selection.scope==='classified-fault-exact'){if(rows.some(row=>row?.controlledFamily!=='ROG'||row?.realManagedPipe!==true))issues.push('case-producer-scope');}
   else if(rows.some(row=>row?.familySelection!==selection.family||row?.suite!=='family-lifecycle'||row?.managedCommandPath!==(typeof row?.name==='string'&&row.name.startsWith(selection.family+'/lifecycle/'))))issues.push('case-producer-scope');
   if(rows.some(row=>row?.passed!==true))issues.push('case-not-passed');

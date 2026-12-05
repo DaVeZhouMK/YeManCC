@@ -6,16 +6,18 @@ import {createHash} from 'node:crypto';
 export function bindLifecycleBusDiscovery(source){
  const reads=source.match(/\bpublishUi\b/g)??[];
  const observations=source.match(/\bdiscoveryObserved\b/g)??[];
- if(!reads.length&&!observations.length)return {text:source,receipt:null};
+ const desktopContext=/\b(?:desktopSession|desktopUnboundXboxSamples|diagnosticReadIdentity)\b/.test(source);
+ if(!reads.length&&!observations.length&&!desktopContext)return {text:source,receipt:null};
  if(reads.length&&(reads.length!==1||!/^    const bool win5GuideDemand = publishUi && win5MenuBoard\(\) &&\r?$/m.test(source)))
   throw Error('WIN5_XINPUT_PUBLICATION_SCOPE_CHANGED');
  if(observations.length&&(observations.length!==2||!/^    if \(discoveryObserved\) \*discoveryObserved = discoveryPass;\r?$/m.test(source)))
   throw Error('XINPUT_DISCOVERY_OBSERVER_SCOPE_CHANGED');
  const text='static_assert(probeSrc == kGpReadBus);\n'+
   (reads.length?'constexpr bool publishUi = false;\n':'')+
-  (observations.length?'bool* const discoveryObserved = nullptr;\n':'')+source;
+  (observations.length?'bool* const discoveryObserved = nullptr;\n':'')+
+  (desktopContext?'constexpr std::uint64_t desktopSession = 0;\nDWORD desktopUnboundXboxSamples = 0;\nconst auto diagnosticReadIdentity = g_xinputSlotIdentityEpoch.load(std::memory_order_acquire);\n':'')+source;
  const sha=value=>createHash('sha256').update(value).digest('hex');
- return {text,receipt:{beforeSha256:sha(source),afterSha256:sha(text),...(reads.length?{publishUi:false}:{}),...(observations.length?{discoveryObserved:null}:{}),probeSource:'kGpReadBus'}};
+ return {text,receipt:{beforeSha256:sha(source),afterSha256:sha(text),...(reads.length?{publishUi:false}:{}),...(observations.length?{discoveryObserved:null}:{}),...(desktopContext?{desktopSession:0,desktopUnboundXboxSamples:0,diagnosticReadIdentity:'g_xinputSlotIdentityEpoch'}:{}),probeSource:'kGpReadBus'}};
 }
 
 // Select only observed compiler inputs. Snapshot copies remain archived separately.

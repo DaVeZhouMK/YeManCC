@@ -24,6 +24,12 @@ static bool fixturePsAutoReturnTopology(){
 }
 static std::string fullPipeFault="none";
 static unsigned fullPipeSpawnCount=0;
+static void fullPipeConfirmInactiveDesktopMouse(){
+ // This private process never starts the desktop mouse policy or its backends.
+ // Deliver their stopped receipt through the real handler for this owner only.
+ const auto owner=g_desktopMouseTakeover.view();
+ if(owner.pending())inputHostDesktopMouseStopped(owner);
+}
 static std::wstring fullPipeQuote(const std::wstring& value){if(value.find_first_of(L"\"\r\n")!=std::wstring::npos)throw std::runtime_error("invalid-owned-path");return L"\""+value+L"\"";}
 static BOOL fixtureCreateManagedProcess(STARTUPINFOW& si,PROCESS_INFORMATION& pi){
  if(fixtureManagedDll.empty())throw std::runtime_error("explicit-managed-fixture-required");

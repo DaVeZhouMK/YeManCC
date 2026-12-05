@@ -114,8 +114,10 @@ static void success(int family,const std::string& persona,std::uint64_t ticket){
  require(done.requestId==ticket&&done.phase=="success"&&!done.locked&&done.fallbackAttempts==0&&finalCount(ticket,"success")==1&&finalCount(ticket,"failure")==0,"actual current-source inspection emits exactly one success final for the original persona request");
  cases.back()["periods"].push_back({{"requestId",ticket},{"persona",persona},{"outcome","success"},{"finalCount",finalCount(ticket,"success")},{"elapsedMs",done.elapsedMs},{"remainingMs",done.remainingMs},{"freshReads",reads+1}});
 }
-static void startFirst(int family,const std::string& persona){
- const auto doc=targetDocument(persona,0);require(sgWriteFileAtomic(YM_SETTINGS_FILE,doc.dump()),"independent case seeds only its explicit private logical persona request");inputCaptureRefreshRealStickSettings(true);observeSource(family,persona);
+static void startFirst(int family,const std::string& persona,bool privateMouseInactive=false){
+ const auto doc=targetDocument(persona,0);require(sgWriteFileAtomic(YM_SETTINGS_FILE,doc.dump()),"independent case seeds only its explicit private logical persona request");inputCaptureRefreshRealStickSettings(true);
+ if(privateMouseInactive)fullPipeConfirmInactiveDesktopMouse();
+ observeSource(family,persona);
  const auto spawns=fullPipeSpawnCount;require(inputHostStart()&&fullPipeSpawnCount==spawns+1,"first persona Start creates exactly one actual private managed Host");
  // The actual canonical reader emits normal wake/late-hide work, unlike
  // the synthetic legacy sample. Dispatch the original worker; never clear
@@ -623,7 +625,7 @@ static void classifiedFaultCleanupCases140(const std::string& onlyPersona={}){
 static const char* runtimeFamilyTokens140[]={"msi","rog","gpd","onex","aya","lenovo"};
 static const char* runtimePersonaTokens140[]={"steamdeck","dualsense-edge","elite"};
 static const char* runtimeCancellationEdges140[]={"off-before-stop","off-after-stop","power-before-stop","power-after-stop","exit-before-stop","exit-after-stop"};
-static void runtimeFamilyTransportCase140(const std::string& familyToken,const std::string& persona,const std::string& boundary={}){
+static void runtimeFamilyTransportCase140(const std::string& familyToken,const std::string& persona,const std::string& selectedBoundary={}){
  using namespace personaLifecycle140;
  const auto familyIt=std::find(std::begin(runtimeFamilyTokens140),std::end(runtimeFamilyTokens140),familyToken);
  require(familyIt!=std::end(runtimeFamilyTokens140)&&std::find(std::begin(runtimePersonaTokens140),std::end(runtimePersonaTokens140),persona)!=std::end(runtimePersonaTokens140),"post-final request matches source-declared family and persona");
@@ -633,6 +635,10 @@ static void runtimeFamilyTransportCase140(const std::string& familyToken,const s
  const ControlledDmi aya={"AYADEVICE","AYANEO 3","HandheldCompanion.Devices.AYANEO3","/physicalModels/5"};
  const ControlledDmi lenovo={"LENOVO","LNVNB161216","HandheldCompanion.Devices.LegionGoTablet",nullptr,"83E1","hc.device.LegionGoTablet"};
  const ControlledDmi* dmi=family==2?&gpd:family==3?&onex:family==4?&aya:family==5?&lenovo:nullptr;
+ const bool win5Ps=familyToken=="gpd"&&persona=="dualsense-edge";
+ const bool queryNoData=selectedBoundary=="query-no-data"||selectedBoundary=="query-no-data-off-after-stop";
+ if(queryNoData)require(win5Ps,"query no-data replay uses the exact Win5 PS route");
+ const std::string boundary=queryNoData?(selectedBoundary=="query-no-data"?"":"off-after-stop"):selectedBoundary;
  const bool terminalFallback=boundary=="terminal-exhausted-physical-return";
  const bool msiWakeReturn=familyToken=="msi"&&persona=="steamdeck"&&boundary=="power-wake-after-stop";
  const bool msiPowerReturn=msiWakeReturn||(familyToken=="msi"&&persona=="steamdeck"&&boundary=="power-after-stop");
@@ -643,14 +649,24 @@ static void runtimeFamilyTransportCase140(const std::string& familyToken,const s
  const bool persistent=boundary=="persistent-budget"||boundary=="persistent-off"||failedRestart||repeatIncident;
  const unsigned replacementCount=(failedRestart||delayedSuccessor)?2u:1u;
  if(persistent)require(familyToken=="gpd"&&persona=="elite","persistent cases use exact existing GPD Elite managed consumer");
- if(!boundary.empty()&&!persistent&&!delayedSuccessor&&!wallGapMs)require(msiWakeReturn||(((familyToken=="rog"&&persona=="steamdeck")||(familyToken=="gpd"&&persona=="elite")||msiPowerReturn)&&
+ if(!boundary.empty()&&!persistent&&!delayedSuccessor&&!wallGapMs)require(msiWakeReturn||(win5Ps&&boundary=="off-after-stop")||(((familyToken=="rog"&&persona=="steamdeck")||(familyToken=="gpd"&&persona=="elite")||msiPowerReturn)&&
   std::find(std::begin(runtimeCancellationEdges140),std::end(runtimeCancellationEdges140),boundary)!=std::end(runtimeCancellationEdges140)),"runtime cancellation uses an exact source-declared route and boundary");
- prepare(family,"runtime-after-final/"+familyToken+"/"+persona+(boundary.empty()?"":"/"+boundary),dmi);
+ prepare(family,"runtime-after-final/"+familyToken+"/"+persona+(selectedBoundary.empty()?"":"/"+selectedBoundary),dmi);
  struct RestoreControlledPhysicalIdentity {
   std::wstring original=fixturePhysicalPath;
   ~RestoreControlledPhysicalIdentity(){fixturePhysicalPath=std::move(original);}
  } restoreControlledPhysicalIdentity;
  fixtureRuntimeRecoveryOsEnabled=true;fixtureClassifiedReturnReleasedEpoch=0;
+ if(win5Ps){
+  ymccResolveFamily(g_machineIdentity);
+  require(nativeForegroundIsExactWin5()&&nativeForegroundProfile()==ymcc::nativeForeground::Profile::Gpd,
+   "post-final PS case resolves the original Win5 identity and native route");
+  cases.back()["controlledDmi"]["runtimeDeviceClass"]=g_machineIdentity.deviceClass;
+  cases.back()["controlledDmi"]["boundary"]="controlled DMI leaf; actual resolver/native profile; no hardware acceptance";
+  g_startupInputState=ymcc::StartupInputState::Ready;
+  g_hardwareWriteGate=true;
+  fixtureRuntimeRecoveryCensus="absent";
+ }
  if(family==0){
   // Supply the actual retained MODE2 owner's corresponding returned HID leaf.
   // Other families keep the original generic path; no product proof is forged.
@@ -699,7 +715,7 @@ static void runtimeFamilyTransportCase140(const std::string& familyToken,const s
   cases.back()["terminalSelectedBeforeStart"]={{"consumer","hidHideGetPhysicalIdentities"},{"directGlobalAssignment",false},
     {"key",g_hidHidePhysicalIdentity.physicalIdentity},{"root",g_hidHidePhysicalIdentity.baseContainerDeviceInstanceId}};
  }
- startFirst(family,persona);
+ startFirst(family,persona,win5Ps);
  const auto oldTicket=g_virtualStartProtection.view(startProtectionClock).requestId,oldEpoch=g_inputHostEpoch;
  const auto oldRun=g_inputHostRunId,oldInstance=g_inputHostHostInstanceId;
  const auto oldChild=fullPipeChildObservers.back();const auto oldFile=fullPipeReceipts.back();
@@ -711,11 +727,26 @@ static void runtimeFamilyTransportCase140(const std::string& familyToken,const s
  fixtureRuntimeRecoveryOldHost=observed;fixtureRuntimeRecoveryOldOwner=inputHostTargetReturnCaptureOwner(g_inputHostProcess);
  require(fixtureRuntimeRecoveryOldOwner.has_value(),"runtime captures actual old PID and creation birth");
  if(persona=="dualsense-edge"){fixturePsReturnManualTopology=true;fixturePsReadConfig({L"HID#VID_054C&PID_0DF2#HIDMAESTRO-OWN"},ERROR_ACCESS_DENIED);}
- fixtureRuntimeRecoveryCensus="unknown";fixtureRuntimeRecoveryFaultEnabled=true;fixtureRuntimeRecoveryFaultConsumed=false;fixtureStartupTransportError=ERROR_SEM_TIMEOUT;
- auto faulty=fresh(family);const auto faultReply=fullPipeSubmitSource(faulty,true,false);
+ fixtureRuntimeRecoveryCensus="unknown";fixtureRuntimeRecoveryFaultEnabled=true;fixtureRuntimeRecoveryFaultConsumed=false;
+ fixtureStartupTransportError=queryNoData?ERROR_NO_DATA:win5Ps?ERROR_BROKEN_PIPE:ERROR_SEM_TIMEOUT;
+ unsigned long long expectedQuerySequence=0;
+ json faultReply;
+ if(queryNoData){
+  std::lock_guard<InputHostMutex> lock(g_inputHostMx);HidHidePeriodicState queried;
+  expectedQuerySequence=g_inputHostSequence+1;
+  require(!hidHidePeriodicStateViaPipe(queried),"actual periodic Host query sees the observed Win5 pipe no-data error");
+  faultReply={{"command","HIDHIDE_QUERY_STATE"},{"error",ERROR_NO_DATA},{"sequence",expectedQuerySequence}};
+ }else{
+  auto faulty=fresh(family);faultReply=fullPipeSubmitSource(faulty,true,false);
+ }
  fixtureRuntimeRecoveryFaultEnabled=false;fixtureStartupTransportError=ERROR_SUCCESS;
  auto& incident=ymcc::inputHost::runtimeRecovery::state;
  require(fixtureRuntimeRecoveryFaultConsumed&&fixtureRuntimeRecoveryFaultCalls==1&&incident.pending&&incident.hostEpoch==oldEpoch&&incident.runId==oldRun&&incident.hostInstanceId==oldInstance&&incident.requestId==oldTicket&&incident.persona==persona,"real post-final transport classifier offers exactly the faulted old owner");
+ if(queryNoData)require(incident.error==ERROR_NO_DATA&&incident.command=="HIDHIDE_QUERY_STATE"&&
+  expectedQuerySequence!=0&&incident.sequence==expectedQuerySequence,
+  "query error 232 binds to the old Host and the exact query command sequence");
+ else if(win5Ps)require(incident.error==ERROR_BROKEN_PIPE&&incident.command=="SUBMIT_FRAME"&&incident.sequence>0,
+  "steady Win5 PS incident is a classified broken pipe, not a missing input sample or timeout");
  const auto serial=incident.serial;const auto beforeBudget=g_inputHostRecoveryEpisodeAttempts.load();
  if(wallGapMs)g_shortcutRecordingActive=true; // Explicit existing expected-pause leaf keeps Start unissued while exact old return completes.
 
@@ -750,6 +781,7 @@ static void runtimeFamilyTransportCase140(const std::string& familyToken,const s
    "persistent authority cancellation retires the actual queued runtime incident without a restart ticket charge or Host");
   const auto retirement=fixtureEvents.size();
   fixtureClassifiedReturnReleasedEpoch=oldEpoch;fixtureRuntimeRecoveryCensus="absent";
+  if(win5Ps)fixturePsReadConfig({},ERROR_NO_MORE_ITEMS);
   if(!msiPowerReturn)inputHostStop(isOff?"virtual-target-disabled":isPower?"suspend":"app-exit");
   const auto child=fullPipeChildOutcome(oldChild,oldFile);const auto terminal=child.value("terminalSettlement",json::object());
   require(child.value("nativeObservedProcessExit",false)&&child.value("nativeObservedExitCode",999)==5&&
@@ -871,6 +903,20 @@ static void runtimeFamilyTransportCase140(const std::string& familyToken,const s
   require(!g_inputHostProcess&&!g_inputHostEpoch&&!g_inputHostPrepared&&!g_inputHostReleaseQuarantined&&
    !g_hidHideVisibilityJournal.active&&fullPipeChildObservers.empty()&&settled,
    "cancelled post-final lifecycle releases actual old target Host visibility and return obligations");
+   if(win5Ps){
+    size_t commitIndex=fixtureEvents.size(),offFinalIndex=fixtureEvents.size();unsigned oldCommits=0;
+    for(size_t n=0;n<fixtureEvents.size();++n){
+     const auto& event=fixtureEvents[n];const auto& detail=event["detail"];
+     if(event.value("event",std::string{})=="input-host-target-return-record"&&detail.value("phase",std::string{})=="target-settled"&&
+        detail.value("runId",std::string{})==oldRun&&detail.value("epoch",0ULL)==oldEpoch){++oldCommits;commitIndex=n;}
+     if(event.value("event",std::string{})=="input-host-switch-verification"&&detail.value("stage",std::string{})=="final"&&
+        detail.value("requestId",0ULL)==offTicket&&detail.value("outcome",std::string{})=="success")offFinalIndex=n;
+    }
+    require(oldCommits==1&&commitIndex<offFinalIndex&&offFinalIndex<fixtureEvents.size()&&!g_psEndpointOwnership.retirementRequired(),
+     "OFF publishes success only after one exact old PS durable settlement and retirement");
+    cases.back()["offDurableSettlement"]={{"commits",oldCommits},{"oldRun",oldRun},{"oldEpoch",oldEpoch},
+     {"offRequest",offTicket},{"commitEventIndex",commitIndex},{"offFinalEventIndex",offFinalIndex}};
+   }
   require(oldObserver.close(),"cancelled incident closes its extra exact old-process observer");
   cases.back()["runtimeCancellation"]={{"boundary",boundary},{"phaseAtCancellation",afterStop?"old-stop-return-pending":"offered-before-stop"},
    {"oldPower",oldPower},{"newPower",currentPowerGeneration()},{"powerAdvanced",isPower},{"exitRemainsRequested",g_exitRequested.load()},
