@@ -330,6 +330,12 @@ class Runtime {
     if(releasePending&&releaseReceipt.value("backend",std::string{})!=last.value("backend",std::string{})){clearRelease();first=true;}
     if(changed)first=true;
    }
+   // The grace bounds the initial wait, not a running JoyXoff session.
+   // An unresolved window is not evidence that the current provider must stop.
+   if(focusExpired&&awaitForeground(m,context)&&m==priorMode&&!guard&&!forced.load()&&
+      backendEpoch.load()==confirmedStateEpoch&&confirmedState.value("on",false)&&
+      confirmedState.value("backend",std::string{})=="joyxoff"&&deps.retainConfirmedState&&
+      deps.retainConfirmedState(confirmedState))continue;
    const bool refresh=forced.exchange(false);
    // Ordinary wakes cannot accelerate a failed release. New authority always
    // decides afresh; no deferred OFF is carried into an allowed ON context.

@@ -615,61 +615,55 @@ static void testForegroundRetryWakesBeforeRelease(bool joy,bool recovered,bool g
         need(until([&]{return worker.state().value("foregroundWindow",std::string{})=="2";})&&starts==1&&!stops,
             "an allowed focus or a still unknown YMCC focus keeps the provider running");
     }else{
-        need(until([&]{return stops==1;})&&starts==1&&clock()>=retryAt+ForegroundTransientGraceMs-ForegroundIdentityRetryMs,
-            "a failed early retry keeps the original bounded release deadline");
+        std::this_thread::sleep_for(milliseconds(ForegroundTransientGraceMs+50));
+        need(starts==1&&!stops&&worker.state().value("on",false),
+            "a failed early retry must not stop the running JoyXoff provider");
     }
     worker.stop();
 }
-static void testExpiredAutoDuringFocusChurn(bool joy,bool renewAtStop){
+static void testRunningJoyDuringUnresolvedFocus(int confirmed){
     using namespace std::chrono;
-    Context desktop;desktop.desktopOnly=!joy;desktop.exclusiveDesktop=true;desktop.exclusiveInput=2;
+    Context desktop;
     desktop.window=1;desktop.pid=2;desktop.created=3;desktop.identityKnown=desktop.classificationKnown=desktop.desktop=true;
-    desktop.desktopBoundary=desktop.desktopSafety=desktop.desktopInventory=1;
-    std::atomic<bool> pending{false},active{false};
-    std::atomic<unsigned> pendingReads{0},stopAttempts{0},stops{0};
+    std::atomic<int> phase{0};
+    std::atomic<unsigned> pendingReads{0},starts{0},stops{0};
     Runtime worker;
     Deps deps;
     deps.observe=[&]{
         auto context=desktop;
-        if(!pending)return context;
+        const auto observed=phase.load();
+        if(!observed)return context;
+        if(observed==2){
+            if(confirmed==1){context.game=true;context.desktop=false;return context;}
+            if(confirmed==2){context.ymcc=true;return context;}
+        }
         const auto read=++pendingReads;
         context.window=100+read;context.pid=200+read;context.desktopFocusEpoch=read;
         context.identityKnown=context.classificationKnown=context.desktop=false;
         context.foregroundPending=true;
-        if(read<=5)worker.foregroundChanged();
-        std::this_thread::sleep_for(milliseconds(1));
         return context;
     };
     deps.apply=[&](bool on,const auto& valid){
-        if(!on){
-            ++stopAttempts;
-            if(renewAtStop)pending=false;
-        }
         const bool ok=valid();
-        if(ok){active=on;if(!on)++stops;}
-        return Json{{"ok",ok},{"on",active.load()},{"stateKnown",true},{"controlAllowed",true},
-            {"provider","ymcc"},{"backend",joy?"joyxoff":"ymcc"}};
+        if(ok)++(on?starts:stops);
+        return Json{{"ok",ok},{"on",starts.load()>stops.load()},{"stateKnown",true},{"controlAllowed",true},
+            {"provider","ymcc"},{"backend","joyxoff"}};
     };
     deps.retainConfirmedState=[](const Json&){return true;};
     worker.start(std::move(deps),Mode::Auto);
-    need(until([&]{return worker.state().value("on",false);})&&active,"desktop starts before unresolved focus churn");
-    const auto since=steady_clock::now();
-    pending=true;worker.foregroundChanged();
-    need(until([&]{return pendingReads>=5;})&&active&&!stopAttempts,"pending focus cannot stop output before its original deadline");
-    const auto limit=since+milliseconds(ForegroundTransientGraceMs+500);
-    while(!stopAttempts&&steady_clock::now()<limit)std::this_thread::sleep_for(milliseconds(1));
-    if(!stopAttempts)worker.stop();
-    need(stopAttempts==1&&steady_clock::now()-since>=milliseconds(ForegroundTransientGraceMs),
-        "expired Auto grace dispatches stop even while unresolved window identity changes");
-    if(renewAtStop){
-        need(until([&]{return worker.state().value("foregroundWindow",std::string{})=="1"&&!pending;})&&active&&!stops,
-            "a fresh permitted desktop cancels the expired stop before provider mutation");
-    }else{
-        need(until([&]{return !worker.state().value("on",true);})&&!active&&stops==1,
-            "changing pending HWNDs still lets the same provider settle OFF once");
-        pending=false;worker.foregroundChanged();
-        need(until([&]{return worker.state().value("on",false);})&&active,"a confirmed desktop starts after timeout release");
+    need(until([&]{return worker.state().value("on",false);})&&starts==1,"desktop starts before unresolved focus churn");
+    phase=1;
+    for(unsigned read=1;read<=5;++read){
+        worker.foregroundChanged();
+        need(until([&]{return pendingReads>=read;}),"observer reaches changing unresolved foreground");
     }
+    std::this_thread::sleep_for(milliseconds(ForegroundTransientGraceMs+50));
+    need(starts==1&&!stops&&worker.state().value("on",false),"unknown does not stop confirmed JoyXoff after the grace");
+    phase=2;
+    if(confirmed)worker.foregroundChanged();else worker.request(Mode::Off);
+    const char* reason=confirmed==1?"game_foreground":confirmed==2?"ymcc_foreground_paused":"manual_off";
+    need(until([&]{return worker.state().value("policyReason",std::string{})==reason;})&&stops==1&&
+        !worker.state().value("on",true),"a real boundary stops JoyXoff once after unresolved focus");
     worker.stop();
 }
 static void testExplicitOffDuringFocusChurn(bool joy){
@@ -1188,7 +1182,7 @@ int main(){try{
         for(bool recovered:{false,true})testForegroundRetryWakesBeforeRelease(joy,recovered);
         testForegroundRetryWakesBeforeRelease(joy,true,true);
     }
-    for(bool renew:{false,true})testExpiredAutoDuringFocusChurn(true,renew);
+    for(int confirmed:{0,1,2})testRunningJoyDuringUnresolvedFocus(confirmed);
     testExplicitOffDuringFocusChurn(false);testExplicitOffDuringFocusChurn(true);
     testAutoForeground(false);testAutoForeground(true);testAutoForeground(true,false);
     std::cout<<json{{"status","PASS"},{"checks",checks},{"hardware","NOT_TOUCHED"}}.dump()<<'\n';return 0;
