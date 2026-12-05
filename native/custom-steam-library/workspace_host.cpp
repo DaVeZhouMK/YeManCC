@@ -5064,7 +5064,7 @@ static json identitySearchCandidatesFromDirectory(const fs::path& outputDirector
 static json identitySearchCachedCandidates(const fs::path& executable, const std::string& query = {});
 static json commitToAllSteamAccounts(const json& requestedTarget);
 static json deleteFromAllSteamAccounts(const json& requestedTarget, bool requireAllReadable = false,
-    const std::function<void()>& beforeCommit = {});
+    const std::function<void()>& beforeCommit = {}, const std::function<void()>& steamRemovalCommitted = {});
 static void collectIdentitySearchCandidates(const json& value, std::vector<json>& output, const std::string& providerHint = {});
 
 static bool firstRunDefaultScanPending() {
@@ -5933,7 +5933,7 @@ static json executeWorkspaceCommand(
                 // revalidates each source after Steam has actually exited.
                 if (fromEditor || confirmedBatch) closeSteamForShortcutCommit(
                     jsonBoolOr(target, "forceCloseSteam", false) ? target : json::object());
-            });
+            }, (fromEditor || confirmedBatch) ? gameRemovalCommitted : std::function<void()>{});
             auto snapshot = workspaceSnapshotAfterSteamWrite(target);
             auto warning = jsonStringOr(completed, "accountReadWarning");
             const auto summaryWarning = jsonStringOr(completed, "accountCommitWarning");
@@ -7916,8 +7916,63 @@ static json refreshArtworkForAllSteamAccounts(const json& requestedTarget) {
     return summary;
 }
 
+// Worker validates the account and preflight selection before writing. Bind each
+// completed row to the final UI consent before publishing the optional cue.
+static bool steamRemovalFeedbackChanged(const json& summary,size_t accountCount,const json& request) {
+    const auto selected=jsonArrayOr(request,"selectedGameDirectories");
+    const auto batch=jsonArrayOr(request,"expectedDeletePrimaries");
+    const auto primary=jsonStringOr(request,"expectedPrimaryExecutable");
+    if(!accountCount||selected.empty()||jsonStringOr(summary,"mode")!="steam-library-delete-commit-all-accounts"||
+       !jsonBoolOr(summary,"allSteamAccounts",false)||summary.value("partialSteamAccounts",json(false))!=false||
+       !jsonArrayOr(summary,"unavailableAccounts").empty())return false;
+    std::map<std::string,std::string> expected;
+    if(!primary.empty()&&batch.empty()&&selected.size()==1&&selected[0].is_string()){
+        expected.emplace(backgroundExecutableKey(selected[0].get_ref<const std::string&>()),backgroundExecutableKey(primary));
+    }else if(primary.empty()&&batch.size()==selected.size()){
+        for(const auto& row:batch){
+            const auto directory=jsonStringOr(row,"gameDirectory"),executable=jsonStringOr(row,"primaryExecutable");
+            if(directory.empty()||executable.empty()||!expected.emplace(backgroundExecutableKey(directory),backgroundExecutableKey(executable)).second)return false;
+        }
+    }else return false;
+    std::set<std::string> selection;
+    for(const auto& directory:selected){
+        if(!directory.is_string()||directory.get_ref<const std::string&>().empty())return false;
+        const auto key=backgroundExecutableKey(directory.get_ref<const std::string&>());
+        if(!expected.count(key)||!selection.insert(key).second)return false;
+    }
+    const auto results=summary.find("accountResults");
+    if(results==summary.end()||!results->is_array()||results->size()!=accountCount)return false;
+    bool changed=false;
+    std::set<std::string> targets;
+    for(const auto& result:*results){
+        const auto path=jsonStringOr(result,"shortcutsVdf");
+        if(jsonStringOr(result,"mode")!="steam-library-delete-commit"||!jsonBoolOr(result,"committed",false)||
+           jsonStringOr(result,"accountId").empty()||path.empty()||!targets.insert(backgroundExecutableKey(path)).second)return false;
+        const auto unmatched=result.find("unmatchedSelections"), items=result.find("items");
+        if(unmatched==result.end()||!unmatched->is_array()||!unmatched->empty()||
+           items==result.end()||!items->is_array()||items->size()!=selection.size())return false;
+        size_t removed=0;
+        std::set<std::string> confirmed;
+        for(const auto& item:*items){
+            const auto directory=jsonStringOr(item,"gameDirectory"),executable=jsonStringOr(item,"primaryExecutable");
+            if(directory.empty()||executable.empty())return false;
+            const auto key=backgroundExecutableKey(directory);
+            const auto match=expected.find(key);
+            if(match==expected.end()||match->second!=backgroundExecutableKey(executable)||!confirmed.insert(key).second)return false;
+            const auto status=jsonStringOr(item,"status");
+            if(status=="ready-to-delete")++removed;
+            else if(status!="already-absent")return false;
+        }
+        const auto count=result.find("deletedCount"), modified=result.find("shortcutsVdfModified");
+        if(count==result.end()||!count->is_number_integer()||*count!=removed||
+           modified==result.end()||!modified->is_boolean()||*modified!=(removed!=0))return false;
+        changed=changed||removed!=0;
+    }
+    return changed;
+}
+
 static json deleteFromAllSteamAccounts(const json& requestedTarget, bool requireAllReadable,
-        const std::function<void()>& beforeCommit) {
+    const std::function<void()>& beforeCommit, const std::function<void()>& steamRemovalCommitted) {
     json accountDiscovery;
     const auto accounts = steamAccountTargetsForWrite(&accountDiscovery);
     if (requireAllReadable && !jsonArrayOr(accountDiscovery, "unavailableAccounts").empty())
@@ -7998,6 +8053,11 @@ static json deleteFromAllSteamAccounts(const json& requestedTarget, bool require
     summary["allSteamAccounts"] = true;
     summary["accountResults"] = results;
     attachSteamAccountReadWarning(summary, accountDiscovery);
+    if(steamRemovalCommitted&&!g_cancelRequested.load()){
+        try{
+            if(steamRemovalFeedbackChanged(summary,accounts.size(),requestedTarget))steamRemovalCommitted();
+        }catch(...){ /* Feedback must not change committed account results. */ }
+    }
     try { writeJsonWithLocalBackup(g_dataRoot / L"state" / L"last-steam-delete-all-accounts.json", summary); }
     catch (const std::exception&) {
         summary["accountCommitWarning"] = "无法保存删卡汇总记录，已确认的单账户回执仍有效。请勿重复移出。";
@@ -10350,7 +10410,7 @@ static void beginCommand(uint64_t id, std::string command, json arguments = json
                 result->steamPreflightDeadline=item.steamPreflightDeadline;
                 try{
                     std::function<void()> gameRemovalCommitted;
-                    if(item.command=="removeGame"&&item.id&&item.arguments.contains("feedbackSequence")){
+                    if((item.command=="removeGame"||item.command=="deleteFromSteam")&&item.id&&item.arguments.contains("feedbackSequence")){
                         gameRemovalCommitted=[&item]{
                             auto receipt=std::make_unique<AsyncResult>();
                             receipt->gameRemovalReply=item.id;
@@ -11491,7 +11551,7 @@ static bool bindWorkspaceWebView(ICoreWebView2Controller* controller) {
                     if(command=="pickDirectory"||command=="pickExecutable")
                         beginLibraryPathWritePicker(id,binding,command=="pickDirectory",jsonBoolOr(arguments,"keyFeedback",false));
                     if(command=="addRoot"||command=="addGame")armLibraryPathWrite(id,binding,command=="addRoot",arguments);
-                    if(command=="removeGame")bindGameRemovalFeedback(id,binding,arguments);
+                    if(command=="removeGame"||command=="deleteFromSteam")bindGameRemovalFeedback(id,binding,arguments);
                     beginCommand(id, command, std::move(arguments));
                 } catch (const std::exception& error) {
                     if(id)postWebMessageNoThrow({{"kind","response"},{"id",id},{"ok",false},{"error",error.what()}});

@@ -2539,6 +2539,11 @@ function handleModalGamepadKey(event) {
     return moveContainerFocus(modal, key);
   }
   if (key === 'Enter' || key === ' ') {
+    if(event.workspaceAction&&modal.id==='steam-delete-modal'&&active?.id==='steam-delete-confirm'){
+      event.preventDefault();event.stopPropagation();
+      if(workspaceInputTarget(active))void confirmBatchSteamRemoval(event.acceptFeedback&&workspaceFeedbackTarget(active));
+      return true;
+    }
     if(event.workspaceAction&&modal.id==='confirm-modal'&&active?.matches('#confirm-confirm,#confirm-alternative')&&confirmReturnFocus?.onUserAccept){
       event.preventDefault();event.stopPropagation();
       if(workspaceInputTarget(active))closeConfirm(active.id==='confirm-confirm'?true:'alternative',event.acceptFeedback);
@@ -4464,7 +4469,7 @@ async function runBusy(command, title, detail, args = {}, success = '', onSnapsh
   const current = () => busyOwner === owner && steamActionContextCurrent(context);
   const matches = result => typeof result?.dataRoot !== 'string' || normalizedUiPath(result.dataRoot) === context.dataRoot;
   const present = action => { try { action(); } catch (error) { silentRenderPending = true; reportUiError('busy-command-presentation', error, { command }); } };
-  if(command==='removeGame'&&gameRemovalFeedback&&libraryGameRemovalFeedback===gameRemovalFeedback&&
+  if((command==='removeGame'||command==='deleteFromSteam')&&gameRemovalFeedback&&libraryGameRemovalFeedback===gameRemovalFeedback&&
      gameRemovalFeedback.current()&&libraryRenderAllowed()){
     gameRemovalFeedback.owner=owner;
     args={...args,feedbackSequence:gameRemovalFeedback.sequence};
@@ -5017,7 +5022,8 @@ function requestSteamDelete() {
 $('#delete-button').addEventListener('click', requestSteamDelete);
 $('#steam-delete-close').addEventListener('click', closeSteamDelete);
 $('#steam-delete-cancel').addEventListener('click', closeSteamDelete);
-$('#steam-delete-confirm').addEventListener('click', async () => {
+async function confirmBatchSteamRemoval(withFeedback=false) {
+  if(activeWorkspaceModal()!==$('#steam-delete-modal')||!workspaceInputTarget($('#steam-delete-confirm')))return;
   const request = pendingSteamDeleteArguments;
   closeSteamDelete();
   if (!request?.target.selectedGameDirectories.length) return;
@@ -5027,8 +5033,10 @@ $('#steam-delete-confirm').addEventListener('click', async () => {
   const context=captureSteamActionContext();
   const owned=()=>batchSteamRemovalRequest===context&&steamActionContextCurrent(context);
   const cardsCurrent=()=>owned()&&activeTab==='in-steam'&&batchSteamCardsCurrent(request.confirmed);
+  const steamRemovalFeedback=createLibraryGameRemovalFeedback(context,()=>owned()&&activeTab==='in-steam');
   batchSteamRemovalRequest=context;
   try {
+    if(withFeedback)steamRemovalFeedback.accept();
     steamCommitConfirmationPreflight=context;
     let preflight;
     try { preflight=await invoke('steamCommitPreflight'); }
@@ -5039,17 +5047,19 @@ $('#steam-delete-confirm').addEventListener('click', async () => {
     if((running!==true&&running!==false)||(running&&!client))throw new Error('无法确认 Steam 运行状态或当前实例，本次未移出。');
     const ready=()=>cardsCurrent()&&libraryRenderAllowed()&&busy.classList.contains('hidden')&&(!running||steamClientCurrent(client));
     if(running){
+      steamRemovalFeedback.retire();
       const accepted=await askConfirm('移出 Steam',`将先正常退出 Steam，再移出已确认的 ${request.target.selectedGameDirectories.length} 张快捷方式。本地记录保留，完成后请手动打开 Steam。`,
-        '关闭 Steam 并移出',{current:()=>cardsCurrent()&&steamClientCurrent(client)});
+        '关闭 Steam 并移出',{current:()=>cardsCurrent()&&steamClientCurrent(client),onUserAccept:steamRemovalFeedback.accept});
       if(!accepted)return;
     }
     if(!ready())return;
     const target=running?{...request.target,forceCloseSteam:true,steamClient:client}:request.target;
     await runBusy('deleteFromSteam', '正在事务删除 Steam 快捷方式',running?'正在退出 Steam，再逐账户备份、删除并校验。':'逐账户备份、暂存、删除并校验 shortcuts.vdf。',
-      target,'Steam 快捷方式删除已处理，本地游戏库记录已保留。');
+      target,'Steam 快捷方式删除已处理，本地游戏库记录已保留。',undefined,steamRemovalFeedback);
   } catch(error) { if(owned())showSteamRemovalNotice(error?.message||String(error),true,context.dataRoot); }
-  finally { if(batchSteamRemovalRequest===context)batchSteamRemovalRequest=null;presentQueuedConfirmations(); }
-});
+  finally { steamRemovalFeedback.retire();if(batchSteamRemovalRequest===context)batchSteamRemovalRequest=null;presentQueuedConfirmations(); }
+}
+$('#steam-delete-confirm').addEventListener('click', event => confirmBatchSteamRemoval(workspaceTouchFeedback(event,event.currentTarget)));
 document.querySelectorAll('.page-tab').forEach(tab => tab.addEventListener('click', () => { closeLibraryMenuPanels(); activeTab = tab.dataset.tab; renderLibrary(); }));
 $('#edit-back-button').addEventListener('click', closeEdit); $('#edit-folder').addEventListener('click', () => selectedActionGame && invoke('openFolder', { path: selectedActionGame.gameDirectory }).catch(error => showError(error, libraryNotice))); $('#artwork-cancel')?.addEventListener('click', cancelArtworkEditor); $('#artwork-save')?.addEventListener('click', confirmArtworkDraft); document.querySelectorAll('.artwork-pane[data-artwork-editable="true"]').forEach(pane => { const type = pane.dataset.artworkType; const preview = pane.querySelector('.artwork-dropzone'); preview?.addEventListener('click', () => openArtworkActionMenu(type)); preview?.addEventListener('keydown', event => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); event.stopPropagation(); openArtworkActionMenu(type); } }); });
 $('#artwork-action-close').addEventListener('click', () => closeArtworkActionMenu(true)); $('#artwork-action-search').addEventListener('click', () => artworkActionForCurrentType('search')); $('#artwork-action-replace').addEventListener('click', () => artworkActionForCurrentType('replace')); $('#artwork-action-delete').addEventListener('click', () => artworkActionForCurrentType('delete'));
@@ -5076,9 +5086,11 @@ $('#edit-remove-game').addEventListener('click',requestEditorRecordRemoval);
 let editorSteamRemovalRequest=null;
 async function requestEditorSteamRemoval() {
   const draft=editDraft,game=draft?.original,epoch=editPresentationEpoch,context=captureSteamActionContext();
-  const current=()=>steamActionContextCurrent(context)&&editDraft===draft&&epoch===editPresentationEpoch&&
-    !$('#edit-modal').classList.contains('hidden')&&editorSteamMembership()==='joined'&&!$('#edit-remove-from-steam').disabled;
+  const sameEditor=()=>steamActionContextCurrent(context)&&editDraft===draft&&epoch===editPresentationEpoch&&
+    !$('#edit-modal').classList.contains('hidden');
+  const current=()=>sameEditor()&&editorSteamMembership()==='joined'&&!$('#edit-remove-from-steam').disabled;
   if(editorSteamRemovalRequest||!current()||!libraryRenderAllowed()||activeWorkspaceModal()!==$('#edit-modal'))return;
+  const steamRemovalFeedback=createLibraryGameRemovalFeedback(context,sameEditor);
   editorSteamRemovalRequest=context;
   try {
     const preflight=await invoke('steamCommitPreflight');
@@ -5090,14 +5102,14 @@ async function requestEditorSteamRemoval() {
     const accepted=await askConfirm('移出 Steam',
       `将从本机 Steam 各账户删除「${gameDisplayName(game)}」唯一匹配的非 Steam 快捷方式。本地游戏、游戏库记录、素材和启动配置会保留。`+
       (running?'\n确认后会先正常退出 Steam，完成后请手动打开 Steam。':''),
-      running?'关闭 Steam 并移出':'移出 Steam',{current:canConfirm});
+      running?'关闭 Steam 并移出':'移出 Steam',{current:canConfirm,onUserAccept:steamRemovalFeedback.accept});
     if(!accepted||!canConfirm()||!libraryRenderAllowed()||!busy.classList.contains('hidden'))return;
     const target={...selectedTargetArguments([game.gameDirectory]),expectedPrimaryExecutable:game.primaryExecutable};
     if(running){target.forceCloseSteam=true;target.steamClient=client;}
     await runBusy('deleteFromSteam','正在移出 Steam',running?'正在退出 Steam，并备份、删除和校验这张快捷方式。':'正在备份、删除和校验这张快捷方式。',
-      target,'已移出 Steam，本地游戏库记录已保留。');
+      target,'已移出 Steam，本地游戏库记录已保留。',undefined,steamRemovalFeedback);
   } catch(error) { if(current())showSteamRemovalNotice(error?.message||String(error),true,context.dataRoot); }
-  finally { editorSteamRemovalRequest=null; }
+  finally { steamRemovalFeedback.retire();editorSteamRemovalRequest=null; }
 }
 $('#edit-remove-from-steam').addEventListener('click',requestEditorSteamRemoval);
 $('#confirm-cancel').addEventListener('click', () => closeConfirm(false)); $('#confirm-confirm').addEventListener('click', event => closeConfirm(true,Boolean(confirmReturnFocus?.onUserAccept)&&workspaceTouchFeedback(event,event.currentTarget))); $('#confirm-close').addEventListener('click', () => closeConfirm(false));

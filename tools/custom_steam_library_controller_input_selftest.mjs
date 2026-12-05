@@ -25,8 +25,9 @@ const densityCases=[720,800].map(height=>'cover-density-feedback-'+height);
 const manualScanCases=[720,800].map(height=>'manual-library-scan-feedback-'+height);
 const libraryPickerCases=['sources','manual'].flatMap(page=>[720,800].map(height=>'library-picker-ownership-'+page+'-'+height));
 const gameRemovalCases=[720,800].map(height=>'library-game-removal-feedback-'+height);
+const steamRemovalCases=[720,800].map(height=>'library-steam-removal-feedback-'+height);
 const sidebarCaseNames=[[1280,720],[1280,800],[1920,1080]].map(([w,h])=>'single-card-action-row-and-controller-navigation-'+w+'x'+h).concat([...fs.readFileSync(fileURLToPath(import.meta.url),'utf8').matchAll(/await test\('([^']+)'\s*,/g)].map(match=>match[1]).filter(name=>!name.endsWith('-')));
-sidebarCaseNames.push(...editorSaveCases,...interactionCases,...scanRootCases,...steamCardFeedbackCases,...cardSelectionCases,...densityCases,...manualScanCases,...libraryPickerCases,...gameRemovalCases);
+sidebarCaseNames.push(...editorSaveCases,...interactionCases,...scanRootCases,...steamCardFeedbackCases,...cardSelectionCases,...densityCases,...manualScanCases,...libraryPickerCases,...gameRemovalCases,...steamRemovalCases);
 if(selectedSidebarCases)assert(Array.isArray(selectedSidebarCases)&&selectedSidebarCases.length>0&&new Set(selectedSidebarCases).size===selectedSidebarCases.length&&selectedSidebarCases.every(name=>sidebarCaseNames.includes(name)),'Unknown/empty/duplicate controller sidebar selection');
 const ui = process.env.YEMAN_LIBRARY_UI_DIRECTORY ? path.resolve(process.env.YEMAN_LIBRARY_UI_DIRECTORY) : path.join(repo, 'CustomSteamLibrary/workspace-ui');
 assert(ui === path.join(repo, 'CustomSteamLibrary/workspace-ui') || ui.startsWith(build + path.sep), 'UI override must be an isolated Build package');
@@ -106,7 +107,7 @@ const mock = `
       if(request.command==='scan'&&window.fixtureHoldManualScan){window.fixtureReleaseManualScan=complete;return;}
       if(['pickDirectory','pickExecutable'].includes(request.command)&&window.fixtureHoldPicker){window.fixtureReleasePicker=complete;return;}
       if(['addRoot','addGame'].includes(request.command)&&window.fixtureHoldPickerWrite){window.fixtureReleasePickerWrite=complete;return;}
-      if(request.command==='removeGame'&&window.fixtureHoldRemoval){window.fixtureReleaseRemoval=complete;return;}
+      if(['removeGame','deleteFromSteam'].includes(request.command)&&window.fixtureHoldRemoval){window.fixtureReleaseRemoval=complete;return;}
       if(request.command==='plan'&&window.fixtureHoldPlan){(window.fixturePlanReleases||=[]).push(complete);return;}
       if(request.command==='commit'&&window.fixtureHoldCommit){(window.fixtureCommitReleases||=[]).push(complete);return;}
       if(request.command==='refreshSteamArtwork'&&window.fixtureHoldArtworkRepair){window.fixtureReleaseArtworkRepair=complete;return;}
@@ -1460,6 +1461,95 @@ try {
         await command('Input.dispatchTouchEvent',{type:'touchEnd',touchPoints:[]});
         await evaluate('finishLibraryPickerTouch()');
         await evaluate('delete window.fixturePickerReply;delete window.fixtureHoldPicker;delete window.fixtureReleasePicker;delete window.fixtureHoldPickerWrite;delete window.fixtureReleasePickerWrite;delete window.fixtureMutePicker;delete window.fixtureManualGameChange;delete window.libraryPickerTouchPoint;delete window.finishLibraryPickerTouch;');
+      });
+    }
+    await command('Emulation.setTouchEmulationEnabled',{enabled:false});
+    await command('Emulation.setFocusEmulationEnabled',{enabled:false});
+  }
+  if(!selectedSidebarCases||steamRemovalCases.some(name=>selectedSidebarCases.includes(name))){
+    await command('Emulation.setFocusEmulationEnabled',{enabled:true});
+    await command('Emulation.setTouchEmulationEnabled',{enabled:true,maxTouchPoints:1});
+    for(const [index,height] of [720,800].entries()){
+      const name=steamRemovalCases[index];
+      if(selectedSidebarCases&&!selectedSidebarCases.includes(name))continue;
+      await command('Emulation.setDeviceMetricsOverride',{width:1280,height,deviceScaleFactor:1,mobile:false});
+      await test(name,`
+        const act=(key,permit=true)=>{lastDirectionalActionAt=0;controllerBackLastAt=0;const e=new CustomEvent('workspace-action',{detail:key});if(permit)e.ymccFeedback=0;window.dispatchEvent(e);return e.ymccFeedback;};
+        const calls=command=>fixtureCalls.filter(x=>x.command===command);
+        const receipts=()=>calls('libraryGameRemovalFeedback').map(x=>x.arguments);
+        const expect=(starts,results)=>check(receipts().filter(x=>!x.committed).length===starts&&receipts().filter(x=>x.committed).length===results,'Wrong Steam removal receipts '+JSON.stringify(receipts()));
+        const move=(key,target)=>{
+          const before=document.activeElement.id,result=act('navigate-'+key);
+          check(result===1&&document.activeElement===target,'Direction '+key+' from '+before+' reached '+document.activeElement.id+' instead of '+target.id+' (cue '+result+')');
+        };
+        const stage=async(single=false,running=false)=>{
+          steamAddNotices.length=0;
+          if(activeWorkspaceModal()===$('#steam-add-notice-modal'))closeSteamAddNotice();
+          if(editorOpen())closeEdit();
+          if(activeWorkspaceModal()===$('#steam-delete-modal'))closeSteamDelete();
+          fixtureSnapshot.dataRoot='G:/Fixture/SteamRemove';fixtureSnapshot.config.manualGameDirectories=[fixtureGame.gameDirectory];
+          fixtureSnapshot.library.games=[fixtureGame];fixtureSnapshot.steamPlan={items:[{...fixtureGame,status:'already-in-steam'}],summary:{}};
+          fixtureSnapshot.steamPlanReadPending=false;fixtureSnapshot.steamRemovalViewStale=false;fixtureSnapshot.steamPlanCacheOnly=false;
+          fixtureSnapshot.steamAccounts={accounts:[],steamStatus:'ready'};
+          fixtureFailures={};window.fixtureHoldRemoval=true;window.fixtureReleaseRemoval=null;
+          window.fixtureRemovalPreflight={steamRunning:running,steamPath:'G:/Fixture/steam.exe',
+            ...(running?{steamClient:{pid:65,birth:'66',powerGeneration:'67',powerSequence:'68',powerSerial:'69'}}:{})};
+          applyLibrarySnapshot(structuredClone(fixtureSnapshot));librarySidebarPage('library');
+          activeTab='in-steam';selectedSteamDirectories=new Set([keyFor(fixtureGame)]);renderLibrary();
+          if(single){openEdit(mergedGames()[0]);focusWorkspaceElement(workspaceDropdownTriggerForSelect($('#edit-bucket-select')));}
+          else focusWorkspaceElement($('#page-invert-selection'));
+          await frames();fixtureEmit({kind:'event',event:'library-interaction-feedback'});fixtureCalls.length=0;
+          const target=$(single?'#edit-remove-from-steam':'#delete-button');
+          if(!single)move('down',$('#update-steam-artwork-button'));
+          const from=document.activeElement.getBoundingClientRect(),to=target.getBoundingClientRect();
+          move(!single&&Math.min(from.bottom,to.bottom)>Math.max(from.top,to.top)?'right':'down',target);
+          act('accept');await waitFor(()=>activeWorkspaceModal()?.id===(single?'confirm-modal':'steam-delete-modal'));
+          check(!calls('deleteFromSteam').length,'Opening consent wrote Steam');
+        };
+        const choose=(id,permit=true)=>{
+          const target=$('#'+id);
+          if(document.activeElement!==target){
+            if(id==='steam-delete-confirm')move('right',$('#steam-delete-cancel'));
+            else check(act('navigate-down')===1,'Did not navigate from the dialog close control');
+            if(document.activeElement!==target)move('right',target);
+            check(document.activeElement===target,'Direction did not reach '+id+': '+document.activeElement.id);
+          }
+          check(act('accept',permit)===(permit?0:undefined),'Consent played a generic cue');
+        };
+        const waiting=async()=>{await waitFor(()=>fixtureReleaseRemoval);check(calls('deleteFromSteam').length===1&&!calls('removeGame').length,'Wrong Steam-only submission');return calls('deleteFromSteam')[0].arguments;};
+        const publish=(patch={})=>fixtureEmit({kind:'event',event:'library-game-removal-committed',sequence:calls('deleteFromSteam')[0]?.arguments.feedbackSequence,dataRoot:fixtureSnapshot.dataRoot,...patch});
+        const finish=async()=>{fixtureReleaseRemoval();await waitFor(()=>!busyOwner);await frames();};
+        await stage(true);choose('confirm-confirm');let args=await waiting();
+        check(args.expectedPrimaryExecutable===fixtureGame.primaryExecutable,'Wrong single card binding');expect(1,0);
+        publish({dataRoot:'G:/Fixture/Wrong'});expect(1,0);publish();publish();expect(1,1);await finish();expect(1,1);
+
+        await stage();choose('steam-delete-confirm');args=await waiting();check(args.expectedDeletePrimaries.length===1,'Wrong batch identity');expect(1,0);
+        publish();expect(1,1);await finish();
+        await stage(false,true);choose('steam-delete-confirm');await waitFor(()=>activeWorkspaceModal()?.id==='confirm-modal');
+        expect(1,0);choose('confirm-confirm');args=await waiting();expect(2,0);
+        check(args.forceCloseSteam&&args.feedbackSequence===receipts()[1].sequence,'Second consent did not replace first grant');
+        publish({sequence:receipts()[0].sequence});expect(2,0);publish();await finish();expect(2,1);
+
+        await stage(false,true);choose('steam-delete-confirm');await waitFor(()=>activeWorkspaceModal()?.id==='confirm-modal');
+        act('back');await frames();check(!calls('deleteFromSteam').length,'Cancelled exit submitted delete');expect(1,0);
+        await stage();choose('steam-delete-confirm',false);args=await waiting();check(!('feedbackSequence' in args),'Unqualified input borrowed authorization');publish();await finish();expect(0,0);
+        for(const revoke of [()=>window.dispatchEvent(new Event('blur')),()=>cancelActiveTask()]){
+          await stage(true);choose('confirm-confirm');await waiting();await revoke();publish();await finish();expect(1,0);
+        }
+        await stage();choose('steam-delete-confirm');await waiting();await finish();expect(1,0);
+
+        window.stageSteamRemovalTouch=async()=>{await stage();const r=$('#steam-delete-confirm').getBoundingClientRect();return{x:r.x+r.width/2,y:r.y+r.height/2};};
+        window.finishSteamRemovalTouch=async()=>{
+          await waiting();publish();await finish();expect(1,1);
+          window.fixtureHoldRemoval=false;window.fixtureRemovalPreflight=null;
+          steamAddNotices.length=0;
+          if(activeWorkspaceModal()===$('#steam-add-notice-modal'))closeSteamAddNotice();
+        };
+      `,async()=>{
+        const point=await evaluate('stageSteamRemovalTouch()');
+        await command('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[point]});
+        await command('Input.dispatchTouchEvent',{type:'touchEnd',touchPoints:[]});
+        await evaluate('finishSteamRemovalTouch()');
       });
     }
     await command('Emulation.setTouchEmulationEnabled',{enabled:false});

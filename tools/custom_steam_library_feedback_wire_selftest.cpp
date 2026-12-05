@@ -335,6 +335,39 @@ int child(const fs::path& root,DWORD parent) {
     checkEditorWrites(root);
     check(hostDataRootReadiness().ready,"expected isolated root to be ready");
     {
+        const std::string directory="H:/Owned/Game",primary=directory+"/Game.exe";
+        const auto account=[&](std::string id,size_t removed){
+            return json{{"mode","steam-library-delete-commit"},{"committed",true},{"accountId",id},
+                {"shortcutsVdf","H:/Owned/"+id+"/shortcuts.vdf"},{"unmatchedSelections",json::array()},
+                {"deletedCount",removed},{"shortcutsVdfModified",removed!=0},
+                {"items",json::array({{{"gameDirectory",directory},{"primaryExecutable",primary},
+                    {"status",removed?"ready-to-delete":"already-absent"}}})}};
+        };
+        const json all={{"mode","steam-library-delete-commit-all-accounts"},{"allSteamAccounts",true},
+            {"accountResults",json::array({account("1000",0),account("1001",1)})}};
+        json request={{"selectedGameDirectories",json::array({directory})},{"expectedPrimaryExecutable",primary}};
+        check(steamRemovalFeedbackChanged(all,2,request),"Actual Steam deletion after complete account proof denied");
+        request.erase("expectedPrimaryExecutable");
+        request["expectedDeletePrimaries"]=json::array({{{"gameDirectory",directory},{"primaryExecutable",primary}}});
+        check(steamRemovalFeedbackChanged(all,2,request),"Confirmed batch Steam deletion denied");
+        auto wrongSelection=request;wrongSelection["selectedGameDirectories"][0]=directory+"Other";
+        check(!steamRemovalFeedbackChanged(all,3,request)&&!steamRemovalFeedbackChanged(all,2,wrongSelection),"Wrong selection or incomplete account coverage accepted");
+        for(const auto* mode:{"absent","partial","duplicate","ambiguous","bad-count","not-written","unmatched","unavailable","wrong-directory","wrong-primary"}){
+            auto wrong=all;auto& second=wrong["accountResults"][1];const auto variant=std::string_view(mode);
+            if(variant=="absent")second=account("1001",0);
+            if(variant=="partial")wrong["partialSteamAccounts"]=true;
+            if(variant=="duplicate")second["shortcutsVdf"]=wrong["accountResults"][0]["shortcutsVdf"];
+            if(variant=="ambiguous")second["items"][0]["status"]="ambiguous";
+            if(variant=="bad-count")second["deletedCount"]=2;
+            if(variant=="not-written")second["shortcutsVdfModified"]=false;
+            if(variant=="unmatched")second["unmatchedSelections"]=json::array({"H:/Owned/old"});
+            if(variant=="unavailable")wrong["unavailableAccounts"]=json::array({{{"accountId","1002"}}});
+            if(variant=="wrong-directory")second["items"][0]["gameDirectory"]=directory+"Other";
+            if(variant=="wrong-primary")second["items"][0]["primaryExecutable"]=directory+"/Other.exe";
+            check(!steamRemovalFeedbackChanged(wrong,2,request),"Noncommitted/ambiguous Steam removal emitted a cue");
+        }
+    }
+    {
         const auto directory=root/L"RemovedGame";
         const json primary=toUtf8((directory/L"Game.exe").wstring());
         const json receipt={{"schemaVersion",1},{"dataRoot",toUtf8(g_dataRoot.wstring())},
