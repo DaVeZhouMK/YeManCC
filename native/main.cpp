@@ -71961,7 +71961,7 @@ static void mousePolicyWakeConfirmedGame(){
 }
 static void mousePolicyGameContextChanged(){g_mousePolicy.desktopProviderAvailable();steamControllerCursorSignal();}
 static void desktopMousePresentationChanged() noexcept {
-    if(g_desktopMouseBackendSelected.load(std::memory_order_acquire)&&g_mousePolicyMode.load(std::memory_order_acquire)!=0)
+    if(g_mousePolicyMode.load(std::memory_order_acquire)!=0)
         g_mousePolicy.desktopProviderAvailable();
 }
 static void CALLBACK desktopMouseCursorEvent(HWINEVENTHOOK hook,DWORD,HWND,LONG object,LONG child,DWORD,DWORD) {
@@ -72859,7 +72859,7 @@ static ymcc::mousePolicy::Context mouseModeObserveForeground() {
         g_desktopMouseDeckProof.state(GetTickCount64(),desktopMouseDeckPower(desktopPower),&deckToken):DeckState::Unknown;
     if(desktopOnly&&enabled&&!physicalDeck&&powerReady)desktopMouseRefreshDeckProof(desktopPower);
     const bool summon=enabled&&(GetTickCount64()<g_desktopMouseSummonUntil.load(std::memory_order_acquire)||
-        (desktopOnly&&desktopMouseYmccPresentation()));
+        desktopMouseYmccPresentation());
     const bool steam=desktopOnly&&enabled?deck==DeckState::Owned:mouseModeSteamDeckBlocked();
     const int exclusiveInput=exclusiveDesktop?nativeDesktopMouseState():0;
     if(exclusiveProviderStopping(exclusiveInput)){

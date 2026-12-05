@@ -368,6 +368,78 @@ static bool until(auto test){
     while(std::chrono::steady_clock::now()<deadline){if(test())return true;std::this_thread::sleep_for(std::chrono::milliseconds(2));}
     return false;
 }
+namespace mousePresentationFixture {
+static std::atomic<bool> visible{false},g_desktopMouseBackendSelected{false};
+static std::atomic<int> g_mousePolicyMode{0};
+static std::atomic<std::uint64_t> g_desktopMouseSummonUntil{0};
+static std::uint64_t GetTickCount64(){return 5000;}
+static bool IsWindowVisible(int carrier){return carrier==9&&visible.load();}
+struct Binding {bool originalUiInput;int carrier;};
+static struct {
+    std::atomic<std::shared_ptr<const Binding>> value;
+    auto snapshot()const noexcept{return value.load();}
+} g_gameOverlay;
+static struct {
+    Runtime* worker=nullptr;
+    unsigned wakes=0;
+    void desktopProviderAvailable(){++wakes;if(worker)worker->desktopProviderAvailable();}
+} g_mousePolicy;
+#include "desktop_mouse_presentation_consumer.inc"
+
+static void test(){
+    for(bool desktopOnly:{false,true})for(int mode:{0,1,2}){
+        g_desktopMouseBackendSelected=desktopOnly;
+        g_mousePolicyMode=mode;
+        g_desktopMouseSummonUntil=4000; // The startup guard has already expired.
+        g_gameOverlay.value=std::make_shared<const Binding>(false,9);
+        visible=true;
+        need(!observedSummon(mode!=0,desktopOnly),"an unrelated visible surface does not yield on Explorer");
+        g_gameOverlay.value=std::make_shared<const Binding>(true,9);
+        if(!mode){
+            const auto before=g_mousePolicy.wakes;
+            desktopMousePresentationChanged();
+            need(!observedSummon(false,desktopOnly)&&g_mousePolicy.wakes==before,"off is not woken by the overlay");
+            continue;
+        }
+        visible=false;
+        std::atomic<unsigned> starts{0},stops{0};
+        Runtime worker;
+        Deps deps;
+        deps.observe=[=]{
+            Context c;
+            c.desktopOnly=desktopOnly;c.window=1;c.pid=2;c.created=3;
+            c.desktop=c.explorer=c.identityKnown=c.classificationKnown=true;
+            c.foregroundImage="explorer.exe";
+            c.ymcc=observedSummon(true,desktopOnly);
+            return c;
+        };
+        deps.apply=[&](bool on,const auto& valid){
+            const bool permitted=valid();
+            if(permitted)++(on?starts:stops);
+            return Json{{"ok",permitted},{"on",starts.load()>stops.load()},{"stateKnown",true},
+                {"controlAllowed",true},{"backend",desktopOnly?"ymcc":"joyxoff"}};
+        };
+        deps.retainConfirmedState=[](const Json&){return true;};
+        worker.start(std::move(deps),mode==1?Mode::Auto:Mode::On);
+        need(until([&]{return worker.state().value("on",false);})&&starts==1&&!stops,"Explorer starts the selected provider");
+        g_mousePolicy.worker=&worker;
+        auto before=g_mousePolicy.wakes;
+        visible=true;
+        need(observedSummon(true,desktopOnly),"visible YMCC overlay must outlast the summon guard for both providers");
+        desktopMousePresentationChanged();
+        need(g_mousePolicy.wakes==before+1,"overlay open wakes both enabled providers without a foreground change");
+        need(until([&]{return worker.state().value("policyReason",std::string{})=="ymcc_foreground_paused";})&&
+            stops==1&&!worker.state().value("on",true),"provider stops while the original Explorer still owns foreground");
+        before=g_mousePolicy.wakes;
+        visible=false;
+        desktopMousePresentationChanged();
+        need(g_mousePolicy.wakes==before+1,"overlay close wakes both enabled providers without a foreground change");
+        need(until([&]{return worker.state().value("on",false);})&&starts==2&&stops==1,"closing the overlay restores mouse on Explorer");
+        g_mousePolicy.worker=nullptr;
+        worker.stop();
+    }
+}
+}
 static void testDesktopProofDeadline(){
     NativeGameValveSnapshot proof;
     const auto end=proof.qualificationObservedAt+DesktopGameProofMaxAgeMs;
@@ -1163,6 +1235,7 @@ static void testRelease(bool joy,bool steam){
 #include "fixtures/desktop_mouse_focus_identity_cases.inc"
 
 int main(){try{
+    mousePresentationFixture::test();
     focusIdentityFixture::test();
     testColdAutoFocus();
     testJoySourceCompetition();
