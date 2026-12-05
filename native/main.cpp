@@ -61593,17 +61593,44 @@ static void nativeDesktopMouseObserveXinput(const InputHostFallbackXinputRead& s
             otherJoyRoute=true;break;
         }
     }
-    if(found)request->missingSince=0;
-    else {
-        if(!request->missingSince)request->missingSince=now;
-        if(!otherJoyRoute && now-request->missingSince<250)return; // allow canonical identity to settle across a PnP edge
-    }
     using Request=NativeDesktopMouseRequest;
     if(found){
+        request->missingSince=0;
         int previous=0;
         if(request->input.compare_exchange_strong(previous,Request::kFresh,std::memory_order_acq_rel))nativeDesktopMouseInputChanged();
     }else{
+        constexpr uint64_t sourceSettleMs=250;
         auto previous=request->input.load(std::memory_order_acquire);
+        if(previous==0 && !joy){
+            // Confirm absence from post-refresh reads of the same settled route epoch.
+            const auto notice=request->topologyNotice.load(std::memory_order_acquire);
+            if(request->topologyChecked.load(std::memory_order_acquire)!=notice ||
+               g_xinputSlotUnknownMask || (sample.physicalMask&~settledMask)){
+                request->missingSince=0;
+                return;
+            }
+            const auto readAt=sample.window.readStartedTick;
+            if(!request->missingSince || request->firstMissingNotice!=notice ||
+               request->firstMissingTopology!=sample.window.readTopologyGeneration ||
+               request->firstMissingIdentity!=sample.identity){
+                request->firstMissingNotice=notice;
+                request->firstMissingTopology=sample.window.readTopologyGeneration;
+                request->firstMissingIdentity=sample.identity;
+                request->missingSince=readAt;
+                return;
+            }
+            if(readAt<request->missingSince || readAt-request->missingSince<sourceSettleMs ||
+               notice!=request->topologyNotice.load(std::memory_order_acquire) ||
+               sample.identity!=g_xinputSlotIdentityEpoch.load(std::memory_order_acquire) ||
+               sample.window.readTopologyGeneration!=g_xinputTopologyEpoch.load(std::memory_order_acquire) ||
+               g_nativeDesktopMouseRequest.load(std::memory_order_acquire)!=request ||
+               !nativeDesktopMouseRequestCurrent(*request))return;
+            if(request->input.compare_exchange_strong(previous,ymcc::mousePolicy::ExclusiveInputStopping,std::memory_order_acq_rel))
+                nativeDesktopMouseInputChanged();
+            return;
+        }
+        if(!request->missingSince)request->missingSince=now;
+        if(!otherJoyRoute && now-request->missingSince<sourceSettleMs)return;
         while(previous==Request::kFresh || previous==Request::kOutputClaimed){
             if(request->input.compare_exchange_weak(previous,ymcc::mousePolicy::ExclusiveInputStopping,std::memory_order_acq_rel)){
                 nativeDesktopMouseInputChanged();break;

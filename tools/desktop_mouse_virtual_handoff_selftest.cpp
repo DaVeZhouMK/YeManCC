@@ -1,4 +1,5 @@
 #include "mouse_mode_policy.h"
+#include "virtual_output_status.h"
 #include <algorithm>
 #include <bit>
 #include <deque>
@@ -49,6 +50,8 @@ struct NativeDesktopMouseRequest {
     mutable std::atomic<std::uint64_t> topologyNotice{0},topologyChecked{0};
     mutable std::atomic<std::uint64_t> refreshedAt{0};
     mutable std::uint64_t missingSince=0;
+    mutable std::uint64_t firstMissingNotice=0;
+    mutable unsigned firstMissingTopology=0,firstMissingIdentity=0;
     mutable bool sourceRetrySpent=false;
     mutable std::uint64_t sourceRetryDue=0;
     mutable void (*afterTopologyRead)(const NativeDesktopMouseRequest&,bool)=nullptr;
@@ -223,17 +226,11 @@ static bool focusLightNoGameQualified(std::uint64_t){return qualified;}
 static unsigned queued=0;
 static void msiNativeForegroundQueue(){++queued;}
 using DWORD=unsigned long;
-namespace ymcc {
-struct VirtualOutputSourceWindow {std::uint64_t readStartedTick=899,readPowerGeneration=2;unsigned readTopologyGeneration=3;};
-static bool virtualOutputSourceCurrent(const VirtualOutputSourceWindow& w,std::uint64_t,std::uint64_t power,unsigned topology){
-    return w.readPowerGeneration==power&&w.readTopologyGeneration==topology;
-}
-}
 static std::uint64_t currentPowerGeneration(){return 2;}
 static std::atomic<unsigned> g_xinputSlotIdentityEpoch{4},g_xinputTopologyEpoch{3};
 static std::atomic<DWORD> g_xinputSlotReprobeMask{0};
 static DWORD g_xinputSlotUnknownMask=0,g_xinputVirtualEndpointMask=0,testBoundMask=1;
-struct InputHostFallbackXinputRead {ymcc::VirtualOutputSourceWindow window;DWORD physicalMask=1;unsigned identity=4;};
+struct InputHostFallbackXinputRead {ymcc::VirtualOutputSourceWindow window{1,899,899,2,3,true};DWORD physicalMask=1;unsigned identity=4;};
 struct NativeDesktopMouseCandidate {std::wstring route;std::uint64_t power,episode,ticket;unsigned identity,topology;bool singlePad;};
 static std::atomic<std::shared_ptr<const NativeDesktopMouseCandidate>> g_nativeDesktopMouseCandidate;
 static std::atomic<std::uint64_t> g_nativeDesktopMouseCandidateTick{0};
@@ -303,22 +300,85 @@ static void testJoySourceCompetition(){
     request=reset(R::kOutputClaimed);g_xinputSlotUnknownMask=2;
     nativeDesktopMouseObserveXinput(sample,1);
     need(request->input==R::kOutputClaimed,"unknown slot alone is not confirmed competition");
-    testTick=1149;sample.window.readStartedTick=1148;
+    testTick=1149;sample.window.readStartedTick=sample.window.readCompletedTick=1148;
     nativeDesktopMouseObserveXinput(sample,1);
     need(request->input==R::kOutputClaimed&&request->missingSince==900,"repeated pending samples do not renew grace");
-    testTick=1150;sample.window.readStartedTick=1149;
+    testTick=1150;sample.window.readStartedTick=sample.window.readCompletedTick=1149;
     nativeDesktopMouseObserveXinput(sample,1);
     need(request->input==ExclusiveInputStopping,"unresolved source grace has a fixed end");
-    request=reset(R::kOutputClaimed);sample.window.readStartedTick=899;sample.physicalMask=0;
+    request=reset(R::kOutputClaimed);sample.window.readStartedTick=sample.window.readCompletedTick=899;sample.physicalMask=0;
     nativeDesktopMouseObserveXinput(sample,0);
     need(request->input==R::kOutputClaimed,"selected slot can briefly disappear during refresh");
-    testTick=910;sample.window.readStartedTick=909;sample.physicalMask=1;
+    testTick=910;sample.window.readStartedTick=sample.window.readCompletedTick=909;sample.physicalMask=1;
     nativeDesktopMouseObserveXinput(sample,1);
     need(request->input==R::kOutputClaimed&&!request->missingSince,"current single slot recovers without a provider reset");
-    request=reset(R::kOutputClaimed,false);sample.window.readStartedTick=899;sample.physicalMask=3;
+    request=reset(R::kOutputClaimed,false);sample.window.readStartedTick=sample.window.readCompletedTick=899;sample.physicalMask=3;
     nativeDesktopMouseObserveXinput(sample,1);
     need(request->input==R::kOutputClaimed,"YMCC keeps the selected physical route without following another controller");
     g_nativeDesktopMouseRequest.store({});g_nativeDesktopMouseRefreshed.store({});g_nativeDesktopMouseCandidate.store({});g_mousePolicyMode=0;
+}
+static void testMissingFirstExclusiveInput(){
+    using R=NativeDesktopMouseRequest;
+    const auto reset=[] {
+        auto request=std::make_shared<R>();request->power=2;request->refreshedAt=800;
+        g_nativeDesktopMouseRequest.store(request);g_nativeDesktopMouseRefreshed.store(request);
+        ownerCurrent=true;g_mousePolicyMode=1;g_xinputSlotIdentityEpoch=4;g_xinputTopologyEpoch=3;
+        g_xinputSlotUnknownMask=g_xinputVirtualEndpointMask=0;g_xinputSlotReprobeMask=0;testBoundMask=1;
+        return request;
+    };
+    const auto read=[](std::uint64_t start,DWORD physical=0,DWORD admitted=0,unsigned identity=4,unsigned topology=3,
+                       std::uint64_t power=2,bool stable=true,std::uint64_t observed=0){
+        testTick=observed?observed:start+1;
+        nativeDesktopMouseObserveXinput({{start,start,start,power,topology,stable},physical,identity},admitted);
+    };
+    auto request=reset();
+    read(800);read(900,0,0,4,3,2,false);
+    need(request->input==0&&!request->missingSince,"pre-refresh or unstable reads do not begin the loss window");
+    read(901);read(901,0,0,4,3,2,true,1150);read(1150);
+    need(request->input==0,"one refreshed route can still settle during the existing loss grace");
+    const auto wakes=desktopProofWakes;
+    read(1151);
+    need(request->input==ExclusiveInputStopping&&desktopProofWakes==wakes+1&&!nativeDesktopMouseClaimOutput(),
+        "a settled missing first frame revokes the lease and wakes the original stop path");
+    read(1160,1,1);
+    need(request->input==ExclusiveInputStopping,"a late first frame cannot reclaim a revoked request");
+
+    request=reset();read(901);read(1151,0,0,4,3,2,true,2652);
+    need(request->input==0,"an expired sample cannot close the startup loss window");
+    read(2652,1,1);
+    need(request->input==R::kFresh,"current input still proves the route following an expired sample");
+
+    request=reset();read(901);read(1151,1,1);
+    need(request->input==R::kFresh&&!request->missingSince&&nativeDesktopMouseClaimOutput(),
+        "an exact returning route wins even at the end of the grace");
+
+    request=reset();read(901);++g_xinputTopologyEpoch;read(1151);
+    need(request->input==0,"an old topology sample cannot end startup");
+    read(1152,0,0,4,4);
+    need(request->input==0,"a new topology cannot borrow earlier evidence of absence");
+    g_xinputSlotReprobeMask=1;read(1402,1,1,4,4);
+    need(request->input==0,"a pending slot rebind is not evidence of absence");
+    g_xinputSlotReprobeMask=0;++g_xinputSlotIdentityEpoch;read(1403,0,0,5,4);
+    need(request->input==0,"settling a new identity permits a fresh route check");
+    noteTopology(*request);request->topologyChecked=request->topologyNotice.load();
+    read(1660,0,0,5,4);
+    need(request->input==0,"a newer device notice invalidates the earlier miss even if the filter is now settled");
+    read(1661,1,1,5,4);
+    need(request->input==R::kFresh,"a matching frame after re-enumeration proves the refreshed route");
+
+    request=reset();read(901);g_xinputSlotUnknownMask=1;read(1151);
+    need(request->input==0,"an unidentified slot is not confirmed startup source loss");
+    g_xinputSlotUnknownMask=0;noteTopology(*request);read(1152);
+    need(request->input==0,"an outstanding filter-topology check cannot close the startup loss window");
+    request->topologyChecked=request->topologyNotice.load();read(1153);
+    ownerCurrent=false;read(1403);read(1500,1,1);
+    need(request->input==0,"a revoked owner cannot prove input or issue a competing stop");
+    ownerCurrent=true;read(1500,1,1,4,3,1);
+    need(request->input==0,"a stale power sample cannot claim the exclusive first frame");
+    request->input=-1;read(1501,1,1);
+    need(request->input==-1,"a retired request cannot be reopened by a subsequent sample");
+    g_nativeDesktopMouseRequest.store({});g_nativeDesktopMouseRefreshed.store({});g_nativeDesktopMouseCandidate.store({});g_mousePolicyMode=0;
+    testTick=900;
 }
 static void testExactXusbRoot(){
     const std::string root=R"(USB\VID_045E&PID_028E\7&2EA17D0F&0&1)";
@@ -1271,6 +1331,7 @@ int main(){try{
     focusIdentityFixture::test();
     testColdAutoFocus();
     testJoySourceCompetition();
+    testMissingFirstExclusiveInput();
     testExactXusbRoot();
     testRelease(false,false);testRelease(true,true);testRefreshReadback();testMissingSourceRetry();testLightChoice();
     testClaimOutput();

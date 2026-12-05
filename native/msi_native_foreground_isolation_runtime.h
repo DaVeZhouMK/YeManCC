@@ -77,6 +77,8 @@ struct NativeDesktopMouseRequest {
         return checked==topologyNotice.load(std::memory_order_acquire);
     }
     mutable uint64_t missingSince=0; // canonical sampler only
+    mutable uint64_t firstMissingNotice=0; // canonical sampler only
+    mutable unsigned firstMissingTopology=0,firstMissingIdentity=0;
     mutable bool sourceRetrySpent=false; // native lease lock
     mutable ULONGLONG sourceRetryDue=0; // native lease lock; shared proof wake
 };
