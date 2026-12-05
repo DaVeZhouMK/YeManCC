@@ -16,8 +16,14 @@ static std::uint64_t foregroundBirth=100;
 static std::string foregroundImage="C:\\Windows\\explorer.exe";
 static bool foregroundExplorer=true;
 static ULONGLONG tick=100;
+static unsigned foregroundReadsUntilHook=0;
+static std::function<void()> foregroundReadHook;
 static DWORD GetCurrentProcessId(){return 1;}
-static HWND GetForegroundWindow(){return foreground;}
+static HWND GetForegroundWindow(){
+    if(foregroundReadsUntilHook&&!--foregroundReadsUntilHook)
+        std::exchange(foregroundReadHook,{})();
+    return foreground;
+}
 static DWORD GetWindowThreadProcessId(HWND window,DWORD* pid){
     if(window!=foreground)return 0;
     *pid=foregroundPid;return 1;
@@ -318,6 +324,51 @@ static void testGameQualificationAfterRuleChange(){
     g_gameValveObservation.store({});
 }
 
+static void testGameQualificationChangesDuringClassification(){
+    for(const bool builtIn:{false,true}){
+        g_desktopMouseBackendSelected=builtIn;g_mousePolicy.selected=Mode::Auto;
+        g_desktopMouseFocusIdentity.store({});simulatedLeaseState=2;readable=true;
+        foreground=&windowB;foregroundPid=19;foregroundBirth=500;
+        foregroundExplorer=false;foregroundImage="C:\\Games\\title.exe";
+        ++g_desktopMouseFocusEpoch;
+        GameObservation game{{19,500,L"C:\\Games\\title.exe"},9,100,NativeGameDiscoveryState::Complete};
+        game.rulesEpoch=::g_gameRulesEpoch.load();
+        const auto publish=[](const GameObservation& value){
+            g_gameValveObservation.store(std::make_shared<const GameObservation>(value));
+        };
+        publish(game);
+        need(mouseModeObserveForeground().foregroundPending&&g_mouseFocusReads.read,
+            "foreground game identity is acquired asynchronously before the race");
+        g_mouseFocusReads.finishRead()();
+        const auto replaceDuringClassification=[&](const GameObservation& replacement){
+            publish(game);
+            // With identity cached, the second HWND read is the final window check.
+            foregroundReadsUntilHook=2;
+            foregroundReadHook=[&]{publish(replacement);};
+            const auto c=mouseModeObserveForeground();
+            need(!foregroundReadHook&&!g_mouseFocusReads.read,"replacement crossed the final check without more identity IO");
+            return c;
+        };
+        auto replacement=game;
+        ++replacement.generation;++replacement.qualificationObservedAt;
+        const auto heartbeat=replaceDuringClassification(replacement);
+        need(hasConfirmedFocusRelease(Mode::Auto,heartbeat),"a qualification heartbeat cannot revoke a focused game");
+        replacement.qualificationObservedAt=0;
+        const auto revoked=replaceDuringClassification(replacement);
+        need(revoked.foregroundPending&&!hasConfirmedFocusRelease(Mode::Auto,revoked),
+            "qualification revoked during classification cannot stop the active Auto provider");
+        const auto afterRevocation=mouseModeObserveForeground();
+        need(decide(Mode::Auto,afterRevocation).on,"both Auto providers allow the foreground once revocation is observed");
+        replacement.qualificationObservedAt=102;++replacement.game.processCreated;
+        const auto reselected=replaceDuringClassification(replacement);
+        need(reselected.foregroundPending&&!hasConfirmedFocusRelease(Mode::Auto,reselected),
+            "the old game verdict cannot survive a reselected process under the same rules");
+        const auto afterReselection=mouseModeObserveForeground();
+        need(decide(Mode::Auto,afterReselection).on,"reselection does not classify the previous foreground as a game");
+    }
+    g_gameValveObservation.store({});
+}
+
 static void test(){
     const auto reset=[] {
         g_desktopMouseFocusEpoch=1;g_desktopMouseBoundary=1;g_desktopMouseFocusIdentity.store({});
@@ -427,6 +478,7 @@ static void test(){
         "late Auto completion does not invalidate an already qualified On decision");
     testBackgroundGameRoundTrip();
     testGameQualificationAfterRuleChange();
+    testGameQualificationChangesDuringClassification();
     testLateGamePublicationWithoutFocusEvent(false);
     testLateGamePublicationWithoutFocusEvent(true,true);
     testLateGamePublicationWithoutFocusEvent(true);

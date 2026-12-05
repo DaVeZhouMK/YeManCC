@@ -73224,6 +73224,17 @@ static ymcc::mousePolicy::Context mouseModeObserveForeground() {
         classified.desktop=classified.desktop||classified.pointerOnly||(desktopOnly&&!classified.game)||
             (classified.classificationKnown&&!classified.game&&!classified.emulator&&!classified.gameLibrary);
     }
+    const auto gameProofCurrent=[&]{
+        if(!classified.game||!rules.targetPid||context.pid!=rules.targetPid||
+           context.created!=rules.targetCreated||image!=rules.targetPath)return true;
+        // A refreshed publication may renew the same game, but a revoked or
+        // different selection cannot authorize stopping the running provider.
+        const auto live=g_gameValveObservation.load(std::memory_order_acquire);
+        return live==target||(live&&live->generation&&live->rulesEpoch==rules.rulesEpoch&&
+            live->qualificationObservedAt&&live->discoveryState==NativeGameDiscoveryState::Complete&&
+            live->game.pid==rules.targetPid&&live->game.processCreated==rules.targetCreated&&
+            live->game.path==target->game.path);
+    };
     if(GetForegroundWindow()!=reinterpret_cast<HWND>(context.window)||
         (rulesCurrent&&rules.rulesEpoch!=g_gameRulesEpoch.load(std::memory_order_acquire))||
         (async&&(focusAtStart!=g_desktopMouseFocusEpoch.load(std::memory_order_acquire)||
@@ -73232,7 +73243,7 @@ static ymcc::mousePolicy::Context mouseModeObserveForeground() {
        (desktopScoped&&(epochAtStart!=g_desktopMouseBoundary.load(std::memory_order_acquire)||
         focusAtStart!=g_desktopMouseFocusEpoch.load(std::memory_order_acquire)||
         safetyAtStart!=g_desktopMouseSafety.load(std::memory_order_acquire)||
-        context.desktopInventory!=ymcc::gameInventory::invalidation.load(std::memory_order_acquire)))){
+        context.desktopInventory!=ymcc::gameInventory::invalidation.load(std::memory_order_acquire)))||!gameProofCurrent()){
         auto unknown=std::move(context);
         unknown.window=0;unknown.pid=0;unknown.created=0;unknown.identityKnown=false;
         unknown.customRule=0;
