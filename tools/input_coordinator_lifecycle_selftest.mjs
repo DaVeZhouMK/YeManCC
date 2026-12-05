@@ -156,8 +156,8 @@ if(runtimeFaultSelection?.[3]&&!terminalFallbackSelected){
   (board==='msi'&&persona==='steamdeck'&&edge==='power-after-stop')))throw Error('RUNTIME_CANCEL_REPRESENTATIVE_SCOPE_REQUIRED');
 }
 if(selectedCase?.startsWith('runtime-after-final:')&&(!runtimeFaultSelection||suite!=='family-lifecycle'||!managedDll||!selectedDotnet||family||mutation||coldRecord||productBefore||reuseSuite||reuseBudgetMs!==null))throw Error('RUNTIME_FAULT_EXACT_MANAGED_SELECTION_REQUIRED');
-if(['classified-fault-cleanup-elite','classified-fault-cleanup-ps'].includes(selectedCase)&&(suite!=='family-lifecycle'||!managedDll||!selectedDotnet||family||mutation||coldRecord||productBefore||reuseSuite||reuseBudgetMs!==null))throw Error("CLASSIFIED_CLEANUP_EXACT_MANAGED_SCOPE_REQUIRED");
-if(selectedCase!==null&&!failedStartSelected&&!psExitReceiptSelected&&!prepareRejectionSelected&&!gpdPreHideSelected&&!oneXParameterizedSelected&&!sourceWakeSelected&&!sdOffSourceLostSelected&&!wakeKeptSelected&&!gpdLiveSdTransferSelected&&!oemAfterOffSelected&&!gpdExpiredFirstOnFullCycleSelected&&!runtimeFaultSelection&&!["ps-return-root","ps-return-proof","ps-nopin-proof","ps-return-all","classified-fault-cleanup-elite","classified-fault-cleanup-ps"].includes(selectedCase)&&(!["gpd-persona-mutex-race","gpd-first-on-expired-wake","owned-readback-cli-current","owned-readback-cli-boundary:host-journal","owned-readback-cli-boundary","partial-start-cleanup-owner","partial-start-cleanup-preflight","startup-exception-owner","serial-thread-start","serial-entry-diagnostic","serial-exit-owner","serial-power-action","serial-config-action"].includes(selectedCase)||suite!=="switch-recovery"||family||mutation||managedDll||coldRecord||productBefore||reuseSuite||reuseBudgetMs!==null))throw Error("INVALID_EXPLICIT_QUEUED_EXCEPTION_SELECTION");
+if(['classified-fault-cleanup-elite','classified-fault-cleanup-ps','classified-fault-cleanup-ps:win5-issued-frame'].includes(selectedCase)&&(suite!=='family-lifecycle'||!managedDll||!selectedDotnet||family||mutation||coldRecord||productBefore||reuseSuite||reuseBudgetMs!==null))throw Error("CLASSIFIED_CLEANUP_EXACT_MANAGED_SCOPE_REQUIRED");
+if(selectedCase!==null&&!failedStartSelected&&!psExitReceiptSelected&&!prepareRejectionSelected&&!gpdPreHideSelected&&!oneXParameterizedSelected&&!sourceWakeSelected&&!sdOffSourceLostSelected&&!wakeKeptSelected&&!gpdLiveSdTransferSelected&&!oemAfterOffSelected&&!gpdExpiredFirstOnFullCycleSelected&&!runtimeFaultSelection&&!["ps-return-root","ps-return-proof","ps-nopin-proof","ps-return-all","classified-fault-cleanup-elite","classified-fault-cleanup-ps","classified-fault-cleanup-ps:win5-issued-frame"].includes(selectedCase)&&(!["gpd-persona-mutex-race","gpd-first-on-expired-wake","owned-readback-cli-current","owned-readback-cli-boundary:host-journal","owned-readback-cli-boundary","partial-start-cleanup-owner","partial-start-cleanup-preflight","startup-exception-owner","serial-thread-start","serial-entry-diagnostic","serial-exit-owner","serial-power-action","serial-config-action"].includes(selectedCase)||suite!=="switch-recovery"||family||mutation||managedDll||coldRecord||productBefore||reuseSuite||reuseBudgetMs!==null))throw Error("INVALID_EXPLICIT_QUEUED_EXCEPTION_SELECTION");
 if(family!==null&&(!["onex","aokzoe"].includes(family)||suite!=="family-lifecycle"||mutation||!managedDll||coldRecord||productBefore||reuseSuite||reuseBudgetMs!==null))throw Error("ONEX_REQUIRES_EXACT_FAMILY_LIFECYCLE_AND_CURRENT_MANAGED_DLL_NO_MUTATION_OR_REUSE");
 // Functional selections with reviewed scope can disable optimization. The default
 // suite and product builds remain O2; /Od does not prove optimized equivalence.
@@ -594,12 +594,12 @@ if(suite==='family-lifecycle'&&!gpdPreHideSelected){
   expectedSubvariants=readOneXSubvariantSelection(text,expectedCases,family);
    if(oneXParameterizedSelected){const exact=oneXParameterizedScope(text);expectedCases=exact.expectedCases;expectedSubvariants=exact.expectedSubvariants;}
  }
- if(['classified-fault-cleanup-elite','classified-fault-cleanup-ps'].includes(selectedCase)){
+ if(['classified-fault-cleanup-elite','classified-fault-cleanup-ps','classified-fault-cleanup-ps:win5-issued-frame'].includes(selectedCase)){
   const faultTable=/classifiedFaultCleanupPersonas\[\]\s*=\s*\{([^}]+)\}/.exec(text);
   const personas=faultTable?[...faultTable[1].matchAll(/"([^"\r\n]+)"/g)].map(row=>row[1]):[];
   const wanted=selectedCase.endsWith('-elite')?'elite':'dualsense-edge';
   if(new Set(personas).size!==personas.length||personas.filter(name=>name===wanted).length!==1)throw Error('CLASSIFIED_FAULT_CANONICAL_TABLE_MISSING');
-  expectedCases=['classified-fault-cleanup/'+wanted];
+  expectedCases=['classified-fault-cleanup/'+wanted+(selectedCase.endsWith(':win5-issued-frame')?'/win5-issued-frame':'')];
  }
  if(runtimeFaultSelection){
   const readTokens=name=>{const match=new RegExp(name+'\\[\\]\\s*=\\s*\\{([^}]+)\\}').exec(text);return match?[...match[1].matchAll(/"([^"\r\n]+)"/g)].map(row=>row[1]):[];};
@@ -608,7 +608,7 @@ if(suite==='family-lifecycle'&&!gpdPreHideSelected){
   expectedCases=['runtime-after-final/'+runtimeFaultSelection[1]+'/'+runtimeFaultSelection[2]+(runtimeFaultSelection[3]?'/'+runtimeFaultSelection[3]:'')];
  }
  if(expectedCases&&(!expectedCases.length||new Set(expectedCases).size!==expectedCases.length))throw Error('ONEX_CASE_SELECTION_EMPTY_OR_DUPLICATE');
- familySelection={suite,family:family??'default',scope:oneXParameterizedSelected?'original-five-parameterized-cases':runtimeFaultSelection?'runtime-after-final-exact':['classified-fault-cleanup-elite','classified-fault-cleanup-ps'].includes(selectedCase)?'classified-fault-exact':['onex','aokzoe'].includes(family)?'production-helper+actual-managed-start/final/OFF':'original-31',expectedCases,expectedSubvariants,expectedCount:expectedCases?.length??31,managedCommandPath:true};
+ familySelection={suite,family:family??'default',scope:oneXParameterizedSelected?'original-five-parameterized-cases':runtimeFaultSelection?'runtime-after-final-exact':['classified-fault-cleanup-elite','classified-fault-cleanup-ps','classified-fault-cleanup-ps:win5-issued-frame'].includes(selectedCase)?'classified-fault-exact':['onex','aokzoe'].includes(family)?'production-helper+actual-managed-start/final/OFF':'original-31',expectedCases,expectedSubvariants,expectedCount:expectedCases?.length??31,managedCommandPath:true};
  fs.writeFileSync(path.join(out,'family-selection-request.json'),JSON.stringify(familySelection,null,2),{flag:'wx'});
 }
 const expanded=readVirtualControllerSource(path.join(snapshot,'native/main.cpp'));
@@ -896,8 +896,8 @@ function replaceActualTransportSource(text,before,after,label){
 // One classified error at the existing transport OS boundary. The original
 // request producer, classification, runtime offer and lifecycle dispatch execute.
 for(const [name,body]of [
- ['inputHostWaitClientLocked','if(fixtureRuntimeRecoveryFaultEnabled && !fixtureRuntimeRecoveryFaultConsumed && (!fixtureRuntimeRecoveryFirstHelloOnly || g_inputHostSwitchRecoveryStartRequestId!=0)){fixtureRuntimeRecoveryFaultConsumed=true;++fixtureRuntimeRecoveryFaultCalls;if(contextRejectedOut)*contextRejectedOut=false;if(errorOut)*errorOut=fixtureStartupTransportError;return false;}'],
- ['inputHostPipeIo','if(fixtureRuntimeRecoveryFaultEnabled && !fixtureRuntimeRecoveryFaultConsumed && !fixtureRuntimeRecoveryFirstHelloOnly){fixtureRuntimeRecoveryFaultConsumed=true;++fixtureRuntimeRecoveryFaultCalls;if(transferredOut)*transferredOut=0;if(contextRejectedOut)*contextRejectedOut=false;if(errorOut)*errorOut=fixtureStartupTransportError;return false;}']
+ ['inputHostWaitClientLocked','if(fixtureRuntimeRecoveryFaultEnabled && !fixtureRuntimeRecoveryFaultConsumed && !fixtureRuntimeRecoveryReadFaultOnly && (!fixtureRuntimeRecoveryFirstHelloOnly || g_inputHostSwitchRecoveryStartRequestId!=0)){fixtureRuntimeRecoveryFaultConsumed=true;++fixtureRuntimeRecoveryFaultCalls;if(contextRejectedOut)*contextRejectedOut=false;if(errorOut)*errorOut=fixtureStartupTransportError;return false;}'],
+ ['inputHostPipeIo','if(fixtureRuntimeRecoveryFaultEnabled && !fixtureRuntimeRecoveryFaultConsumed && !fixtureRuntimeRecoveryFirstHelloOnly && (!fixtureRuntimeRecoveryReadFaultOnly || !write)){fixtureRuntimeRecoveryFaultConsumed=true;++fixtureRuntimeRecoveryFaultCalls;if(transferredOut)*transferredOut=0;if(contextRejectedOut)*contextRejectedOut=false;if(errorOut)*errorOut=fixtureStartupTransportError;return false;}']
 ]){
  const original=extract(inert,name).code,brace=original.indexOf('{');
  const changed=original.slice(0,brace+1)+'\n'+body+'\n'+original.slice(brace+1);
@@ -1611,7 +1611,11 @@ function inspectFamilyCaseSelection(selection, results) {
    if(rows.some(row=>row?.realManagedPipe!==true||(win5Ps&&(row?.controlledFamily!=='GPD'||
       row?.controlledDmi?.runtimeDeviceClass!=='HandheldCompanion.Devices.GPDWin5'))))issues.push('case-producer-scope');
   }
-  else if(selection.scope==='classified-fault-exact'){if(rows.some(row=>row?.controlledFamily!=='ROG'||row?.realManagedPipe!==true))issues.push('case-producer-scope');}
+  else if(selection.scope==='classified-fault-exact'){
+   const win5IssuedFrame=expected[0]==='classified-fault-cleanup/dualsense-edge/win5-issued-frame';
+   if(rows.some(row=>row?.controlledFamily!==(win5IssuedFrame?'GPD':'ROG')||row?.realManagedPipe!==true||
+      (win5IssuedFrame&&row?.controlledDmi?.runtimeDeviceClass!=='HandheldCompanion.Devices.GPDWin5')))issues.push('case-producer-scope');
+  }
   else if(rows.some(row=>row?.familySelection!==selection.family||row?.suite!=='family-lifecycle'||row?.managedCommandPath!==(typeof row?.name==='string'&&row.name.startsWith(selection.family+'/lifecycle/'))))issues.push('case-producer-scope');
   if(rows.some(row=>row?.passed!==true))issues.push('case-not-passed');
  }else if(names.some(name=>typeof name==='string'&&name.startsWith('onex/helper/')))issues.push('unexpected-directed-helper');
@@ -1749,11 +1753,11 @@ if(gpdPreHideSelected){
  const expectedCases=['runtime-after-final/'+runtimeFaultSelection[1]+'/'+runtimeFaultSelection[2]+(runtimeFaultSelection[3]?'/'+runtimeFaultSelection[3]:'')],actualCases=results[0]?.result?.cases?.map(row=>row.name);
  selectedCaseScope={selectedCase,expectedCases,actualCases,exact:results.length===1&&results[0].mode==='family-lifecycle'&&JSON.stringify(expectedCases)===JSON.stringify(actualCases)};
  if(!selectedCaseScope.exact)throw Error('RUNTIME_FAULT_EXPLICIT_SCOPE_MISMATCH');
-}else if(['classified-fault-cleanup-elite','classified-fault-cleanup-ps'].includes(selectedCase)){
+}else if(['classified-fault-cleanup-elite','classified-fault-cleanup-ps','classified-fault-cleanup-ps:win5-issued-frame'].includes(selectedCase)){
  const source=fs.readFileSync(path.join(snapshot,'tools/fixtures/input_coordinator_lifecycle/persona_lifecycle_cases.inc'),'utf8');
  const table=/classifiedFaultCleanupPersonas\[\]\s*=\s*\{([^}]+)\}/.exec(source);
  const variants=(table?[...table[1].matchAll(/"([^"\r\n]+)"/g)].map(row=>row[1]):[]).filter(name=>name===(selectedCase.endsWith('-elite')?'elite':'dualsense-edge'));
- const expectedCases=variants.map(name=>'classified-fault-cleanup/'+name),actualCases=results[0]?.result?.cases?.map(row=>row.name);
+ const expectedCases=variants.map(name=>'classified-fault-cleanup/'+name+(selectedCase.endsWith(':win5-issued-frame')?'/win5-issued-frame':'')),actualCases=results[0]?.result?.cases?.map(row=>row.name);
  selectedCaseScope={selectedCase,expectedCases,actualCases,exact:variants.length===1&&new Set(variants).size===variants.length&&results.length===1&&results[0].mode==='family-lifecycle'&&JSON.stringify(expectedCases)===JSON.stringify(actualCases)};
  if(!selectedCaseScope.exact)throw Error('CLASSIFIED_CLEANUP_SCOPE_MISMATCH');
 }else if(selectedCase==='owned-readback-cli-current'||selectedCase==='owned-readback-cli-boundary:host-journal'){

@@ -244,6 +244,7 @@ static void fixtureColdBeforeCreate();
 static bool fixtureRuntimeRecoveryOsEnabled=false;
 static ULONGLONG fixtureClassifiedReturnReleasedEpoch=0;
 static bool fixtureRuntimeRecoveryFaultEnabled=false,fixtureRuntimeRecoveryFaultConsumed=false;
+static bool fixtureRuntimeRecoveryReadFaultOnly=false;
 static bool fixtureRuntimeRecoveryFirstHelloOnly=false;
 static HANDLE fixtureRuntimeRecoveryOldHost=nullptr;
 static std::optional<ymcc::targetReturn::ProcessIdentity> fixtureRuntimeRecoveryOldOwner;
@@ -1279,6 +1280,7 @@ static void fixtureResetSwitchAudit(){
 }
 static void seed(){
  fixtureRuntimeRecoveryOsEnabled=false;fixtureRuntimeRecoveryFaultEnabled=false;fixtureRuntimeRecoveryFaultConsumed=false;
+ fixtureRuntimeRecoveryReadFaultOnly=false;
  fixtureRuntimeRecoveryOldHost=nullptr;fixtureRuntimeRecoveryOldOwner.reset();fixtureRuntimeRecoveryCensus="unknown";
  fixtureRuntimeRecoveryFaultCalls=fixtureRuntimeRecoveryWriterCalls=fixtureRuntimeRecoveryCensusCalls=0;
  fixtureRuntimeRecoveryOsObservations=nlohmann::json::array();
@@ -3813,7 +3815,7 @@ int wmain(int argc,wchar_t**argv){try{
   selectedCase=argv[3];fixtureManagedDll=argv[4];
  }else
 #endif
- if(argc==5){selectedCase=argv[3];if(!((mode==L"off-lifecycle"&&fixtureSdOffSourceLostSelector(selectedCase))||(mode==L"full-pipe-core"&&((selectedCase==L"case:wake-kept-source"||(selectedCase.rfind(L"case:wake-kept-source:",0)==0&&fixtureWakeSourceSelectionKnown(W2U(selectedCase.substr(std::wstring(L"case:wake-kept-source:").size())))))||selectedCase==L"case:gpd-settled-first-on-full-cycle"||selectedCase==L"case:wake-kept-visibility"||(selectedCase==L"case:gpd-expired-first-on-full-cycle"||selectedCase==L"case:gpd-expired-first-on-full-cycle:native-writer")))||(mode==L"persona-lifecycle"&&(selectedCase==L"case:gpd-live-sd-transfer"||selectedCase==L"case:oem-after-off"))||(mode==L"family-lifecycle"&&(selectedCase==L"case:onex-parameterized"||selectedCase==L"case:classified-fault-cleanup-elite"||selectedCase==L"case:classified-fault-cleanup-ps"||selectedCase.rfind(L"case:runtime-after-final:",0)==0))||(mode==L"target-return"&&(fixturePrepareRejectionSelector(selectedCase)||selectedCase==L"case:ps-return-root"||selectedCase==L"case:ps-return-proof"||selectedCase==L"case:ps-nopin-proof"||selectedCase==L"case:ps-return-all"))))return 2;fixtureManagedDll=argv[4];}
+ if(argc==5){selectedCase=argv[3];if(!((mode==L"off-lifecycle"&&fixtureSdOffSourceLostSelector(selectedCase))||(mode==L"full-pipe-core"&&((selectedCase==L"case:wake-kept-source"||(selectedCase.rfind(L"case:wake-kept-source:",0)==0&&fixtureWakeSourceSelectionKnown(W2U(selectedCase.substr(std::wstring(L"case:wake-kept-source:").size())))))||selectedCase==L"case:gpd-settled-first-on-full-cycle"||selectedCase==L"case:wake-kept-visibility"||(selectedCase==L"case:gpd-expired-first-on-full-cycle"||selectedCase==L"case:gpd-expired-first-on-full-cycle:native-writer")))||(mode==L"persona-lifecycle"&&(selectedCase==L"case:gpd-live-sd-transfer"||selectedCase==L"case:oem-after-off"))||(mode==L"family-lifecycle"&&(selectedCase==L"case:onex-parameterized"||selectedCase==L"case:classified-fault-cleanup-elite"||selectedCase==L"case:classified-fault-cleanup-ps"||selectedCase==L"case:classified-fault-cleanup-ps:win5-issued-frame"||selectedCase.rfind(L"case:runtime-after-final:",0)==0))||(mode==L"target-return"&&(fixturePrepareRejectionSelector(selectedCase)||selectedCase==L"case:ps-return-root"||selectedCase==L"case:ps-return-proof"||selectedCase==L"case:ps-nopin-proof"||selectedCase==L"case:ps-return-all"))))return 2;fixtureManagedDll=argv[4];}
  else if(argc==4&&std::wstring_view(argv[3]).rfind(L"case:",0)==0){selectedCase=argv[3];
 #if defined(YMCC_FIXTURE_GPD_PENDING_BEFORE_HIDE)
  if(selectedCase.rfind(L"case:gpd-pending-before-hide:",0)==0){if(mode!=L"family-lifecycle")return 2;}else
@@ -3859,7 +3861,7 @@ int wmain(int argc,wchar_t**argv){try{
  if(separator==std::string::npos)return 2;const auto edge=value.find(':',separator+1);
  if(edge!=std::string::npos&&value.find(':',edge+1)!=std::string::npos)return 2;
  runtimeFamilyTransportCase140(value.substr(0,separator),value.substr(separator+1,edge==std::string::npos?std::string::npos:edge-separator-1),edge==std::string::npos?std::string{}:value.substr(edge+1));
- }else if(selectedCase==L"case:classified-fault-cleanup-elite")classifiedFaultCleanupCases140("elite");else if(selectedCase==L"case:classified-fault-cleanup-ps")classifiedFaultCleanupCases140("dualsense-edge");else familyLifecycleCases140(selectedCase==L"case:onex-parameterized");ok=failures.empty();}
+ }else if(selectedCase==L"case:classified-fault-cleanup-elite")classifiedFaultCleanupCases140("elite");else if(selectedCase==L"case:classified-fault-cleanup-ps")classifiedFaultCleanupCases140("dualsense-edge");else if(selectedCase==L"case:classified-fault-cleanup-ps:win5-issued-frame")classifiedFaultCleanupCases140("dualsense-edge",true);else familyLifecycleCases140(selectedCase==L"case:onex-parameterized");ok=failures.empty();}
  else if(mode==L"worker-cost"){workerMaintenanceCostCases();ok=failures.empty();}
  else if(mode==L"recovery-cost"){recoveryMaintenanceCostCases();ok=failures.empty();}
  else if(mode==L"late-hide-pending"){expectedFailure=!ymcc::msi::latehide::buildEnabled;msiLateHidePendingConsumerCases();ok=failures.empty();}
