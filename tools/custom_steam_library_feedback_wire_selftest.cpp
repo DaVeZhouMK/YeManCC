@@ -130,6 +130,37 @@ void checkEditorWrites(const fs::path& root) {
     const auto result=readJson(file,json::object()).at("items").at(key);
     check(editorManualIdentityState(result)==identity("400")&&result.at("name")=="Concurrent title"&&
         result.at("futureAnnotation")=="keep","ID-only save overwrote independent configuration");
+    const auto configFile=g_dataRoot/L"config"/L"library-config.json";
+    const auto dirKey=toUtf8(workspaceBucketPathKey(root.wstring()));
+    auto dirAlias=dirKey;std::replace(dirAlias.begin(),dirAlias.end(),'\\','/');
+    auto buckets=custom_steam_library::config::defaults(true);
+    buckets["manualBuckets"]={{dirAlias,{{"gameDirectory",directory},{"bucket","non-game"},{"futureField",7}}},
+        {key,{{"gameDirectory",directory},{"bucket","non-game"}}},
+        {"G:\\unrelated",{{"bucket","unclassified"}}}};
+    writeJsonWithLocalBackup(configFile,buckets,false);
+    const auto category=[&](const char* expected,const char* next){return json{{"command","setBucket"},
+        {"arguments",{{"gameDirectory",directory},{"expectedPrimary",exe},{"editorExpectedBucket",expected},{"bucket",next}}}};};
+    const auto rejectBucket=[&](const json& op){
+        const auto before=readText(configFile,64*1024,true);
+        bool rejected=false;try{(void)save(json::array({op}));}catch(const std::runtime_error&){rejected=true;}
+        check(rejected&&readText(configFile,64*1024,true)==before,"conflicting bucket write touched active configuration");
+    };
+    rejectBucket(category("auto","not-in-steam"));
+    const auto changedBucket=save(json::array({title("Concurrent title","Title and bucket"),category("non-game","auto")}));
+    check(changedBucket.at("editorSaveFeedback")==json{{"operations",2},{"changed",2}},"mixed category change lacked receipt");
+    auto persisted=readJson(configFile,json::object());
+    const auto& rows=persisted.at("manualBuckets");
+    check(rows.at(dirKey).at("bucket")=="auto"&&rows.at(dirAlias).at("bucket")=="auto"&&rows.at(dirAlias).at("futureField")==7&&
+        rows.at(key).at("bucket")=="auto"&&rows.at("G:\\unrelated")==buckets["manualBuckets"]["G:\\unrelated"],"auto category resurrected an alias or overrode another game");
+    const auto sameBytes=readText(configFile,64*1024,true);
+    check(!save(json::array({category("auto","auto")})).contains("editorSaveFeedback")&&readText(configFile,64*1024,true)==sameBytes,"no-op bucket rewrote config");
+    persisted["manualBuckets"][dirAlias]["bucket"]="unclassified";writeJsonWithLocalBackup(configFile,persisted,false);
+    rejectBucket(category("auto","not-in-steam"));
+    persisted["manualBuckets"][dirAlias]["bucket"]="auto";
+    persisted["manualBuckets"][key].erase("gameDirectory");persisted["manualBuckets"][key]["bucket"]="non-game";
+    writeJsonWithLocalBackup(configFile,persisted,false);
+    rejectBucket(category("auto","not-in-steam"));
+    check(changedBucket.at("config").at("manualBuckets").at(dirKey).at("gameDirectory")==directory,"bucket snapshot did not bind the saved row to its card");
     std::cout<<"EDITOR_SAVE_NATIVE_WRITES_OK\n";
 }
 void checkLaunchFileWrites(const fs::path& root) {

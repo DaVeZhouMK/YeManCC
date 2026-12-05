@@ -5168,6 +5168,80 @@ static json changeWorkspaceScanRoot(const json& arguments, bool adding) {
         {"roots",roots},{"explicitlyCleared",config["scanRootsExplicitlyCleared"]}}}};
 }
 
+// Match persisted path spellings without probing every configured game on disk.
+static std::wstring workspaceBucketPathKey(std::wstring path) {
+    std::replace(path.begin(),path.end(),L'/',L'\\');
+    if(!path.empty())CharLowerBuffW(path.data(),static_cast<DWORD>(path.size()));
+    while(!path.empty()&&path.back()==L'\\')path.pop_back();
+    return path;
+}
+
+static json changeWorkspaceEditorBucket(const json& arguments) {
+    namespace policy=custom_steam_library::config;
+    const auto text=jsonStringOr(arguments,"gameDirectory"),bucket=jsonStringOr(arguments,"bucket");
+    const auto baseline=jsonStringOr(arguments,"editorExpectedBucket");
+    const fs::path directory(toWide(text)),primary(toWide(jsonStringOr(arguments,"expectedPrimary")));
+    const auto valid=[](std::string_view value){return value=="auto"||value=="not-in-steam"||value=="unclassified"||value=="non-game";};
+    if(!custom_steam_library::launch_file::absolutePath(directory)||(!primary.empty()&&!custom_steam_library::launch_file::absolutePath(primary))||
+       !valid(bucket)||!(valid(baseline)||baseline=="in-steam"||baseline=="native-steam"))throw std::runtime_error("游戏分类参数无效");
+    const auto directoryKey=workspaceBucketPathKey(directory.wstring()),primaryKey=workspaceBucketPathKey(primary.wstring());
+    const auto canonicalKey=workspaceBucketPathKey(normalizedPathKey(directory));
+    const auto directKey=toUtf8(directoryKey),directPrimary=toUtf8(primaryKey);
+    HostDataTransaction transaction;
+    const auto file=g_dataRoot/L"config"/L"library-config.json";
+    requireHostDataRootWrite(file);
+    const auto source=policy::read(file);
+    if((source.exists&&(!source.document||!policy::structurallyValid(*source.document,true)))||
+       (!source.exists&&!jsonRecoveryCandidates(file).empty()))throw std::runtime_error("当前游戏库配置不可写，已保留原文件。");
+    bool repaired=false;
+    auto config=source.document?policy::normalize(*source.document,true,&repaired):policy::defaults(true);
+    if(repaired)throw std::runtime_error("当前游戏库配置不完整，已保留原文件。");
+
+    auto& rows=config["manualBuckets"];
+    std::string direct,exeDirect,fallback;
+    std::vector<std::string> owned;
+    for(const auto& [key,row]:rows.items()){
+        if(key.empty()||key.find('\0')!=std::string::npos)continue;
+        const auto folded=workspaceBucketPathKey(toWide(key));
+        const bool visibleDirectory=folded==directoryKey,exeMatch=!primaryKey.empty()&&folded==primaryKey;
+        if(!visibleDirectory&&!exeMatch&&folded!=canonicalKey)continue;
+        const auto value=jsonStringOr(row,"bucket");
+        const auto owner=workspaceBucketPathKey(toWide(jsonStringOr(row,"gameDirectory")));
+        const bool explicitOwner=owner==directoryKey||owner==canonicalKey;
+        // An EXE row with no proved owner can also apply to another card.
+        if(!owner.empty()&&!explicitOwner&&(visibleDirectory||folded==canonicalKey))
+            throw std::runtime_error("游戏分类归属冲突，请刷新后重试。");
+        if(exeMatch&&!visibleDirectory&&folded!=canonicalKey&&!explicitOwner){
+            if(!value.empty()&&value!=bucket)throw std::runtime_error("游戏分类归属冲突，请刷新后重试。");
+        }else owned.push_back(key);
+        if(key==directKey)direct=value;
+        if(exeMatch&&key==directPrimary)exeDirect=value;
+        if(fallback.empty()&&(visibleDirectory||exeMatch))fallback=value;
+    }
+    const auto current=direct.empty()?(exeDirect.empty()?fallback:exeDirect):direct;
+    const auto effective=valid(current)||current=="in-steam"||current=="native-steam"?current:"auto";
+    if(effective!=baseline)throw std::runtime_error("游戏分类已变化，请重新打开编辑后再保存。");
+    for(const auto& key:owned){
+        const auto value=jsonStringOr(rows[key],"bucket");
+        if(!value.empty()&&value!=effective)throw std::runtime_error("游戏分类别名配置冲突，请刷新后重试。");
+    }
+    if(effective==bucket)return {{"saved",true},{"editorBucketChanged",false}};
+    if(g_cancelRequested.load()||g_shuttingDown.load())throw std::runtime_error("TASK_CANCELLED");
+
+    // Keep legacy records and unknown fields, but prevent a stale exclusion
+    // in a same-card alias from winning in other consumers of this file.
+    const auto updatedAt=unixTimeMsHost();
+    for(const auto& key:owned){rows[key]["bucket"]=bucket;rows[key]["updatedAt"]=updatedAt;}
+    auto& row=rows[directKey];
+    if(!row.is_object())row=json::object();
+    row["gameDirectory"]=text;row["bucket"]=bucket;row["source"]="user";row["updatedAt"]=updatedAt;
+    config["updatedAt"]=updatedAt;
+    bool activated=false;
+    try{writeJsonWithLocalBackup(file,config,true,&activated,&source);}
+    catch(...){if(!activated)throw;}
+    return {{"saved",true},{"editorBucketChanged",true}};
+}
+
 // Automatic identity search is a background lane in its own right.  Keep the
 // request boundary cheap: it does not walk historical cache/output trees or
 // wait for a provider.  Candidates are read from this request's worker output
@@ -5684,6 +5758,9 @@ static json executeWorkspaceCommand(
                      args.contains("editorExpectedIdentity")&&jsonBoolOr(receipt,"saved",false)&&
                      receipt.contains("editorIdentityChanged")&&receipt["editorIdentityChanged"].is_boolean()){
                 if(receipt["editorIdentityChanged"].get<bool>())++confirmedEditorChanges;
+            }else if(action=="setBucket"&&args.contains("editorExpectedBucket")&&jsonBoolOr(receipt,"saved",false)&&
+                     receipt.contains("editorBucketChanged")&&receipt["editorBucketChanged"].is_boolean()){
+                if(receipt["editorBucketChanged"].get<bool>())++confirmedEditorChanges;
             }else if(action=="saveLaunchConfiguration"&&args.contains("editorExpectedLaunch")&&jsonBoolOr(receipt,"saved",false)&&
                      jsonStringOr(receipt,"scriptSync")!="preserved"){
                 if(jsonBoolOr(receipt,"editorConfigChanged",false))++confirmedEditorChanges;
@@ -6387,6 +6464,10 @@ static json executeWorkspaceCommand(
         return jsonBoolOr(arguments,"deferSnapshot",false)?json{{"saved",true},{"editorIdentityChanged",guarded}}:workspaceSnapshot(false);
     }
     if (command == "setBucket") {
+        if(arguments.contains("editorExpectedBucket")){
+            auto receipt=changeWorkspaceEditorBucket(arguments);
+            return jsonBoolOr(arguments,"deferSnapshot",false)?std::move(receipt):workspaceSnapshot(false);
+        }
         const auto directory = toWide(jsonStringOr(arguments, "gameDirectory"));
         const auto bucket = toWide(jsonStringOr(arguments, "bucket"));
         if (directory.empty() || bucket.empty()) throw std::runtime_error("Missing game category selection");
