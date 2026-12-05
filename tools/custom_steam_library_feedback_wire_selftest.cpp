@@ -177,6 +177,69 @@ void checkEditorWrites(const fs::path& root) {
     check(readEditorPrimaryChange({0,line(unchanged)},root,nextExe,nextExe)==false,"Same EXE was not identified as unchanged");
     std::cout<<"EDITOR_SAVE_NATIVE_WRITES_OK\n";
 }
+void checkArtworkWrites(const fs::path& root) {
+    g_labRoot=root;g_dataRoot=root/L"data";
+    check(fs::create_directories(g_dataRoot),"Artwork fixture requires a fresh root");
+    std::ofstream(g_dataRoot/L"data-root.json")<<json{{"schemaVersion",1},{"dataRoot",toUtf8(g_dataRoot.wstring())}}.dump();
+    const auto directory=root/L"Game",game=directory/L"Game.exe",image=root/L"cover.bmp";
+    fs::create_directories(directory);std::ofstream(game)<<"fixture only";
+    {
+        BITMAPFILEHEADER file{};BITMAPINFOHEADER info{};
+        info.biSize=sizeof(info);info.biWidth=320;info.biHeight=400;info.biPlanes=1;info.biBitCount=24;info.biSizeImage=320*400*3;
+        file.bfType=0x4d42;file.bfOffBits=sizeof(file)+sizeof(info);file.bfSize=file.bfOffBits+info.biSizeImage;
+        std::ofstream bmp(image,std::ios::binary);
+        bmp.write(reinterpret_cast<const char*>(&file),sizeof(file));bmp.write(reinterpret_cast<const char*>(&info),sizeof(info));
+        const std::string pixels(info.biSizeImage,'b');bmp.write(pixels.data(),pixels.size());
+    }
+    const auto dir=toUtf8(directory.wstring()),exe=toUtf8(game.wstring()),key=toUtf8(normalizedPathKey(game));
+    writeJsonWithLocalBackup(g_dataRoot/L"state"/L"library-scan.json",{{"schemaVersion",1},{"games",json::array({
+        {{"gameDirectory",dir},{"primaryExecutable",exe},{"status","ready"}}
+    })}},false);
+    const auto path=g_dataRoot/L"config"/L"manual-overrides.json";
+    const json original={{"schemaVersion",1},{"items",{{exe,{{"cover",{{"file","old-cover"}}},{"name","Old title"}}}}}};
+    writeJsonWithLocalBackup(path,original,false);
+    const auto artwork=[&](const json& source,const json& changes){
+        json a={{"gameDirectory",dir},{"executable",exe},{"editorArtworkTargetAppId",""}};
+        a.update(changes);
+        json slots=json::object();
+        for(const auto* slot:editorArtworkSlots){
+            std::string clear=slot;clear[0]=static_cast<char>(std::toupper(clear[0]));
+            if(a.contains(std::string(slot)+"Path")||a.contains("clear"+clear))slots[slot]=true;
+        }
+        a["editorExpectedArtwork"]=editorArtworkBaseline(source,game,"",slots);
+        return json{{"command","saveArtworkOverride"},{"arguments",a}};
+    };
+    const auto save=[](const json& operations){return executeWorkspaceCommand("saveEditor",{{"operations",operations}});};
+    const auto reject=[&](const json& op){
+        const auto before=readText(path,1u<<20,true);bool rejected=false;
+        try{(void)save(json::array({op}));}catch(const std::runtime_error&){rejected=true;}
+        check(rejected&&readText(path,1u<<20,true)==before,"Stale artwork operation changed active configuration");
+    };
+    const auto change=artwork(original,{{"coverPath",toUtf8(image.wstring())},{"clearLong",true}});
+    auto concurrent=original;concurrent["items"][exe]["cover"]["file"]="newer-cover";
+    writeJsonWithLocalBackup(path,concurrent,false);reject(change);
+    concurrent=original;concurrent["items"][exe]["wallpaperSourceRevision"]="keep-other-slot";
+    writeJsonWithLocalBackup(path,concurrent,false);
+    const json title={{"command","saveManualName"},{"arguments",{{"executable",exe},{"name","New title"},{"editorExpectedName","Old title"}}}};
+    const auto saved=save(json::array({title,change}));
+    check(saved.at("editorSaveFeedback")==json{{"operations",2},{"changed",2}},"Verified artwork batch did not reach the Host receipt");
+    const auto& receipt=saved.at("artworkSave");
+    const auto& slots=receipt.at("slots");
+    const auto active=readJson(path,json::object()),row=active.at("items").at(key);
+    const fs::path isolated(toWide(jsonStringOr(row.at("cover"),"portableFile")));
+    check(receipt.at("key")==key&&slots.at("cover")==editorArtworkSlot(row,"cover")&&slots.at("long").at("policy")=="deleted"&&
+        row.at("wallpaperSourceRevision")=="keep-other-slot"&&row.at("name")=="New title"&&
+        readText(isolated,1u<<20,true)==readText(image,1u<<20,true),"Artwork receipt did not match the saved file and slots");
+    const auto sameBytes=readText(path,1u<<20,true);
+    check(!save(json::array({artwork(active,{{"clearLong",true}})})).contains("editorSaveFeedback")&&
+        readText(path,1u<<20,true)==sameBytes,"Repeated deletion rewrote or sounded");
+    reject(change);
+    auto foreign=artwork(active,{{"clearCover",true}});foreign["arguments"]["gameDirectory"]=toUtf8(root.wstring());reject(foreign);
+    const auto wallpaper=save(json::array({artwork(active,{{"clearWallpaper",true}})}));
+    check(wallpaper.at("artworkSave").at("slots").at("wallpaper").at("policy")=="deleted"&&
+        wallpaper.at("artworkSave").at("slots").at("wallpaper").at("revision")!="keep-other-slot","Wallpaper deletion lost its revision");
+    std::cout<<"EDITOR_ARTWORK_NATIVE_WRITES_OK\n";
+}
 void checkPrimaryWrites(const fs::path& root,const fs::path& worker) {
     g_labRoot=root;g_worker=worker;g_dataRoot=root/L"data";
     check(fs::is_regular_file(g_worker)&&fs::create_directories(g_dataRoot),"Primary fixture requires a worker and fresh root");
@@ -765,6 +828,9 @@ int wmain(int argc,wchar_t** argv) {
     const bool childMode=argc==4&&std::wstring_view(argv[1])==L"--wire-child";
     try {
         if(childMode)return child(fs::absolute(argv[2]),std::stoul(argv[3]));
+        if(argc==3&&std::wstring_view(argv[1])==L"--artwork-writes"){
+            checkArtworkWrites(fs::absolute(argv[2]));return 0;
+        }
         if(argc==4&&std::wstring_view(argv[1])==L"--primary-writes"){
             checkPrimaryWrites(fs::absolute(argv[2]),fs::absolute(argv[3]));return 0;
         }

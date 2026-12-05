@@ -238,6 +238,10 @@ try {
             }
             if(kind==='auto-bucket')data.config.manualBuckets={[bucketKey]:{gameDirectory:fixtureGame.gameDirectory,bucket:'non-game'}};
             if(['id','clear-id','name-and-id'].includes(kind))data.manualOverrides.items[key].steamId=620;
+            if(kind==='native-cover'){
+              delete data.library.games[0].primaryExecutable;
+              Object.assign(data.library.games[0],{steamNative:true,nativeSteamAppId:620});
+            }
             applyLibrarySnapshot(data);openEdit(mergedGames()[0]);await frames();
             check(document.hasFocus()&&activeWorkspaceModal()?.id==='edit-modal','Editor is not the current foreground layer');
             const next=structuredClone(data),config={mode:'manual',source:'',workingDirectory:'',command:'game.exe'};
@@ -253,7 +257,23 @@ try {
                 exe:reply==='foreign-primary-config'?fixtureGame.primaryExecutable:alternate,source:'user',locked:reply!=='unlocked-primary-config',protectedFromAutomaticOverwrite:true}};
               if(kind==='primary-and-name')next.manualOverrides.items[normalizedUiPath(alternate)]={name:'Saved name'};
             }
-            if(['name','name-and-id','name-and-bucket'].includes(kind)){$('#identity-name').value='New name';$('#identity-name').dispatchEvent(new Event('input',{bubbles:true}));next.manualOverrides.items[key].name=reply==='foreign'?'Different name':'New name';}
+            if(['name','name-and-id','name-and-bucket','name-and-artwork'].includes(kind)){$('#identity-name').value='New name';$('#identity-name').dispatchEvent(new Event('input',{bubbles:true}));next.manualOverrides.items[key].name=reply==='foreign'?'Different name':'New name';}
+            if(['artwork','name-and-artwork','native-cover'].includes(kind)){
+              const native=kind==='native-cover',assetPath='G:/Fixture/artwork/long.png';
+              const row=native?((next.manualOverrides.nativeCovers={'620':{}})['620']):next.manualOverrides.items[key];
+              clearArtwork('cover');
+              row.artworkProtection={cover:'deleted'};
+              if(!native){
+                artworkDraft.long={state:'set',asset:{path:assetPath,file:assetPath}};markArtworkDraftDirty('long');
+                row.long={file:assetPath,portableFile:'G:/Fixture/Data/long.png',source:'manual',available:reply!=='unavailable-art'};
+                row.artworkProtection.long='manual';
+              }
+              const slots={cover:editorArtworkSlot(row,'cover')};
+              if(!native)slots.long=editorArtworkSlot(row,'long');
+              if(reply!=='missing-art')next.artworkSave={key:reply==='foreign-art'?'elsewhere':native?'620':key,nativeCover:native,nativeAppId:native?'620':'',slots};
+              if(reply==='unstored-art')delete row.artworkProtection.cover;
+              if(reply==='changed-art')row.long.file='G:/Other/foreign.png';
+            }
             if(kind==='id'||kind==='name-and-id'){
               $('#identity-steam-id').value='400';$('#identity-steam-id').dispatchEvent(new Event('input',{bubbles:true}));
               if(reply==='projected-id'){delete next.manualOverrides.items[key].steamId;next.steamPlan.items=[{...fixtureGame,appId:400}];}
@@ -281,9 +301,10 @@ try {
             if(kind!=='none'&&reply!=='missing')next.editorSaveFeedback={operations:kind.startsWith('name-and-')||kind==='primary-and-name'?2:1,changed:reply==='zero'?0:reply==='malformed'?'1':1};
             if(reply==='wrong-root')next.dataRoot='G:/Fixture/Other';
             window.fixtureSaveReply=next;
-            focusWorkspaceElement($('#edit-search-game'));
+            focusWorkspaceElement($(kind==='native-cover'?'#edit-folder':'#edit-search-game'));
             lastDirectionalActionAt=0;
-            check(saveAction('navigate-right')===1&&document.activeElement.id==='edit-save-content','Adjacent direction did not reach Save with BasicNav');
+            const navigation=saveAction('navigate-right');
+            check(navigation===1&&document.activeElement.id==='edit-save-content','Adjacent direction did not reach Save with BasicNav: '+kind+' / '+navigation+' / '+document.activeElement.id);
           };
           window.pressSave=()=>check(saveAction('accept')===0,'Save emitted a synchronous cue');
           window.checkSave=async(committed,started=true,expectedWrites=1)=>{
@@ -347,10 +368,24 @@ try {
           fixtureReleaseSave();await checkSave(false);
           await stageSave('primary-and-name');pressSave();await checkSave(false,false);
           check(saveRequests()[0].arguments.operations.map(op=>op.command).join(',')==='setPrimary,saveManualName','Unverified transfer did not use the original batch');
+          for(const kind of ['artwork','name-and-artwork','native-cover']){
+            await stageSave(kind);pressSave();await checkSave(true);
+            const op=saveRequests()[0].arguments.operations.at(-1);
+            check(op.command==='saveArtworkOverride'&&op.arguments.editorExpectedArtwork.cover&&op.arguments.editorArtworkTargetAppId===(kind==='native-cover'?'620':''),'Artwork save lost slot or owner baseline');
+          }
+          for(const reply of ['missing-art','foreign-art','unstored-art','unavailable-art','changed-art','zero']){
+            await stageSave('artwork',reply);pressSave();await checkSave(false);
+          }
+          await stageSave('artwork');fixtureHoldSave=true;pressSave();clearArtwork('cover');fixtureReleaseSave();await checkSave(false);
           await stageSave('bucket');
         })()`);
         const point=await evaluate(`(()=>{const r=$('#edit-save-content').getBoundingClientRect();return {x:r.x+r.width/2,y:r.y+r.height/2};})()`);
         await command('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[point]});
+        await command('Input.dispatchTouchEvent',{type:'touchEnd',touchPoints:[]});
+        await evaluate(`(async()=>{await waitFor(()=>saveRequests().length===1);await checkSave(true);closeEdit();})()`);
+        await evaluate(`stageSave('artwork')`);
+        const artworkPoint=await evaluate(`(()=>{const r=$('#edit-save-content').getBoundingClientRect();return {x:r.x+r.width/2,y:r.y+r.height/2};})()`);
+        await command('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[artworkPoint]});
         await command('Input.dispatchTouchEvent',{type:'touchEnd',touchPoints:[]});
         await evaluate(`(async()=>{await waitFor(()=>saveRequests().length===1);await checkSave(true);closeEdit();})()`);
         await evaluate(`stageSave('primary')`);

@@ -4198,6 +4198,74 @@ static json requireNativeCoverRecord(const json& arguments) {
     return *matched;
 }
 
+static constexpr std::array editorArtworkSlots{"cover","long","wallpaper"};
+static json editorArtworkSlot(const json& row,const char* slot) {
+    const auto value=[](const json& object,const char* name){
+        const auto field=object.find(name);return field==object.end()?json(nullptr):*field;
+    };
+    auto asset=value(row,slot);
+    if(asset.is_object())asset.erase("available"); // UI availability is not a saved choice.
+    return {{"policy",value(jsonObjectOr(row,"artworkProtection"),slot)}, {"asset",std::move(asset)},
+        {"legacy",value(jsonObjectOr(row,"artwork"),slot)},
+        {"revision",std::string_view(slot)=="wallpaper"?value(row,"wallpaperSourceRevision"):json(nullptr)}};
+}
+
+static json editorArtworkOwner(const json& arguments,const fs::path& executable) {
+    const fs::path directory(toWide(jsonStringOr(arguments,"gameDirectory")));
+    if(!directory.is_absolute()||!executable.is_absolute())throw std::runtime_error("缺少有效的素材保存目标");
+    const auto scan=readJson(g_dataRoot/L"state"/L"library-scan.json",json::object());
+    json matched;
+    const auto dirKey=hostRootLexicalKey(directory),exeKey=hostRootLexicalKey(executable);
+    for(const auto& row:jsonArrayOr(scan,"games")){
+        const fs::path dir(toWide(jsonStringOr(row,"gameDirectory"))),primary(toWide(jsonStringOr(row,"primaryExecutable")));
+        const bool ownsDir=dir.is_absolute()&&hostRootLexicalKey(dir)==dirKey;
+        const bool ownsExe=primary.is_absolute()&&hostRootLexicalKey(primary)==exeKey;
+        if(!ownsDir&&!ownsExe)continue;
+        if(!ownsDir||!ownsExe||!matched.is_null()||jsonBoolOr(row,"nativeSteamScanUnconfirmed",false))
+            throw std::runtime_error("游戏素材目标已变化，请重新打开编辑后再保存");
+        matched=row;
+    }
+    if(matched.is_null())throw std::runtime_error("游戏素材目标已不在当前库存");
+    return matched;
+}
+
+static json editorArtworkBaseline(const json& overrides,const fs::path& executable,const std::string& appId,
+                                  const json& slots) {
+    auto candidates=json::object();
+    std::string canonical;
+    if(!executable.empty()){
+        const auto key=normalizedPathKey(executable),lexical=hostRootLexicalKey(executable);
+        canonical=toUtf8(key);
+        const auto items=overrides.find("items");
+        if(items!=overrides.end()&&items->is_object())for(const auto& [spelling,row]:items->items()){
+            if(!row.is_object()||spelling.find('\0')!=std::string::npos)continue;
+            const fs::path path(toWide(spelling));
+            if(!path.is_absolute())continue;
+            const auto candidate=hostRootLexicalKey(path);
+            if(candidate==key||candidate==lexical)candidates[spelling]=row;
+        }
+        // Use the same legacy-slot projection as the editor's existing snapshot.
+        auto view=custom_steam_library::config::projectLegacyArtworkSlots(json{{"items",std::move(candidates)}},toWide,toUtf8);
+        candidates=std::move(view["items"]);
+    }
+    const auto covers=overrides.find("nativeCovers");
+    const auto native=appId.empty()||covers==overrides.end()?json::object():jsonObjectOr(*covers,appId.c_str());
+    const json empty=editorArtworkSlot(json::object(),"cover");
+    auto baseline=json::object();
+    for(const auto* slot:editorArtworkSlots)if(slots.contains(slot)){
+        auto rows=json::object();
+        for(const auto& [name,row]:candidates.items()){
+            auto value=editorArtworkSlot(row,slot);
+            if(value!=empty)rows[name]=std::move(value);
+        }
+        // A name-only save may materialize an identical canonical record.
+        const auto direct=rows.find(canonical);
+        if(direct!=rows.end()&&std::any_of(rows.begin(),rows.end(),[&](const json& value){return &value!=&*direct&&value==*direct;}))rows.erase(direct);
+        baseline[slot]={{"rows",std::move(rows)},{"native",editorArtworkSlot(native,slot)}};
+    }
+    return baseline;
+}
+
 static NativeSteamArtworkTarget locateNativeSteamArtworkTarget(const json& record) {
     NativeSteamArtworkTarget target;
     target.record = record;
@@ -4451,6 +4519,9 @@ public:
             }
             std::rethrow_exception(primary);
         }
+    }
+    bool changed() const noexcept {
+        return std::any_of(changes_.begin(),changes_.end(),[](const auto& change){return change.applied;});
     }
     ~NativeSteamArtworkWrite() noexcept {
         if (!durable() && !rollbackAttempted_) {
@@ -4723,7 +4794,14 @@ static json workspaceSnapshot(
             if (!item.contains(type) || !item[type].is_object()) continue;
             const auto source = hostManifestArtworkSource(item[type]);
             item[type]["available"] = !source.empty();
-            if (!source.empty()) item[type]["portableFile"] = toUtf8(source.wstring());
+            if (!source.empty()) {
+                const auto path=toUtf8(source.wstring());
+                if(jsonStringOr(item[type],"portableFile")!=path){
+                    const auto stored=item[type].find("portableFile");
+                    item[type]["editorStoredPortableFile"]=stored==item[type].end()?json(nullptr):*stored;
+                    item[type]["portableFile"]=path;
+                }
+            }
         }
     }
     attachFailureCandidates(snapshot);
@@ -5774,7 +5852,7 @@ static json executeWorkspaceCommand(
         for(const auto& operation:operations)if(!operation.is_object()||!allowed.contains(jsonStringOr(operation,"command"))||!operation.contains("arguments")||!operation["arguments"].is_object())throw std::runtime_error("编辑保存项目无效");
         for(size_t i=0;i<operations.size();++i)if(jsonStringOr(operations[i],"command")=="setPrimary"&&i!=0)throw std::runtime_error("请先保存主程序选择，再保存名称和素材");
         for(const auto& operation:operations)if(jsonStringOr(operation,"command")=="identifyOne")validateManualIdentityIds(operation["arguments"]);
-        json launchSave;
+        json launchSave, artworkSave;
         size_t confirmedEditorChanges=0;
         bool verifiableEditorSave=!operations.empty();
         for(const auto& operation:operations) {
@@ -5793,6 +5871,11 @@ static json executeWorkspaceCommand(
             }else if(action=="setBucket"&&args.contains("editorExpectedBucket")&&jsonBoolOr(receipt,"saved",false)&&
                      receipt.contains("editorBucketChanged")&&receipt["editorBucketChanged"].is_boolean()){
                 if(receipt["editorBucketChanged"].get<bool>())++confirmedEditorChanges;
+            }else if(action=="saveArtworkOverride"&&args.contains("editorExpectedArtwork")&&jsonBoolOr(receipt,"saved",false)&&
+                     receipt.contains("editorArtworkChanged")&&receipt["editorArtworkChanged"].is_boolean()){
+                if(receipt["editorArtworkChanged"].get<bool>())++confirmedEditorChanges;
+                if(artworkSave.is_object())verifiableEditorSave=false;
+                artworkSave=receipt.at("artworkSave");
             }else if(action=="saveLaunchConfiguration"&&args.contains("editorExpectedLaunch")&&jsonBoolOr(receipt,"saved",false)&&
                      jsonStringOr(receipt,"scriptSync")!="preserved"){
                 if(jsonBoolOr(receipt,"editorConfigChanged",false))++confirmedEditorChanges;
@@ -5802,6 +5885,7 @@ static json executeWorkspaceCommand(
         auto result=workspaceSnapshot(false,json::object(),nullptr,jsonBoolOr(arguments,"refreshNativeArtwork",false));
         if(verifiableEditorSave&&confirmedEditorChanges)result["editorSaveFeedback"]={{"operations",operations.size()},{"changed",confirmedEditorChanges}};
         if(launchSave.is_object())result["launchSave"]=std::move(launchSave);
+        if(artworkSave.is_object())result["artworkSave"]=std::move(artworkSave);
         return result;
     }
     if(command=="mediaImport"){ymcc::media::Store store(g_dataRoot);return describeWorkspaceMediaEntry(store,store.publish(workspaceLibraryMediaArguments(arguments),fs::path(toWide(jsonStringOr(arguments,"source"))),true));}
@@ -6740,7 +6824,24 @@ static json executeWorkspaceCommand(
         }
         if (nativeCover && (!wallpaperPath.empty() || clearWallpaper))
             throw std::runtime_error("此原生 Steam 入口只适用于封面");
-        const auto nativeRecord = nativeCover ? std::optional<json>{requireNativeCoverRecord(arguments)} : nativeSteamRecordForExecutable(executable);
+        const auto expected=arguments.find("editorExpectedArtwork");
+        const bool guarded=expected!=arguments.end();
+        std::optional<HostDataTransaction> configTransaction;
+        if(guarded)configTransaction.emplace();
+        std::optional<json> nativeRecord;
+        if(nativeCover){
+            nativeRecord=requireNativeCoverRecord(arguments);
+            if(guarded&&!jsonStringOr(*nativeRecord,"primaryExecutable").empty())throw std::runtime_error("原生 Steam 主程序已确认，请重新打开编辑后再保存");
+        }
+        else if(guarded){
+            auto owner=editorArtworkOwner(arguments,executable);
+            if(isNativeSteamRecord(owner)){
+                const auto appId=nativeSteamAppIdFromRecord(owner);
+                if(appId<=0||!nativeSteamManifestMatches(owner,fs::path(toWide(jsonStringOr(owner,"gameDirectory"))),appId))
+                    throw std::runtime_error("原生 Steam 安装清单已改变或未确认，请刷新游戏库");
+                nativeRecord=std::move(owner);
+            }
+        }else nativeRecord=nativeSteamRecordForExecutable(executable);
         NativeSteamArtworkTarget nativeTarget;
         const bool isNativeSteam = nativeRecord.has_value();
         if (isNativeSteam) {
@@ -6758,9 +6859,28 @@ static json executeWorkspaceCommand(
             if (!*offline) throw std::runtime_error("Steam 文件正在处理，请稍后重试（错误码：" + std::to_string(offline->error()) + "）");
         }
         const auto overridesPath = g_dataRoot / L"config" / L"manual-overrides.json";
-        HostDataTransaction configTransaction;
+        if(!guarded)configTransaction.emplace();
 
-        auto overrides = readJson(overridesPath, json{{"schemaVersion", 1}, {"items", json::object()}});
+        namespace policy=custom_steam_library::config;
+        std::optional<policy::Read> baseline;
+        json overrides, requestedSlots=json::object();
+        if(guarded){
+            requireHostDataRootWrite(overridesPath);
+            baseline=policy::read(overridesPath);
+            if(baseline->unreadable||(baseline->exists&&(!baseline->document||!policy::structurallyValid(*baseline->document,false)))||
+               (!baseline->exists&&!jsonRecoveryCandidates(overridesPath).empty()))throw std::runtime_error("当前素材配置不可写，已保留原文件。");
+            bool repaired=false;
+            overrides=baseline->document?policy::normalize(*baseline->document,false,&repaired):policy::defaults(false);
+            if(repaired)throw std::runtime_error("当前素材配置不完整，已保留原文件。");
+            if(clearCover||!coverPath.empty())requestedSlots["cover"]=true;
+            if(clearLong||!longPath.empty())requestedSlots["long"]=true;
+            if(clearWallpaper||!wallpaperPath.empty())requestedSlots["wallpaper"]=true;
+            const auto targetAppId=isNativeSteam?std::to_string(nativeTarget.appId):std::string{};
+            const auto observedAppId=arguments.find("editorArtworkTargetAppId");
+            if(observedAppId==arguments.end()||*observedAppId!=targetAppId||
+               *expected!=editorArtworkBaseline(overrides,executable,targetAppId,requestedSlots))
+                throw std::runtime_error("素材已变化，请重新打开编辑后再保存");
+        }else overrides=readJson(overridesPath,json{{"schemaVersion",1},{"items",json::object()}});
         if (!overrides.is_object()) overrides = json::object();
         overrides["schemaVersion"] = 1;
         if (!overrides.contains("items") || !overrides["items"].is_object()) overrides["items"] = json::object();
@@ -6863,18 +6983,31 @@ static json executeWorkspaceCommand(
                 }
             }
         }
+        const bool configChanged=!guarded||!baseline->document||overrides!=*baseline->document;
         const auto persistArtwork = [&] {
-            writeJsonWithLocalBackup(overridesPath, overrides, true, &pendingAssets.committed);
+            if(!isNativeSteam&&!configChanged)return;
+            writeJsonWithLocalBackup(overridesPath,overrides,true,&pendingAssets.committed,baseline?&*baseline:nullptr);
         };
+        bool gridChanged=false;
         if (isNativeSteam) {
             NativeSteamArtworkWrite nativeWrite(nativeTarget, nativeEdits, &pendingAssets.committed);
             nativeWrite.write(persistArtwork);
+            gridChanged=nativeWrite.changed();
         } else persistArtwork();
 
-        configTransaction.release();
+        configTransaction.reset();
         offline.reset();
         if(!wallpaperPath.empty()||clearWallpaper){try{ymcc::media::Store media(g_dataRoot);const auto identified=media.identity(toUtf8(executable.wstring()));json target={{"executable",toUtf8(executable.wstring())}};if(identified.value("verified",false))target["appId"]=identified.value("appId",int64_t{0});media.registerEntry(target);}catch(const std::exception& e){postPipelineEvent("game-media-sync-error",{{"error",e.what()}});}}
-        return jsonBoolOr(arguments,"deferSnapshot",false)?json{{"saved",true}}:workspaceSnapshot(false, json::object(), nullptr, isNativeSteam);
+        if(!jsonBoolOr(arguments,"deferSnapshot",false))return workspaceSnapshot(false,json::object(),nullptr,isNativeSteam);
+        json saved={{"saved",true}};
+        if(guarded){
+            auto slots=json::object();
+            const auto row=jsonObjectOr(items,key.c_str());
+            for(const auto* slot:editorArtworkSlots)if(requestedSlots.contains(slot))slots[slot]=editorArtworkSlot(row,slot);
+            saved["editorArtworkChanged"]=(configChanged&&pendingAssets.committed)||gridChanged;
+            saved["artworkSave"]={{"key",key},{"nativeAppId",isNativeSteam?nativeKey:""},{"nativeCover",nativeCover},{"slots",std::move(slots)}};
+        }
+        return saved;
     }
     if (command == "wakeNetwork") {
         const auto result = runWorkerBounded({L"--wake-network-retries", L"--reason", L"network-restored"}, kWeakNetworkWorkerTimeoutMs);
