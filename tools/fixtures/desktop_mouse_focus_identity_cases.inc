@@ -17,6 +17,12 @@ static DWORD GetWindowThreadProcessId(HWND window,DWORD* pid){
 static ULONGLONG GetTickCount64(){return tick;}
 static std::atomic<std::uint64_t> g_desktopMouseFocusEpoch{1},g_desktopMouseBoundary{1};
 static std::atomic<bool> g_desktopMouseBackendSelected{true},g_desktopMouseFeeding{false};
+struct GameObservation {
+    struct {DWORD pid=0;std::uint64_t processCreated=0;std::wstring path;} game;
+    std::uint64_t identityGeneration=0,qualificationObservedAt=0;
+    NativeGameDiscoveryState discoveryState=NativeGameDiscoveryState::Pending;
+};
+static std::atomic<std::shared_ptr<const GameObservation>> g_gameValveObservation;
 #include "desktop_mouse_focus_identity_type.inc"
 static std::atomic<std::shared_ptr<const DesktopMouseFocusIdentity>> g_desktopMouseFocusIdentity;
 static struct Policy {
@@ -55,7 +61,8 @@ struct ForegroundObserver {
 static void test(){
     const auto reset=[] {
         g_desktopMouseFocusEpoch=1;g_desktopMouseBoundary=1;g_desktopMouseFocusIdentity.store({});
-        g_mousePolicy={};g_desktopMouseBackendSelected=true;foreground=&windowA;tick=100;reads=0;readable=false;
+        g_gameValveObservation.store({});g_mousePolicy={};g_desktopMouseBackendSelected=true;
+        foreground=&windowA;foregroundPid=12;tick=100;reads=0;readable=false;
     };
     const auto observe=[] {return desktopMouseObserveIdentity(g_desktopMouseFocusEpoch,g_desktopMouseBoundary,
         g_desktopMouseBackendSelected,g_mousePolicy.current());};
@@ -78,6 +85,45 @@ static void test(){
         need(result.identityKnown==recovered&&result.foregroundPending!=recovered&&!result.foregroundRetryAt&&
             reads==3&&!g_mouseFocusReads.read,
             "delayed retry either recovers the same focus or exhausts its budget");
+    }
+
+    for(bool desktopOnly:{false,true})for(bool recovered:{false,true})for(bool obsolete:{false,true}){
+        if(obsolete&&!recovered)continue;
+        reset();g_desktopMouseBackendSelected=desktopOnly;observe();g_mouseFocusReads.finishRead()();
+        tick+=ForegroundIdentityRetryMs;observe();g_mouseFocusReads.finishRead()();
+        tick=5000;
+        need(observe().foregroundPending&&!g_mouseFocusReads.read&&reads==3,"same focus exhausts its original identity reads");
+        GameObservation game{{13,500,L"C:\\Games\\title.exe"},7,tick,NativeGameDiscoveryState::Complete};
+        const auto publish=[&]{g_gameValveObservation.store(std::make_shared<const GameObservation>(game));};
+        publish();observe();
+        need(!g_mouseFocusReads.read,"a newly selected background game cannot requeue the foreground identity read");
+        game.game.pid=foregroundPid;game.discoveryState=NativeGameDiscoveryState::Pending;publish();observe();
+        need(!g_mouseFocusReads.read,"an incomplete selection cannot requeue the foreground identity read");
+        game.discoveryState=NativeGameDiscoveryState::Complete;publish();readable=recovered;
+        const auto pending=observe();
+        need(pending.foregroundPending&&!pending.identityKnown&&!pending.game&&g_mouseFocusReads.read&&reads==3,
+            "a newly qualified game with the same foreground PID requeues one asynchronous read without a game verdict");
+        if(obsolete){
+            const auto prior=g_desktopMouseFocusIdentity.load();
+            const auto wakes=g_mousePolicy.wakes;
+            foreground=&windowB;foregroundPid=13;++g_desktopMouseFocusEpoch;
+            need(observe().foregroundPending&&g_mouseFocusReads.read,"replacement focus does not wait synchronously for the game hint read");
+            g_mouseFocusReads.finishRead()();
+            need(reads==3&&g_desktopMouseFocusIdentity.load()==prior&&g_mousePolicy.wakes==wakes+1,
+                "obsolete game hint cannot publish a foreground identity and wakes the replacement");
+            need(observe().foregroundPending&&g_mouseFocusReads.read,"replacement focus can schedule its own read");
+            g_mouseFocusReads.finishRead()();
+            const auto replacement=observe();
+            need(replacement.identityKnown&&replacement.pid==13&&!replacement.game&&reads==4&&!g_mouseFocusReads.read,
+                "replacement identity is not classified as the old game");
+            continue;
+        }
+        g_mouseFocusReads.finishRead()();
+        ++game.qualificationObservedAt;publish();tick=8000;
+        const auto result=observe();
+        need(result.identityKnown==recovered&&result.foregroundPending!=recovered&&!result.game&&
+            !result.foregroundRetryAt&&!g_mouseFocusReads.read&&reads==4,
+            "the extra read does not confer game identity or retry on a heartbeat");
     }
 
     reset();

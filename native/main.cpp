@@ -70092,6 +70092,7 @@ struct DesktopMouseFocusIdentity {
     ymcc::mousePolicy::Mode mode=ymcc::mousePolicy::Mode::Off;
     ymcc::mousePolicy::Context context;
     ULONGLONG retryAfter=0;
+    std::uint64_t gameHint=0;
 };
 static std::atomic<std::shared_ptr<const DesktopMouseFocusIdentity>> g_desktopMouseFocusIdentity;
 // Independent of the IPC pool: an IPC worker can be waiting for this result.
@@ -72961,19 +72962,30 @@ static ymcc::mousePolicy::Context desktopMouseObserveIdentity(std::uint64_t epoc
         pending.ymcc=true;pending.foregroundPending=false;return pending;
     }
     const auto cached=g_desktopMouseFocusIdentity.load(std::memory_order_acquire);
+    const auto currentGameHint=[&]() -> std::uint64_t {
+        if(mode!=Mode::Auto)return 0;
+        const auto target=g_gameValveObservation.load(std::memory_order_acquire);
+        return target&&target->discoveryState==NativeGameDiscoveryState::Complete&&target->qualificationObservedAt&&
+            target->game.pid==pid&&target->game.processCreated&&!target->game.path.empty()?target->identityGeneration:0;
+    };
+    std::uint64_t gameHint=0;
     bool delayedRetry=false;
     if(cached&&cached->epoch==epoch&&cached->boundary==boundary&&cached->window==window&&cached->pid==pid&&
         cached->desktopOnly==desktopOnly&&cached->mode==mode){
         if(cached->context.identityKnown||cached->context.ymcc||
             (mode!=Mode::Auto&&!g_desktopMouseFeeding.load(std::memory_order_acquire)))return cached->context;
-        if(!cached->retryAfter)return pending;
-        if(GetTickCount64()<cached->retryAfter){
+        if(cached->retryAfter&&GetTickCount64()<cached->retryAfter){
             if(mode==Mode::Auto)pending.foregroundRetryAt=cached->retryAfter;
             return pending;
         }
+        // A newly selected game can spend one more read, not classify a PID.
+        // Heartbeats preserve identityGeneration and cannot re-arm it.
+        gameHint=currentGameHint();
+        if(!cached->retryAfter&&gameHint<=cached->gameHint)return pending;
+        gameHint=std::max(gameHint,cached->gameHint);
         delayedRetry=true;
-    }
-    g_mouseFocusReads.post([epoch,boundary,window,pid,desktopOnly,mode,delayedRetry,cached]{
+    }else gameHint=currentGameHint();
+    g_mouseFocusReads.post([epoch,boundary,window,pid,desktopOnly,mode,delayedRetry,gameHint,cached]{
         const auto current=[&]{
             DWORD livePid=0;
             return g_desktopMouseFocusEpoch.load(std::memory_order_acquire)==epoch&&
@@ -72997,7 +73009,7 @@ static ymcc::mousePolicy::Context desktopMouseObserveIdentity(std::uint64_t epoc
         const ULONGLONG retryAfter=mode==Mode::Auto&&!delayedRetry&&!context.identityKnown&&!context.ymcc?
             GetTickCount64()+ForegroundIdentityRetryMs:0;
         g_desktopMouseFocusIdentity.store(std::make_shared<const DesktopMouseFocusIdentity>(
-            DesktopMouseFocusIdentity{epoch,boundary,window,pid,desktopOnly,mode,std::move(context),retryAfter}),std::memory_order_release);
+            DesktopMouseFocusIdentity{epoch,boundary,window,pid,desktopOnly,mode,std::move(context),retryAfter,gameHint}),std::memory_order_release);
     },[]{
         // Wake even for obsolete reads: a newer window may have lost its post
         // to this slot. Only the actual WinEvent invalidates the focus fence.
