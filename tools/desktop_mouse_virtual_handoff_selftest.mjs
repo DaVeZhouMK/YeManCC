@@ -65,7 +65,7 @@ assert.match(joyStart,/if\(!joy\.running&&!desktopMouseJoyLaunchAllowed\(\)\)ret
 assert.match(joyStart,/mouseProcess::set\(JOYXOFF_EXE, true,\s*&ymcc::processEfficiency::createProcess,&desktopMouseJoyLaunchAllowed,&stillValid\)/);
 assert.match(joyStart,/if\(std::string_view\(started\.reason\)==ymcc::mouseProcess::LaunchRetired\)return requestRetired\(\);/);
 assert.match(joyStart,/if\(std::string_view\(started\.reason\)==ymcc::mouseProcess::LaunchDeferred\)return desktopMouseJoyStartPending\(\);/);
-assert.match(joyStart,/joyLaunchSubmitted=std::string_view\(started\.reason\)=="process-started";/);
+assert.match(joyStart,/joyLaunchSubmitted=started\.launchSubmitted;\s*if\(!started\.ok&&!joyLaunchSubmitted\)\{[^}]*state\["mutated"\]=false;\s*return state;\s*\}\s*if\(!started\.ok\)joyStartError=started\.reason;/);
 assert.doesNotMatch(joyStart,/nativeDesktopMouse(?:SetRequest|BeginVisibility)/);
 assert.match(extract(main,'mousePolicyStart').code,/if\(backend=="ymcc"&&nativeDesktopMouseSupported\(\)\)/);
 assert.ok(refreshDispatch.includes('!s.active && !desktop && facts.uiOwned && msiNativeForegroundWaitForLightDecision()'));

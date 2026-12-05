@@ -2,6 +2,14 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include "fixtures/process_inventory_ports.h"
+#undef WaitForSingleObject
+static bool failStartupWait=false;
+static DWORD WINAPI waitForMouseProcess(HANDLE handle,DWORD timeout){
+ if(timeout!=300)return osfacts::wait(handle,timeout);
+ if(failStartupWait){osfacts::setError(ERROR_ACCESS_DENIED);return WAIT_FAILED;}
+ return osfacts::wait(handle,0);
+}
+#define WaitForSingleObject waitForMouseProcess
 #include "mouse_backend_process.h"
 // Optional original mouse-native selection. All OS facts use the existing owner ports.
 static unsigned freshnessChecks=0,freshnessFailures=0;
@@ -10,6 +18,19 @@ static osfacts::Row unrelated(){osfacts::Row row{77};row.name=L"other.exe";row.p
 static osfacts::Row joy(DWORD pid=101){osfacts::Row row{pid};row.name=L"JoyXoff.exe";row.path=L"Q:\\FixtureOnly\\JoyXoff.exe";return row;}
 static void resetFresh(){expectFresh(osfacts::s.handles.empty(),"prior case returned all fake handles");expectFresh(osfacts::s.violations==0,"prior case used only valid owner OS ports");osfacts::s={};osfacts::s.rows={unrelated()};ymcc::processInventory::invalidate();}
 static void warmTopology(){const auto receipt=ymcc::processInventory::read(&osfacts::query,ymcc::processInventory::currentTime,0);expectFresh(receipt->status==ymcc::processInventory::Status::Complete,"owner warm-up returns a complete topology");}
+enum class Startup { Alive, Exited, ReadDenied, WaitDenied, CreateDenied };
+static Startup startup;
+static BOOL WINAPI fixtureMouseCreate(LPCWSTR,LPWSTR,LPSECURITY_ATTRIBUTES,LPSECURITY_ATTRIBUTES,
+ BOOL,DWORD,LPVOID,LPCWSTR,LPSTARTUPINFOW,LPPROCESS_INFORMATION info){
+ if(startup==Startup::CreateDenied){osfacts::setError(ERROR_ACCESS_DENIED);return FALSE;}
+ auto row=joy();row.alive=startup!=Startup::Exited;
+ info->hProcess=osfacts::hold({false,0,row});
+ info->hThread=osfacts::hold({false,0,row});
+ osfacts::s.rows.push_back(row);
+ if(startup==Startup::ReadDenied)osfacts::s.mode=osfacts::QueryMode::failed;
+ failStartupWait=startup==Startup::WaitDenied;
+ return TRUE;
+}
 int main(){try{
  const std::wstring executable=joy().path;
  for(const ULONGLONG age:{0ull,249ull,250ull}){
@@ -35,6 +56,17 @@ int main(){try{
  resetFresh();warmTopology();const auto cacheQueries=osfacts::s.queryCalls;osfacts::s.rows.push_back(joy());std::vector<DWORD> pids;DWORD error=0;
  const auto status=ymcc::processNames::candidates(L"JoyXoff.exe",pids,error,&osfacts::query);
  expectFresh(status==ymcc::processNames::BasicResult::Complete&&pids.empty()&&osfacts::s.queryCalls==cacheQueries,"unmodified passive consumers retain their original 250ms cache contract");
+ for(auto fault:{Startup::Alive,Startup::Exited,Startup::ReadDenied,Startup::WaitDenied,Startup::CreateDenied}){
+  resetFresh();startup=fault;failStartupWait=false;
+  const auto launch=ymcc::mouseProcess::set(executable,true,&fixtureMouseCreate);
+  const auto reason=fault==Startup::Alive?"process-started":fault==Startup::Exited?"backend-exited-during-start":
+   fault==Startup::ReadDenied?"process-query-failed":fault==Startup::WaitDenied?"startup-wait-failed":"create-process-failed";
+  expectFresh(launch.launchSubmitted==(fault!=Startup::CreateDenied)&&launch.ok==(fault==Startup::Alive)&&
+   launch.running==(fault==Startup::Alive)&&launch.known==(fault!=Startup::ReadDenied&&fault!=Startup::WaitDenied)&&
+   std::string_view(launch.reason)==reason,"creation, unknown readback and known exit remain separate facts");
+  expectFresh(osfacts::s.queryCalls==(fault==Startup::WaitDenied||fault==Startup::CreateDenied?1u:2u),
+   "startup does not add process inventory reads");
+ }
  expectFresh(osfacts::s.handles.empty()&&osfacts::s.violations==0,"selection returns every owned fake resource");
  std::cout<<"{\"status\":\""<<(freshnessFailures?"FAIL":"PASS")<<"\",\"checks\":"<<freshnessChecks<<",\"failures\":"<<freshnessFailures<<",\"realProcessActions\":false,\"selection\":\"inventory-freshness-only\"}\n";return freshnessFailures?1:0;
 }catch(const std::exception& error){std::cerr<<error.what()<<'\n';return 2;}}

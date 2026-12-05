@@ -1336,7 +1336,7 @@ static void testSubmittedJoyLaunchReconcilesFocus(int successor,bool unknown=fal
     }
     worker.stop();
 }
-static void testRetiredJoyLaunchDoesNotStopDuringUnresolvedFocus(){
+static void testRetiredJoyLaunchDoesNotStopDuringUnresolvedFocus(bool createFailed){
     Context desktop;
     desktop.window=1;desktop.pid=2;desktop.created=3;desktop.identityKnown=desktop.desktop=true;
     std::atomic<int> phase{0};
@@ -1360,7 +1360,8 @@ static void testRetiredJoyLaunchDoesNotStopDuringUnresolvedFocus(){
         independentJoy=true;
         retired=!valid();
         if(!retired)++starts;
-        return Json{{"ok",false},{"backend","joyxoff"},{"reason","foreground_changed"},{"mutated",false}};
+        return Json{{"ok",false},{"backend","joyxoff"},
+            {"reason",createFailed?"create-process-failed":"foreground_changed"},{"mutated",false}};
     };
     deps.release=[&]{++withdrawals;independentJoy=false;return receipt(false);};
     worker.start(std::move(deps),Mode::Auto);
@@ -2128,7 +2129,7 @@ int main(){try{
     testJoyModeReadbackRace(false,false);
     testJoyModeReadbackRace(true,false);
     testJoyModeReadbackRace(false,true);
-    testRetiredJoyLaunchDoesNotStopDuringUnresolvedFocus();
+    for(bool createFailed:{false,true})testRetiredJoyLaunchDoesNotStopDuringUnresolvedFocus(createFailed);
     for(int successor=0;successor<6;++successor)testSubmittedJoyLaunchReconcilesFocus(successor);
     for(int successor=0;successor<2;++successor)testSubmittedJoyLaunchReconcilesFocus(successor,true);
     testExclusiveModeReadbackRace(false,false);

@@ -72026,6 +72026,7 @@ static json mouseModeApplyState(bool enabled,const std::function<bool()>& stillV
     }
     bool joyEnableUnchanged=false;
     bool joyLaunchSubmitted=false;
+    const char* joyStartError=nullptr;
     bool exclusiveFeedUnchanged=false;
     if (enabled) {
         if (g_desktopMouseTakeover.view().owned())return requestRetired();
@@ -72038,12 +72039,15 @@ static json mouseModeApplyState(bool enabled,const std::function<bool()>& stillV
                 &ymcc::processEfficiency::createProcess,&desktopMouseJoyLaunchAllowed,&stillValid);
             if(std::string_view(started.reason)==ymcc::mouseProcess::LaunchRetired)return requestRetired();
             if(std::string_view(started.reason)==ymcc::mouseProcess::LaunchDeferred)return desktopMouseJoyStartPending();
-            if (!started.ok) {
-                return failure(started.reason, "JoyXoff 未能保持运行，启动未确认。");
+            joyLaunchSubmitted=started.launchSubmitted;
+            if(!started.ok&&!joyLaunchSubmitted){
+                auto state=failure(started.reason,"JoyXoff 未能保持运行，启动未确认。");
+                state["mutated"]=false;
+                return state;
             }
+            if(!started.ok)joyStartError=started.reason;
             joyEnableUnchanged=started.known&&started.running&&std::string_view(started.reason)=="already-running"&&
                 g_mousePolicyMode.load(std::memory_order_acquire)==1;
-            joyLaunchSubmitted=std::string_view(started.reason)=="process-started";
         } else if(!(exclusiveFeedUnchanged=desktopMouseRetainExclusiveFeed(exclusiveClaim))){
             const auto bootProfileEpoch=g_desktopMouseBootProfileEpoch.load(std::memory_order_acquire);
             auto context=mouseModeObserveForeground();
@@ -72094,8 +72098,8 @@ static json mouseModeApplyState(bool enabled,const std::function<bool()>& stillV
     const bool targetChanged = mouseModeSteamDeckBlocked();
     const bool virtualChanged = g_desktopMouseTakeover.view().owned();
     const bool foregroundChanged = enabled && (virtualChanged || (stillValid && !stillValid()));
-    // An admitted Auto start is now a running provider. Only the policy
-    // worker can distinguish unresolved focus from a revoked request.
+    // Creation and liveness are separate. The policy worker reconciles a
+    // submitted Auto start even if the first process readback was unknown.
     const bool reconcileJoyLaunch=joyLaunchSubmitted&&g_mousePolicyMode.load(std::memory_order_acquire)==1;
     if (enabled && (targetChanged || virtualChanged || (foregroundChanged&&!reconcileJoyLaunch))) {
         if(!targetChanged&&!virtualChanged&&exclusiveFeedUnchanged&&desktopMouseRetainExclusiveFeed(exclusiveClaim)){
@@ -72129,8 +72133,8 @@ static json mouseModeApplyState(bool enabled,const std::function<bool()>& stillV
         (enabled ? !actual : state.value("on", true))) {
         // Preserve the final observation that failed confirmation, including
         // UNKNOWN. A second read could both rescan and conceal that evidence.
-        state["ok"] = false; state["reason"] = "mouse_state_not_confirmed";
-        state["error"] = "模拟鼠标切换后的状态未确认。";
+        state["ok"] = false; state["reason"] = joyStartError?joyStartError:"mouse_state_not_confirmed";
+        state["error"] = joyStartError?"JoyXoff 未能保持运行，启动未确认。":"模拟鼠标切换后的状态未确认。";
         return state;
     }
     state["reason"] = enabled ? "backend_started" : "backend_stopped";

@@ -23,6 +23,7 @@ struct Result {
     bool known = false;
     DWORD error = ERROR_SUCCESS;
     const char* reason = "unknown";
+    bool launchSubmitted = false;
 };
 struct Handle {
     HANDLE value = nullptr;
@@ -172,11 +173,13 @@ inline Result set(const std::wstring& executable, bool enabled,
         ymcc::processInventory::invalidate();
         Handle process(info.hProcess), thread(info.hThread);
         const DWORD wait = WaitForSingleObject(process.value, 300);
-        if (wait == WAIT_FAILED) return {false, false, false, GetLastError(), "startup-wait-failed"};
+        if (wait == WAIT_FAILED) return {false, false, false, GetLastError(), "startup-wait-failed", true};
         // A single-instance launcher may exit after handing off. Recheck the
         // exact path in the current session instead of trusting CreateProcess.
         auto actual = observe(executable);
-        if (!actual.known || !actual.running) {
+        actual.launchSubmitted = true;
+        if (!actual.known) return actual;
+        if (!actual.running) {
             actual.ok = false; actual.reason = "backend-exited-during-start"; return actual;
         }
         actual.reason = "process-started"; return actual;
