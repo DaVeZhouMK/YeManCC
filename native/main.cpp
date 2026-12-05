@@ -71330,11 +71330,14 @@ static int desktopMouseDispatch(const ymcc::desktopMouse::Event& e,const ymcc::d
 // Windows' current pointer, capture and keyboard focus.
 static int desktopMouseDispatchUnbound(const ymcc::desktopMouse::Event& e,const ymcc::desktopMouse::Frame& frame) {
     using namespace ymcc::desktopMouse;
-    const auto current=[&]{return frame.fresh(GetTickCount64())&&desktopMouseSourceCurrent(frame)&&desktopMouseCurrent();};
+    const auto sourceCurrent=[&]{return frame.fresh(GetTickCount64())&&desktopMouseSourceCurrent(frame);};
+    const auto current=[&]{return sourceCurrent()&&desktopMouseCurrent();};
     if(e.kind==Event::Up)return desktopMouseSend(e);
-    if(!current())return 0;
     const bool move=e.kind==Event::Move;
-    if(!move&&e.kind!=Event::Wheel&&!(e.kind==Event::Down&&e.action<=MiddleClick))return desktopMouseSend(e);
+    if(!move&&e.kind!=Event::Wheel&&!(e.kind==Event::Down&&e.action<=MiddleClick))return current()?desktopMouseSend(e):0;
+    // Pointer preparation needs the physical authority. Check YMCC focus at
+    // submission, where it also catches a change during preparation.
+    if(!sourceCurrent()||!desktopMouseAuthorityCurrent())return 0;
     POINT start{};
     if(!GetCursorPos(&start))return 0;
     if(!move){
@@ -71348,7 +71351,7 @@ static int desktopMouseDispatchUnbound(const ymcc::desktopMouse::Event& e,const 
     if(!MonitorFromPoint(target,MONITOR_DEFAULTTONULL))return 0;
     const auto cursorEpoch=g_desktopMouseCursorEpoch.load(std::memory_order_acquire);
     const auto observation=desktopMouseCursorVisibility(!e.positionOnly,true);
-    if(observation&&observation->state!=DesktopCursor::Visible&&observation->wakeDue()){
+    if(observation&&observation->state!=DesktopCursor::Visible&&observation->wakeDue()&&!desktopMouseYmccForeground()){
         const bool first=observation->firstMove;
         // Even a blocked wake spends this attempt; do not query menu/capture
         // on every frame while the cursor remains hidden.

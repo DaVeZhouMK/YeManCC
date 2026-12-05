@@ -26,6 +26,8 @@ static DWORD flags=CURSOR_SHOWING,guiFlags=0;
 static bool demand=false,gameClear=true,sourceCurrent=true,cursorKnown=true,shape=true,failSubmit=false;
 static bool menuAtSubmission=false,loseFocusAtSubmission=false,moveFocusAtSubmission=false,foregroundMatches=true;
 static unsigned reads=0,positions=0,wakes=0,firstWakes=0,guiReads=0,focusReads=0;
+static bool ymccOnClip=false,ymccOnHit=false;
+static unsigned ymccForegroundReads=0;
 static unsigned buttonOutputs=0;
 static POINT pos{20,20};
 static HWND active=window(1),targetWindow=window(1),originWindow=window(1),capture=nullptr,foreground=window(1);
@@ -53,18 +55,18 @@ static struct Mapper {
 
 static void desktopMouseRecordRouteFact(RouteFact fact){if(fact==RouteFact::FirstMoveWakeSubmitted)++firstWakes;}
 static bool desktopMouseSetCursorDemand(bool wanted){const auto old=demand;demand=wanted;return old!=wanted;}
-static bool desktopMouseCurrent(){return gameClear&&foreground!=window(9);}
+static bool desktopMouseYmccForeground(){++ymccForegroundReads;return foreground==window(9);}
+static bool desktopMouseCurrent(){return gameClear&&!desktopMouseYmccForeground();}
 static bool desktopMouseSourceCurrent(const Frame&){return sourceCurrent;}
 static bool desktopMouseFocusCurrent(const Context&){++focusReads;return foregroundMatches;}
 static bool desktopMouseAuthorityCurrent(){return gameClear;}
-static bool desktopMouseYmccForeground(){return foreground==window(9);}
 static int desktopMouseSend(const Event&){++buttonOutputs;return 1;}
 
 static BOOL cursorInfo(CURSORINFO* out){++reads;out->flags=flags;out->hCursor=shape?reinterpret_cast<HCURSOR>(1):nullptr;return cursorKnown;}
 static BOOL cursorPos(POINT* out){*out=pos;return TRUE;}
-static BOOL clip(RECT* out){*out={0,0,1000,800};return TRUE;}
+static BOOL clip(RECT* out){if(ymccOnClip)foreground=window(9);*out={0,0,1000,800};return TRUE;}
 static BOOL position(int x,int y){++positions;pos={x,y};return TRUE;}
-static HWND hit(POINT pt){return pt.x==pos.x&&pt.y==pos.y?originWindow:targetWindow;}
+static HWND hit(POINT pt){if(ymccOnHit)foreground=window(9);return pt.x==pos.x&&pt.y==pos.y?originWindow:targetWindow;}
 static DWORD owner(HWND h,LPDWORD pid){if(pid)*pid=h==window(8)?99:h==window(9)?777:42;return h?6:0;}
 static HWND root(HWND h,UINT){return h;}
 static HWND shell(){return window(2);}
@@ -117,6 +119,7 @@ int main(){
         g_desktopMousePendingFocusSince.reset();g_mousePolicyMode=1;
         g_desktopMouseCursorEvents=true;
         reads=positions=wakes=firstWakes=guiReads=focusReads=buttonOutputs=0;
+        ymccOnClip=ymccOnHit=false;ymccForegroundReads=0;
     };
     const auto move=[](bool positionOnly=false){guiReads=0;return desktopMouseDispatch({Event::Move,LeftClick,2,0,positionOnly},{});};
     reset(1,"CabinetWClass");
@@ -228,6 +231,19 @@ int main(){
     check(positions==61&&!wakes&&guiReads==2&&reads==3,"menu capture does not lead to per-frame wake probes");
     reset(1,"CabinetWClass");sourceCurrent=false;
     check(!unboundMove()&&!rightClick()&&!positions&&!buttonOutputs,"fallback rejects a revoked physical input source");
+
+    reset(1,"CabinetWClass");
+    check(unboundMove()&&positions==1&&ymccForegroundReads==1,"ordinary visible movement checks YMCC foreground only at submission");
+    ymccForegroundReads=0;
+    check(rightClick()&&buttonOutputs==1&&ymccForegroundReads==1,"ordinary right click checks YMCC foreground only at submission");
+    reset(1,"CabinetWClass");ymccOnClip=true;
+    check(!unboundMove(true)&&!positions&&!wakes,"YMCC becoming foreground during pointer calculation prevents movement");
+    reset(1,"CabinetWClass");ymccOnHit=true;
+    check(!rightClick()&&!buttonOutputs,"YMCC becoming foreground during the click hit test prevents submission");
+    reset(1,"CabinetWClass");flags=CURSOR_SUPPRESSED;foreground=window(9);
+    check(!unboundMove()&&!wakes&&!positions,"hidden cursor cannot wake while YMCC owns the foreground");
+    foreground=window(1);
+    check(unboundMove()&&wakes==1&&firstWakes==1,"revoked motion did not spend the first cursor wake");
 
     for(const int mode:{1,2}){
         reset(1,"CabinetWClass");g_mousePolicyMode=mode;flags=CURSOR_SUPPRESSED;
