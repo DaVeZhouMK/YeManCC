@@ -116,7 +116,7 @@ inline bool sameConfirmedFocusRelease(Mode m,const Context& before,const Context
  // isolation owner when the new observation still confirms the focused game.
  return hasConfirmedFocusRelease(m,before)&&hasConfirmedFocusRelease(m,now)&&sameForegroundProviderOwner(before,now);
 }
-inline bool sameExpiredAutoRelease(const Context& before,const Context& now){
+inline bool samePendingHandoff(const Context& before,const Context& now){
  return awaitForeground(Mode::Auto,before)&&awaitForeground(Mode::Auto,now)&&sameForegroundReleaseOwner(before,now);
 }
 // Explicit Off addresses the provider, not whichever window currently has focus.
@@ -377,10 +377,9 @@ class Runtime {
    // decides afresh; no deferred OFF is carried into an allowed ON context.
    const bool providerChanged=releasePending&&!context.steam&&!releaseReceipt.value("backend",std::string{}).empty()&&
      deps.retainConfirmedState&&!deps.retainConfirmedState(releaseReceipt);
-   const bool expiredAutoRelease=m==Mode::Auto&&focusExpired&&awaitForeground(m,context);
    const bool sameRelease=releasePending&&m==priorMode&&(m==Mode::Off?
      sameExplicitOffRoute(previous,context):sameYmccPause(previous,context)||sameConfirmedFocusRelease(m,previous,context)||
-     (expiredAutoRelease&&sameExpiredAutoRelease(previous,context)));
+     (pendingProviderHandoff&&samePendingHandoff(previous,context)));
    if(refresh||first||(context!=previous&&!sameRelease)||m!=priorMode||providerChanged){if(providerChanged)first=true;clearRelease();}
    // Only the unconfirmed legacy cleanup can defer a desktop enable. Reuse
    // the existing policy cadence; never spin or carry it to another owner.
@@ -393,10 +392,10 @@ class Runtime {
    first=false;focusRetry=false;previous=context;priorMode=m;
    // Use the current classification; revalidate ownership at provider IO.
    const auto d=decide(m,context);
-   // A new unresolved HWND cannot extend the spent Auto grace. The stop
-   // still re-observes its owner and cancels if an allowed desktop arrives.
+   // A real provider handoff may retire the old route while identity is pending.
+   // Re-observe its owner before dispatch even if the HWND has changed.
     const auto focusFence=(m!=Mode::Auto||context.virtualStopPending||(d.on&&context.desktopOnly)||
-      (!d.on&&(hasYmccPause(context)||hasConfirmedFocusRelease(m,context)||expiredAutoRelease)))?0:focusRev;
+      (!d.on&&(hasYmccPause(context)||hasConfirmedFocusRelease(m,context)||pendingProviderHandoff)))?0:focusRev;
    const auto focusFresh=[&]{return !focusFence||focusRevision.load()==focusFence;};
    const auto expired=[&](Json result=Json::object()){
     guard->expired.store(true);clearRelease();clearMigration();confirmedState=Json::object();
@@ -411,6 +410,19 @@ class Runtime {
     publish(std::move(result),m,context,rev,d,backendEpoch.load(),observed,focusFence);
    };
    if(guard&&!guard->valid()){expired();continue;}
+   if(waitingForForeground&&!pendingProviderHandoff){
+    // Report a settled policy selection without treating unreadable focus as
+    // an OFF command. JoyXoff may be running even without a usable receipt.
+    Json observed;
+    {std::lock_guard lock(mx);
+     if(last.value("backend",std::string{})=="joyxoff"&&knownOff(last)&&last.value("controlAllowed",false))observed=last;
+    }
+    if(observed.empty())observed={{"ok",true},{"on",false},{"stateKnown",false},{"controlAllowed",true},
+        {"backend","joyxoff"},{"provider","ymcc"}};
+    observed["backendReadbackFresh"]=false;
+    if(!publish(std::move(observed),m,context,rev,d,confirmedStateEpoch,false,focusFence)){first=true;desktopProviderAvailable();}
+    continue;
+   }
    // Window and diagnostic changes do not require another provider command
    // when the admitted ON/OFF decision and provider are unchanged.
    const auto focusCurrent=[&]{return !stopping.load()&&revision.load()==rev&&selected.load()==m&&
@@ -452,7 +464,7 @@ class Runtime {
       }else if(d.on){
        if((m!=Mode::On&&!context.desktopOnly)||!sameForegroundReleaseOwner(context,live)||!decide(m,live).on)return false;
       }else if(!sameYmccPause(context,live)&&!sameConfirmedFocusRelease(m,context,live)&&
-               !(expiredAutoRelease&&sameExpiredAutoRelease(context,live)))return false;
+               !(pendingProviderHandoff&&samePendingHandoff(context,live)))return false;
     }
     if((guard&&!guard->valid())||!revisionCurrent())return false;
     if(latest){

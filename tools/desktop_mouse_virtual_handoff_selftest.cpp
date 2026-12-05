@@ -1079,6 +1079,34 @@ static void testJoyUnknownReadbackDuringPendingFocus(bool knownOff){
     need(until([&]{return worker.state().value("policyReason",std::string{})=="game_foreground";})&&
         !running&&starts==1&&stops==(knownOff?0u:1u),"confirmed game stops only the process still running");
 }
+static void testJoyWithoutReceiptDuringPendingFocus(bool alreadyRunning,bool enterGame){
+    enum Phase{Pending,Desktop,Game};
+    std::atomic<Phase> phase{Pending};
+    std::atomic<unsigned> commands{0},stops{0};
+    std::atomic<bool> running{alreadyRunning};
+    Runtime worker;
+    Deps deps;
+    deps.observe=[&]{
+        const auto current=phase.load();Context c;c.window=1;c.pid=2;
+        c.foregroundPending=current==Pending;c.identityKnown=current!=Pending;
+        c.desktop=current==Desktop;c.game=current==Game;
+        return c;
+    };
+    deps.apply=[&](bool on,const auto& valid){
+        if(valid()){++commands;if(!on)++stops;running=on;}
+        return Json{{"ok",true},{"controlAllowed",true},{"stateKnown",true},{"on",running.load()},
+            {"provider","ymcc"},{"backend","joyxoff"}};
+    };
+    worker.start(std::move(deps),Mode::Auto);
+    need(until([&]{return !worker.state().value("pending",true);})&&
+        !commands&&running==alreadyRunning,"an expired identity wait does not send JoyXoff an OFF command without a receipt");
+    const auto pending=worker.state();
+    need(!pending.value("stateKnown",true)&&!pending.value("backendReadbackFresh",true)&&
+        pending.value("policyReason",std::string{})=="foreground_unconfirmed","unresolved Auto settles without inventing a provider readback");
+    phase=enterGame?Game:Desktop;worker.foregroundChanged();
+    need(until([&]{return worker.state().value("stateKnown",false);})&&commands==1&&
+        stops==(enterGame?1u:0u)&&running!=enterGame,"the first settled identity still commands the correct JoyXoff state");
+}
 static void testExclusiveModeReadbackRace(bool leaveDesktop,bool changedOutput){
     Context base;
     base.desktopOnly=base.exclusiveDesktop=base.desktopDeckKnown=true;base.exclusiveInput=2;
@@ -1685,6 +1713,7 @@ static void testRelease(bool joy,bool steam){
 #include "fixtures/desktop_mouse_focus_identity_cases.inc"
 
 int main(){try{
+    testJoyWithoutReceiptDuringPendingFocus(true,true);testJoyWithoutReceiptDuringPendingFocus(false,false);
     testJoyUnknownReadbackDuringPendingFocus(false);testJoyUnknownReadbackDuringPendingFocus(true);
     testNativeStopReturnsWithPendingUp();
     testStaleEnableReturnsWithPendingUp();
