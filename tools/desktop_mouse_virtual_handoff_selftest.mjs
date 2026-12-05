@@ -62,7 +62,8 @@ assert.match(apply,/if\(!targetChanged&&!virtualChanged&&exclusiveFeedUnchanged&
 assert.equal(apply.includes('next->reader='),false);
 const joyStart=apply.slice(apply.indexOf('if (backend == "joyxoff") {'),apply.indexOf('auto context=mouseModeObserveForeground();'));
 assert.match(joyStart,/if\(!joy\.running&&!desktopMouseJoyLaunchAllowed\(\)\)return desktopMouseJoyStartPending\(\);/);
-assert.match(joyStart,/mouseProcess::set\(JOYXOFF_EXE, true,\s*&ymcc::processEfficiency::createProcess,&desktopMouseJoyLaunchAllowed\)/);
+assert.match(joyStart,/mouseProcess::set\(JOYXOFF_EXE, true,\s*&ymcc::processEfficiency::createProcess,&desktopMouseJoyLaunchAllowed,&stillValid\)/);
+assert.match(joyStart,/if\(std::string_view\(started\.reason\)==ymcc::mouseProcess::LaunchRetired\)return requestRetired\(\);/);
 assert.match(joyStart,/if\(std::string_view\(started\.reason\)==ymcc::mouseProcess::LaunchDeferred\)return desktopMouseJoyStartPending\(\);/);
 assert.doesNotMatch(joyStart,/nativeDesktopMouse(?:SetRequest|BeginVisibility)/);
 assert.match(extract(main,'mousePolicyStart').code,/if\(backend=="ymcc"&&nativeDesktopMouseSupported\(\)\)/);

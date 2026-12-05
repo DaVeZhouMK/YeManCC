@@ -116,14 +116,17 @@ inline Result observe(const std::wstring& executable) {
     return {snapshot.known, !snapshot.processes.empty(), snapshot.known,
         snapshot.error, snapshot.known ? "process-observed" : "process-query-failed"};
 }
+inline bool actionAllowed(const std::function<bool()>* current) noexcept {
+    try { return !current || !*current || (*current)(); }
+    catch (...) { return false; }
+}
 // Until the first successful close or termination, discovery can be retired
 // without changing the process.
 struct StopAdmission {
     const std::function<bool()>* current;
     bool submitted = false;
     bool allowed() const noexcept {
-        try { return submitted || !current || !*current || (*current)(); }
-        catch (...) { return false; }
+        return submitted || actionAllowed(current);
     }
 };
 struct CloseWindowRequest { DWORD pid; StopAdmission& admission; bool deferred = false; };
@@ -142,10 +145,11 @@ inline BOOL CALLBACK closeWindow(HWND window, LPARAM parameter) {
 using ProcessCreator = decltype(&::CreateProcessW);
 using LaunchAdmission = bool(*)() noexcept;
 inline constexpr char LaunchDeferred[] = "launch-deferred";
+inline constexpr char LaunchRetired[] = "launch-retired";
 inline constexpr char StopDeferred[] = "stop-deferred";
 inline Result set(const std::wstring& executable, bool enabled,
                   ProcessCreator create = &::CreateProcessW, LaunchAdmission launchAllowed = nullptr,
-                  const std::function<bool()>* stopCurrent = nullptr) {
+                  const std::function<bool()>* actionCurrent = nullptr) {
     ymcc::processInventory::invalidate();
     auto before = inspect(executable);
     if (!before.known) return {false, !before.processes.empty(), false, before.error, "process-query-failed"};
@@ -160,6 +164,7 @@ inline Result set(const std::wstring& executable, bool enabled,
         // also overrides its first ShowWindow(settings), hiding a user-opened
         // settings dialog. CREATE_NO_WINDOW still avoids a console carrier.
         PROCESS_INFORMATION info{};
+        if (!actionAllowed(actionCurrent)) return {false, false, true, 0, LaunchRetired};
         if (launchAllowed && !launchAllowed()) return {false, false, true, 0, LaunchDeferred};
         if (!create(executable.c_str(), buffer.data(), nullptr, nullptr, FALSE,
                     CREATE_NO_WINDOW, nullptr, directory.c_str(), &startup, &info))
@@ -176,7 +181,7 @@ inline Result set(const std::wstring& executable, bool enabled,
         }
         actual.reason = "process-started"; return actual;
     }
-    StopAdmission stop{stopCurrent};
+    StopAdmission stop{actionCurrent};
     for (auto& process : before.processes) {
         if (WaitForSingleObject(process.value, 0) != WAIT_TIMEOUT) continue;
         CloseWindowRequest request{GetProcessId(process.value), stop};

@@ -72034,7 +72034,8 @@ static json mouseModeApplyState(bool enabled,const std::function<bool()>& stillV
             if(!joy.running&&!desktopMouseJoyLaunchAllowed())return desktopMouseJoyStartPending();
             // The later process read can lose the instance seen above.
             const auto started = ymcc::mouseProcess::set(JOYXOFF_EXE, true,
-                &ymcc::processEfficiency::createProcess,&desktopMouseJoyLaunchAllowed);
+                &ymcc::processEfficiency::createProcess,&desktopMouseJoyLaunchAllowed,&stillValid);
+            if(std::string_view(started.reason)==ymcc::mouseProcess::LaunchRetired)return requestRetired();
             if(std::string_view(started.reason)==ymcc::mouseProcess::LaunchDeferred)return desktopMouseJoyStartPending();
             if (!started.ok) {
                 return failure(started.reason, "JoyXoff 未能保持运行，启动未确认。");

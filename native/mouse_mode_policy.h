@@ -499,7 +499,10 @@ class Runtime {
    // this receipt; reconcile that new observation without undoing the hide.
    // An unchanged feed did not start a new provider. Reconcile it against
    // the next context rather than withdrawing it for a stale enable receipt.
-   if(d.on&&!stillCurrent&&!result.value("desktopInputPending",false)&&!unchangedDesktop&&!(unchangedJoy&&selected.load()==Mode::Auto)){
+   const bool joyLaunchNotSubmitted=!context.desktopOnly&&result.value("backend",std::string{})=="joyxoff"&&
+    result.value("reason",std::string{})=="foreground_changed"&&!result.value("mutated",true);
+   if(d.on&&!stillCurrent&&!result.value("desktopInputPending",false)&&!unchangedDesktop&&!joyLaunchNotSubmitted&&
+      !(unchangedJoy&&selected.load()==Mode::Auto)){
     try{const auto withdrawn=deps.release();if(!withdrawn.value("ok",false)){result=withdrawn;result["ok"]=false;result["reason"]="stale_enable_cleanup_failed";publish(result,m,context,rev,d,readEpoch,true,focusFence);}}catch(...){}
     previous={};first=true;wake();continue;
    }

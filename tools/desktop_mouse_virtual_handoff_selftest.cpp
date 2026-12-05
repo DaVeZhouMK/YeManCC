@@ -1263,6 +1263,42 @@ static void testJoyModeReadbackRace(bool beforeApply,bool newerOff){
     }
     worker.stop();
 }
+static void testRetiredJoyLaunchDoesNotStopDuringUnresolvedFocus(){
+    Context desktop;
+    desktop.window=1;desktop.pid=2;desktop.created=3;desktop.identityKnown=desktop.desktop=true;
+    std::atomic<int> phase{0};
+    std::atomic<unsigned> starts{0},stops{0},withdrawals{0};
+    std::atomic<bool> independentJoy{false},retired{false};
+    Runtime worker;
+    Deps deps;
+    const auto receipt=[](bool on){return Json{{"ok",true},{"on",on},{"stateKnown",true},
+        {"controlAllowed",true},{"provider","ymcc"},{"backend","joyxoff"}};};
+    deps.observe=[&]{
+        auto c=desktop;
+        if(phase==1){c.window=2;c.identityKnown=c.desktop=false;c.foregroundPending=true;}
+        if(phase==2){c.window=2;c.pid=3;c.created=4;c.game=true;c.desktop=false;}
+        return c;
+    };
+    deps.apply=[&](bool on,const auto& valid){
+        if(!valid())return Json{{"ok",false}};
+        if(!on){if(independentJoy.exchange(false))++stops;return receipt(false);}
+        phase=1;worker.foregroundChanged();
+        // Another launch is not owned by this apply. There is nothing to withdraw.
+        independentJoy=true;
+        retired=!valid();
+        if(!retired)++starts;
+        return Json{{"ok",false},{"backend","joyxoff"},{"reason","foreground_changed"},{"mutated",false}};
+    };
+    deps.release=[&]{++withdrawals;independentJoy=false;return receipt(false);};
+    worker.start(std::move(deps),Mode::Auto);
+    need(until([&]{return worker.state().value("policyReason",std::string{})=="foreground_unconfirmed";})&&retired,
+        "stale cold JoyXoff launch settles without a foreground verdict");
+    need(independentJoy&&!starts&&!stops&&!withdrawals,"unsubmitted-launch-must-not-stop-an-independent-JoyXoff");
+    phase=2;worker.foregroundChanged();
+    need(until([&]{return worker.state().value("policyReason",std::string{})=="game_foreground";})&&
+        !independentJoy&&stops==1&&!withdrawals,"confirmed game still stops JoyXoff after an unsubmitted launch");
+    worker.stop();
+}
 static void testJoyUnknownReadbackDuringPendingFocus(bool knownOff){
     using namespace std::chrono;
     Context desktop;desktop.window=1;desktop.pid=2;desktop.created=3;desktop.identityKnown=desktop.desktop=true;
@@ -2018,6 +2054,7 @@ int main(){try{
     testJoyModeReadbackRace(false,false);
     testJoyModeReadbackRace(true,false);
     testJoyModeReadbackRace(false,true);
+    testRetiredJoyLaunchDoesNotStopDuringUnresolvedFocus();
     testExclusiveModeReadbackRace(false,false);
     testExclusiveModeReadbackRace(true,false);
     testExclusiveModeReadbackRace(false,true);

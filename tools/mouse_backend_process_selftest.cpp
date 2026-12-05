@@ -442,13 +442,16 @@ static void launchAdmissionCases(const std::wstring& owned){
     static unsigned launchChecks=0;
     const auto denyLaunch=+[]() noexcept {++launchChecks;return false;};
     const auto allowLaunch=+[]() noexcept {++launchChecks;return true;};
+    unsigned currentChecks=0;
+    bool focusCurrent=false;
+    const std::function<bool()> current=[&]{++currentChecks;return focusCurrent;};
     need(set(owned,true).ok,"owned-test-process-started");
     auto initial=inspect(owned);
     need(initial.known&&initial.processes.size()==1,"known-single-instance-before-handoff");
     const auto pid=GetProcessId(initial.processes.front().value);
-    auto value=set(owned,true,&ymcc::processEfficiency::createProcess,denyLaunch);
+    auto value=set(owned,true,&ymcc::processEfficiency::createProcess,denyLaunch,&current);
     const auto retained=inspect(owned);
-    need(value.ok&&value.running&&!launchChecks&&retained.processes.size()==1&&
+    need(value.ok&&value.running&&!launchChecks&&!currentChecks&&retained.processes.size()==1&&
          GetProcessId(retained.processes.front().value)==pid,"launch-admission-keeps-the-same-existing-process");
     value=set(owned,false,&ymcc::processEfficiency::createProcess,denyLaunch);
     need(value.ok&&!value.running&&!launchChecks,"confirmed-stop-ignores-launch-admission");
@@ -456,7 +459,14 @@ static void launchAdmissionCases(const std::wstring& owned){
     value=set(owned,true,&ymcc::processEfficiency::createProcess,denyLaunch);
     need(!value.ok&&value.known&&!value.running&&value.reason==LaunchDeferred&&launchChecks==1&&!observe(owned).running,
         "stale-running-observation-cannot-start-a-replacement-during-return");
-    need(set(owned,true,&ymcc::processEfficiency::createProcess,allowLaunch).ok&&launchChecks==2,
+    value=set(owned,true,&ymcc::processEfficiency::createProcess,allowLaunch,&current);
+    need(!value.ok&&value.reason==LaunchRetired&&currentChecks==1&&launchChecks==1&&!observe(owned).running,
+        "retired-focus-cannot-start-a-replacement");
+    focusCurrent=true;
+    value=set(owned,true,&ymcc::processEfficiency::createProcess,denyLaunch,&current);
+    need(!value.ok&&value.reason==LaunchDeferred&&currentChecks==2&&launchChecks==2&&!observe(owned).running,
+        "current-focus-still-waits-for-visibility-return");
+    need(set(owned,true,&ymcc::processEfficiency::createProcess,allowLaunch,&current).ok&&currentChecks==3&&launchChecks==3,
         "restart-after-return-admission");
     need(set(owned,false).ok,"isolated-launch-admission-child-cleaned");
 }
