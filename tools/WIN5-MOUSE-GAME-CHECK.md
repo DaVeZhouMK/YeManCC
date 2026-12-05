@@ -20,6 +20,8 @@
 
 `desktopExternalInput` 单独报告首次进入桌面自动和切回桌面两段。`EXTERNAL_RECORD_AFTER_CLAIM` 表示接管记录之后仍收到外部 XInput 活动记录或 Raw Input 报告；该记录不绑定到具体 XInput 槽的物理身份，也不证明接管在整个阶段连续有效。`ACTIVITY_WITHOUT_ORDERED_POST_CLAIM_RECORD` 表示只看到较早的、无法和接管可靠排序的记录，或沿用的 XInput 状态。`NO_EXTERNAL_ACTIVITY_IN_SAMPLED_WINDOW` 要求接管记录早于手势采样、前后对照匹配，且手势段没有观察到外部活动。还需记录实际鼠标移动和游戏响应。
 
+`lastRawReportPriorProvider` 和 `lastActiveXInputPriorProvider` 分别给出最后一条外部样本前的最近鼠标状态记录。`OFF_OBSERVED` 表示之前已记录关闭；`EXCLUSIVE_ON_OBSERVED` 表示之前已记录独占开启；`OTHER_BACKEND_OBSERVED` 表示最近记录来自其他后端；`ORDER_UNQUALIFIED` 表示日志与采样无法可靠排序。这些字段不改变原有告警，不把单条状态当作连续隔离，也不证明 HidHide 已归还；归还继续看 `leaseReturn` 和 `leaseRoundTrip`。
+
 新版采集器在每个 Raw Input 设备首次出现时记录 Windows 接口路径和 PnP 实例 ID。`rawCollections` 比较各阶段是否观察到同一个 Windows 输入集合。`leaseReturn` 只有在同一个 YMCC 进程的隔离记录匹配该实例、HidHide 配置已读回归还，且之后采集器收到变动报告时才给出匹配结果。它不验证 XInput 槽号对应的设备、游戏是否收到了输入，也不计算精确归还延迟。旧采集仍可读取，但没有这项身份记录。原始 JSONL 含设备标识，请勿公开上传。
 
 用 `-Backend joyxoff` 可复测 JoyXoff 的同一套焦点切换；JoyXoff 不使用 HidHide，不要求其桌面段外部手柄样本为零。Start11 和正常退出使用原有复测步骤，不能用本场景替代。

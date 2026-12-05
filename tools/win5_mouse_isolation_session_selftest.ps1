@@ -34,6 +34,19 @@ function Write-Log([string]$Path,$Case){
     if($Case.unclaimed){$row.desktopIsolationRequestInput=1}
     $rows=@(
         $row
+        if($Case.desktopOffTick){
+            $paused=$row.Clone();$paused.sequence=10;$paused.on=$false;$paused.desktopIsolationRequestInput=0
+            $paused.mode=$Case.desktopOffMode ?? 'auto'
+            $paused.policyReason='ymcc_foreground_paused'
+            $paused.time=$utcBase.AddHours(8).AddMilliseconds($Case.desktopOffTick).ToString('yyyy-MM-ddTHH:mm:ss.fff')
+            $paused
+        }
+        if($Case.desktopOnTick){
+            $resumed=$row.Clone();$resumed.sequence=11
+            if($Case.otherBackend){$resumed.backend='joyxoff';$resumed.desktopIsolationRequestInput=0}
+            $resumed.time=$utcBase.AddHours(8).AddMilliseconds($Case.desktopOnTick).ToString('yyyy-MM-ddTHH:mm:ss.fff')
+            $resumed
+        }
         if($Case.game){
             $yield=$row.Clone();$yield.sequence=7;$yield.on=$false;$yield.desktopIsolationRequestInput=0
             $yield.policyReason=$Case.gameReason ?? 'game_foreground'
@@ -125,6 +138,20 @@ $cases=@(
     @{name='round-trip';roundTrip=$true;roundTripState='MATCHED_CONFIG_ROUND_TRIP_WITH_RAW_REPORTS'},
     @{name='round-trip-before-ack';roundTrip=$true;firstHideTick=9700;rowTick=9750;roundTripState='MATCHED_CONFIG_ROUND_TRIP_WITH_RAW_REPORTS'},
     @{name='round-trip-post-claim-report';roundTrip=$true;crossing='identity-desktop-post-claim-report';raw='CHANGED_GAME_HID_REPORTS_IN_AUTO';suppression='EXTERNAL_RECORD_AFTER_CLAIM';roundTripState='MATCHED_CONFIG_ROUND_TRIP_WITH_RAW_REPORTS'},
+    @{name='desktop-report-after-pause';game=$true;crossing='identity-desktop-post-claim-report';expected='EXCLUSIVE_ON_ROW_IN_AUTO_WINDOW';yieldCount=1;returnCount=1;
+        desktopOffTick=15500;suppression='EXTERNAL_RECORD_AFTER_CLAIM';rawPrior='OFF_OBSERVED';priorSequence=10},
+    @{name='desktop-report-before-pause';game=$true;crossing='identity-desktop-post-claim-report';expected='EXCLUSIVE_ON_ROW_IN_AUTO_WINDOW';yieldCount=1;returnCount=1;
+        desktopOffTick=16300;suppression='EXTERNAL_RECORD_AFTER_CLAIM';rawPrior='EXCLUSIVE_ON_OBSERVED';priorSequence=6},
+    @{name='desktop-report-uncertain-pause-order';game=$true;crossing='identity-desktop-post-claim-report';expected='EXCLUSIVE_ON_ROW_IN_AUTO_WINDOW';yieldCount=1;returnCount=1;
+        desktopOffTick=16005;suppression='EXTERNAL_RECORD_AFTER_CLAIM';rawPrior='ORDER_UNQUALIFIED'},
+    @{name='desktop-report-after-explicit-off';game=$true;crossing='identity-desktop-post-claim-report';expected='EXCLUSIVE_ON_ROW_IN_AUTO_WINDOW';yieldCount=1;returnCount=1;
+        desktopOffTick=15500;desktopOffMode='off';suppression='EXTERNAL_RECORD_AFTER_CLAIM';rawPrior='OFF_OBSERVED';priorSequence=10;priorMode='off'},
+    @{name='desktop-report-after-backend-change';game=$true;crossing='identity-desktop-post-claim-report';expected='EXCLUSIVE_ON_ROW_IN_AUTO_WINDOW';yieldCount=1;returnCount=1;
+        desktopOnTick=15500;otherBackend=$true;suppression='EXTERNAL_RECORD_AFTER_CLAIM';rawPrior='OTHER_BACKEND_OBSERVED';priorSequence=11;priorBackend='joyxoff'},
+    @{name='desktop-report-after-reclaim';game=$true;crossing='identity-desktop-post-claim-report';expected='EXCLUSIVE_ON_ROW_IN_AUTO_WINDOW';yieldCount=1;returnCount=1;
+        desktopOffTick=15100;desktopOnTick=15900;suppression='EXTERNAL_RECORD_AFTER_CLAIM';rawPrior='EXCLUSIVE_ON_OBSERVED';priorSequence=11},
+    @{name='desktop-xinput-after-pause';game=$true;crossing='identity-desktop-post-claim-xinput';expected='EXCLUSIVE_ON_ROW_IN_AUTO_WINDOW';yieldCount=1;returnCount=1;
+        desktopOffTick=14500;suppression='EXTERNAL_RECORD_AFTER_CLAIM';rawPrior='NO_RECORD_IN_GESTURE_WINDOW';xPrior='OFF_OBSERVED';xPriorSequence=10},
     @{name='round-trip-near-claim-report';roundTrip=$true;crossing='identity-desktop-near-claim-report';raw='CHANGED_GAME_HID_REPORTS_IN_AUTO';suppression='ACTIVITY_WITHOUT_ORDERED_POST_CLAIM_RECORD';roundTripState='MATCHED_CONFIG_ROUND_TRIP_WITH_RAW_REPORTS'},
     @{name='round-trip-post-claim-xinput';roundTrip=$true;crossing='identity-desktop-post-claim-xinput';x='ACTIVE_RECORD_IN_AUTO';suppression='EXTERNAL_RECORD_AFTER_CLAIM';roundTripState='MATCHED_CONFIG_ROUND_TRIP_WITH_RAW_REPORTS'},
     @{name='round-trip-before-off-control-ends';roundTrip=$true;firstHideTick=7900;rowTick=7950;
@@ -212,6 +239,17 @@ foreach($case in $cases){
     }
     if($expectedSuppression -and $result.desktopExternalInput.initial.state -cne $expectedSuppression){
         throw "Unexpected desktop samples $($case.name): $actual"
+    }
+    if($case.rawPrior -or $case.xPrior){
+        $initial=$result.desktopExternalInput.initial
+        if(($case.rawPrior -and ($initial.lastRawReportPriorProvider.state -cne $case.rawPrior -or
+            $initial.lastRawReportPriorProvider.sequence -ne $case.priorSequence)) -or
+           ($case.priorMode -and $initial.lastRawReportPriorProvider.mode -cne $case.priorMode) -or
+           ($case.priorBackend -and $initial.lastRawReportPriorProvider.backend -cne $case.priorBackend) -or
+           ($case.xPrior -and ($initial.lastActiveXInputPriorProvider.state -cne $case.xPrior -or
+            $initial.lastActiveXInputPriorProvider.sequence -ne $case.xPriorSequence))){
+            throw "Unexpected provider ordering $($case.name): $actual"
+        }
     }
     $expectedReturn=if($case.name -ceq 'round-trip-before-ack'){'NO_EXTERNAL_ACTIVITY_IN_SAMPLED_WINDOW'}else{$case.returnSuppression}
     if($expectedReturn -and $result.desktopExternalInput.returned.state -cne $expectedReturn){

@@ -66,7 +66,33 @@ function Read-ProviderWindow($Rows,[long]$Start,[long]$End,[long]$OffsetLow,[lon
     }
 }
 
-function Read-DesktopExternalInput($Window,$Provider,$Before,$After,[bool]$SameCollection){
+function Read-PriorMouseProviderRow($Rows,$Provider,[long]$Start,[long]$Tick,[long]$OffsetLow,[long]$OffsetHigh){
+    if(!$Tick){return @{state='NO_RECORD_IN_GESTURE_WINDOW'}}
+    if($Provider.state -ceq 'CLOCK_UNQUALIFIED'){return @{state='CLOCK_UNQUALIFIED'}}
+    $prior=$null
+    $tied=$false
+    foreach($item in $Rows){
+        $low=$item.utcMs-$OffsetHigh-32
+        $high=$item.utcMs-$OffsetLow+32
+        if($high -lt $Start -or $low -gt $Tick){continue}
+        if(!$prior -or $item.utcMs -gt $prior.utcMs){
+            $prior=$item; $earliest=$low; $latest=$high; $tied=$false
+        }elseif($item.utcMs -eq $prior.utcMs){$tied=$true}
+    }
+    if(!$prior){return @{state='NO_PRIOR_PROVIDER_ROW'}}
+    # Do not step back over a row that could have preceded the sample.
+    if($tied -or $earliest -lt $Start -or $latest -ge $Tick){return @{state='ORDER_UNQUALIFIED'}}
+    $row=$prior.row
+    $state=if($row.backend -cne 'ymcc'){'OTHER_BACKEND_OBSERVED'}
+        elseif($row.stateKnown -isnot [bool] -or !$row.stateKnown -or $row.on -isnot [bool]){'UNKNOWN_OBSERVED'}
+        elseif(!$row.on){'OFF_OBSERVED'}
+        elseif($row.desktopIsolationTrialSupported -eq $true -and $row.desktopIsolationRequestInput -eq 2){'EXCLUSIVE_ON_OBSERVED'}
+        else{'ON_WITHOUT_EXCLUSIVE_CLAIM_OBSERVED'}
+    @{state=$state;sequence=$row.sequence;backend=$row.backend;mode=$row.mode;latestPossibleTick=$latest}
+}
+
+function Read-DesktopExternalInput($Window,$Provider,$Before,$After,[bool]$SameCollection,
+    $Rows,[long]$Start,[long]$OffsetLow,[long]$OffsetHigh){
     $claim=$Provider.firstClaimLatestTick
     $x=$Window.xinput.lastActiveRecordTick
     $raw=$Window.rawInput.lastReportTick
@@ -81,7 +107,9 @@ function Read-DesktopExternalInput($Window,$Provider,$Before,$After,[bool]$SameC
         elseif($Provider.knownOff){'OFF_ALSO_OBSERVED'}
         else{'NO_EXTERNAL_ACTIVITY_IN_SAMPLED_WINDOW'}
     @{state=$state;firstClaimLatestTick=$claim;lastActiveXInputRecordTick=$x;lastRawReportTick=$raw;
-        carriedXInputState=$carried;matchedInputControls=$controls}
+        carriedXInputState=$carried;matchedInputControls=$controls;
+        lastRawReportPriorProvider=Read-PriorMouseProviderRow $Rows $Provider $Start $raw $OffsetLow $OffsetHigh;
+        lastActiveXInputPriorProvider=Read-PriorMouseProviderRow $Rows $Provider $Start $x $OffsetLow $OffsetHigh}
 }
 
 function Get-LogUtcMs($Time,[int]$Bias){
@@ -339,12 +367,12 @@ if($offsetHigh-$offsetLow -le 100 -and $null -ne $native.timeZoneBiasMinutes -an
     [string]$native.timeZoneBiasMinutes -match '^-?[0-9]{1,4}$'){
     $bias=[int]$native.timeZoneBiasMinutes
     Require ([Math]::Abs($bias) -le 840) 'invalid-log-time-zone-bias'
-    $autoRows=@(foreach($row in $native.mouseContexts){
-        if($row.mode -cne 'auto'){continue}
+    $contextRows=@(foreach($row in $native.mouseContexts){
         $ms=Get-LogUtcMs $row.time $bias
         if($null -eq $ms){continue}
         @{utcMs=$ms;row=$row}
     })
+    $autoRows=@($contextRows | Where-Object {$_.row.mode -ceq 'auto'})
     $rows=@($autoRows | Where-Object {$_.row.backend -ceq $session.backend})
     # The Auto prompt is acknowledged after the switch. Only game and return
     # prompts are acknowledged before the foreground transition.
@@ -407,10 +435,11 @@ if($handoffScenario){
 if(($gameScenario -or $handoffScenario) -and $session.backend -ceq 'ymcc'){
     $sameCollection=$observation.rawCollections.phases.$finalPhase.comparedToBeforeOff -ceq 'SAME_WINDOWS_COLLECTION_OBSERVED'
     $result.desktopExternalInput=[ordered]@{
-        initial=Read-DesktopExternalInput $auto $report $before $after $sameCollection
+        initial=Read-DesktopExternalInput $auto $report $before $after $sameCollection $contextRows $autoStart $offsetLow $offsetHigh
     }
     if($gameScenario){
-        $result.desktopExternalInput.returned=Read-DesktopExternalInput $observation.phases.'desktop-return' $returnReport $before $after $sameCollection
+        $result.desktopExternalInput.returned=Read-DesktopExternalInput $desktop $returnReport $before $after $sameCollection `
+            $contextRows $desktop.modeAcknowledgedTick $offsetLow $offsetHigh
     }
 }
 $result | ConvertTo-Json -Depth 10
