@@ -26,6 +26,9 @@ const cancelButton = ref<HTMLElement>();
 const dialog = ref<HTMLElement>();
 const feedback = createPopupKeyFeedback();
 const layer = ref<0|1>(0);
+const layerSwitchAction=22;
+const alternateActions=mouseActions.filter(action=>action.value!==layerSwitchAction);
+const lockedSwitchOption=[{value:layerSwitchAction,label:'切层键'}];
 type SliderField = 'speed'|'deadzone';
 type SliderDraft = {field:SliderField; input:HTMLInputElement; panel:HTMLElement; profile:DesktopMouseProfile; power:string; value:number};
 const sliderDraft = shallowRef<SliderDraft>();
@@ -139,18 +142,26 @@ function back(event:Event){
   event.preventDefault();
   if(!busy.value)close(event instanceof KeyboardEvent?captureKeyFeedbackActivationPower(event):captureKeyFeedbackGamepadPower());
 }
-function buttonValue(index:number){return draft.value?.[layer.value?'alternate':'buttons'][index]??0;}
-function changeButton(index:number,value:string|number){if(draft.value)draft.value[layer.value?'alternate':'buttons'][index]=Number(value);}
+const hasAlternateLayer=computed(()=>draft.value?.buttons.includes(layerSwitchAction)??false);
+function lockedLayerSwitch(index:number){return layer.value===1&&draft.value?.buttons[index]===layerSwitchAction;}
+function buttonOptions(index:number){return lockedLayerSwitch(index)?lockedSwitchOption:layer.value?alternateActions:mouseActions;}
+function buttonValue(index:number){return lockedLayerSwitch(index)?layerSwitchAction:draft.value?.[layer.value?'alternate':'buttons'][index]??0;}
+function changeButton(index:number,value:string|number){
+  if(!draft.value||props.disabled||busy.value||!scopeCurrent()||lockedLayerSwitch(index))return;
+  const action=Number(value);
+  if(!buttonOptions(index).some(option=>option.value===action))return;
+  draft.value[layer.value?'alternate':'buttons'][index]=action;
+}
 function selectLayer(value:0|1,event:MouseEvent){
-  if(!draft.value||busy.value||(value===1&&!draft.value.buttons.includes(22)))return;
+  if(!draft.value||busy.value||(value===1&&!hasAlternateLayer.value))return;
   feedbackOnChange(event,'InnerTabs',value,()=>layer.value,()=>{layer.value=value;});
 }
 async function applyDraft(event:MouseEvent){
   const opened=draft.value,expected=draftBase;
   if(!opened||!expected||props.disabled||busy.value)return;
   retireSlider();
+  if(sameProfile(opened,expected)){close();return;}
   const profile={...clone(opened),preset:2};
-  if(sameProfile(profile,expected)){close();return;}
   const origin=captureKeyFeedbackPopupActivation(event);
   if(!await save(profile,expected)||draft.value!==opened)return;
   const panel=dialog.value;
@@ -278,12 +289,12 @@ onBeforeUnmount(()=>{
         <div class="editor-body">
           <div class="layers" role="group" aria-label="按键层">
             <button type="button" :aria-pressed="layer===0" :disabled="busy" data-key-feedback-own-cue @click="selectLayer(0,$event)">主键层</button>
-            <button type="button" :aria-pressed="layer===1" :disabled="busy || !draft.buttons.includes(22)" data-key-feedback-own-cue @click="selectLayer(1,$event)">次键层</button>
+            <button type="button" :aria-pressed="layer===1" :disabled="busy || !hasAlternateLayer" data-key-feedback-own-cue @click="selectLayer(1,$event)">次键层</button>
           </div>
           <div class="controller">
             <div class="bindings" v-for="(column,index) in [left,right]" :key="index" :class="index?'right':'left'">
               <div v-for="k in column" :key="k" class="binding"><img :src="asset(mouseButtons[k][1])" :alt="mouseButtons[k][0]" />
-                <Dropdown :model-value="buttonValue(k)" :options="layer?mouseActions.slice(0,-1):mouseActions" :aria-label="mouseButtons[k][0]" :disabled="busy || !!(layer && draft.buttons[k]===22)" @change="changeButton(k,$event)" />
+                <Dropdown :model-value="buttonValue(k)" :options="buttonOptions(k)" :aria-label="mouseButtons[k][0]" :disabled="busy || lockedLayerSwitch(k)" @change="changeButton(k,$event)" />
               </div>
             </div>
             <img class="outline" src="/controller-diagrams/xbox.svg" alt="Xbox 手柄示意图" />
@@ -295,7 +306,7 @@ onBeforeUnmount(()=>{
                 <Dropdown :model-value="draft[group.stick]" :options="mouseSticks" :aria-label="group.name" :disabled="busy || !!layer" @change="draft[group.stick]=Number($event)" />
               </div>
               <div v-for="k in group.buttons" :key="k" class="binding"><img :src="asset(mouseButtons[k][1])" :alt="mouseButtons[k][0]" />
-                <Dropdown :model-value="buttonValue(k)" :options="layer?mouseActions.slice(0,-1):mouseActions" :aria-label="mouseButtons[k][0]" :disabled="busy || !!(layer && draft.buttons[k]===22)" @change="changeButton(k,$event)" />
+                <Dropdown :model-value="buttonValue(k)" :options="buttonOptions(k)" :aria-label="mouseButtons[k][0]" :disabled="busy || lockedLayerSwitch(k)" @change="changeButton(k,$event)" />
               </div>
             </section>
           </div>

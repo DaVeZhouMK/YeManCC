@@ -22,10 +22,10 @@ const presets=JSON.parse(execFileSync(presetTool,['--presets'],{encoding:'utf8'}
 const mock={
   '@/router':`export const ROUTES=[];`,
   '@/bridge/ipc':`export const isNativeRuntime=true;export const getLastGamepadState=()=>null;export const on=(name,callback)=>{const listener=e=>callback(e.detail);window.addEventListener('fixture:'+name,listener);return ()=>window.removeEventListener('fixture:'+name,listener);};export const emitNativeEvent=(name,value)=>{if(name==='keyFeedback.sound')window.sounds.push(value);};export const invoke=async(method,args)=>window.mock(method,args);`,
-  '@/bridge/yeman':`export const summonGet=async()=>({mouseBackend:'ymcc'});export const oemKeysGet=async()=>({keys:[]});export const summonSet=async()=>({});`,
+  '@/bridge/yeman':`export const summonGet=async()=>({mouseBackend:'ymcc'});export const oemKeysGet=async()=>({keys:[]});export const summonSet=async()=>({});export const syncSummonShortcutRules=summonGet;`,
   '@/bridge/api':`export const dialog={};export const keyboard={};export const windowApi={controllerEditorWidth:(owner,enabled,scale)=>window.mock('window.controllerEditorWidth',{owner,enabled,scale})};`,
   '@/bridge/gameproc':`export const getMouseModeState=async()=>window.mock('mouseMode.get');export const setMouseModePolicy=async mode=>window.mock('mouseMode.setPolicy',{mode});export const setMouseBackend=async backend=>window.mock('mouseMode.setBackend',{backend});`,
-  '@/bridge/settingsRepository':`export const loadSettings=async()=>({});export const compareAndSwapInputSettings=async()=>({});`,
+  '@/bridge/settingsRepository':`export const loadSettings=async()=>({});export const compareAndSwapInputSettings=async()=>({});export const getSettingsRecoveryState=()=>({status:'ready',persisted:true,source:'main'});`,
   '@/bridge/controllerShortcutStorage':`export function preserveControllerShortcutRecords(){}`,
   '@/bridge/bootModeSharedShortcuts':`export function globalShortcutContainer(){};export function effectiveShortcutContainer(){};export function hasModeShortcutOverride(){};export function hasStoredGlobalShortcuts(){}`,
   '@/components/GamepadVisualizer.vue':`export default {render(){return null}};`,
@@ -162,6 +162,43 @@ try{
     assert.equal(await black.getByText('notepad.exe',{exact:true}).count(),0,'Saving to whitelist moves the shared entry out of blacklist');
     await page.close();
     console.log('YMCC_MOUSE_SHARED_RULES=PASS');
+  }
+  if(!retryOnly&&!rangesOnly){
+    const page=await browser.newPage({viewport:{width:1280,height:720},hasTouch:true});
+    const errors=[];page.on('pageerror',error=>errors.push(error.message));
+    await page.goto(`http://127.0.0.1:${server.address().port}`);
+    const trigger=page.getByRole('button',{name:'编辑配置',exact:true});
+    const modal=page.getByRole('dialog',{name:'编辑 YMCC 鼠标配置'});
+    const save=modal.getByRole('button',{name:'保存配置'});
+    const primary=modal.getByRole('button',{name:'主键层'}),secondary=modal.getByRole('button',{name:'次键层'});
+    const a=modal.getByRole('button',{name:'A',exact:true}),view=modal.getByRole('button',{name:'视图',exact:true});
+    const pad=action=>page.evaluate(action=>window.pad(action,[3,2,10]),action);
+    const writes=()=>page.evaluate(()=>window.writes);
+    await trigger.tap();await save.tap();await modal.waitFor({state:'detached'});
+    assert.deepEqual(await writes(),[],'An unchanged built-in preset must never become custom');
+    assert.equal(await page.getByRole('button',{name:'鼠标配置',exact:true}).innerText(),'JoyXoff 风格');
+    const bindA=async action=>{
+      await a.focus();await pad('confirm');
+      const item=page.getByRole('option',{name:action,exact:true});
+      await item.focus();await pad('confirm');
+      await page.getByRole('listbox').waitFor({state:'detached'});
+    };
+    await trigger.tap();await bindA('鼠标中键');await secondary.tap();
+    assert(await view.isDisabled());assert.equal(await view.innerText(),'切层键');
+    await bindA('Tab');await modal.getByRole('button',{name:'返回',exact:true}).tap();
+    await modal.waitFor({state:'detached'});
+    assert.deepEqual(await writes(),[],'Abandoning two edited banks never saves');
+    await trigger.tap();assert.equal(await a.innerText(),'鼠标左键');
+    await secondary.tap();assert.equal(await a.innerText(),'Enter');await primary.tap();
+    await bindA('鼠标中键');await secondary.tap();await bindA('Tab');await save.tap();
+    await modal.waitFor({state:'detached'});
+    const result=await writes();
+    assert.deepEqual(result,[{...presets[0],preset:2,buttons:presets[0].buttons.map((n,i)=>i===0?3:n),
+      alternate:presets[0].alternate.map((n,i)=>i===0?18:n)}],'Saving commits only the edited actions in their respective banks');
+    await trigger.tap();assert.equal(await a.innerText(),'鼠标中键');
+    await secondary.tap();assert.equal(await a.innerText(),'Tab');
+    assert.deepEqual(errors,[]);await page.close();
+    console.log('YMCC_MOUSE_BUTTON_EDIT=PASS');
   }
   if(!retryOnly&&!rangesOnly)for(const height of [720,800]){
     const page=await browser.newPage({viewport:{width:1280,height},hasTouch:true});
