@@ -493,19 +493,21 @@ static unsigned desktopMouseLeaseChecks() {
     g_hardwareWriteGate=true;g_inputReady=true;g_powerGeneration=3;g_powerLifecycle=PowerLifecycle::Ready;
     g_desktopMouseBackendSelected=true;g_mousePolicyMode=1;
     enum class End { ProviderReturn, LifecycleYield, Exit, Uncovered, Suspend, OverlayBeforeProof, OverlayDuringProof,
-                     ReturnRetry, ReturnMissing, ReturnWhileSuspendPending, ReturnAtExit };
+                     ReturnRetry, ReturnMissing, ReturnWhileSuspendPending, ReturnAtExit, SourceArrives, SourceWithdrawn };
     for(const auto end:{End::ProviderReturn,End::LifecycleYield,End::Exit,End::Uncovered,
                        End::OverlayBeforeProof,End::OverlayDuringProof,End::ReturnRetry,End::ReturnMissing,
-                       End::ReturnWhileSuspendPending,End::ReturnAtExit,End::Suspend}){
+                       End::ReturnWhileSuspendPending,End::ReturnAtExit,End::SourceArrives,End::SourceWithdrawn,End::Suspend}){
         const bool recover=end!=End::Uncovered;
         const bool overlayCase=end==End::OverlayBeforeProof || end==End::OverlayDuringProof;
         const bool retryReturn=end==End::ReturnRetry || end==End::ReturnMissing ||
             end==End::ReturnWhileSuspendPending || end==End::ReturnAtExit;
+        const bool sourceRetry=end==End::SourceArrives || end==End::SourceWithdrawn;
         g_gpdPreHostFixtureTick+=1000000;
         std::vector<std::wstring> hidden{inherited};
         std::vector<std::string> forward,returned,filterReads;
         bool replacement=false,complete=true,uncovered=false,openInSnapshot=false,overlay=false,emptyInventory=false;
-        unsigned inventories=0,visibilityWrites=0;
+        unsigned inventories=0,visibilityWrites=0,sourceScans=0;
+        bool sourcePresent=!sourceRetry;
         auto& io=g_msiNativeForegroundTestIo;
         g_msiForegroundTestIo.locations=[&](const std::string& candidate){
             return candidate==root?std::vector<std::wstring>{L"PCIROOT(0)#USBROOT(0)#USB(1)"}:std::vector<std::wstring>{};
@@ -516,11 +518,12 @@ static unsigned desktopMouseLeaseChecks() {
             g_msiNativeForegroundObserverActive=true;
             io.ui=[&]{return overlay;};
         }
+        HidHidePhysicalIdentity source;source.resolved=true;source.vendorId=0x045e;source.productId=0x028e;
+        source.usagePage=1;source.usage=5;source.deviceInstanceId=original;
+        source.baseContainerDeviceInstanceId=root;source.baseContainerDevicePath="fixture-xusb-route";
         io.candidates=[&]{
-            HidHidePhysicalIdentity source;source.resolved=true;source.vendorId=0x045e;source.productId=0x028e;
-            source.usagePage=1;source.usage=5;source.deviceInstanceId=original;
-            source.baseContainerDeviceInstanceId=root;source.baseContainerDevicePath="fixture-xusb-route";
-            return std::vector{source};
+            ++sourceScans;
+            return sourcePresent?std::vector{source}:std::vector<HidHidePhysicalIdentity>{};
         };
         io.inventory=[&](const HidHidePhysicalIdentity&){
             ++inventories;
@@ -550,7 +553,8 @@ static unsigned desktopMouseLeaseChecks() {
             (lease.cycleForRestore?returned:forward).push_back(source.deviceInstanceId);return 0;
         };
         io.xusbRefresh=[&](const HidHidePhysicalIdentity& source,const std::wstring&){
-            (lease.cycleForRestore?returned:forward).push_back(source.deviceInstanceId);return lease.cycleForRestore?0:1;
+            (lease.cycleForRestore?returned:forward).push_back(source.deviceInstanceId);
+            return lease.cycleForRestore||sourceRetry?0:1;
         };
         io.poll=[] {return 0;};
         io.desktopFilterPresence=[&](const std::string& path){
@@ -590,6 +594,36 @@ static unsigned desktopMouseLeaseChecks() {
             nativeDesktopMouseSetRequest({});
             io.durableHide={};
             desktopMouseFixtureWindow=reinterpret_cast<HWND>(std::uintptr_t{1});
+        }
+        if(sourceRetry){
+            nativeDesktopMouseSetRequest(request);runOne();
+            const auto missingDue=g_desktopRefreshProofDue.load();
+            need("an empty source scan arms a fallback without writing HidHide",
+                missingDue>g_gpdPreHostFixtureTick && lease.desktopMouse==request && !lease.active &&
+                sourceScans==1 && !visibilityWrites && forward.empty());
+            if(end==End::SourceArrives){
+                sourcePresent=true;
+                msiNativeForegroundObserveSource(source,1);runOne();
+                need("same-route source arrival and fast refresh finish isolation before the old fallback",
+                    g_gpdPreHostFixtureTick<missingDue && lease.active && sourceScans==2 &&
+                    forward==std::vector<std::string>{original,root} && filterReads==forward &&
+                    !g_desktopRefreshProofDue && g_nativeDesktopMouseRefreshed.load()==request);
+                need("source recovery still requires a fresh provider sample",!nativeDesktopMouseClaimOutput());
+                request->input=NativeDesktopMouseRequest::kFresh;
+                need("the first fresh sample claims the recovered source",nativeDesktopMouseClaimOutput());
+                nativeDesktopMouseReturn();runOne();
+            }else{
+                nativeDesktopMouseReturn();runOne();
+                need("withdrawing a parked source cancels its own fallback without reading devices",
+                    !g_desktopRefreshProofDue && sourceScans==1 && !visibilityWrites && forward.empty());
+            }
+            g_gpdPreHostFixtureTick=missingDue;
+            msiNativeForegroundMaintenance();
+            need("discarded source fallback queues no work at its old deadline",
+                !lease.active && hidden==std::vector<std::wstring>{inherited} && g_inputHostLifecycleWorkQueue.empty());
+            desktopMouseFixtureWindow=nullptr;
+            g_msiNativeForegroundTestIo={};g_msiForegroundTestIo={};
+            continue;
         }
         nativeDesktopMouseSetRequest(request);runOne();
         need("one lease hides initial HID and XUSB and waits for its original XUSB helper",

@@ -2749,6 +2749,14 @@ static void msiNativeForegroundHandleWork(const MsiNativeForegroundReadyWork* re
     if(!msiNativeForegroundReadyWorkAdmitted(ready))return;
     auto& s=g_msiNativeForegroundLease;
     if(s.coldReturnCycle)return; // only its original request may progress it
+    if(!s.active && s.desktopMouse){
+        // A consumed or withdrawn source fallback must not gate the new
+        // visibility proof when both device refresh helpers finish quickly.
+        auto due=s.desktopMouse->sourceRetryDue;
+        if(due && (s.desktopMouse->sourceRetrySpent ||
+            g_nativeDesktopMouseRequest.load(std::memory_order_acquire)!=s.desktopMouse))
+            (void)g_desktopRefreshProofDue.compare_exchange_strong(due,0,std::memory_order_acq_rel);
+    }
     const auto suspendSerial=g_sharedPowerSuspendSerial.load(std::memory_order_acquire);
     std::shared_ptr<const NativeDesktopMouseRequest> desktop;
     auto facts=msiNativeForegroundFacts(&desktop);
