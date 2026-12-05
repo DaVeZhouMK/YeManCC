@@ -27,6 +27,8 @@ static std::deque<InputHostLifecycleWork> g_inputHostLifecycleWorkQueue,g_inputH
 static std::atomic<bool> ymccHeld{false},joyRunning{false},failUp{false},failStop{false};
 static std::atomic<unsigned> attempts{0},observedReturns{0};
 static std::atomic<bool> ymccEmitting{false},returnedWhileEmitting{false},keptFailureOnReturn{false};
+static bool steamDeckBlocked=false,g_desktopMouseOwnsJoyHandoff=false;
+static bool mouseModeSteamDeckBlocked(){return steamDeckBlocked;}
 static void (*afterDisarm)()=nullptr;
 static bool desktopMouseDisarm(){ymccEmitting=false;if(afterDisarm)afterDisarm();if(failUp.load())return false;ymccHeld=false;return true;}
 static void nativeDesktopMouseReturn(bool keepFailure=false){
@@ -266,8 +268,6 @@ static void testNativeStopReturnsWithPendingUp(){
         failUp=false;ymccHeld=false;joyRunning=false;
     }
 }
-static bool steamDeckBlocked=false;
-static bool mouseModeSteamDeckBlocked(){return steamDeckBlocked;}
 static json mouseModeSteamDeckState(bool){return {{"provider","steam"}};}
 static json settleEnable(const std::string& backend,const std::shared_ptr<const NativeDesktopMouseRequest>& exclusiveClaim,
         const std::function<bool()>& stillValid,bool exclusiveFeedUnchanged=false,bool joyEnableUnchanged=false){
@@ -1552,6 +1552,68 @@ static void testClaimOutput(){
         g_nativeDesktopMouseRequest.store({});g_nativeDesktopMouseRefreshed.store({});
     }
 }
+static void testPostApplyFocusReturn(bool rejectedUp,bool rejectedJoy){
+    Context desktop;
+    desktop.desktopOnly=desktop.exclusiveDesktop=desktop.desktopDeckKnown=true;
+    desktop.exclusiveInput=2;desktop.identityKnown=desktop.desktop=true;desktop.window=1;
+    const auto before=observedReturns.load();
+    auto claim=std::make_shared<NativeDesktopMouseRequest>();
+    claim->input=NativeDesktopMouseRequest::kOutputClaimed;
+    g_nativeDesktopMouseRequest=claim;
+    std::atomic<bool> game{false},returnedInRelease{false},releaseFailed{false};
+    std::atomic<unsigned> done{0};
+    Runtime worker;
+    Deps deps;
+    deps.observe=[&]{
+        auto context=desktop;
+        if(game){context.window=2;context.game=true;context.desktop=false;}
+        return context;
+    };
+    deps.apply=[&](bool on,const auto& valid){
+        if(on&&valid()){
+            ymccEmitting=ymccHeld=true;failUp=rejectedUp;failStop=rejectedJoy;
+            // The game takes focus after provider IO, before the worker rechecks.
+            game=true;
+        }
+        return Json{{"ok",true},{"on",on},{"stateKnown",true},{"backend","ymcc"}};
+    };
+    deps.release=[&]{
+        const auto receipt=mousePolicyRelease();
+        returnedInRelease=observedReturns==before+1&&!returnedWhileEmitting;
+        releaseFailed=!receipt.value("ok",true)&&!receipt.value("stateKnown",true);
+        ++done;return receipt;
+    };
+    worker.start(std::move(deps),Mode::Auto);
+    need(until([&]{return done.load()!=0;}),"a game identified after provider IO enters the real fallback release");
+    worker.stop();
+    need(done==1&&returnedInRelease,"post-apply game yield returns physical input before any later policy pass");
+    need(releaseFailed==(rejectedUp||rejectedJoy)&&!ymccEmitting&&ymccHeld==rejectedUp,
+        "fallback return keeps its truthful cleanup receipt and closes output");
+    g_nativeDesktopMouseRequest={};ymccHeld=failUp=failStop=false;
+}
+static void testFallbackReturnBoundaries(){
+    for(unsigned route:{0u,1u,2u,3u,4u}){
+        auto claim=std::make_shared<NativeDesktopMouseRequest>();
+        claim->input=NativeDesktopMouseRequest::kOutputClaimed;
+        if(route==2)claim->reader=L"legacy";
+        g_nativeDesktopMouseRequest=claim;
+        steamDeckBlocked=route==0;g_desktopMouseOwnsJoyHandoff=route==3;
+        if(route==1)g_desktopMouseTakeover.setOwned(true);
+        if(route==4)afterDisarm=+[]{g_desktopMouseTakeover.setOwned(true);};
+        const auto before=observedReturns.load();
+        ymccEmitting=ymccHeld=failUp=true;
+        const auto rejected=mousePolicyRelease();
+        need(!rejected.value("ok",true)&&observedReturns==before&&!ymccEmitting,
+            "Steam, virtual, legacy and in-flight handoff do not allow early physical return");
+        if(route==1)need(g_desktopMouseTakeover.view().pending(),"failed release cannot acknowledge a virtual source");
+        failUp=false;afterDisarm=nullptr;
+        const auto settled=mousePolicyRelease();
+        need(settled.value("ok",false)&&observedReturns==before+1&&!g_desktopMouseTakeover.view().pending(),
+            "the existing return and takeover proceed after both provider stops");
+        g_desktopMouseTakeover.setOwned(false);steamDeckBlocked=g_desktopMouseOwnsJoyHandoff=false;
+    }
+    g_nativeDesktopMouseRequest={};
+}
 static void testRelease(bool joy,bool steam){
     const auto originalReturns=observedReturns.load();attempts=0;
     Runtime worker;
@@ -1607,6 +1669,8 @@ int main(){try{
     testJoyUnknownReadbackDuringPendingFocus(false);testJoyUnknownReadbackDuringPendingFocus(true);
     testNativeStopReturnsWithPendingUp();
     testStaleEnableReturnsWithPendingUp();
+    for(bool up:{true,false})for(bool joy:{false,true})testPostApplyFocusReturn(up,joy);
+    testFallbackReturnBoundaries();
     mousePresentationFixture::test();
     focusIdentityFixture::test();
     testColdAutoFocus();

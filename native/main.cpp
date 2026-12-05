@@ -72123,8 +72123,14 @@ static json mousePolicyRelease() {
     std::lock_guard lock(g_mouseModeMx);
     const auto takeover=g_desktopMouseTakeover.view();
     const bool nativeStopped=desktopMouseDisarm();
+    const auto request=g_nativeDesktopMouseRequest.load(std::memory_order_acquire);
+    // A stale ordinary enable can reach this fallback after provider IO.
+    // Once output is disarmed, unrelated release debt must not hold its pad.
+    const bool returnBuiltin=request&&request->reader.empty()&&!g_desktopMouseOwnsJoyHandoff&&
+        !takeover.owned()&&!mouseModeSteamDeckBlocked()&&!g_desktopMouseTakeover.view().owned();
+    if(returnBuiltin)nativeDesktopMouseReturn();
     const auto joy=ymcc::mouseProcess::set(JOYXOFF_EXE,false,&ymcc::processEfficiency::createProcess);
-    if(nativeStopped&&joy.ok)nativeDesktopMouseReturn();
+    if(!returnBuiltin&&nativeStopped&&joy.ok)nativeDesktopMouseReturn();
     // Exit has no later policy retry. Attempt retirement even if another release failed.
     const bool legacyStopped=retireLegacyGamebarMouse();
     const bool released=joy.ok&&nativeStopped&&legacyStopped;
