@@ -224,6 +224,7 @@ struct MsiNativeForegroundTestIo {
     std::function<bool(const std::string&,const std::string&)> coldPathProven;
     std::function<bool(const std::string&,const std::string&)> handoffPathProven;
     std::function<bool()> inventoryComplete;
+    std::function<ymcc::controller::deviceStack::HidHidePresence(const std::string&)> desktopFilterPresence;
     std::function<int(const HidHidePhysicalIdentity&,const std::wstring&)> gameRefresh;
     std::function<int(const HidHidePhysicalIdentity&,const std::wstring&)> xusbRefresh;
     std::function<bool(HANDLE,HidHidePhysicalIdentity&,uint64_t&)> arrivalSource;
@@ -2485,7 +2486,12 @@ static const char* nativeDesktopMouseFilterStackFailure(const std::vector<Native
     using namespace ymcc::controller::deviceStack;
     RawBudget budget;
     for(const auto& target:targets){
-        const auto presence=readHidHidePresence(target.source.deviceInstanceId,budget);
+        const auto& path=target.source.deviceInstanceId;
+        const auto presence=
+#ifdef YMCC_MSI_FOREGROUND_ISOLATION_TEST
+            g_msiNativeForegroundTestIo.desktopFilterPresence?g_msiNativeForegroundTestIo.desktopFilterPresence(path):
+#endif
+            readHidHidePresence(path,budget);
         if(presence==HidHidePresence::NotListed)return "desktop-filter-stack-missing";
         if(presence!=HidHidePresence::Listed)return "desktop-filter-stack-unverified";
     }

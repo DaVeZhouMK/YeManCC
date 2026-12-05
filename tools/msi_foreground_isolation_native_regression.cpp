@@ -444,10 +444,146 @@ static std::pair<unsigned,unsigned> pauseMaskOnlyLogRegression() {
     return {cases,failures};
 }
 
+static unsigned desktopMouseLeaseChecks() {
+    unsigned checks=0;
+    const auto need=[&](const char* name,bool ok){
+        if(!ok)throw std::runtime_error(name);
+        ++checks;std::cout<<"PASS desktop mouse: "<<name<<'\n';
+    };
+    const std::string root="USB\\VID_045E&PID_028E\\7&2EA17D0F&0&1";
+    const std::string original="HID\\VID_045E&PID_028E&IG_02\\FIXTURE";
+    const std::string late="HID\\VID_045E&PID_028E&IG_03\\FIXTURE";
+    const std::string other="HID\\VID_045E&PID_028E&IG_04\\FIXTURE";
+    const std::wstring inherited=L"HID\\EXTERNAL-HIDDEN";
+    auto& lease=g_msiNativeForegroundLease;
+    const auto runOne=[&]{
+        {
+            std::lock_guard lock(g_inputHostLifecycleWorkMx);
+            need("one native foreground lifecycle item is queued",g_inputHostLifecycleWorkQueue.size()==1 &&
+                 g_inputHostLifecycleWorkQueue.front().reason=="msi-native-foreground");
+            g_inputHostLifecycleWorkQueue.pop_front();
+            g_inputHostLifecycleWorkRequested=false;
+        }
+        msiNativeForegroundHandleWork();
+    };
+    // These cases run no application startup. The production lease, visibility
+    // fence, queue, terminal poll and provider claim consume inert device facts.
+    g_machineIdentity.family=YmccFamily::Gpd;
+    g_machineIdentity.manufacturer="GPD";g_machineIdentity.product="G1618-05";
+    g_machineIdentity.deviceClass="HandheldCompanion.Devices.GPDWin5";g_machineIdentity.resolved=true;
+    g_realStickTest.enabled=true;g_realStickTest.virtualTargetEnabled=false;g_realStickTest.virtualTargetPersona="disabled";
+    g_hardwareWriteGate=true;g_inputReady=true;g_powerGeneration=3;g_powerLifecycle=PowerLifecycle::Ready;
+    g_desktopMouseBackendSelected=true;g_mousePolicyMode=1;
+    for(const bool recover:{true,false}){
+        g_gpdPreHostFixtureTick+=1000000;
+        std::vector<std::wstring> hidden{inherited};
+        std::vector<std::string> forward,returned,filterReads;
+        bool replacement=false,complete=true,uncovered=false;
+        unsigned inventories=0;
+        auto& io=g_msiNativeForegroundTestIo;
+        g_msiForegroundTestIo.locations=[&](const std::string& candidate){
+            return candidate==root?std::vector<std::wstring>{L"PCIROOT(0)#USBROOT(0)#USB(1)"}:std::vector<std::wstring>{};
+        };
+        io.coldReturn=[](const char*){return true;};
+        io.candidates=[&]{
+            HidHidePhysicalIdentity source;source.resolved=true;source.vendorId=0x045e;source.productId=0x028e;
+            source.usagePage=1;source.usage=5;source.deviceInstanceId=original;
+            source.baseContainerDeviceInstanceId=root;source.baseContainerDevicePath="fixture-xusb-route";
+            return std::vector{source};
+        };
+        io.inventory=[&](const HidHidePhysicalIdentity&){
+            ++inventories;
+            HidHideInterfaceRecord item;item.instanceId=replacement?late:original;item.baseContainerDeviceInstanceId=root;
+            item.vendorId=0x045e;item.productId=0x028e;item.usagePage=1;item.usage=5;
+            std::vector rows{item};if(uncovered){item.instanceId=other;rows.push_back(item);}return rows;
+        };
+        io.inventoryComplete=[&]{return complete;};
+        io.xusbInventory=[&](const HidHidePhysicalIdentity&){
+            ymcc::msi::NativeForegroundXusbInterface endpoint;endpoint.activeInterface=endpoint.ancestorMatched=true;
+            endpoint.instanceId=endpoint.ancestorRoot=root;
+            MsiNativeForegroundXusbInventory result;result.complete=true;result.interfaces={endpoint};return result;
+        };
+        io.snapshot=[&](HidHideVisibilitySnapshot& state){
+            state.valid=state.cloaking=true;state.inverseRaw="off";state.hidden=hidden;
+            state.applications={hidHideCurrentModulePath()};return true;
+        };
+        io.visibility=[&](const std::wstring& path,bool hide){
+            if(hide)hidden.push_back(path);else std::erase(hidden,path);return true;
+        };
+        io.cloak=[](bool){throw std::runtime_error("unexpected cloak write");return false;};
+        io.cycle=[](const auto&,const auto&,bool){throw std::runtime_error("unexpected port helper");return 2;};
+        io.gameRefresh=[&](const HidHidePhysicalIdentity& source,const std::wstring&){
+            (lease.cycleForRestore?returned:forward).push_back(source.deviceInstanceId);return 0;
+        };
+        io.xusbRefresh=[&](const HidHidePhysicalIdentity& source,const std::wstring&){
+            (lease.cycleForRestore?returned:forward).push_back(source.deviceInstanceId);return lease.cycleForRestore?0:1;
+        };
+        io.poll=[] {return 0;};
+        io.desktopFilterPresence=[&](const std::string& path){
+            filterReads.push_back(path);return ymcc::controller::deviceStack::HidHidePresence::Listed;
+        };
+
+        auto request=std::make_shared<NativeDesktopMouseRequest>();
+        request->route=L"fixture-xusb-route";request->mode=1;request->started=g_gpdPreHostFixtureTick;
+        request->power=currentPowerGeneration();request->suspend=g_sharedPowerSuspendSerial.load();
+        request->focus=g_desktopMouseFocusEpoch.load();request->boundary=g_desktopMouseSafety.load();
+        nativeDesktopMouseSetRequest(request);runOne();
+        need("one lease hides initial HID and XUSB and waits for its original XUSB helper",
+            lease.desktopMouse==request && lease.active && g_msiNativeForegroundCyclePending &&
+            forward==std::vector<std::string>{original,root} && returned.empty() && hidden.size()==3);
+
+        replacement=true;nativeDesktopMouseNoteTopologyChange();
+        msiNativeForegroundMaintenance();runOne();
+        need("the replaced HID joins the existing lease without a second root refresh",
+            lease.desktopMouse==request && lease.refreshSeriesActive && lease.nextRefreshTarget==2 &&
+            lease.refreshTargets.size()==3 && hidden.size()==4 && returned.empty());
+        nativeDesktopMouseNoteTopologyChange();complete=false;runOne();
+        const auto due=g_desktopRefreshProofDue.load();
+        need("incomplete late inventory keeps the same lease without admitting pointer output",
+            due>g_gpdPreHostFixtureTick && lease.active && lease.nextRefreshTarget==2 && returned.empty() &&
+            !g_nativeDesktopMouseRefreshed.load() && !nativeDesktopMouseClaimOutput());
+
+        const auto observed=inventories;
+        // An incidental focus epoch (with no provider stop) and an early wake
+        // must not turn a topology wait into a new claim or another read.
+        ++g_desktopMouseFocusEpoch;
+        g_gpdPreHostFixtureTick=due-1;
+        msiNativeForegroundMaintenance();
+        need("no scheduled work before the deadline",g_inputHostLifecycleWorkQueue.empty());
+        (void)inputHostQueueLifecycleWork("msi-native-foreground");runOne();
+        need("incidental work does not consume the one recheck",inventories==observed && lease.desktopMouse==request);
+        complete=true;uncovered=!recover;g_gpdPreHostFixtureTick=due;
+        msiNativeForegroundMaintenance();runOne();
+        if(recover){
+            need("scheduled work refreshes only the queued HID and publishes verified topology",
+                forward==std::vector<std::string>{original,root,late} && returned.empty() &&
+                g_desktopRefreshProofDue==0 && g_nativeDesktopMouseRefreshed.load()==request &&
+                filterReads==std::vector<std::string>{late,root} && request->startupTopologyReady());
+            need("configuration alone cannot claim output",!nativeDesktopMouseClaimOutput());
+            // Supply the Fresh boundary from the existing sampler without
+            // polling a real controller or injecting pointer events.
+            request->input=NativeDesktopMouseRequest::kFresh;
+            need("fresh sample boundary now permits actual provider claim",nativeDesktopMouseClaimOutput());
+            nativeDesktopMouseReturn();runOne();
+        }else{
+            need("a verified extra interface blocks the late helper and never claims input",
+                forward==std::vector<std::string>{original,root} && filterReads.empty() && !nativeDesktopMouseClaimOutput());
+            nativeDesktopMouseReturn();runOne();
+        }
+        need("ordinary return preserves inherited filtering and retires the same lease",
+            !lease.active && hidden==std::vector<std::wstring>{inherited} && !g_nativeDesktopMouseRefreshed.load() &&
+            g_desktopRefreshProofDue==0 && !(g_nativeDesktopMouseVisibilityEpoch.load()&1) &&
+            std::count(returned.begin(),returned.end(),root)==1);
+        g_msiNativeForegroundTestIo={};g_msiForegroundTestIo={};
+    }
+    return checks;
+}
+
 int wmain(int argc,wchar_t** argv) {
     if(argc==2 && std::wstring(argv[1])==L"--gpd-terminal-inert-leaf")return 6;
     if(argc==2 && std::wstring(argv[1])==L"--gpd-return-inert-leaf-exit2")return 2;
-    if(argc!=2 && !(argc==3 && (std::wstring(argv[2])==L"--shield-mutation-probes" || std::wstring(argv[2])==L"--shield-priority-probes" || std::wstring(argv[2])==L"--shield-native-off-probes" || std::wstring(argv[2])==L"--native-visibility-write" || std::wstring(argv[2])==L"--native-handoff-cycle" || std::wstring(argv[2])==L"--native-handoff-before" || std::wstring(argv[2])==L"--native-handoff-partial-before"))) return 2;
+    const bool desktopMouseOnly=argc==3 && std::wstring(argv[2])==L"--desktop-mouse-lease";
+    if(!desktopMouseOnly && argc!=2 && !(argc==3 && (std::wstring(argv[2])==L"--shield-mutation-probes" || std::wstring(argv[2])==L"--shield-priority-probes" || std::wstring(argv[2])==L"--shield-native-off-probes" || std::wstring(argv[2])==L"--native-visibility-write" || std::wstring(argv[2])==L"--native-handoff-cycle" || std::wstring(argv[2])==L"--native-handoff-before" || std::wstring(argv[2])==L"--native-handoff-partial-before"))) return 2;
     const bool mutationProbesOnly=argc==3 && std::wstring(argv[2])==L"--shield-mutation-probes";
     const bool priorityProbesOnly=argc==3 && std::wstring(argv[2])==L"--shield-priority-probes";
     const bool nativeOffProbesOnly=argc==3 && std::wstring(argv[2])==L"--shield-native-off-probes";
@@ -455,6 +591,13 @@ int wmain(int argc,wchar_t** argv) {
     // The real logger uses app_data_dir(), not the input-data root. Keep every
     // offline receipt inside this fixture; never initialize a user app-data path.
     g_appDataDir=g_yemanccDataDir;
+    if(desktopMouseOnly){
+        try{
+            const auto checks=desktopMouseLeaseChecks();
+            std::cout<<"DESKTOP_MOUSE_NATIVE_LEASE checks="<<checks<<" failures=0 realHardwareAccess=false\n";
+            return 0;
+        }catch(const std::exception& e){std::cerr<<"DESKTOP_MOUSE_NATIVE_LEASE FAIL "<<e.what()<<'\n';return 3;}
+    }
     if(const char* selected=std::getenv("YMCC_GPD_PREHOST_WRITER_CASE")){
         if(argc!=3 || !priorityProbesOnly || !*selected)return 2;
         try{const auto result=msiNativeForegroundRegression(false,false,false,selected);return result.second?3:0;}

@@ -1,5 +1,5 @@
 [CmdletBinding()]
-param([string]$OutputRoot,[switch]$CompileProduction,[ValidateSet('All','Priority','NativeOff','NativeVisibility','NativeHandoff')][string]$CaseFilter='All',
+param([string]$OutputRoot,[switch]$CompileProduction,[ValidateSet('All','Priority','NativeOff','NativeVisibility','NativeHandoff','DesktopMouse')][string]$CaseFilter='All',
     [ValidateSet('Optimized','Unoptimized')][string]$BuildProfile='Optimized',[string[]]$PreHostWriterSelection=@('all'),[long]$DeadlineEpochMs=0)
 $ErrorActionPreference='Stop'
 $root=Split-Path -Parent $PSScriptRoot
@@ -268,6 +268,7 @@ if($CaseFilter -eq 'Priority'){$caseArguments=@('--shield-priority-probes')}
 if($CaseFilter -eq 'NativeOff'){$caseArguments=@('--shield-native-off-probes')}
 if($CaseFilter -eq 'NativeVisibility'){$caseArguments=@('--native-visibility-write')}
 if($CaseFilter -eq 'NativeHandoff'){$caseArguments=@('--native-handoff-cycle')}
+if($CaseFilter -eq 'DesktopMouse'){$caseArguments=@('--desktop-mouse-lease')}
 if($preHostWriter){
     $moduleGate=[IO.FileStream]::new((Join-Path $OutputRoot 'module-package.json'),[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::Read)
     try{$moduleBytes=[Text.UTF8Encoding]::new($false).GetBytes('{}');$moduleGate.Write($moduleBytes,0,$moduleBytes.Length);$moduleGate.Flush($true)}finally{$moduleGate.Dispose()}
