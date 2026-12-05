@@ -62,8 +62,11 @@ const identity=main.match(/^struct DesktopMouseFocusIdentity \{[\s\S]*?^\};/m)?.
 assert.ok(identity);
 const identityConsumer=extract(main,'desktopMouseObserveIdentity').code;
 assert.ok(observe.indexOf('desktopMouseRefreshGameProof(classified')<observe.indexOf('classified.desktopProofWaitUntil=now+remaining'));
-assert.ok(observe.includes('automatic&&desktopScoped&&rulesCurrent&&!classified.classificationKnown'));
-assert.ok(extract(main,'desktopMouseActiveRemainingMs').code.includes('desktopMouseGameProofRemaining('));
+assert.ok(observe.includes('compatibilityDesktop&&rulesCurrent&&!classified.classificationKnown'));
+assert.match(observe,/return automatic&&!desktopOnly&&game&&game->game.pid!=0/);
+assert.match(observe,/const bool async=automatic&&/);
+assert.doesNotMatch(extract(main,'desktopMouseAuthorityCurrent').code,/GameProof|desktopInventory|identityKnown/);
+assert.match(extract(main,'desktopMousePump').code,/desktopMouseDispatchUnbound\(e,frame\)/);
 const dispatch=extract(main,'inputHostRunQueuedLifecycleWork').code;
 assert.ok(dispatch.indexOf('inputHostDeferForDesktopMouse(reason,queuedReason)')>0);
 assert.ok(dispatch.indexOf('inputHostDeferForDesktopMouse(reason,queuedReason)')<dispatch.indexOf('inputHostStart()'));

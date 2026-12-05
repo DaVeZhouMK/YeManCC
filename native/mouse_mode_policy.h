@@ -89,11 +89,11 @@ struct Context {
 };
 struct Decision {bool on=false;const char* scene="unknown";const char* reason="foreground_unconfirmed";};
 inline bool awaitForeground(Mode m,const Context& c){
- return m!=Mode::Off&&c.foregroundPending&&c.exclusiveInput>=0&&!c.virtualController&&!c.steam&&!c.ymcc&&c.powerReady&&
+ return m==Mode::Auto&&!c.desktopOnly&&c.foregroundPending&&c.exclusiveInput>=0&&!c.virtualController&&!c.steam&&!c.ymcc&&c.powerReady&&
   !c.physicalDeck&&c.desktopDeckKnown&&!c.game&&!c.gameRunning&&!c.emulator&&!c.gameLibrary;
 }
 inline bool hasConfirmedGameRelease(const Context& c){
- return (c.gameRunning||(c.game&&c.identityKnown))&&c.powerReady&&!c.steam&&!c.ymcc&&!c.physicalDeck&&
+ return ((!c.desktopOnly&&c.gameRunning)||(c.game&&c.identityKnown))&&c.powerReady&&!c.steam&&!c.ymcc&&!c.physicalDeck&&
   !c.virtualController&&!c.virtualStopPending;
 }
 inline bool sameForegroundReleaseOwner(const Context& before,const Context& now){
@@ -134,14 +134,19 @@ inline Decision decide(Mode m,const Context& c){
  if(c.ymcc)return {false,"ymcc","ymcc_foreground_paused"};
  if(c.physicalDeck)return {false,"steam","physical_steamdeck"};
  if(!c.powerReady)return {false,"unknown","power_not_ready"};
+ if(c.exclusiveInput<0)return {false,"unknown","desktop_exclusive_input_lost"};
+ if(c.desktopScoped()&&!c.desktopDeckKnown)return {false,"unknown","desktop_input_owner_unconfirmed"};
+ if(m==Mode::On)return {true,"manual","manual_on"};
+ if(c.desktopOnly){
+  if(c.game&&c.identityKnown)return {false,"game","game_foreground"};
+  return {true,"desktop","desktop_foreground"};
+ }
  // A compatible provider can lack an isolation lease, but is still a desktop
  // mouse. Neither a manual enable nor a mouse whitelist can override a game.
  if(c.game||c.gameRunning)return {false,"game","game_foreground"};
  if(c.emulator)return {false,"emulator","emulator_foreground"};
  if(c.gameLibrary)return {false,"game-library","game_library_foreground"};
- if(exclusiveProviderStopping(c.exclusiveInput))return {false,"unknown","desktop_exclusive_input_lost"};
  if(c.desktopScoped()){
-  if(!c.desktopDeckKnown)return {false,"unknown","desktop_input_owner_unconfirmed"};
   if(!c.identityKnown||!c.classificationKnown)return {false,"unknown","game_classification_unconfirmed"};
   // An empty inventory does not classify a newly launched foreground app.
   if(!c.desktop)return {false,"non-desktop","desktop_surface_required"};
@@ -150,9 +155,7 @@ inline Decision decide(Mode m,const Context& c){
  if(!c.window)return {false,"unknown","foreground_unconfirmed"};
  if(!c.customRulesKnown)return {false,"unknown","mouse_rules_unavailable"};
  if(c.customRule<0)return {false,"blacklist","mouse_blacklist_foreground"};
- if(c.exclusiveInput<0)return {false,"unknown","desktop_exclusive_input_lost"};
  if(c.customRule>0)return {true,"desktop","mouse_whitelist_foreground"};
- if(m==Mode::On&&(c.desktop||(c.identityKnown&&!c.foregroundImage.empty())))return {true,"manual","manual_on"};
  if(c.desktop)return {true,"desktop","desktop_foreground"};
  // Preserve the legacy provider's default allow for ordinary applications.
  if(c.identityKnown&&!c.foregroundImage.empty())return {true,"desktop","non_game_foreground"};
@@ -282,7 +285,7 @@ class Runtime {
     }else {focusDue=std::chrono::steady_clock::time_point::max();focusExpired=false;}
    // Legacy providers retain their existing activation grace. YMCC can use it
    // only after retiring output, to avoid clearing the pointer continuation.
-    const bool nullForeground=m!=Mode::Off&&!context.foregroundPending&&!context.window&&!context.virtualController&&!context.steam&&!context.ymcc&&
+     const bool nullForeground=m==Mode::Auto&&!context.desktopOnly&&!context.foregroundPending&&!context.window&&!context.virtualController&&!context.steam&&!context.ymcc&&
       context.exclusiveInput>=0&&
       context.powerReady&&!context.game&&!context.gameRunning&&(!first||focusRetry);
    const bool retiredDesktop=nullForeground&&context.desktopOnly&&!context.ymcc&&context.powerReady&&
@@ -335,7 +338,8 @@ class Runtime {
    const auto d=decide(m,context);
    // A new unresolved HWND cannot extend the spent Auto grace. The stop
    // still re-observes its owner and cancels if an allowed desktop arrives.
-   const auto focusFence=m==Mode::Off||(!d.on&&(hasConfirmedGameRelease(context)||expiredAutoRelease))?0:focusRev;
+    const auto focusFence=(m!=Mode::Auto||context.virtualStopPending||(d.on&&context.desktopOnly)||
+      (!d.on&&(hasConfirmedGameRelease(context)||expiredAutoRelease)))?0:focusRev;
    const auto focusFresh=[&]{return !focusFence||focusRevision.load()==focusFence;};
    const auto expired=[&](Json result=Json::object()){
     guard->expired.store(true);clearRelease();clearMigration();confirmedState=Json::object();
@@ -390,8 +394,10 @@ class Runtime {
      if(m==Mode::Off){
       if(!sameExplicitOffRoute(context,live))return false;
       explicitOffFocusChanged=true;
-     }else if(d.on||(!sameConfirmedGameRelease(context,live)&&
-              !(expiredAutoRelease&&sameExpiredAutoRelease(context,live))))return false;
+      }else if(d.on){
+       if((m!=Mode::On&&!context.desktopOnly)||!sameForegroundReleaseOwner(context,live)||!decide(m,live).on)return false;
+      }else if(!sameConfirmedGameRelease(context,live)&&
+               !(expiredAutoRelease&&sameExpiredAutoRelease(context,live)))return false;
     }
     if((guard&&!guard->valid())||!revisionCurrent())return false;
     if(latest){

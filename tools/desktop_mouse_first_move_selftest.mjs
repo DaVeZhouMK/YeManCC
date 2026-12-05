@@ -11,7 +11,7 @@ const cursor=text.match(/^enum class DesktopCursor \{[^\r\n]+\};/m);
 assert.ok(cursor);
 const definitions=[extract(text,'DesktopCursorObservation','struct'),
   ...['desktopMouseCanBridgeFocus','desktopMouseWindowPermitted','desktopMouseShellChromeRoot','desktopMouseCursorVisibility',
-    'desktopMousePrepareCursorWake','desktopMousePopup','desktopMouseDispatchPendingFocus','desktopMouseDispatch']
+    'desktopMousePrepareCursorWake','desktopMousePopup','desktopMouseDispatchPendingFocus','desktopMouseDispatch','desktopMouseDispatchUnbound']
     .map(name=>extract(text,name))];
 fs.mkdirSync(out,{recursive:true});
 fs.writeFileSync(path.join(out,'consumer.inc'),[cursor[0],...definitions.map(x=>x.code)].join('\n'));

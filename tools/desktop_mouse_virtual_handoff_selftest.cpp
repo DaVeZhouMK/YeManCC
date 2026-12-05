@@ -425,7 +425,7 @@ static void testNoGameRenewalPublication(){
         const auto revocations=gameProofRevocations;
         nativeValveStoreObservation(game,&renewed);
         need(gameVerdictWakes==2&&lastWokenGameGeneration==game.generation&&
-            gameProofRevocations==revocations+(joy?0u:1u),"a confirmed game still wakes immediately and revokes YMCC input");
+            gameProofRevocations==revocations,"a game publication wakes policy but cannot revoke input without a foreground verdict");
     }
     testTick=oldTick;g_mousePolicyMode=0;g_desktopMouseFeeding=false;g_desktopMouseBackendSelected=false;
     g_gameValveObservation.store({});
@@ -517,7 +517,7 @@ static void testAutoForeground(bool joy,bool exclusive=true){
     deps.observe=[&]{std::lock_guard hold(lock);if(shared.foregroundPending)++pendingReads;return shared;};
     deps.apply=[&](bool on,const auto&){if(on)++starts;else ++stops;return receipt(on);};
     deps.release=[&]{++stops;return receipt(false);};
-    deps.retainConfirmedState=[&](const json&){std::lock_guard hold(lock);return joy||shared.window==1||rebinds.load()!=0;};
+    deps.retainConfirmedState=[](const json&){return true;};
     deps.desktopFocus=[&](const Context& c,const auto& current){
         if(!current()||c.window!=2)return FocusRebind::Rejected;
         ++rebinds;return FocusRebind::Rebound;
@@ -527,10 +527,10 @@ static void testAutoForeground(bool joy,bool exclusive=true){
     set(pending);need(until([&]{return pendingReads.load()!=0;}),"async identity pending was observed");
     set(ordinary);
     need(until([&]{return worker.state().value("foregroundWindow",std::string{})=="2";})&&
-        starts==1&&stops==0&&rebinds==(joy?0u:1u),"ordinary async focus retains either backend without new provider IO");
+        starts==1&&stops==0&&rebinds==0,"ordinary async focus retains either backend without new provider IO");
     const auto next=pendingReads.load()+1;
     set(pending);need(until([&]{return pendingReads.load()>=next;}),"second unresolved candidate was observed");
-    auto game=ordinary;game.foregroundPending=true;game.gameRunning=true;game.customRule=1;
+    auto game=ordinary;game.foregroundPending=joy;game.gameRunning=joy;game.game=!joy;game.customRule=1;
     set(game);
     need(until([&]{return worker.state().value("scene",std::string{})=="game";})&&starts==1&&stops==1,
         "confirmed game overrides pending foreground immediately for either backend");
@@ -560,13 +560,13 @@ static void testCompatibleDesktopAdmission(){
         need(decide(mode,joy).on && !joy.exclusiveDesktop && joy.exclusiveInput==0,
             "JoyXoff desktop policy admits without any isolation lease");
         auto stopped=joy;stopped.gameRunning=true;
-        need(!decide(mode,stopped).on,"confirmed game overrides the compatibility provider");
+        need(decide(mode,stopped).on==(mode==Mode::On),"game veto applies only to JoyXoff Auto");
         stopped=joy;stopped.powerReady=false;
         need(!decide(mode,stopped).on,"sleep stops the compatibility provider");
         stopped=joy;stopped.virtualController=true;
         need(!decide(mode,stopped).on,"virtual takeover stops the compatibility provider");
         stopped=joy;stopped.classificationKnown=false;
-        need(!decide(mode,stopped).on,"unknown desktop cannot cold-start the compatibility provider");
+        need(decide(mode,stopped).on==(mode==Mode::On),"JoyXoff manual On does not require classification");
     }
     need(!decide(Mode::Off,joy).on,"explicit Off stops the compatibility provider");
 }
@@ -719,12 +719,11 @@ static void testDesktopProviderGameBoundary(){
         for(const auto mode:{Mode::Auto,Mode::On}){
             need(decide(mode,desktop).on,"ordinary whitelisted desktop still starts");
             auto blocked=desktop;blocked.game=true;
-            need(!decide(mode,blocked).on&&std::string_view(decide(mode,blocked).scene)=="game",
-                "a confirmed game cannot be overridden by mouse whitelist or manual On");
+            need(decide(mode,blocked).on==(mode==Mode::On),"a confirmed foreground game stops Auto only");
             blocked=desktop;blocked.emulator=true;
-            need(!decide(mode,blocked).on,"an emulator cannot be overridden by mouse whitelist or manual On");
+            need(decide(mode,blocked).on==(desktopOnly||mode==Mode::On),"an emulator alone is not a YMCC foreground game verdict");
             blocked=desktop;blocked.gameLibrary=true;
-            need(!decide(mode,blocked).on,"a game library cannot be overridden by mouse whitelist or manual On");
+            need(decide(mode,blocked).on==(desktopOnly||mode==Mode::On),"a library alone is not a YMCC foreground game verdict");
             blocked=desktop;blocked.physicalDeck=true;
             need(!decide(mode,blocked).on,"physical Steam Deck cannot fall through to the compatibility provider");
             blocked=desktop;blocked.powerReady=false;
@@ -733,6 +732,36 @@ static void testDesktopProviderGameBoundary(){
             need(!decide(mode,blocked).on,"YMCC summon takes precedence over a mouse whitelist");
         }
     }
+}
+static void testYmccKeepsUnresolvedForeground(){
+    Runtime worker;
+    Context desktop;desktop.desktopOnly=true;desktop.exclusiveDesktop=true;desktop.exclusiveInput=2;
+    desktop.window=1;desktop.pid=42;desktop.identityKnown=true;desktop.desktop=true;desktop.gameRunning=true;
+    std::atomic<unsigned> scene{0},starts{0},stops{0};
+    Deps deps;
+    deps.observe=[&]{
+        auto c=desktop;
+        const auto phase=scene.load();
+        if(phase==1){c.window=0;c.pid=0;c.desktop=false;c.identityKnown=false;c.foregroundPending=true;}
+        if(phase==2){c.window=17;c.pid=72;c.game=true;}
+        return c;
+    };
+    deps.apply=[&](bool on,const auto& current){
+        need(current(),"provider ownership is current");
+        if(on)++starts;else ++stops;
+        return json{{"ok",true},{"stateKnown",true},{"controlAllowed",true},{"on",on},{"backend","ymcc"}};
+    };
+    deps.retainConfirmedState=[](const Json&){return true;};
+    worker.start(std::move(deps),Mode::Auto);
+    need(until([&]{return worker.state().value("on",false);}),"background game cannot block Explorer");
+    scene=1;worker.foregroundChanged();
+    need(until([&]{return worker.state().value("foregroundWindow",std::string{})=="0";}),"unresolved window observed");
+    std::this_thread::sleep_for(std::chrono::milliseconds(ForegroundTransientGraceMs+50));
+    need(starts==1&&!stops&&worker.state().value("on",false),"only a recognized foreground game can stop YMCC Auto");
+    scene=2;worker.foregroundChanged();
+    need(until([&]{return stops==1&&!worker.state().value("on",true);}),"same identified game now in foreground stops Auto");
+    need(worker.set(Mode::On).value("on",false),"manual On re-enables over a recognized game");
+    worker.stop();
 }
 static Context observation(bool steam){
     Context value;
@@ -1042,11 +1071,16 @@ static void testRelease(bool joy,bool steam){
     const auto originalReturns=observedReturns.load();attempts=0;
     Runtime worker;
     std::atomic<unsigned> applied{0};
+    std::atomic<unsigned> focusNotices{0};
     std::atomic<bool> expired{false},failureSeen{false};
     std::atomic<std::int64_t> time{0};
     // Simulated input and process leaves; use the real policy worker, release,
     // queue admission and completion functions with no HID or device actions.
-    worker.start({[&]{return observation(steam&&g_desktopMouseTakeover.view().owned());},
+    worker.start({[&]{
+        const auto state=observation(steam&&g_desktopMouseTakeover.view().owned());
+        if(state.virtualStopPending){++focusNotices;worker.foregroundChanged();}
+        return state;
+    },
         [&](bool,const std::function<bool()>&){++applied;return json{{"ok",true},{"stateKnown",true},{"on",false}};},
         [&]{++attempts;return mousePolicyRelease();},
         [&](const json& receipt){if(receipt.value("reason",std::string{})=="boot_request_expired")expired=true;
@@ -1064,9 +1098,10 @@ static void testRelease(bool joy,bool steam){
          !inputHostDeferForDesktopMouse("msi-native-foreground","return")&&
          !inputHostDeferForDesktopMouse("power-suspend-no-write","sleep"),"cleanup and sleep remain live");
     const auto appliedBefore=applied.load();worker.wake();
-    need(until([&]{return failureSeen.load();}),"failed provider release observed despite expired boot guard");
+    need(until([&]{return failureSeen.load();}),"virtual takeover reaches provider release despite foreground churn and an expired boot guard");
     need(g_desktopMouseTakeover.view().pending()&&g_inputHostLifecycleWorkQueue.empty()&&
-         attempts.load()==1&&applied.load()==appliedBefore&&observedReturns.load()==originalReturns,"no handoff on failure");
+         focusNotices.load()>=3&&attempts.load()==1&&applied.load()==appliedBefore&&
+         observedReturns.load()==originalReturns,"no handoff on failure even when focus changes during observation and confirmation");
     failUp=false;failStop=false;time=2000;worker.desktopProviderAvailable();
     need(until([&]{return g_inputHostLifecycleWorkRequested.load();}),"completion wakes queue");
     worker.stop();
@@ -1092,12 +1127,14 @@ int main(){try{
     testClaimOutput();
     testLiveFilterReadback();
     testLiveDeviceStack();
-    testDesktopProofDeadline();testNoGameRenewalPublication();testRenewalRouting(false);testRenewalRouting(true);
+    testDesktopProofDeadline();testNoGameRenewalPublication();testRenewalRouting(true);
     testDesktopProviderGameBoundary();
+    testYmccKeepsUnresolvedForeground();
     testFocusEventStillFencesEnable();
     testCompatibleDesktopAdmission();
-    for(bool joy:{false,true})for(bool tracked:{false,true})testConfirmedGameDuringFocusChurn(joy,tracked);
-    for(bool joy:{false,true})for(bool renew:{false,true})testExpiredAutoDuringFocusChurn(joy,renew);
+    testConfirmedGameDuringFocusChurn(false,false);
+    for(bool tracked:{false,true})testConfirmedGameDuringFocusChurn(true,tracked);
+    for(bool renew:{false,true})testExpiredAutoDuringFocusChurn(true,renew);
     testExplicitOffDuringFocusChurn(false);testExplicitOffDuringFocusChurn(true);
     testAutoForeground(false);testAutoForeground(true);testAutoForeground(true,false);
     std::cout<<json{{"status","PASS"},{"checks",checks},{"hardware","NOT_TOUCHED"}}.dump()<<'\n';return 0;

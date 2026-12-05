@@ -23,6 +23,7 @@ static DWORD flags=CURSOR_SHOWING,guiFlags=0;
 static bool demand=false,gameClear=true,sourceCurrent=true,cursorKnown=true,shape=true,failSubmit=false;
 static bool menuAtSubmission=false,loseFocusAtSubmission=false,moveFocusAtSubmission=false,foregroundMatches=true;
 static unsigned reads=0,positions=0,wakes=0,firstWakes=0,guiReads=0;
+static unsigned buttonOutputs=0;
 static POINT pos{20,20};
 static HWND active=window(1),targetWindow=window(1),originWindow=window(1),capture=nullptr,foreground=window(1);
 static std::atomic<int> g_mousePolicyMode{1};
@@ -41,7 +42,7 @@ static bool desktopMouseCurrent(){return gameClear&&foregroundMatches;}
 static bool desktopMouseSourceCurrent(const Frame&){return sourceCurrent;}
 static bool desktopMouseFocusCurrent(const Context&){return foregroundMatches;}
 static bool desktopMouseAuthorityCurrent(){return gameClear;}
-static int desktopMouseSend(const Event&){return 1;}
+static int desktopMouseSend(const Event&){++buttonOutputs;return 1;}
 
 static BOOL cursorInfo(CURSORINFO* out){++reads;out->flags=flags;out->hCursor=shape?reinterpret_cast<HCURSOR>(1):nullptr;return cursorKnown;}
 static BOOL cursorPos(POINT* out){*out=pos;return TRUE;}
@@ -98,7 +99,7 @@ int main(){
         flags=CURSOR_SHOWING;demand=false;gameClear=sourceCurrent=cursorKnown=shape=true;
         failSubmit=menuAtSubmission=loseFocusAtSubmission=moveFocusAtSubmission=false;foregroundMatches=true;
         g_desktopMousePendingFocusSince.reset();g_mousePolicyMode=1;
-        reads=positions=wakes=firstWakes=guiReads=0;
+        reads=positions=wakes=firstWakes=guiReads=buttonOutputs=0;
     };
     const auto move=[](bool positionOnly=false){guiReads=0;return desktopMouseDispatch({Event::Move,LeftClick,2,0,positionOnly},{});};
     reset(1,"CabinetWClass");
@@ -166,6 +167,21 @@ int main(){
     check(!move()&&!positions&&!wakes&&!g_desktopMousePendingFocusSince,"different GUI active window alone cannot open a foreground grace");
     reset(1,"CabinetWClass");focusChangesTo(8);g_mousePolicyMode=2;
     check(!move()&&!positions&&!wakes&&!g_desktopMousePendingFocusSince,"manual mode keeps its existing in-batch movement routing");
+    const auto unboundMove=[] {return desktopMouseDispatchUnbound({Event::Move,LeftClick,2,0,false},{});};
+    const auto rightClick=[] {return desktopMouseDispatchUnbound({Event::Down,RightClick,0,0,false},{});};
+    reset(1,"CabinetWClass");foreground=window(8);active=window(5);capture=window(2);
+    check(unboundMove()&&positions==1&&!wakes,"folder popup capture does not stop positioning");
+    check(rightClick()&&buttonOutputs==1,"right click does not require a bound active window");
+    now+=600;foreground=nullptr;
+    check(unboundMove()&&positions==2,"unresolved focus does not stop mapping after the legacy grace");
+    originWindow=window(9);
+    check(!rightClick()&&buttonOutputs==1,"click through the fallback still cannot target YMCC");
+    reset(1,"GameWindow");flags=CURSOR_SUPPRESSED;
+    check(unboundMove()&&wakes==1&&firstWakes==1,"manual route wakes a suppressed pointer in the active root");
+    reset(1,"GameWindow");flags=CURSOR_SUPPRESSED;guiFlags=GUI_POPUPMENUMODE;
+    check(unboundMove()&&positions==1&&!wakes,"manual route moves without injecting a wake across a menu");
+    reset(1,"CabinetWClass");sourceCurrent=false;
+    check(!unboundMove()&&!rightClick()&&!positions&&!buttonOutputs,"fallback rejects a revoked physical input source");
     std::cout<<total<<" checks, "<<failed<<" failed\n";
     return failed?1:0;
 }

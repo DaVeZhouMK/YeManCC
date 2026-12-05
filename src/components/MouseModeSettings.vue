@@ -245,10 +245,10 @@ onBeforeUnmount(()=>{alive=false;stopPower?.();scopeAbort?.abort();window.remove
     </div>
     <p class="mouse-settings-hint" role="status">{{steamDeckActive?'由 Steam 管理，挡位不可切换':presentation.title+' · '+presentation.detail}}</p>
     <slot name="backend" :busy="busy" :desktopReady="desktopReady"/>
-    <p v-if="desktopReady" class="mouse-settings-hint">{{visibleMode?.backend==='ymcc'?'仅限桌面；游戏运行和 YMCC 呼出时暂停，白名单不能解除。':'自动、开启均遵循鼠标名单，YMCC 内暂停；JoyXoff 开启挡沿用原规则。'}}</p>
+    <template v-if="visibleMode?.backend==='joyxoff'">
     <section v-for="list in lists" :key="list.kind" class="mouse-rule-list" :data-mouse-rule-list="list.kind">
       <div class="mouse-rule-heading"><h4>{{list.label}} <small>{{rules[list.kind].length}}</small></h4><button type="button" :data-mouse-add="list.kind" :disabled="blocked||!loaded" :aria-expanded="editor===list.kind" data-key-feedback-own-cue @click="toggleEditor(list.kind,$event)">{{editor===list.kind?'收起':'添加程序'}}</button></div>
-      <p class="mouse-settings-hint">{{list.hint}}，覆盖系统判断。</p>
+      <p class="mouse-settings-hint">JoyXoff · 自动</p>
       <ul v-if="rules[list.kind].length"><li v-for="file in rules[list.kind]" :key="file"><span>{{file}}</span><button type="button" :disabled="blocked" :aria-label="'移除 '+file" data-key-feedback-own-cue @click="remove(list.kind,file,$event)">移除</button></li></ul>
       <p v-else class="mouse-rule-empty">{{loaded?'未添加程序，沿用系统规则':'名单尚未读取'}}</p>
       <form v-if="editor===list.kind" class="mouse-rule-editor" @submit.prevent="add()" @keydown.esc.prevent="closeEditor()">
@@ -256,7 +256,7 @@ onBeforeUnmount(()=>{alive=false;stopPower?.();scopeAbort?.abort();window.remove
         <div class="mouse-rule-actions"><button type="button" :disabled="blocked" data-key-feedback-own-cue @click="choose">选择 EXE</button><button type="button" :disabled="blocked||launchingKeyboard" data-mouse-keyboard data-key-feedback-own-cue @click="showKeyboard">键盘</button><button type="submit" :disabled="blocked||!draft.trim()" data-key-feedback-own-cue @click.prevent="submitRule">保存</button></div>
       </form>
     </section>
-    <p class="mouse-settings-hint">同一程序只保留在一份名单中；添加到另一份时自动移出原名单。</p>
+    </template>
     <p v-if="error" role="status" class="mouse-settings-error">{{error}}</p>
   </div>
 </template>
