@@ -254,26 +254,51 @@ static void test(){
     };
     const auto observe=[] {return desktopMouseObserveIdentity(g_desktopMouseFocusEpoch,g_desktopMouseBoundary,
         g_desktopMouseBackendSelected,g_mousePolicy.current());};
-    for(bool desktopOnly:{false,true})for(bool recovered:{false,true}){
+    for(Mode mode:{Mode::Auto,Mode::On})for(bool desktopOnly:{false,true})for(bool recovered:{false,true}){
         reset();
-        g_desktopMouseBackendSelected=desktopOnly;
+        g_desktopMouseBackendSelected=desktopOnly;g_mousePolicy.selected=mode;
+        const unsigned initialReads=mode==Mode::Auto?2:1;
         need(observe().foregroundPending&&g_mouseFocusReads.read&&reads==0,"initial identity read is asynchronous");
         g_mouseFocusReads.finishRead()();
-        need(reads==2&&g_mousePolicy.wakes==1&&g_mousePolicy.invalidations==0,"first negative observation wakes without rotating the focus fence");
+        need(reads==initialReads&&g_mousePolicy.wakes==1&&g_mousePolicy.invalidations==0,"first negative observation wakes without rotating the focus fence");
         const auto retry=100+static_cast<ULONGLONG>(ForegroundIdentityRetryMs);
         tick=retry-1;
         const auto waiting=observe();
         need(waiting.foregroundPending&&waiting.foregroundRetryAt==retry&&!g_mouseFocusReads.read,
-            "both providers publish the same early deadline without an immediate retry");
+            "both enabled modes publish the same early deadline without another immediate retry");
         tick=retry;readable=recovered;
-        need(observe().foregroundPending&&g_mouseFocusReads.read&&reads==2,"same foreground can request its single delayed retry");
+        need(observe().foregroundPending&&g_mouseFocusReads.read&&reads==initialReads,"same foreground can request its single delayed retry");
         g_mouseFocusReads.finishRead()();
         tick=5000;
         const auto result=observe();
         need(result.identityKnown==recovered&&result.foregroundPending!=recovered&&!result.foregroundRetryAt&&
-            reads==3&&!g_mouseFocusReads.read,
+            reads==initialReads+1&&!g_mouseFocusReads.read,
             "delayed retry either recovers the same focus or exhausts its budget");
     }
+
+    for(bool desktopOnly:{false,true})for(bool platform:{false,true}){
+        reset();g_mousePolicy.selected=Mode::On;g_desktopMouseBackendSelected=desktopOnly;
+        mouseAutoRules.overrides.blacklist={L"blocked.exe"};
+        foregroundExplorer=false;
+        foregroundImage=platform?"C:\\Steam\\steam.exe":"C:\\Tools\\blocked.exe";
+        const auto pending=mouseModeObserveForeground();
+        need(pending.foregroundPending&&decide(Mode::On,pending).on,
+            "On keeps input available while it identifies a platform or a listed process");
+        g_mouseFocusReads.finishRead()();
+        const auto waiting=mouseModeObserveForeground();
+        need(waiting.foregroundRetryAt==tick+ForegroundIdentityRetryMs&&decide(Mode::On,waiting).on,
+            "unavailable process identity does not block On while its retry waits");
+        tick=waiting.foregroundRetryAt;readable=true;
+        mouseModeObserveForeground();g_mouseFocusReads.finishRead()();
+        const auto known=mouseModeObserveForeground();
+        const auto decision=decide(Mode::On,known);
+        need(known.identityKnown&&reads==2&&decision.on==(!platform&&!desktopOnly)&&
+            (platform?std::string_view(decision.reason)=="game_library_foreground":
+                !desktopOnly||std::string_view(decision.reason)=="mouse_blacklist_foreground"),
+            "recovered On identity honors the platform boundary and the built-in mouse blacklist");
+    }
+    mouseAutoRules.overrides.blacklist.clear();
+    foregroundExplorer=true;foregroundImage="C:\\Windows\\explorer.exe";
 
     for(bool desktopOnly:{false,true})for(bool recovered:{false,true})for(bool obsolete:{false,true}){
         if(obsolete&&!recovered)continue;

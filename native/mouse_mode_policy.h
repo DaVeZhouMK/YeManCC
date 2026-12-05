@@ -280,8 +280,8 @@ class Runtime {
     std::lock_guard lock(mx);settled=rev;cv.notify_all();continue;
    }
    if(context.virtualStopPending)guard.reset();
-   // Share the existing worker wait, without extending JoyXoff's hold.
-   if(m==Mode::Auto&&context.foregroundPending&&context.foregroundRetryAt&&deps.desktopProofClock){
+   // Share the existing worker wait for either enabled mode, without extending JoyXoff's Auto hold.
+   if(m!=Mode::Off&&context.foregroundPending&&context.foregroundRetryAt&&deps.desktopProofClock){
     const auto tick=deps.desktopProofClock();
     const auto delay=tick<context.foregroundRetryAt?context.foregroundRetryAt-tick:0;
     nextPeriodic=std::min(nextPeriodic,std::chrono::steady_clock::now()+std::chrono::milliseconds(delay));

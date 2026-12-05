@@ -72991,10 +72991,9 @@ static ymcc::mousePolicy::Context desktopMouseObserveIdentity(std::uint64_t epoc
     bool delayedRetry=false;
     if(cached&&cached->epoch==epoch&&cached->boundary==boundary&&cached->window==window&&cached->pid==pid&&
         cached->desktopOnly==desktopOnly&&cached->mode==mode){
-        if(cached->context.identityKnown||cached->context.ymcc||
-            (mode!=Mode::Auto&&!g_desktopMouseFeeding.load(std::memory_order_acquire)))return cached->context;
+        if(cached->context.identityKnown||cached->context.ymcc)return cached->context;
         if(cached->retryAfter&&GetTickCount64()<cached->retryAfter){
-            if(mode==Mode::Auto)pending.foregroundRetryAt=cached->retryAfter;
+            pending.foregroundRetryAt=cached->retryAfter;
             return pending;
         }
         // A newly selected game can spend one more read, not classify a PID.
@@ -73025,7 +73024,7 @@ static ymcc::mousePolicy::Context desktopMouseObserveIdentity(std::uint64_t epoc
             if(!current())return;
             if(matches(retried))context=std::move(retried);
         }
-        const ULONGLONG retryAfter=mode==Mode::Auto&&!delayedRetry&&!context.identityKnown&&!context.ymcc?
+        const ULONGLONG retryAfter=mode!=Mode::Off&&!delayedRetry&&!context.identityKnown&&!context.ymcc?
             GetTickCount64()+ForegroundIdentityRetryMs:0;
         g_desktopMouseFocusIdentity.store(std::make_shared<const DesktopMouseFocusIdentity>(
             DesktopMouseFocusIdentity{epoch,boundary,window,pid,desktopOnly,mode,std::move(context),retryAfter,gameHint}),std::memory_order_release);

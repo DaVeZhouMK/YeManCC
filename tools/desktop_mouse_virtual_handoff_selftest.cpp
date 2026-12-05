@@ -964,7 +964,7 @@ static void testConfirmedReleaseStillFencesOwnership(){
     newer=game;++newer.desktopInventory;
     need(!sameForegroundReleaseOwner(game,newer),"enable revalidation still needs the same inventory");
 }
-static void testForegroundRetryWakesBeforeRelease(bool joy,bool recovered,bool game=false){
+static void testForegroundRetryWakesBeforeRelease(bool joy,bool recovered,bool game=false,Mode mode=Mode::Auto){
     using namespace std::chrono;
     const auto clock=[] {return static_cast<std::uint64_t>(duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count());};
     Context desktop;desktop.window=1;desktop.pid=2;desktop.created=3;desktop.identityKnown=desktop.desktop=true;
@@ -994,13 +994,13 @@ static void testForegroundRetryWakesBeforeRelease(bool joy,bool recovered,bool g
         return Json{{"ok",ok},{"on",on&&ok},{"stateKnown",true},{"controlAllowed",true},{"backend",joy?"joyxoff":"ymcc"}};
     };
     deps.retainConfirmedState=[](const Json&){return true;};
-    worker.start(std::move(deps),Mode::Auto);
+    worker.start(std::move(deps),mode);
     need(until([&]{return worker.state().value("on",false);})&&starts==1,"provider confirmed before the transient foreground failure");
     switchWindow=true;worker.foregroundChanged();
     need(until([&]{return attemptedAt!=0;})&&attemptedAt>=retryAt&&
         attemptedAt<retryAt+ForegroundTransientGraceMs-ForegroundIdentityRetryMs,"a negative foreground read wakes policy for the retry even without another foreground event");
     need(!stopsBeforeRetry,"neither provider stops while its early retry is pending");
-    if(game){
+    if(game&&mode==Mode::Auto){
         need(until([&]{return worker.state().value("scene",std::string{})=="game";})&&starts==1&&stops==1,
             "game confirmation from the retry stops the running provider once");
     }else if(recovered||!joy){
@@ -1819,6 +1819,7 @@ int main(){try{
     for(bool joy:{false,true}){
         for(bool recovered:{false,true})testForegroundRetryWakesBeforeRelease(joy,recovered);
         testForegroundRetryWakesBeforeRelease(joy,true,true);
+        testForegroundRetryWakesBeforeRelease(joy,true,true,Mode::On);
     }
     for(int confirmed:{0,1,2})testRunningJoyDuringUnresolvedFocus(confirmed);
     testJoyModeReadbackRace(false,false);
