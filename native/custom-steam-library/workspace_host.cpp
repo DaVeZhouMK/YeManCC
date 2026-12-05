@@ -5854,18 +5854,25 @@ static json executeWorkspaceCommand(
         for(const auto& operation:operations)if(jsonStringOr(operation,"command")=="identifyOne")validateManualIdentityIds(operation["arguments"]);
         if(!operations.empty()&&jsonStringOr(operations.front(),"command")=="setPrimary"&&operations.front()["arguments"].contains("previousExecutable")){
             const auto& selection=operations.front()["arguments"];
-            bool nameSeen=false;
+            const fs::path directory(toWide(jsonStringOr(selection,"gameDirectory"))),executable(toWide(jsonStringOr(selection,"executable")));
+            bool nameSeen=false,identitySeen=false;
             for(const auto& operation:operations){
                 const auto action=jsonStringOr(operation,"command");
                 const auto& args=operation["arguments"];
-                if(action=="identifyOne"&&!jsonStringOr(args,"manualName").empty())
-                    throw std::runtime_error("请通过名称保存项目更换游戏名称。");
-                if(action!="saveManualName")continue;
-                if(nameSeen||!args.contains("editorExpectedName")||!args["editorExpectedName"].is_string()||
-                   workspaceBucketPathKey(toWide(jsonStringOr(args,"executable")))!=workspaceBucketPathKey(toWide(jsonStringOr(selection,"executable")))||
-                   workspaceBucketPathKey(toWide(jsonStringOr(args,"gameDirectory")))!=workspaceBucketPathKey(toWide(jsonStringOr(selection,"gameDirectory"))))
-                    throw std::runtime_error("名称保存目标与所选主程序不一致，请重新打开编辑。");
-                nameSeen=true;
+                const bool name=action=="saveManualName",identity=action=="clearManualSteamId"||action=="identifyOne";
+                if(!name&&!identity)continue;
+                if(!hostRootBoundPath(jsonStringOr(args,"gameDirectory"),directory)||!hostRootBoundPath(jsonStringOr(args,"executable"),executable))
+                    throw std::runtime_error("编辑保存目标与所选主程序不一致，请重新打开编辑。");
+                if(name){
+                    if(nameSeen||!args.contains("editorExpectedName")||!args["editorExpectedName"].is_string())
+                        throw std::runtime_error("缺少唯一的候选主程序名称基线，请重新打开编辑。");
+                    nameSeen=true;
+                }else{
+                    if(identitySeen||!args.contains("editorExpectedIdentity")||!args["editorExpectedIdentity"].is_object()||
+                       (action=="identifyOne"&&(jsonStringOr(args,"steamId").empty()||!jsonStringOr(args,"manualName").empty())))
+                        throw std::runtime_error("缺少唯一的候选主程序 AppID 基线，请重新打开编辑。");
+                    identitySeen=true;
+                }
             }
         }
         json launchSave, artworkSave;
@@ -6263,18 +6270,21 @@ static json executeWorkspaceCommand(
         if (manualName.size() > 300) throw std::runtime_error("游戏名称过长");
         const fs::path executable = fs::path(toWide(executableText));
         if (!fs::is_regular_file(executable)) throw std::runtime_error("主 EXE 不存在");
-        bool knownPrimary = false;
+        const bool boundEditorTarget=guarded&&arguments.contains("gameDirectory");
         bool nativeSteam = false;
-        const auto library = readJson(g_dataRoot / L"state" / L"library-scan.json", json::object());
-        for (const auto& game : jsonArrayOr(library, "games")) {
-            const auto primary = jsonStringOr(game, "primaryExecutable");
-            if (!primary.empty() && samePath(executable, fs::path(toWide(primary)))) {
-                knownPrimary = true;
-                nativeSteam = isNativeSteamRecord(game);
-                break;
+        if(!boundEditorTarget){
+            bool knownPrimary = false;
+            const auto library = readJson(g_dataRoot / L"state" / L"library-scan.json", json::object());
+            for (const auto& game : jsonArrayOr(library, "games")) {
+                const auto primary = jsonStringOr(game, "primaryExecutable");
+                if (!primary.empty() && samePath(executable, fs::path(toWide(primary)))) {
+                    knownPrimary = true;
+                    nativeSteam = isNativeSteamRecord(game);
+                    break;
+                }
             }
+            if (!knownPrimary) throw std::runtime_error("该 EXE 不是当前扫描状态中的已确认主程序");
         }
-        if (!knownPrimary) throw std::runtime_error("该 EXE 不是当前扫描状态中的已确认主程序");
         if (nativeSteam && (!steamId.empty() || !igdbId.empty())) {
             throw std::runtime_error("原生 Steam AppID 由 Steam appmanifest 管理，不能通过手动识别改写");
         }
@@ -6287,6 +6297,8 @@ static json executeWorkspaceCommand(
             std::lock_guard<std::mutex> boundaryLock(g_taskBoundaryMutex);
             const auto overridesPath = g_dataRoot / L"config" / L"manual-overrides.json";
             HostDataTransaction configTransaction;
+            if(boundEditorTarget&&isNativeSteamRecord(requireWorkspaceEditorTarget(arguments,executable)))
+                throw std::runtime_error("原生 Steam AppID 由 Steam appmanifest 管理，不能通过手动识别改写");
 
             auto overrides = readJson(overridesPath, json{{"schemaVersion", 1}, {"items", json::object()}});
             if (!overrides.is_object()) overrides = json::object();
@@ -6561,6 +6573,9 @@ static json executeWorkspaceCommand(
         if (!fs::is_regular_file(executable)) throw std::runtime_error("游戏主程序不存在");
         const auto overridesPath = g_dataRoot / L"config" / L"manual-overrides.json";
         HostDataTransaction configTransaction;
+        if(arguments.contains("editorExpectedIdentity")&&arguments.contains("gameDirectory")&&
+           isNativeSteamRecord(requireWorkspaceEditorTarget(arguments,executable)))
+            throw std::runtime_error("原生 Steam AppID 由 Steam appmanifest 管理，不能通过手动识别改写");
 
         auto overrides = readJson(overridesPath, json{{"schemaVersion", 1}, {"items", json::object()}});
         if (!overrides.is_object()) overrides = json::object();

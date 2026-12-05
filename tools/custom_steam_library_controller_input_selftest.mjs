@@ -234,7 +234,19 @@ try {
             const alternate=fixtureGame.primaryExecutable.slice(0,-'Game.exe'.length)+'Alternate.exe';
             const targetKey=normalizedUiPath(alternate),targetAlias=alternate.replaceAll(String.fromCharCode(92),'/');
             const occupied=kind.startsWith('primary-name-');
+            const mixedIdentity=kind.startsWith('primary-id-');
             if(occupied)data.manualOverrides.items[targetAlias]={name:'Independent name'};
+            if(mixedIdentity){
+              data.manualOverrides.items[key]=kind==='primary-id-and-name'?{name:'Saved name',steamId:620}:{steamId:620};
+              if(['primary-id-tombstone','primary-id-explicit-clear'].includes(kind))data.manualOverrides.items[key]={idCleared:true,igdbId:83};
+              if(kind==='primary-id-preserved'||kind==='primary-id-explicit-clear')data.manualOverrides.items[targetAlias]={steamId:730};
+              if(kind==='primary-id-preserved-igdb'||kind==='primary-id-explicit')data.manualOverrides.items[targetAlias]={igdbId:83};
+              if(kind==='primary-id-preserved-clear')data.manualOverrides.items[targetAlias]={idCleared:true};
+              if(kind==='primary-id-projected'){
+                delete data.manualOverrides.items[key];
+                data.steamPlan.items=[{...fixtureGame,appId:620,status:'already-in-steam'}];
+              }
+            }
             if(kind.startsWith('primary')){
               data.library.games[0].candidates=[{path:fixtureGame.primaryExecutable},{path:alternate}];
               if(kind==='primary')delete data.manualOverrides.items[key];
@@ -268,6 +280,24 @@ try {
                 const nearer=structuredClone(data);nearer.manualOverrides.items[targetKey]={name:'External edit'};
                 applyLibrarySnapshot(nearer);
               }
+              if(reply==='concurrent-id'){
+                const nearer=structuredClone(data);nearer.manualOverrides.items[targetKey]={steamId:999};
+                applyLibrarySnapshot(nearer);
+              }
+              if(kind==='primary-id-explicit'){
+                $('#identity-steam-id').value='400';$('#identity-steam-id').dispatchEvent(new Event('input',{bubbles:true}));
+              }
+              if(kind==='primary-id-explicit-clear'){
+                const clear=$('#identity-steam-id-clear');focusWorkspaceElement(clear);
+                check(saveAction('accept')===5&&editDraft.steamIdEdits===1,'Current clear did not claim the new EXE identity');
+              }
+              if(['primary-id-carry','primary-id-explicit','primary-id-and-name'].includes(kind)){
+                next.manualOverrides.items[targetKey]=kind==='primary-id-and-name'?{name:'Saved name'}:{};
+                if(reply!=='projected-id')next.manualOverrides.items[targetKey].steamId=reply==='foreign-id'?999:kind==='primary-id-explicit'?400:620;
+                if(reply==='projected-id')next.steamPlan.items=[{...fixtureGame,primaryExecutable:alternate,appId:620,status:'already-in-steam'}];
+              }
+              if(['primary-id-tombstone','primary-id-explicit-clear'].includes(kind))
+                next.manualOverrides.items[targetKey]=reply==='no-tombstone'?{}:{idCleared:true};
             }
             if(['name','name-and-id','name-and-bucket','name-and-artwork'].includes(kind)){$('#identity-name').value='New name';$('#identity-name').dispatchEvent(new Event('input',{bubbles:true}));next.manualOverrides.items[key].name=reply==='foreign'?'Different name':'New name';}
             if(['artwork','name-and-artwork','native-cover'].includes(kind)){
@@ -310,8 +340,10 @@ try {
               if(reply==='no-bucket')delete next.config.manualBuckets;
               else next.config.manualBuckets={[bucketKey]:{gameDirectory:reply==='foreign-bucket-owner'?'G:/Other':fixtureGame.gameDirectory,bucket:reply==='foreign-bucket'?'unclassified':wanted}};
             }
-            if(kind!=='none'&&reply!=='missing')next.editorSaveFeedback={operations:kind.startsWith('name-and-')||
-              ['primary-and-name','primary-name-explicit','primary-name-clear','primary-name-same'].includes(kind)?2:1,changed:reply==='zero'?0:reply==='malformed'?'1':1};
+            const operations=kind==='primary-id-and-name'?3:kind.startsWith('name-and-')||
+              ['primary-and-name','primary-name-explicit','primary-name-clear','primary-name-same','primary-id-carry','primary-id-tombstone',
+                'primary-id-explicit','primary-id-explicit-clear'].includes(kind)?2:1;
+            if(kind!=='none'&&reply!=='missing')next.editorSaveFeedback={operations,changed:reply==='zero'?0:reply==='malformed'?'1':1};
             if(reply==='wrong-root')next.dataRoot='G:/Fixture/Other';
             window.fixtureSaveReply=next;
             focusWorkspaceElement($(kind==='native-cover'?'#edit-folder':'#edit-search-game'));
@@ -359,6 +391,29 @@ try {
           await stageSave('bucket');fixtureFailures.saveEditor='Category changed';pressSave();await checkSave(false);delete fixtureFailures.saveEditor;
           await stageSave('bucket');fixtureHoldSave=true;pressSave();
           const bucket=$('#edit-bucket-select');for(const value of ['unclassified','non-game']){bucket.value=value;bucket.dispatchEvent(new Event('change',{bubbles:true}));}
+          fixtureReleaseSave();await checkSave(false);
+          for(const [kind,verb,steamId,igdbId] of [
+            ['primary-id-carry','identifyOne','',''],['primary-id-tombstone','clearManualSteamId','',''],
+            ['primary-id-explicit','identifyOne','','83'],['primary-id-explicit-clear','clearManualSteamId','730',''],
+            ['primary-id-and-name','identifyOne','','']]){
+            await stageSave(kind);pressSave();await checkSave(true);
+            const op=saveRequests()[0].arguments.operations.at(-1),args=op.arguments;
+            check(op.command===verb&&args.editorExpectedIdentity.steamId===steamId&&args.editorExpectedIdentity.igdbId===igdbId&&
+              args.editorExpectedIdentity.idCleared===false&&args.gameDirectory===fixtureGame.gameDirectory&&
+              normalizedUiPath(args.executable).endsWith('alternate.exe')&&!args.manualName,'Identity transfer lost the edit-time target baseline: '+kind);
+          }
+          for(const kind of ['primary-id-preserved','primary-id-preserved-igdb','primary-id-preserved-clear','primary-id-projected']){
+            await stageSave(kind);pressSave();await checkSave(true);
+            check(saveRequests()[0].arguments.operations.length===1,'Primary choice tried to overwrite an independent identity or persist a projection: '+kind);
+          }
+          for(const [kind,reply] of [['primary-id-carry','foreign-id'],['primary-id-carry','projected-id'],['primary-id-explicit-clear','no-tombstone']]){
+            await stageSave(kind,reply);pressSave();await checkSave(false);
+          }
+          await stageSave('primary-id-carry','concurrent-id');fixtureFailures.saveEditor='主程序已保存，但其余内容未全部保存。';
+          pressSave();await checkSave(false);delete fixtureFailures.saveEditor;
+          check(saveRequests()[0].arguments.operations.at(-1).arguments.editorExpectedIdentity.steamId==='','Concurrent identity was accepted as a new baseline');
+          await stageSave('primary-id-carry');fixtureHoldSave=true;pressSave();
+          const idInput=$('#identity-steam-id');for(const value of ['400','620']){idInput.value=value;idInput.dispatchEvent(new Event('input',{bubbles:true}));}
           fixtureReleaseSave();await checkSave(false);
           await stageSave();fixtureFailures.saveEditor='Configuration changed';pressSave();await checkSave(false);delete fixtureFailures.saveEditor;
           await stageSave();fixtureHoldSave=true;pressSave();pressSave();window.dispatchEvent(new Event('blur'));fixtureReleaseSave();await checkSave(false);
@@ -419,7 +474,7 @@ try {
         await command('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[artworkPoint]});
         await command('Input.dispatchTouchEvent',{type:'touchEnd',touchPoints:[]});
         await evaluate(`(async()=>{await waitFor(()=>saveRequests().length===1);await checkSave(true);closeEdit();})()`);
-        await evaluate(`stageSave('primary-and-name')`);
+        await evaluate(`stageSave('primary-id-and-name')`);
         const primaryPoint=await evaluate(`(()=>{const r=$('#edit-save-content').getBoundingClientRect();return {x:r.x+r.width/2,y:r.y+r.height/2};})()`);
         await command('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[primaryPoint]});
         await command('Input.dispatchTouchEvent',{type:'touchEnd',touchPoints:[]});

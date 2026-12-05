@@ -298,6 +298,57 @@ void checkPrimaryWrites(const fs::path& root,const fs::path& worker) {
     const auto mixed=save(oldExe,newExe,name);
     check(mixed.at("editorSaveFeedback")==json{{"operations",2},{"changed",2}}&&
         mixed.at("manualOverrides").at("items").at(toUtf8(normalizedPathKey(next))).at("name")=="Explicit change","Mixed primary and name save did not produce a complete readback");
+
+    const auto commit=[&](const json& operations){return executeWorkspaceCommand("saveEditor",{{"operations",operations}});};
+    const auto primary=[&](const std::string& previous,const std::string& executable){return json{{"command","setPrimary"},
+        {"arguments",{{"gameDirectory",dir},{"executable",executable},{"previousExecutable",previous}}}};};
+    const auto emptyIdentity=editorManualIdentityState(json::object());
+    const auto clear=[&](const std::string& executable,const json& baseline){return json{{"command","clearManualSteamId"},
+        {"arguments",{{"gameDirectory",dir},{"executable",executable},{"editorExpectedIdentity",baseline}}}};};
+    const auto reject=[&](const json& operations,std::string_view expected){
+        std::string reason;
+        try{(void)commit(operations);}catch(const std::runtime_error& error){reason=error.what();}
+        check(reason.find(expected)!=std::string::npos,"Unexpected result for rejected mixed save");
+    };
+    const auto beforeIdentity=readText(overridesPath,64*1024,true),beforeInventory=readText(inventory,64*1024,true);
+    auto unbound=clear(oldExe,emptyIdentity);unbound["arguments"].erase("editorExpectedIdentity");
+    const auto opening=primary(newExe,oldExe),pending=clear(oldExe,emptyIdentity);
+    reject(json::array({opening,clear(newExe,emptyIdentity)}),"目标与所选主程序不一致");
+    reject(json::array({opening,unbound}),"缺少唯一的候选主程序 AppID 基线");
+    reject(json::array({opening,pending,pending}),"缺少唯一的候选主程序 AppID 基线");
+    check(readText(inventory,64*1024,true)==beforeInventory&&readText(overridesPath,64*1024,true)==beforeIdentity,
+        "Invalid identity batch changed the inventory or configuration");
+    reject(json::array({opening,pending}),"主程序已保存");
+    const auto oldKey=toUtf8(normalizedPathKey(old)),newKey=toUtf8(normalizedPathKey(next));
+    check(readJson(inventory,json::object()).at("games").at(0).at("primaryExecutable")==oldExe&&
+        readText(overridesPath,64*1024,true)==beforeIdentity,"A stale ID transfer changed the target ID or omitted the primary write");
+    name["executable"]=newExe;name["editorExpectedName"]="Explicit change";name["name"]="Foreign title";
+    reject(json::array({{{"command","saveManualName"},{"arguments",name}}}),"游戏编辑目标已变化");
+    reject(json::array({clear(newExe,emptyIdentity)}),"游戏编辑目标已变化");
+    check(readText(overridesPath,64*1024,true)==beforeIdentity,"An out-of-inventory name or AppID target was modified");
+
+    // The target has a legacy alias containing an IGDB ID and unrelated fields.
+    auto identityDocument=readJson(overridesPath,json::object());
+    auto newAlias=newExe;std::replace(newAlias.begin(),newAlias.end(),'\\','/');
+    identityDocument["items"][newAlias]=identityDocument.at("items").at(newKey);
+    identityDocument["items"].erase(newKey);
+    identityDocument["items"][newAlias]["igdbId"]=83;
+    identityDocument["items"][newAlias]["keep"]="independent field";
+    writeJsonWithLocalBackup(overridesPath,identityDocument,false);
+    const auto baseline=editorManualIdentityState(identityDocument.at("items").at(newAlias));
+    name["name"]="Current title";
+    const auto cleared=commit(json::array({primary(oldExe,newExe),{{"command","saveManualName"},{"arguments",name}},clear(newExe,baseline)}));
+    const auto stored=readJson(overridesPath,json::object()).at("items");
+    const auto after=stored.at(newKey);
+    const auto tombstone=editorManualIdentityState(json{{"idCleared",true}});
+    check(cleared.at("editorSaveFeedback")==json{{"operations",3},{"changed",3}}&&
+        editorManualIdentityState(after)==tombstone&&after.at("name")=="Current title"&&after.at("keep")=="independent field"&&
+        stored.at(oldKey).at("steamId")==620,"Mixed name and clear lost the target alias, source AppID or batch receipt");
+    auto storedId=clear(oldExe,editorManualIdentityState(stored.at(oldKey)));
+    storedId["command"]="identifyOne";storedId["arguments"]["steamId"]="620";
+    const auto sameId=commit(json::array({primary(newExe,oldExe),storedId}));
+    check(sameId.at("editorSaveFeedback")==json{{"operations",2},{"changed",1}}&&
+        sameId.at("manualOverrides").at("items").at(oldKey).at("steamId")==620,"Current target AppID was re-written or not verified");
     std::cout<<"EDITOR_PRIMARY_REAL_WORKER_WRITES_OK\n";
 }
 void checkLaunchFileWrites(const fs::path& root) {
