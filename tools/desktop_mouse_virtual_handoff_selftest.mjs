@@ -46,7 +46,7 @@ assert.equal(refreshDispatch.match(/!nativeDesktopMouseCompleteRefreshLocked\(\)
 assert.match(refreshDispatch,/else if\(s.desktopRefreshProofDeadline\)\{\s*if\(nativeDesktopMouseCompleteRefreshLocked\(\)\)/);
 const apply=extract(main,'mouseModeApplyState').code;
 assert.match(apply,/const bool guardJoyStop=!enabled&&backend=="joyxoff";\s*const auto stopped = ymcc::mouseProcess::set\(JOYXOFF_EXE,false,&ymcc::processEfficiency::createProcess,\s*nullptr,guardJoyStop\?&stillValid:nullptr\);\s*if \(std::string_view\(stopped\.reason\)==ymcc::mouseProcess::StopDeferred\) return requestRetired\(\);/);
-const withdrawal=apply.match(/\n    const bool targetChanged = mouseModeSteamDeckBlocked\(\);[\s\S]*?\n    }\r?\n    auto state = mouseModeStateLocked\(\);/)?.[0];
+const withdrawal=apply.match(/\n    const bool targetChanged = mouseModeSteamDeckBlocked\(\);[\s\S]*?\n    }\r?\n    auto state = mouseModeStateLocked\(\);\s*if\(reconcileJoyLaunch\)state\["joyLaunchSubmitted"\]=true;/)?.[0];
 assert.ok(withdrawal,'Expected production post-enable withdrawal and receipt');
 assert.match(apply,/const bool stopBuiltinOnly=!enabled&&backend=="ymcc"&&!g_desktopMouseOwnsJoyHandoff;/);
 const builtinStop=apply.indexOf('if(stopBuiltinOnly&&!desktopMouseStopAndReturn(true))');
@@ -65,6 +65,7 @@ assert.match(joyStart,/if\(!joy\.running&&!desktopMouseJoyLaunchAllowed\(\)\)ret
 assert.match(joyStart,/mouseProcess::set\(JOYXOFF_EXE, true,\s*&ymcc::processEfficiency::createProcess,&desktopMouseJoyLaunchAllowed,&stillValid\)/);
 assert.match(joyStart,/if\(std::string_view\(started\.reason\)==ymcc::mouseProcess::LaunchRetired\)return requestRetired\(\);/);
 assert.match(joyStart,/if\(std::string_view\(started\.reason\)==ymcc::mouseProcess::LaunchDeferred\)return desktopMouseJoyStartPending\(\);/);
+assert.match(joyStart,/joyLaunchSubmitted=std::string_view\(started\.reason\)=="process-started";/);
 assert.doesNotMatch(joyStart,/nativeDesktopMouse(?:SetRequest|BeginVisibility)/);
 assert.match(extract(main,'mousePolicyStart').code,/if\(backend=="ymcc"&&nativeDesktopMouseSupported\(\)\)/);
 assert.ok(refreshDispatch.includes('!s.active && !desktop && facts.uiOwned && msiNativeForegroundWaitForLightDecision()'));

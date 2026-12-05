@@ -72025,6 +72025,7 @@ static json mouseModeApplyState(bool enabled,const std::function<bool()>& stillV
         return inputPending();
     }
     bool joyEnableUnchanged=false;
+    bool joyLaunchSubmitted=false;
     bool exclusiveFeedUnchanged=false;
     if (enabled) {
         if (g_desktopMouseTakeover.view().owned())return requestRetired();
@@ -72042,6 +72043,7 @@ static json mouseModeApplyState(bool enabled,const std::function<bool()>& stillV
             }
             joyEnableUnchanged=started.known&&started.running&&std::string_view(started.reason)=="already-running"&&
                 g_mousePolicyMode.load(std::memory_order_acquire)==1;
+            joyLaunchSubmitted=std::string_view(started.reason)=="process-started";
         } else if(!(exclusiveFeedUnchanged=desktopMouseRetainExclusiveFeed(exclusiveClaim))){
             const auto bootProfileEpoch=g_desktopMouseBootProfileEpoch.load(std::memory_order_acquire);
             auto context=mouseModeObserveForeground();
@@ -72092,7 +72094,10 @@ static json mouseModeApplyState(bool enabled,const std::function<bool()>& stillV
     const bool targetChanged = mouseModeSteamDeckBlocked();
     const bool virtualChanged = g_desktopMouseTakeover.view().owned();
     const bool foregroundChanged = enabled && (virtualChanged || (stillValid && !stillValid()));
-    if (enabled && (targetChanged || foregroundChanged)) {
+    // An admitted Auto start is now a running provider. Only the policy
+    // worker can distinguish unresolved focus from a revoked request.
+    const bool reconcileJoyLaunch=joyLaunchSubmitted&&g_mousePolicyMode.load(std::memory_order_acquire)==1;
+    if (enabled && (targetChanged || virtualChanged || (foregroundChanged&&!reconcileJoyLaunch))) {
         if(!targetChanged&&!virtualChanged&&exclusiveFeedUnchanged&&desktopMouseRetainExclusiveFeed(exclusiveClaim)){
             auto retired=requestRetired();retired["exclusiveFeedUnchanged"]=true;return retired;
         }
@@ -72116,6 +72121,7 @@ static json mouseModeApplyState(bool enabled,const std::function<bool()>& stillV
         return state;
     }
     auto state = mouseModeStateLocked();
+    if(reconcileJoyLaunch)state["joyLaunchSubmitted"]=true;
     if(joyEnableUnchanged)state["joyEnableUnchanged"]=true;
     if(exclusiveFeedUnchanged)state["exclusiveFeedUnchanged"]=true;
     const bool actual = backend == "joyxoff" ? state.value("joyxoffOn", false) : state.value("ymccOn", false);

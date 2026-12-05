@@ -483,12 +483,31 @@ class Runtime {
    const auto unchangedFeed=result.find("exclusiveFeedUnchanged");
    const bool unchangedDesktop=context.exclusiveDesktop&&unchangedFeed!=result.end()&&*unchangedFeed==true;
    if(unchangedFeed!=result.end())result.erase(unchangedFeed);
-   // Re-observe after bounded provider IO. A late enable is withdrawn immediately.
+   const auto launch=result.find("joyLaunchSubmitted");
+   const bool submittedJoy=m==Mode::Auto&&!context.desktopOnly&&d.on&&launch!=result.end()&&*launch==true;
+   if(launch!=result.end())result.erase(launch);
+   // Re-observe after bounded provider IO.
    Context latest;
    const bool stillCurrent=current(&latest);
-   // The provider already owns withdrawal of its just-submitted enable. An
-   // expired boot claim must not add another release against a newer owner.
-   if(guard&&guard->expired.load()){expired(std::move(result));continue;}
+   if(guard&&guard->expired.load()){
+    // The adapter defers only a submitted JoyXoff start to this worker.
+    if(submittedJoy){try{result=deps.release();}catch(...){}}
+    expired(std::move(result));continue;
+   }
+   const auto sameRequest=[&]{return !stopping.load()&&revision.load()==rev&&selected.load()==m&&backendEpoch.load()==readEpoch;};
+   const bool confirmedJoyLaunch=submittedJoy&&confirmedReceipt(result)&&result.value("on",false);
+   if(!stillCurrent&&submittedJoy&&!guard&&sameRequest()&&(confirmedJoyLaunch||!result.value("stateKnown",false))&&
+      result.value("backend",std::string{})=="joyxoff"&&result.value("provider",std::string{})=="ymcc"&&
+      result.value("controlAllowed",false)&&!result.value("desktopVirtualBlocked",false)){
+    const auto live=deps.observe();
+    if(sameRequest()&&sameForegroundProviderOwner(context,live)&&(awaitForeground(m,live)||decide(m,live).on)){
+     // An unreadable final probe is not permission to close a just-started
+     // process, nor is it a confirmed running receipt.
+     confirmedState=confirmedJoyLaunch?std::move(result):Json::object();
+     confirmedStateEpoch=readEpoch;joyHoldOnly=false;
+     first=true;desktopProviderAvailable();continue;
+    }
+   }
    // A pre-dispatch cancellation leaves the old receipt intact. After IO,
    // keep it only if the adapter proved it did not change the running JoyXoff.
    const bool keepJoyReceipt=!stillCurrent&&unchangedJoy&&confirmedStateEpoch==readEpoch&&

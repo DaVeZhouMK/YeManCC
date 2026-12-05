@@ -347,7 +347,8 @@ static void testQueuedPhysicalReturnWithPendingUp(){
 }
 static json mouseModeSteamDeckState(bool){return {{"provider","steam"}};}
 static json settleEnable(const std::string& backend,const std::shared_ptr<const NativeDesktopMouseRequest>& exclusiveClaim,
-        const std::function<bool()>& stillValid,bool exclusiveFeedUnchanged=false,bool joyEnableUnchanged=false){
+        const std::function<bool()>& stillValid,bool exclusiveFeedUnchanged=false,bool joyEnableUnchanged=false,
+        bool joyLaunchSubmitted=false){
     const bool enabled=true;
     const auto requestRetired=[] {return json{{"ok",false},{"reason","foreground_changed"}};};
 #include "desktop_mouse_stale_enable.inc"
@@ -434,6 +435,19 @@ static void testColdAutoFocus(){
         request.visibilityStarted=false;request.mode=2;request.boundary=g_desktopMouseSafety.load();g_mousePolicyMode=2;
         need(testNativeDesktopMouseRequestMatches(request)&&nativeDesktopMouseCommitVisibility(request),
             "manual On does not inherit the Auto cold focus gate");
+    }
+    g_mousePolicyMode=0;
+}
+static void testNativeReconcilesSubmittedAutoJoyLaunch(){
+    g_mousePolicyMode=1;
+    for(int route:{0,1,2}){
+        joyRunning=true;
+        steamDeckBlocked=route==1;
+        if(route==2)g_desktopMouseTakeover.setOwned(true);
+        const auto state=settleEnable("joyxoff",{},[]{return false;},false,false,true);
+        need(state.value("joyLaunchSubmitted",false)==(route==0)&&joyRunning==(route==0),
+            "only ordinary foreground churn gives the launched JoyXoff to the policy worker");
+        steamDeckBlocked=false;g_desktopMouseTakeover.setOwned(false);
     }
     g_mousePolicyMode=0;
 }
@@ -1263,6 +1277,65 @@ static void testJoyModeReadbackRace(bool beforeApply,bool newerOff){
     }
     worker.stop();
 }
+static void testSubmittedJoyLaunchReconcilesFocus(int successor,bool unknown=false){
+    enum { PendingThenDesktop, PendingThenGame, Game, PowerLost, Off, BootExpired };
+    const bool pending=successor<=PendingThenGame,guarded=successor==BootExpired;
+    Context desktop;
+    desktop.window=1;desktop.pid=2;desktop.created=3;desktop.identityKnown=desktop.desktop=true;
+    std::atomic<int> phase{0};
+    std::atomic<bool> running{false},bootCurrent{true};
+    std::atomic<unsigned> starts{0},stops{0},withdrawals{0};
+    Runtime worker;
+    Deps deps;
+    const auto receipt=[](bool on){return Json{{"ok",true},{"on",on},{"stateKnown",true},
+        {"controlAllowed",true},{"provider","ymcc"},{"backend","joyxoff"}};};
+    deps.observe=[&]{
+        auto c=desktop;
+        const auto step=phase.load();
+        if(step==1){c.window=2;c.identityKnown=c.desktop=false;c.foregroundPending=true;}
+        if(step==2){c.window=2;c.pid=3;c.created=4;c.game=true;c.desktop=false;}
+        if(step==3)c.powerReady=false;
+        if(step==4)c.window=5;
+        return c;
+    };
+    deps.apply=[&](bool on,const auto& valid){
+        if(!valid())return Json{{"ok",false}};
+        if(!on){if(running.exchange(false))++stops;return receipt(false);}
+        if(running.exchange(true))return receipt(true);
+        ++starts;
+        if(pending){phase=1;worker.foregroundChanged();}
+        if(successor==Game){phase=2;worker.foregroundChanged();}
+        if(successor==PowerLost){phase=3;worker.foregroundChanged();}
+        if(successor==Off)worker.request(Mode::Off);
+        if(guarded){bootCurrent=false;valid();}
+        auto result=receipt(!unknown);result["joyLaunchSubmitted"]=true;
+        if(unknown){result["ok"]=false;result["stateKnown"]=false;}
+        return result;
+    };
+    deps.release=[&]{++withdrawals;running=false;return receipt(false);};
+    deps.retainConfirmedState=[](const Json&){return true;};
+    worker.start(std::move(deps),guarded?Mode::Off:Mode::Auto);
+    if(guarded)worker.request(Mode::Auto,[&]{return bootCurrent.load();});
+    if(pending){
+        need(until([&]{const auto output=worker.state();return output.value("policyReason",std::string{})==
+            (unknown?"foreground_unconfirmed":"foreground_pending_retained")&&output.value("stateKnown",false)!=unknown;})&&
+            starts==1&&running&&!withdrawals&&!stops&&!worker.state().contains("joyLaunchSubmitted"),
+            "newly-running-JoyXoff-must-survive-async-focus-confirmation");
+        phase=successor==PendingThenGame?2:4;worker.foregroundChanged();
+        const auto why=successor==PendingThenGame?"game_foreground":"desktop_foreground";
+        need(until([&]{const auto output=worker.state();return output.value("policyReason",std::string{})==why&&
+            output.value("foregroundWindow",std::string{})==(successor==PendingThenGame?"2":"5");})&&
+            starts==1&&!withdrawals&&stops==(successor==PendingThenGame?1u:0u)&&running==(successor==PendingThenDesktop),
+            "a retained JoyXoff follows the newly resolved foreground without restart");
+    }else{
+        const auto why=successor==Game?"game_foreground":successor==PowerLost?"power_not_ready":"manual_off";
+        need(until([&]{const auto output=worker.state();return starts==1&&withdrawals==1&&
+            output.value(guarded?"reason":"policyReason",std::string{})==(guarded?"boot_request_expired":why);})&&
+            !running&&!stops&&!worker.state().contains("joyLaunchSubmitted"),
+            "a confirmed foreground or revoked owner still withdraws the submitted start");
+    }
+    worker.stop();
+}
 static void testRetiredJoyLaunchDoesNotStopDuringUnresolvedFocus(){
     Context desktop;
     desktop.window=1;desktop.pid=2;desktop.created=3;desktop.identityKnown=desktop.desktop=true;
@@ -2022,6 +2095,7 @@ int main(){try{
     testJoyLaunchVisibilityReturn(false);testJoyLaunchVisibilityReturn(true);
     testUnselectedLeaseReturn();
     testStaleEnableReturnsWithPendingUp();
+    testNativeReconcilesSubmittedAutoJoyLaunch();
     for(bool up:{true,false})for(bool joy:{false,true})testPostApplyFocusReturn(up,joy);
     testFallbackReturnBoundaries();
     mousePresentationFixture::test();
@@ -2055,6 +2129,8 @@ int main(){try{
     testJoyModeReadbackRace(true,false);
     testJoyModeReadbackRace(false,true);
     testRetiredJoyLaunchDoesNotStopDuringUnresolvedFocus();
+    for(int successor=0;successor<6;++successor)testSubmittedJoyLaunchReconcilesFocus(successor);
+    for(int successor=0;successor<2;++successor)testSubmittedJoyLaunchReconcilesFocus(successor,true);
     testExclusiveModeReadbackRace(false,false);
     testExclusiveModeReadbackRace(true,false);
     testExclusiveModeReadbackRace(false,true);
