@@ -70094,7 +70094,7 @@ static bool nativeDesktopMouseRequestMatches(const NativeDesktopMouseRequest& re
     return !g_exitRequested.load(std::memory_order_acquire)&&
         request.boundary==g_desktopMouseSafety.load(std::memory_order_acquire)&&
         request.mode==g_mousePolicyMode.load(std::memory_order_acquire)&&
-        request.reader.empty()==g_desktopMouseBackendSelected.load(std::memory_order_acquire)&&
+        request.reader.empty()&&g_desktopMouseBackendSelected.load(std::memory_order_acquire)&&
         (request.mode!=1 || request.visibilityStarted.load(std::memory_order_acquire) || nativeDesktopMouseColdFocusCurrent(request));
 }
 
@@ -70563,7 +70563,7 @@ static void desktopMouseRefreshGameProof(const ymcc::mousePolicy::Context& conte
     // A stale game snapshot cannot classify an ordinary app as desktop yet.
     // Its resolved foreground identity can request a read, but not arm output.
     const bool ordinaryPending=context.window&&context.identityKnown&&!context.foregroundImage.empty()&&!context.classificationKnown;
-    if((!context.desktopOnly&&!context.exclusiveDesktop)||(!context.desktop&&!ordinaryPending)||
+    if(!context.desktopScoped()||(!context.desktop&&!ordinaryPending)||
        context.steam||context.ymcc||context.foregroundPending||context.game||context.emulator||context.gameLibrary||
        !context.customRulesKnown||context.customRule<0||!context.powerReady||context.physicalDeck||
        g_desktopMouseGameLaunches.load(std::memory_order_acquire))return;
@@ -71461,7 +71461,7 @@ static json mouseModeStateLocked() {
     const bool virtualBlocked=takeover.owned();
     const bool nativeOn=g_desktopMouseFeeding.load(std::memory_order_acquire);
     const auto joy=ymcc::mouseProcess::observe(JOYXOFF_EXE);
-    json state={{"ok", true}, {"backend", backend},
+    return {{"ok", true}, {"backend", backend},
         {"provider", "ymcc"}, {"controlAllowed", !virtualBlocked}, {"desktopVirtualBlocked",virtualBlocked},
         {"on", backend=="ymcc"?nativeOn&&!virtualBlocked:joy.running}, {"joyxoffOn", joy.running},
         {"ymccOn",nativeOn},{"ymccAvailable",!desktopMousePhysicalDeck()},
@@ -71469,14 +71469,6 @@ static json mouseModeStateLocked() {
         {"stateKnown", !takeover.pending()&&(backend=="ymcc"||joy.known)&&!g_legacyGamebarMouseRetirement.load()&&!g_desktopMouseReleaseOwed.load()},
         {"mappingVerified", false},
         {"verification", backend=="joyxoff"&&joy.running ? "process-liveness" : "backend-state"}};
-    if(backend=="joyxoff" && !joy.running && !virtualBlocked){
-        const auto request=g_nativeDesktopMouseRequest.load(std::memory_order_acquire);
-        if(request && request->joyReaderMissing.load(std::memory_order_acquire) && nativeDesktopMouseRequestMatches(*request)){
-            state["reason"]="desktop-joyxoff-reader-not-exempt";
-            state["error"]="HidHide 未放行 C:\\SOFT\\Joyxoff\\Joyxoff.exe，JoyXoff 未启动。";
-        }
-    }
-    return state;
 }
 
 static json mouseModeGetState() {
@@ -71712,7 +71704,7 @@ static json mouseModeApplyState(bool enabled,const std::function<bool()>& stillV
         state["ok"] = false; state["reason"] = reason; state["error"] = message;
         return state;
     };
-    const bool exclusive=nativeDesktopMouseSupported();
+    const bool exclusive=backend=="ymcc"&&nativeDesktopMouseSupported();
     if(enabled&&g_desktopMouseTakeover.view().owned())return requestRetired();
     const int exclusiveState=exclusive?nativeDesktopMouseState():0;
     const bool prepare=enabled&&exclusive&&exclusiveState!=2;
@@ -71754,10 +71746,9 @@ static json mouseModeApplyState(bool enabled,const std::function<bool()>& stillV
             ymcc::sleeppower::SharedPowerV1 power;
             if(mode&&captureSharedPowerLifecycle(power)&&inputHostConfiguredPersona()=="disabled"){
                 const auto route=nativeDesktopMouseCandidate(power.generation);
-                if(route&&(backend!="joyxoff"||route->singlePad)){
+                if(route){
                     auto next=std::make_shared<NativeDesktopMouseRequest>();
                     next->route=route->route;
-                    if(backend=="joyxoff")next->reader=JOYXOFF_EXE;
                     next->boundary=boundary;next->mode=mode;next->power=power.generation;
                     next->focus=focus;
                     next->suspend=g_sharedPowerSuspendSerial.load(std::memory_order_acquire);
@@ -71778,10 +71769,8 @@ static json mouseModeApplyState(bool enabled,const std::function<bool()>& stillV
         if (stillValid && !stillValid()) return failure("foreground_changed", "前台已变化，本次开启已取消。");
         if (mouseModeSteamDeckBlocked()) return mouseModeSteamDeckState(true);
         if (backend == "joyxoff") {
-            if(!nativeDesktopMouseClaimOutput())return requestRetired();
             const auto started = ymcc::mouseProcess::set(JOYXOFF_EXE, true, &ymcc::processEfficiency::createProcess);
             if (!started.ok) {
-                if(exclusive&&started.known&&!started.running)nativeDesktopMouseFail();
                 return failure(started.reason, "JoyXoff 未能保持运行，启动未确认。");
             }
             joyEnableUnchanged=started.known&&started.running&&std::string_view(started.reason)=="already-running"&&
@@ -72103,7 +72092,7 @@ static void mousePolicyStart() {
       },[](const json& receipt){
         const auto backend=mouseModeSelectedBackend();
         if(receipt.value("backend",std::string{})!=backend)return false;
-        if(nativeDesktopMouseSupported()){
+        if(backend=="ymcc"&&nativeDesktopMouseSupported()){
             const bool on=receipt.value("on",false);
             const auto request=g_nativeDesktopMouseRequest.load(std::memory_order_acquire);
             if(on?nativeDesktopMouseState()!=2:
@@ -72777,8 +72766,9 @@ static ymcc::mousePolicy::Context mouseModeObserveForeground() {
         if(takeover.pending())context.virtualStopPending=takeover.owner();
         context.steam=mouseModeSteamDeckBlocked();return context;
     }
-    const bool exclusiveDesktop=enabled&&exclusiveSupported;
-    const bool desktopScoped=desktopOnly||exclusiveDesktop;
+    const bool exclusiveDesktop=enabled&&desktopOnly&&exclusiveSupported;
+    const bool compatibilityDesktop=enabled&&!desktopOnly&&exclusiveSupported;
+    const bool desktopScoped=desktopOnly||exclusiveDesktop||compatibilityDesktop;
     // OFF needs ownership for cleanup, not the epochs that authorize output.
     if(desktopOnly&&!enabled){
         auto context=observeForeground(mouseModeSteamDeckBlocked(),false);
@@ -72827,6 +72817,7 @@ static ymcc::mousePolicy::Context mouseModeObserveForeground() {
     if(desktopScoped){
         context.desktopOnly=desktopOnly;
         context.exclusiveDesktop=exclusiveDesktop;
+        context.compatibilityDesktop=compatibilityDesktop;
         context.desktopDeckKnown=!desktopOnly||!enabled||deck!=DeckState::Unknown;
         context.desktopDeckToken=deckToken;
         context.desktopBoundary=epochAtStart;
@@ -72842,7 +72833,7 @@ static ymcc::mousePolicy::Context mouseModeObserveForeground() {
             context.exclusiveInput=-1;
         if(context.exclusiveInput==1&&!request){
             const auto candidate=nativeDesktopMouseCandidate(desktopPower.generation);
-            if(candidate&&(desktopOnly||candidate->singlePad))context.exclusiveSource=candidate->ticket;
+            if(candidate)context.exclusiveSource=candidate->ticket;
         }
     }
     if(context.steam||context.ymcc||!context.identityKnown||g_mousePolicy.current()==Mode::Off){
@@ -72866,7 +72857,7 @@ static ymcc::mousePolicy::Context mouseModeObserveForeground() {
     static unsigned long long cachedEpoch=0,attemptedEpoch=0;static bool ready=false,attempted=false;
     static std::vector<std::wstring> whitelist,configured;
     const auto epoch=g_gameRulesEpoch.load(std::memory_order_acquire);
-    const bool useSharedRules=automatic||exclusiveDesktop;
+    const bool useSharedRules=automatic||exclusiveDesktop||compatibilityDesktop;
     if(useSharedRules){
         if(!autoRules||!autoRules->known||autoRulesEpoch!=epoch){
             std::unique_lock lock(g_gameRulesMx,std::try_to_lock);
@@ -72915,6 +72906,7 @@ static ymcc::mousePolicy::Context mouseModeObserveForeground() {
         context.desktopInventory!=ymcc::gameInventory::invalidation.load(std::memory_order_acquire)))){
         Context unknown;unknown.desktopOnly=desktopOnly;unknown.steam=context.steam;
         unknown.exclusiveDesktop=exclusiveDesktop;unknown.exclusiveInput=context.exclusiveInput;
+        unknown.compatibilityDesktop=compatibilityDesktop;
         // Losing the foreground identity does not revoke the game owner's verdict.
         const auto currentGame=g_gameValveObservation.load(std::memory_order_acquire);
         unknown.gameRunning=gameOwns(currentGame.get());

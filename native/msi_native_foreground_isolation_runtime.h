@@ -67,7 +67,6 @@ struct NativeDesktopMouseRequest {
     // Stopping (failed input) and yielding (normal handoff) both withhold return until stop.
     mutable std::atomic<int> input{0};
     mutable std::atomic<bool> topologyDirty{false}; // device notice -> lifecycle owner
-    mutable std::atomic<bool> joyReaderMissing{false};
     mutable std::atomic<uint64_t> topologyNotice{0},topologyChecked{0};
     bool startupTopologyReady() const noexcept {
         const auto checked=topologyChecked.load(std::memory_order_acquire);
@@ -2819,10 +2818,9 @@ static void msiNativeForegroundHandleWork(const MsiNativeForegroundReadyWork* re
         s.diagnosticSelectedPaths.clear();s.diagnosticSelectedPathsComplete=false;
         s.diagnosticBeforeConfiguration=nullptr;
     }
-    const bool nativeReaderExempt=hidHideContainsPath(s.before.applications,readerPath);
-    const bool extraReaderMissing=s.desktopMouse&&!s.desktopMouse->reader.empty() &&
-        !hidHideContainsPath(s.before.applications,W2U(s.desktopMouse->reader));
-    facts.readerExempt=nativeReaderExempt&&!extraReaderMissing;
+    facts.readerExempt=hidHideContainsPath(s.before.applications,readerPath);
+    if(s.desktopMouse&&!s.desktopMouse->reader.empty())
+        facts.readerExempt=facts.readerExempt&&hidHideContainsPath(s.before.applications,W2U(s.desktopMouse->reader));
     facts.inverseOff=hidHideInverseApplicationListState(s.before.inverseRaw)=="off";
     std::shared_ptr<const NativeDesktopMouseRequest> currentDesktop;
     const auto now=msiNativeForegroundFacts(&currentDesktop);facts.currentEdge=now.currentEdge;facts.currentPower=now.currentPower;
@@ -2830,18 +2828,6 @@ static void msiNativeForegroundHandleWork(const MsiNativeForegroundReadyWork* re
     facts.virtualEnabled=now.virtualEnabled;facts.hostAbsent=now.hostAbsent;facts.exitFence=now.exitFence;facts.borrowBusy=now.borrowBusy;
     if(s.desktopMouse!=currentDesktop||!ymcc::msi::nativeForegroundMayHide(facts) ||
         s.suspendSerial!=g_sharedPowerSuspendSerial.load(std::memory_order_acquire)){
-        if(extraReaderMissing && s.before.valid && nativeReaderExempt && facts.inverseOff &&
-           facts.gameInput && !facts.virtualSource && s.desktopMouse==currentDesktop &&
-           ymcc::msi::nativeForegroundMayEnter(facts) && msiNativeForegroundLeaseCurrent()){
-            auto& request=*s.desktopMouse;
-            int pending=0;
-            if(request.input.compare_exchange_strong(pending,-1,std::memory_order_acq_rel)){
-                request.joyReaderMissing.store(true,std::memory_order_release);
-                nativeDesktopMouseInputChanged();
-                msiNativeForegroundReceipt("deferred","desktop-joyxoff-reader-not-exempt");
-                return;
-            }
-        }
         // A missing current gaming interface can be retried on source return,
         // but broken/unknown HidHide ownership is NOT a source-retry signal.
         g_msiNativeForegroundSourceRetryNeeded=!mainCurrent && targets.size()<=16 &&

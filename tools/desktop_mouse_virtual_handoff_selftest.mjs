@@ -32,9 +32,14 @@ assert.ok(exactRootRefresh>refresh.indexOf('if(lease.desktopMouse && !restoring)
   exactRootRefresh<refresh.indexOf('lease.refreshSeriesActive=true;lease.cycleForRestore=restoring;'));
 assert.equal(refreshDispatch.match(/!nativeDesktopMouseCompleteRefreshLocked\(\)/g)?.length,2);
 assert.match(refreshDispatch,/else if\(s.desktopRefreshProofDeadline\)\{\s*if\(nativeDesktopMouseCompleteRefreshLocked\(\)\)/);
-const joyReject=refreshDispatch.indexOf('"desktop-joyxoff-reader-not-exempt"');
-assert.ok(joyReject>refreshDispatch.indexOf('facts.readerExempt=nativeReaderExempt&&!extraReaderMissing;') &&
-  joyReject<refreshDispatch.indexOf('msiNativeForegroundDurableHide('));
+const apply=extract(main,'mouseModeApplyState').code;
+assert.match(apply,/const bool exclusive=backend=="ymcc"&&nativeDesktopMouseSupported\(\);/);
+assert.match(apply,/const bool prepare=enabled&&exclusive&&exclusiveState!=2;/);
+assert.equal(apply.includes('next->reader='),false);
+const joyStart=apply.slice(apply.indexOf('if (backend == "joyxoff") {'),apply.indexOf('auto context=mouseModeObserveForeground();'));
+assert.match(joyStart,/mouseProcess::set\(JOYXOFF_EXE, true,/);
+assert.doesNotMatch(joyStart,/nativeDesktopMouse/);
+assert.match(extract(main,'mousePolicyStart').code,/if\(backend=="ymcc"&&nativeDesktopMouseSupported\(\)\)/);
 assert.ok(refreshDispatch.includes('!s.active && !desktop && facts.uiOwned && msiNativeForegroundWaitForLightDecision()'));
 const lastAdmission=refreshDispatch.indexOf('!s.desktopMouse && msiNativeForegroundWaitForLightDecision()');
 assert.ok(lastAdmission>0 && lastAdmission<refreshDispatch.indexOf('msiNativeForegroundDurableHide('));
@@ -50,6 +55,8 @@ assert.ok(returnScope.includes('g_desktopRefreshProofDue.store(0,std::memory_ord
 assert.match(extract(main,'mouseModeApplyState').code,/next->focus=focus;[\s\S]*nativeDesktopMouseRequestMatches\(\*next\)[\s\S]*nativeDesktopMouseSetRequest\(std::move\(next\)\)/);
 assert.ok(extract(main,'focusLightRecheckOnUi').code.includes('msiNativeForegroundResumeAfterLightDecision()'));
 const observe=extract(main,'mouseModeObserveForeground').code;
+assert.match(observe,/exclusiveDesktop=enabled&&desktopOnly&&exclusiveSupported;/);
+assert.match(observe,/compatibilityDesktop=enabled&&!desktopOnly&&exclusiveSupported;/);
 assert.match(extract(main,'mousePolicyForegroundEvent').code,/else g_mousePolicy\.foregroundChanged\(\);/);
 const identity=main.match(/^struct DesktopMouseFocusIdentity \{[\s\S]*?^\};/m)?.[0];
 assert.ok(identity);

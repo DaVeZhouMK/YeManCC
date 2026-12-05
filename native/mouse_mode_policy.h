@@ -75,6 +75,8 @@ struct Context {
  int customRule=0;bool customRulesKnown=true;std::uint64_t customRulesEpoch=0;
  bool desktopOnly=false,powerReady=true,physicalDeck=false,gameRunning=false,pointerOnly=false,explorer=false;
  bool exclusiveDesktop=false,virtualController=false;
+ bool compatibilityDesktop=false; // desktop policy without a HidHide lease
+ bool desktopScoped()const noexcept{return desktopOnly||exclusiveDesktop||compatibilityDesktop;}
  std::uint64_t virtualStopPending=0;
  std::uint64_t desktopBoundary=0,desktopInventory=0,desktopSafety=0,desktopDeckToken=0;
  bool desktopDeckKnown=true;
@@ -96,6 +98,7 @@ inline bool hasConfirmedGameRelease(const Context& c){
 }
 inline bool sameForegroundReleaseOwner(const Context& before,const Context& now){
  return before.desktopOnly==now.desktopOnly&&before.exclusiveDesktop==now.exclusiveDesktop&&
+  before.compatibilityDesktop==now.compatibilityDesktop&&
   before.desktopBoundary==now.desktopBoundary&&before.desktopSafety==now.desktopSafety&&
   before.desktopDeckKnown==now.desktopDeckKnown&&before.desktopDeckToken==now.desktopDeckToken&&
   before.desktopInventory==now.desktopInventory&&before.exclusiveInput==now.exclusiveInput&&before.exclusiveSource==now.exclusiveSource;
@@ -113,8 +116,9 @@ inline bool sameExplicitOffRoute(const Context& before,const Context& now){
   before.virtualController==now.virtualController&&before.virtualStopPending==now.virtualStopPending;
 }
 inline bool canRetainDuringDesktopProofRenewal(Mode m,const Context& before,const Context& now){
- return m==Mode::Auto&&now.desktopProofWaitUntil&&(now.desktopOnly||now.exclusiveDesktop)&&
+ return m==Mode::Auto&&now.desktopProofWaitUntil&&now.desktopScoped()&&
   before.desktopOnly==now.desktopOnly&&before.exclusiveDesktop==now.exclusiveDesktop&&
+  before.compatibilityDesktop==now.compatibilityDesktop&&
   before.classificationKnown&&!now.classificationKnown&&!now.foregroundPending&&
   before.desktopBoundary==now.desktopBoundary&&before.desktopSafety==now.desktopSafety&&
   before.desktopInventory==now.desktopInventory&&before.desktopDeckToken==now.desktopDeckToken&&
@@ -136,7 +140,7 @@ inline Decision decide(Mode m,const Context& c){
  if(c.emulator)return {false,"emulator","emulator_foreground"};
  if(c.gameLibrary)return {false,"game-library","game_library_foreground"};
  if(exclusiveProviderStopping(c.exclusiveInput))return {false,"unknown","desktop_exclusive_input_lost"};
- if(c.desktopOnly||c.exclusiveDesktop){
+ if(c.desktopScoped()){
   if(!c.desktopDeckKnown)return {false,"unknown","desktop_input_owner_unconfirmed"};
   if(!c.identityKnown||!c.classificationKnown)return {false,"unknown","game_classification_unconfirmed"};
   // An empty inventory does not classify a newly launched foreground app.

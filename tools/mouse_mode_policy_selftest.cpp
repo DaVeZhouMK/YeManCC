@@ -101,6 +101,13 @@ static void isolationStopCases(){
   const auto backend=ymcc?"ymcc":"joyxoff";
   const auto identityReads=applicationForegroundReads;
   const auto first=mouseModeObserveForeground();
+  if(!ymcc){
+   need(first.compatibilityDesktop&&!first.exclusiveDesktop&&first.exclusiveInput==0,
+        "joyxoff-does-not-consume-a-native-isolation-lease");
+   need(awaitForeground(mode,first)&&applicationForegroundReads==identityReads+1,
+        "joyxoff-still-uses-asynchronous-focus-policy");
+   continue;
+  }
   ++g_desktopMouseFocusEpoch;
   need(first==mouseModeObserveForeground(),"isolation-stop-is-independent-of-foreground-epoch");
   need(!awaitForeground(mode,first)&&std::string_view(decide(mode,first).reason)=="desktop_exclusive_input_lost",

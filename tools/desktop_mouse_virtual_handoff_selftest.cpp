@@ -250,7 +250,12 @@ static void testColdAutoFocus(){
         g_desktopMouseBackendSelected=ymcc;g_mousePolicyMode=1;
         NativeDesktopMouseRequest request;
         request.mode=1;request.boundary=g_desktopMouseSafety.load();request.focus=g_desktopMouseFocusEpoch.load();
-        if(!ymcc)request.reader=L"JoyXoff.exe";
+        if(!ymcc){
+            need(!testNativeDesktopMouseRequestMatches(request),"JoyXoff cannot own an isolation request");
+            request.reader=L"JoyXoff.exe";
+            need(!testNativeDesktopMouseRequestMatches(request),"an explicit JoyXoff reader cannot acquire isolation");
+            continue;
+        }
         need(testNativeDesktopMouseRequestMatches(request),"current Auto desktop focus can prepare an exclusive lease");
         ++g_desktopMouseFocusEpoch;
         need(!testNativeDesktopMouseRequestMatches(request),"stale Auto focus cannot begin desktop isolation");
@@ -428,7 +433,8 @@ static void testNoGameRenewalPublication(){
 static void testRenewalRouting(bool joy){
     using Clock=std::chrono::steady_clock;
     Runtime worker;
-    Context base;base.desktopOnly=!joy;base.exclusiveDesktop=true;base.exclusiveInput=2;
+    Context base;base.desktopOnly=!joy;base.exclusiveDesktop=!joy;base.exclusiveInput=joy?0:2;
+    base.compatibilityDesktop=joy;
     base.window=1;base.pid=2;base.created=3;base.identityKnown=base.classificationKnown=base.desktop=true;
     base.foregroundImage="explorer.exe";base.desktopBoundary=base.desktopSafety=base.desktopInventory=1;
     base.rulesEpoch=base.customRulesEpoch=1;
@@ -546,6 +552,23 @@ static void testFocusEventStillFencesEnable(){
     worker.start(std::move(deps),Mode::Auto);
     need(until([&]{return worker.state().value("on",false);})&&rejected==1&&starts==1&&attempts==2,
         "only the replacement enable can run after a focus event with identical context fields");
+}
+static void testCompatibleDesktopAdmission(){
+    Context joy;joy.compatibilityDesktop=true;joy.window=1;joy.foregroundImage="explorer.exe";
+    joy.identityKnown=joy.classificationKnown=joy.desktop=true;
+    for(const auto mode:{Mode::Auto,Mode::On}){
+        need(decide(mode,joy).on && !joy.exclusiveDesktop && joy.exclusiveInput==0,
+            "JoyXoff desktop policy admits without any isolation lease");
+        auto stopped=joy;stopped.gameRunning=true;
+        need(!decide(mode,stopped).on,"confirmed game overrides the compatibility provider");
+        stopped=joy;stopped.powerReady=false;
+        need(!decide(mode,stopped).on,"sleep stops the compatibility provider");
+        stopped=joy;stopped.virtualController=true;
+        need(!decide(mode,stopped).on,"virtual takeover stops the compatibility provider");
+        stopped=joy;stopped.classificationKnown=false;
+        need(!decide(mode,stopped).on,"unknown desktop cannot cold-start the compatibility provider");
+    }
+    need(!decide(Mode::Off,joy).on,"explicit Off stops the compatibility provider");
 }
 static void testConfirmedGameDuringFocusChurn(bool joy,bool sharedGame){
     Context desktop;desktop.desktopOnly=!joy;desktop.exclusiveDesktop=true;desktop.exclusiveInput=2;
@@ -1072,6 +1095,7 @@ int main(){try{
     testDesktopProofDeadline();testNoGameRenewalPublication();testRenewalRouting(false);testRenewalRouting(true);
     testDesktopProviderGameBoundary();
     testFocusEventStillFencesEnable();
+    testCompatibleDesktopAdmission();
     for(bool joy:{false,true})for(bool tracked:{false,true})testConfirmedGameDuringFocusChurn(joy,tracked);
     for(bool joy:{false,true})for(bool renew:{false,true})testExpiredAutoDuringFocusChurn(joy,renew);
     testExplicitOffDuringFocusChurn(false);testExplicitOffDuringFocusChurn(true);
