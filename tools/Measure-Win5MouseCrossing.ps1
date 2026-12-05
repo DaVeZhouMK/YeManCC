@@ -6,6 +6,7 @@ param(
     [Parameter(ParameterSetName='Capture')][string]$OutputRoot=$env:TEMP,
     [Parameter(ParameterSetName='Capture')][Diagnostics.Process]$ExitProcess,
     [Parameter(ParameterSetName='Capture')][switch]$GameCheck,
+    [Parameter(ParameterSetName='Capture')][switch]$HandoffCheck,
     [Parameter(Mandatory, ParameterSetName='Verify')][switch]$VerifyOnly
 )
 $ErrorActionPreference='Stop'
@@ -28,8 +29,9 @@ if($VerifyOnly){
     [ordered]@{status='CROSSING_PROBES_VERIFIED';commit=$receipt.commit;nativeBuildId=$receipt.nativeBuildId;probesLaunched=$false} | ConvertTo-Json
     return
 }
-if($ExitProcess -and $GameCheck){throw 'Exit and game capture are separate scenarios.'}
-$finalPhase=if($ExitProcess){'after-exit'}else{'after-off'}
+if(@($ExitProcess,$GameCheck,$HandoffCheck).Where({$_}).Count -gt 1){throw 'Exit, game and handoff captures are separate scenarios.'}
+if($HandoffCheck -and $Backend -cne 'ymcc'){throw 'Handoff starts with the YMCC backend.'}
+$finalPhase=if($ExitProcess){'after-exit'}elseif($HandoffCheck){'after-handoff'}else{'after-off'}
 $phaseNames=@('before-off','desktop-auto')
 if($GameCheck){$phaseNames+=@('game-foreground','desktop-return')}
 $phaseNames+=$finalPhase
@@ -59,6 +61,7 @@ $run=[ordered]@{backend=$Backend;expectedNativeBuild=$receipt.nativeBuildId;cloc
     scope='Operator phase labels, not proof of isolation. Compare gestures and Windows behavior separately.';phases=$phases}
 if($ExitProcess){$run.scenario='exit'}
 if($GameCheck){$run.scenario='game'}
+if($HandoffCheck){$run.scenario='handoff'}
 
 Write-Host "Capture directory: $out"
 $null=Read-Host "Set $Backend to Off, close the panel and press Enter to start both readers"
@@ -85,6 +88,8 @@ try {
             $null=Read-Host 'Leave Auto on. Press Enter, then immediately focus the game that YMCC recognizes'
         } elseif($phase -eq 'desktop-return'){
             $null=Read-Host 'Leave Auto on and the game running. Press Enter, then immediately return to Explorer'
+        } elseif($phase -eq 'after-handoff'){
+            $null=Read-Host 'Switch the backend to JoyXoff, leave Auto selected, close the YMCC panel, then press Enter'
         } elseif($phase -ne 'before-off'){
             $mode=if($phase -eq 'desktop-auto'){'Auto'}else{'Off'}
             $null=Read-Host "Switch to $mode, close the YMCC panel, then press Enter"
@@ -92,7 +97,7 @@ try {
         $ack=[YmccCrossingClock]::GetTickCount64()
         if($x.HasExited -or $r.HasExited -or $ack+($Seconds+2)*1000 -ge $run.launchTick+$Duration*1000){break}
         $settle=if($phase -eq 'after-exit'){0}else{2}
-        $focus=if($phase -eq 'game-foreground'){'the game'}elseif($GameCheck){'Explorer'}else{'the desktop or Start11'}
+        $focus=if($phase -eq 'game-foreground'){'the game'}elseif($GameCheck -or $HandoffCheck){'Explorer'}else{'the desktop or Start11'}
         Write-Host "[$phase] Focus $focus now. Push the stick and tap A/X repeatedly for $($Seconds+$settle) seconds, then release."
         if($settle){Start-Sleep -Seconds $settle}
         $start=[YmccCrossingClock]::GetTickCount64()
@@ -103,6 +108,7 @@ try {
     }
     $run.operatorObservation=if($GameCheck){
         Read-Host 'Write what happened in desktop-auto, game-foreground and desktop-return, or type unknown'
+    }elseif($HandoffCheck){Read-Host 'Did the pointer work before and after switching to JoyXoff? Note delays, touch or a mode toggle, or type unknown'
     }else{Read-Host 'During Auto, did the stick move the pointer, and did Windows or Start11 also navigate? Note when, or type unknown'}
     Write-Host 'Waiting for both bounded readers to write their final records.'
     if(!$x.WaitForExit(($Duration+5)*1000) -or !$r.WaitForExit(5000)){throw 'A reader did not finish in time.'}

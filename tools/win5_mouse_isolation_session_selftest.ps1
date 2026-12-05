@@ -43,6 +43,11 @@ function Write-Log([string]$Path,$Case){
             $return.time=$utcBase.AddHours(8).AddMilliseconds(22200).ToString('yyyy-MM-ddTHH:mm:ss.fff')
             $return
         }
+        if($Case.handoff -and !$Case.noJoyRow){
+            $joy=$row.Clone();$joy.sequence=7;$joy.backend='joyxoff';$joy.desktopIsolationRequestInput=0
+            $joy.time=$utcBase.AddHours(8).AddMilliseconds(24100).ToString('yyyy-MM-ddTHH:mm:ss.fff')
+            $joy
+        }
         if($Case.lease){
             $on=@{event='native-foreground-isolation';pid=800;writerProcessCreation100ns=$birth;family='gpd';desktopMouse=$true;
                 desktopMouseBackend='ymcc';edge=45;producerPowerGeneration=12;powerGeneration=12;sourceRoot='USB\VID_1\ROOT';
@@ -128,23 +133,39 @@ $cases=@(
     @{name='round-trip-root-changed';roundTrip=$true;secondRoot=$true;roundTripState='LEASE_IDENTITY_UNQUALIFIED'},
     @{name='round-trip-final-return-late';roundTrip=$true;finalReturnTick=27100;roundTripState='LEASE_OR_RAW_ORDER_UNQUALIFIED'},
     @{name='round-trip-reacquire-at-edge';roundTrip=$true;reacquireTick=22005;roundTripState='LEASE_TIME_AMBIGUOUS'},
-    @{name='round-trip-extra-gap-event';roundTrip=$true;extraGap=$true;roundTripState='NO_UNIQUE_ROUND_TRIP'}
+    @{name='round-trip-extra-gap-event';roundTrip=$true;extraGap=$true;roundTripState='NO_UNIQUE_ROUND_TRIP'},
+    @{name='handoff-same-collection';handoff=$true;lease=$true;leaseState='MATCHED_LEASE_RETURN_AND_LATER_RAW_REPORT'},
+    @{name='handoff-other-collection';handoff=$true;lease=$true;crossing='identity-final-different-instance';leaseState='NO_MATCHED_RAW_COLLECTION'},
+    @{name='handoff-late-return';handoff=$true;lease=$true;leaseTick=27100;leaseState='LEASE_OR_RAW_ORDER_UNQUALIFIED'},
+    @{name='handoff-without-live-joy-row';handoff=$true;lease=$true;noJoyRow=$true;leaseState='MATCHED_LEASE_RETURN_AND_LATER_RAW_REPORT'},
+    @{name='handoff-start-only';handoff=$true;lease=$true;wrongWriter=$true;leaseState='NO_UNIQUE_LEASE_PAIR'},
+    @{name='handoff-mislabelled-game';handoff=$true;gameCapture=$true;reject='session-crossing-scenario-mismatch'}
 )
 $base=[DateTimeOffset]::new(2026,12,5,10,0,0,[TimeSpan]::Zero).ToUnixTimeMilliseconds()
 $capture='ymcc-cross-ymcc-'+('a'*32)
 foreach($case in $cases){
     if($case.roundTrip){$case.lease=$true;$case.leaseState=$case.leaseState ?? 'MATCHED_LEASE_RETURN_AND_LATER_RAW_REPORT'}
     if($case.lease){
-        $case.game=$true;$case.crossing=$case.crossing ?? 'identity-same';$case.yieldCount=1;$case.returnCount=1
+        if(!$case.handoff){$case.game=$true;$case.yieldCount=1;$case.returnCount=1}
         $case.expected=$case.expected ?? 'EXCLUSIVE_ON_ROW_IN_AUTO_WINDOW'
     }
+    if($case.lease -or $case.handoff){$case.crossing=$case.crossing ?? 'identity-same'}
     $dir=Join-Path $OutputDirectory $case.name
     $null=New-Item -ItemType Directory -Path $dir
-    Copy-Item -LiteralPath (Join-Path $crossings ($case.crossing ?? 'quiet')) -Destination (Join-Path $dir $capture) -Recurse
+    $crossDir=Join-Path $dir $capture
+    Copy-Item -LiteralPath (Join-Path $crossings ($case.crossing ?? 'quiet')) -Destination $crossDir -Recurse
+    if($case.handoff -and !$case.gameCapture){
+        $markerPath=Join-Path $crossDir 'phases.json'
+        $marker=Get-Content -LiteralPath $markerPath -Raw -Encoding utf8 | ConvertFrom-Json -AsHashtable
+        $marker.scenario='handoff'
+        $marker.phases=$marker.phases[0,1,4]
+        $marker.phases[2].name='after-handoff'
+        $marker | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $markerPath -Encoding utf8
+    }
     $identity=@{pid=800;birth=$birth;exeSha256=$hash;path='C:\YMCCFixture\YeManCC.exe'}
     $identityAfter=$identity.Clone()
     if($case.captureBirth){$identityAfter.birth=$case.captureBirth}
-    $schema=if($case.game){3}else{1}
+    $schema=if($case.game){3}elseif($case.handoff){4}else{1}
     @{schema=$schema;nativeBuildId=$build;commit=$commit;backend='ymcc';nativeProcess=$identity;nativeProcessAfter=$identityAfter;
         before=@{low=898;high=900;utcMs=$base+900};after=@{low=32000;high=32002;utcMs=$base+32000+$case.clockStep};capture=$capture} |
         ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $dir 'session.json') -Encoding UTF8
@@ -170,6 +191,10 @@ foreach($case in $cases){
     }
     if($case.lease -and ($result.leaseReturn.state -cne $case.leaseState -or $result.physicalIdentity -cne 'NOT_BOUND' -or
         ($actual -join "`n") -cmatch 'instanceId|leaseJoinCandidate|HID\\\\A')){throw "Unexpected lease readback $($case.name): $actual"}
+    if($case.handoff -and ($result.scenario -cne 'handoff' -or !$result.phases.'after-handoff'.startTick -or
+        $result.afterHandoff.provider.knownOn -ne [int](!$case.noJoyRow) -or $result.physicalReturn -cne 'NOT_DETERMINED')){
+        throw "Unexpected handoff readback $($case.name): $actual"
+    }
     if($case.roundTripState -and $result.leaseRoundTrip.state -cne $case.roundTripState){
         throw "Unexpected round trip $($case.name): $actual"
     }

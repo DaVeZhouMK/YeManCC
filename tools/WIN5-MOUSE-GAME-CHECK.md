@@ -16,6 +16,20 @@
 
 读取器分开报告 `gameForeground` 的外部手柄样本和 `game_foreground` 关闭记录，以及 `desktopReturn` 的外部手柄样本和再次独占的记录。阶段名称由操作者标记，不证明窗口一直在前台。请保留原始记录以便核对。
 
+`leaseRoundTrip` 核对首次独占、游戏前台归还、切回资源管理器后重新独占、最后关闭归还。`MATCHED_CONFIG_ROUND_TRIP_WITH_RAW_REPORTS` 要求两次归还之后都观察到与同一隔离设备匹配的变动报告。还要单独检查桌面段有无外部输入，以及游戏是否实际响应。
+
 新版采集器在每个 Raw Input 设备首次出现时记录 Windows 接口路径和 PnP 实例 ID。`rawCollections` 比较各阶段是否观察到同一个 Windows 输入集合。`leaseReturn` 只有在同一个 YMCC 进程的隔离记录匹配该实例、HidHide 配置已读回归还，且之后采集器收到变动报告时才给出匹配结果。它不验证 XInput 槽号对应的设备、游戏是否收到了输入，也不计算精确归还延迟。旧采集仍可读取，但没有这项身份记录。原始 JSONL 含设备标识，请勿公开上传。
 
 用 `-Backend joyxoff` 可复测 JoyXoff 的同一套焦点切换；JoyXoff 不使用 HidHide，不要求其桌面段外部手柄样本为零。Start11 和正常退出使用原有复测步骤，不能用本场景替代。
+
+## YMCC 自动切到 JoyXoff 自动
+
+仍只连接一只物理手柄，虚拟手柄保持关闭。在匹配的工具包根目录运行：
+
+```powershell
+./Offline/Crossing/Win5MouseIsolationSession.ps1 -Backend ymcc -HandoffCheck -Duration 120
+```
+
+按提示依次测试「YMCC 关闭 → YMCC 自动 → JoyXoff 自动」。每段在资源管理器推摇杆并短按 A/X；切换后不要点触屏、重新插拔手柄或再切一次模式。记录指针有没有动、是否延迟。完成后从同一个 YMCC 进程导出日志 ZIP，把它和整个 `ymcc-session-*` 目录一并发回。
+
+`afterHandoff` 单独报告 JoyXoff 的已知状态和切换后的外部输入；`leaseReturn` 只有在配置归还之后收到与关闭对照匹配的同一 Windows 输入集合的变动报告时才报告匹配。该结果不证明 JoyXoff 实际消费了这些报告，也不用于断言 XInput 槽位或精确切换延迟。

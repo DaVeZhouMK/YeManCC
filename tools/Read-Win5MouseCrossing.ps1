@@ -111,8 +111,9 @@ try {
     $coverageEnd = [Math]::Min([long]($xStart.tick + $xStart.seconds * 1000), [long]($registered.tick + $rawStart.durationMs))
     $exitScenario = $p.scenario -ceq 'exit'
     $gameScenario = $p.scenario -ceq 'game'
-    Require (!$p.scenario -or $gameScenario -or ($exitScenario -and $p.backend -ceq 'ymcc')) 'invalid-crossing-scenario'
-    $finalPhase = if ($exitScenario) { 'after-exit' } else { 'after-off' }
+    $handoffScenario = $p.scenario -ceq 'handoff'
+    Require (!$p.scenario -or $gameScenario -or (($exitScenario -or $handoffScenario) -and $p.backend -ceq 'ymcc')) 'invalid-crossing-scenario'
+    $finalPhase = if ($exitScenario) { 'after-exit' } elseif ($handoffScenario) { 'after-handoff' } else { 'after-off' }
     $names = @('before-off','desktop-auto')
     if ($gameScenario) { $names += @('game-foreground','desktop-return') }
     $names += $finalPhase
@@ -247,7 +248,7 @@ try {
     }
 
     $before = $output['before-off']; $auto = $output['desktop-auto']; $after = $output[$finalPhase]
-    $control = if ($exitScenario) { 'BEFORE_AND_AFTER_EXIT' } else { 'OFF' }
+    $control = if ($exitScenario) { 'BEFORE_AND_AFTER_EXIT' } elseif ($handoffScenario) { 'BEFORE_AND_AFTER_HANDOFF' } else { 'OFF' }
     $observedAuto = Read-AutoWindow $auto $before $after $control
     $result = [ordered]@{
         status = 'CAPTURE_PARSED'; backend = $p.backend; expectedNativeBuild = $p.expectedNativeBuild
@@ -261,6 +262,16 @@ try {
         $result.scenario = 'exit'
         $result.nativeExit = $p.nativeExit
         $result.scope = 'Input samples before and after observed exit. A matching Windows collection is not a physical device or XInput slot binding.'
+    }
+    if ($handoffScenario) {
+        $result.scenario = 'handoff'
+        if ($IncludeInstanceForLeaseJoin -and $identitySchema -and
+            $collections[$finalPhase].comparedToBeforeOff -ceq 'SAME_WINDOWS_COLLECTION_OBSERVED') {
+            $id = $collections[$finalPhase].device
+            $result.leaseJoinCandidate = @{
+                instanceId=$lifetimes[$id].identity.instanceId;lastChangedTick=$after.rawInput.deviceCounts[$id].lastChangedTick
+            }
+        }
     }
     if ($gameScenario) {
         $result.scenario = 'game'

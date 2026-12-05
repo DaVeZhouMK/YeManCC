@@ -6,6 +6,7 @@ param(
     [Parameter(ParameterSetName='Capture')][string]$OutputRoot=$env:TEMP,
     [Parameter(ParameterSetName='Capture')][switch]$ExitCheck,
     [Parameter(ParameterSetName='Capture')][switch]$GameCheck,
+    [Parameter(ParameterSetName='Capture')][switch]$HandoffCheck,
     [Parameter(Mandatory, ParameterSetName='Read')][string]$SessionDirectory,
     [Parameter(ParameterSetName='Read')][string]$LogZip,
     [string]$PackageDirectory=(Split-Path (Split-Path $PSScriptRoot))
@@ -132,13 +133,13 @@ function Test-LeasePair($a,$b,[string]$Instance){
     'LEASE_PAIR_MATCHED'
 }
 
-function Read-LeaseReturn($Rows,$Before,$Auto,$Game,$Candidate){
-    $window=Select-LeaseWindow $Rows $Before.endTick $Game.endTick
+function Read-LeaseReturn($Rows,$Before,$Auto,$After,[long]$ReturnStart,$Candidate){
+    $window=Select-LeaseWindow $Rows $Before.endTick $After.endTick
     if($window.state -cne 'LEASE_ROWS_READ'){return $window}
     $on=@($window.rows | Where-Object {$_.row.phase -ceq 'config-cycle-accepted'})
     $off=@($window.rows | Where-Object {$_.row.phase -ceq 'config-returned'})
     if($on.Count -ne 1 -or $off.Count -ne 1){return @{state='NO_UNIQUE_LEASE_PAIR'}}
-    if($on[0].high -ge $Auto.endTick -or $off[0].low -lt $Game.modeAcknowledgedTick -or $off[0].high -ge $Candidate.lastChangedTick){
+    if($on[0].high -ge $Auto.endTick -or $off[0].low -lt $ReturnStart -or $off[0].high -ge $Candidate.lastChangedTick){
         return @{state='LEASE_OR_RAW_ORDER_UNQUALIFIED'}
     }
     $a=$on[0].row
@@ -210,8 +211,9 @@ public static class Win5MouseSessionClock {
             $NativeProcessId=$matches[0].Id
         } finally {foreach($match in $matches){$match.Dispose()}}
     }
-    Require (!($ExitCheck -and $GameCheck)) 'ExitCheck and GameCheck are separate scenarios.'
+    Require (@($ExitCheck,$GameCheck,$HandoffCheck).Where({$_}).Count -le 1) 'ExitCheck, GameCheck and HandoffCheck are separate scenarios.'
     Require (!$ExitCheck -or ($Backend -ceq 'ymcc' -and $Duration -ge 60)) 'ExitCheck requires YMCC and at least 60 seconds.'
+    Require (!$HandoffCheck -or $Backend -ceq 'ymcc') 'HandoffCheck starts with the YMCC backend.'
     $process=Get-Process -Id $NativeProcessId -ErrorAction Stop
     try {
         # Retain the same kernel process handle through capture, including after exit.
@@ -225,6 +227,7 @@ public static class Win5MouseSessionClock {
         $captureArgs=@{Backend=$Backend;Duration=$Duration;OutputRoot=$folder}
         if($ExitCheck){$captureArgs.ExitProcess=$process}
         if($GameCheck){$captureArgs.GameCheck=$true}
+        if($HandoffCheck){$captureArgs.HandoffCheck=$true}
         & (Join-Path $crossing 'Measure-Win5MouseCrossing.ps1') @captureArgs
         $after=Get-ClockAnchor
         $captures=@(Get-ChildItem -LiteralPath $folder -Directory -Filter 'ymcc-cross-*')
@@ -242,6 +245,10 @@ public static class Win5MouseSessionClock {
                 Require ($phases.scenario -ceq 'game') 'game-capture-scenario-mismatch'
                 $session.schema=3
             }
+            if($HandoffCheck){
+                Require ($phases.scenario -ceq 'handoff') 'handoff-capture-scenario-mismatch'
+                $session.schema=4
+            }
             $end=Get-ProcessIdentity $process
             Require (Same-Process $start $end) 'native-process-or-exe-changed-during-capture'
             $session.nativeProcessAfter=$end
@@ -255,11 +262,13 @@ public static class Win5MouseSessionClock {
 $session=Read-JsonFile (Join-Path $SessionDirectory 'session.json')
 $exitScenario=$session.schema -eq 2
 $gameScenario=$session.schema -eq 3
-Require ($session.schema -in @(1,2,3) -and $session.nativeBuildId -ceq $package.nativeBuildId -and $session.commit -ceq $package.commit -and
+$handoffScenario=$session.schema -eq 4
+Require ($session.schema -in @(1,2,3,4) -and $session.nativeBuildId -ceq $package.nativeBuildId -and $session.commit -ceq $package.commit -and
     $session.capture -cmatch '^ymcc-cross-(ymcc|joyxoff)-[a-f0-9]{32}$' -and $session.backend -cin @('ymcc','joyxoff') -and
     (Is-Unsigned $session.nativeProcess.pid) -and $session.nativeProcess.pid -gt 0 -and
     [string]$session.nativeProcess.birth -cmatch '^[1-9][0-9]{0,18}$' -and !!$session.nativeProcess.path -and
     $session.nativeProcess.exeSha256 -eq $hash -and
+    (!$handoffScenario -or $session.backend -ceq 'ymcc') -and
     (($exitScenario -and $session.backend -ceq 'ymcc') -or (!$exitScenario -and (Same-Process $session.nativeProcess $session.nativeProcessAfter)))) 'session-package-or-process-mismatch'
 $capture=Join-Path $SessionDirectory $session.capture
 $observation=& (Join-Path $crossing 'Read-Win5MouseCrossing.ps1') -CaptureDirectory $capture -IncludeInstanceForLeaseJoin | ConvertFrom-Json
@@ -271,10 +280,11 @@ foreach($anchor in @($session.before,$session.after)){
 }
 $before=$observation.phases.'before-off'
 $auto=$observation.phases.'desktop-auto'
-$finalPhase=if($exitScenario){'after-exit'}else{'after-off'}
+$finalPhase=if($exitScenario){'after-exit'}elseif($handoffScenario){'after-handoff'}else{'after-off'}
 $after=$observation.phases.$finalPhase
 Require (($observation.scenario -ceq 'exit') -eq $exitScenario -and
-    ($observation.scenario -ceq 'game') -eq $gameScenario) 'session-crossing-scenario-mismatch'
+    ($observation.scenario -ceq 'game') -eq $gameScenario -and
+    ($observation.scenario -ceq 'handoff') -eq $handoffScenario) 'session-crossing-scenario-mismatch'
 Require ($session.before.high -le $before.startTick -and $session.after.low -ge $after.endTick) 'phases-outside-session-anchors'
 if($exitScenario){
     Require (!$LogZip -and $observation.nativeExit.pid -eq $session.nativeProcess.pid) 'exit-session-process-or-arguments-mismatch'
@@ -285,7 +295,7 @@ if($exitScenario){
         scope='External samples after observed process exit. Provider state, physical identity and return latency are not verified.'} | ConvertTo-Json -Depth 10
     return
 }
-Require (!!$LogZip) 'Off and game captures require a same-process LogZip.'
+Require (!!$LogZip) 'This capture requires a same-process LogZip.'
 $native=& (Join-Path $offline 'Read-Win5MouseLog.ps1') -LogZip $LogZip | ConvertFrom-Json
 Require ($native.exportExeMatches -eq $true -and $native.expectedCommit -ceq $package.commit -and
     $native.pid -eq $session.nativeProcess.pid -and [string]$native.writerProcessCreation100ns -ceq [string]$session.nativeProcess.birth) 'log-is-not-from-the-captured-process'
@@ -303,19 +313,21 @@ $gameReport=@{state='CLOCK_UNQUALIFIED';rows=@();confirmedGameYield=0}
 $returnReport=@{state='CLOCK_UNQUALIFIED';rows=@();knownOn=0;exclusiveClaimed=0;knownOff=0}
 $leaseReturn=@{state='CLOCK_UNQUALIFIED'}
 $leaseRoundTrip=$leaseReturn
+$joyReport=$report
 if($offsetHigh-$offsetLow -le 100 -and $null -ne $native.timeZoneBiasMinutes -and
     [string]$native.timeZoneBiasMinutes -match '^-?[0-9]{1,4}$'){
     $bias=[int]$native.timeZoneBiasMinutes
     Require ([Math]::Abs($bias) -le 840) 'invalid-log-time-zone-bias'
-    $rows=@(foreach($row in $native.mouseContexts){
-        if($row.backend -cne $session.backend -or $row.mode -cne 'auto'){continue}
+    $autoRows=@(foreach($row in $native.mouseContexts){
+        if($row.mode -cne 'auto'){continue}
         $ms=Get-LogUtcMs $row.time $bias
         if($null -eq $ms){continue}
         @{utcMs=$ms;row=$row}
     })
+    $rows=@($autoRows | Where-Object {$_.row.backend -ceq $session.backend})
     # The Auto prompt is acknowledged after the switch. Only game and return
     # prompts are acknowledged before the foreground transition.
-    $autoStart=if($gameScenario){$before.endTick}else{$auto.startTick}
+    $autoStart=if($gameScenario -or $handoffScenario){$before.endTick}else{$auto.startTick}
     $report=Read-ProviderWindow $rows $autoStart $auto.endTick $offsetLow $offsetHigh
     $report.state=if($report.exclusiveClaimed){'EXCLUSIVE_ON_ROW_IN_AUTO_WINDOW'}
         elseif($report.knownOn){'ON_ROW_WITHOUT_EXCLUSIVE_CLAIM_IN_AUTO_WINDOW'}
@@ -332,8 +344,20 @@ if($offsetHigh-$offsetLow -le 100 -and $null -ne $native.timeZoneBiasMinutes -an
             $leases=Read-DesktopLeaseRows $LogZip $native $bias $offsetLow $offsetHigh
             if($leases.state -cne 'LEASE_ROWS_READ'){$leaseReturn=$leaseRoundTrip=$leases}
             else{
-                $leaseReturn=Read-LeaseReturn $leases.rows $before $auto $game $observation.leaseJoinCandidate
+                $leaseReturn=Read-LeaseReturn $leases.rows $before $auto $game $game.modeAcknowledgedTick $observation.leaseJoinCandidate
                 $leaseRoundTrip=Read-LeaseRoundTrip $leases.rows $before $auto $game $desktop $after $observation.leaseJoinCandidate
+            }
+        }
+    }
+    if($handoffScenario){
+        $joyRows=@($autoRows | Where-Object {$_.row.backend -ceq 'joyxoff'})
+        $joyReport=Read-ProviderWindow $joyRows $auto.endTick $after.endTick $offsetLow $offsetHigh
+        if(!$observation.leaseJoinCandidate){$leaseReturn=@{state='NO_MATCHED_RAW_COLLECTION'}}
+        else{
+            $leases=Read-DesktopLeaseRows $LogZip $native $bias $offsetLow $offsetHigh
+            $leaseReturn=if($leases.state -cne 'LEASE_ROWS_READ'){$leases}else{
+                # Opening YMCC to switch can release the lease before the selection is saved.
+                Read-LeaseReturn $leases.rows $before $auto $after $auto.endTick $observation.leaseJoinCandidate
             }
         }
     }
@@ -350,5 +374,13 @@ if($gameScenario){
     $result.leaseReturn=$leaseReturn
     $result.leaseRoundTrip=$leaseRoundTrip
     $result.physicalReturn='NOT_DETERMINED'
+}
+if($handoffScenario){
+    $result.scenario='handoff'
+    $result.phases=$observation.phases
+    $result.afterHandoff=@{provider=$joyReport;xinput=$after.xinput;rawInput=$after.rawInput}
+    $result.leaseReturn=$leaseReturn
+    $result.physicalReturn='NOT_DETERMINED'
+    $result.scope='Operator-marked backend handoff. Raw Input may verify a Windows collection after returned configuration; it does not prove use by JoyXoff or bind the XInput slot.'
 }
 $result | ConvertTo-Json -Depth 10
