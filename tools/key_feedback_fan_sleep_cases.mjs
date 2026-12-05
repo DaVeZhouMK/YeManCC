@@ -220,18 +220,26 @@ export async function sleepControlFeedback(page, input, expected) {
   const writes = () => page.evaluate(() => window.__sleepWrites?.slice() ?? []);
   const passwordWrites = () => page.evaluate(() => (window.__previewCalls ?? []).filter(call => call.cmd === 'power.wakePassword.set'));
   let before = await writes();
-  await control(names[0]).focus();
-  for (const [index, name] of names.entries()) {
+  async function tapFor(target, cue, message) {
+    await clear(page);
+    await target.tap();
+    await page.evaluate(async () => {
+      while (window.__sectionFeedback.pending()) await new Promise(requestAnimationFrame);
+    });
+    assert.deepEqual(await output(page), cue, message);
+  }
+  async function checkSwitch(index, name, source) {
     const toggle = control(name);
-    await toggle.waitFor();
-    if (index) assert.deepEqual(await input('nav-down'), expected('BasicNav'), name);
-    assert.equal(await active(toggle), true, name);
-    assert.deepEqual(await writes(), before, 'Directions never save sleep preferences');
     const passwordBefore = (await passwordWrites()).length;
     const old = await toggle.getAttribute('aria-checked');
     const value = old !== 'true';
-    assert.deepEqual(await input('confirm'), expected(value ? 'ToggleOn' : 'ToggleOff'), name);
-    assert.notEqual(await toggle.getAttribute('aria-checked'), old, name);
+    const cue = expected(value ? 'ToggleOn' : 'ToggleOff');
+    if (source === 'gamepad') {
+      assert.deepEqual(await input('confirm'), cue, name);
+    } else {
+      await tapFor(toggle, cue, `${name}: touch must use the same switch cue, once`);
+    }
+    assert.equal(await toggle.getAttribute('aria-checked'), String(value), name);
     const delta = (await writes()).slice(before.length), option = options[index];
     if (option) assert.deepEqual(delta, [{name:'config',value:{mode:'custom',[option]:value}}]);
     else if (index === 1) assert.deepEqual(delta, []);
@@ -240,8 +248,18 @@ export async function sleepControlFeedback(page, input, expected) {
     const passwordDelta = (await passwordWrites()).slice(passwordBefore);
     assert.deepEqual(passwordDelta.map(call => call.args.enabled), index === 1 ? [value] : [], name);
     before = await writes();
+  }
+  await control(names[0]).focus();
+  for (const [index, name] of names.entries()) {
+    const toggle = control(name);
+    await toggle.waitFor();
+    if (index) assert.deepEqual(await input('nav-down'), expected('BasicNav'), name);
+    assert.equal(await active(toggle), true, name);
+    assert.deepEqual(await writes(), before, 'Directions never save sleep preferences');
+    await checkSwitch(index, name, 'gamepad');
     assert.equal(await active(toggle), true, name);
   }
+  for (const [index, name] of names.entries()) await checkSwitch(index, name, 'touch');
   const powerTab = page.getByRole('button', { name:'按键与休眠', exact:true });
   await powerTab.focus();
   assert.deepEqual(await input('confirm'), expected('InnerTabs'));
@@ -257,6 +275,14 @@ export async function sleepControlFeedback(page, input, expected) {
   assert.deepEqual(await input('nav-left'), expected('BasicNav'));
   assert.deepEqual(await input('confirm'), expected('ToggleOff'));
   assert.deepEqual((await writes()).slice(before.length), [{name:'hibernate',value:false}]);
+  await tapFor(hibernate, expected('ToggleOn'), 'Touch re-enables hibernation once');
+  before = await writes();
+  await tapFor(hibernate, expected('ShowModal'), 'Touch opens the same hibernation confirmation');
+  await tapFor(cancel, expected('HideModal'), 'Touch cancellation must not add a switch or navigation cue');
+  assert.deepEqual(await writes(), before);
+  await tapFor(hibernate, expected('ShowModal'));
+  await tapFor(page.getByRole('button', {name:'确认关闭', exact:true}), expected('ToggleOff'));
+  assert.deepEqual((await writes()).slice(before.length), [{name:'hibernate',value:false}]);
 
   // The side rail and LB/RB own page changes; title focus and activation are distinct.
   const protection = page.locator('[data-settings-section="protection"]');
@@ -265,6 +291,8 @@ export async function sleepControlFeedback(page, input, expected) {
   assert.equal(await active(protection), true);
   assert.deepEqual(await input('confirm'), expected('InnerTabs'));
   assert.deepEqual(await input('confirm'), []);
+  await tapFor(powerTab, expected('InnerTabs'));
+  await tapFor(powerTab, [], 'Touching the current section never repeats the title cue');
   const rail = page.locator('.navrail');
   const sleepPage = rail.locator('.nav-item').filter({hasText:'睡眠优化'});
   const bootPage = rail.locator('.nav-item').filter({hasText:'开机'});
