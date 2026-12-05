@@ -2602,7 +2602,7 @@ function handleLibraryGamepadKey(event) {
   if (key === 'Enter' || key === ' ') {
     event.preventDefault(); event.stopPropagation();
     const active = document.activeElement;
-    if (event.selectionFeedback && active?.matches('.game-card.selection-enabled,#library-dock-select,#page-select-all,#page-invert-selection')) {
+    if (event.selectionFeedback && active?.matches('.game-card.selection-enabled,#library-dock-select,#page-select-all,#page-invert-selection,button[data-library-density]')) {
       event.selectionTarget = active;
       const prior = workspaceSelectionAction;
       workspaceSelectionAction = event;
@@ -6388,7 +6388,15 @@ function installLibrarySidebar(){
  search.addEventListener('blur',()=>finishControllerTextInput(search));
  search.addEventListener('input',event=>{root._sidebarState.query=event.target.value.trim().toLocaleLowerCase();renderLibrary();});
  search.addEventListener('keydown',event=>{if(event.key==='Enter'&&search.readOnly)return;if(event.key==='ArrowDown'||event.key==='Enter'){event.preventDefault();event.stopPropagation();focusWorkspaceElement(libraryCards()[0]);}});
- tools.querySelectorAll('[data-library-density]').forEach(button=>button.addEventListener('click',()=>{const density=button.dataset.libraryDensity;root._sidebarState.density=density;root.dataset.libraryDensity=density;tools.querySelectorAll('[data-library-density]').forEach(item=>{item.classList.toggle('active',item===button);item.setAttribute('aria-pressed',String(item===button));});fitLibrarySidebarCards();}));
+ const densityButtons=tools.querySelectorAll('button[data-library-density]');
+ densityButtons.forEach(button=>button.addEventListener('click',event=>applyLibrarySelection(event,()=>{
+  const density=button.dataset.libraryDensity;
+  if(root._sidebarState.page!=='library'||root._sidebarState.density===density)return false;
+  root._sidebarState.density=density;root.dataset.libraryDensity=density;
+  densityButtons.forEach(item=>{item.classList.toggle('active',item===button);item.setAttribute('aria-pressed',String(item===button));});
+  fitLibrarySidebarCards();
+  return true;
+ })));
  $('#library-management-back').addEventListener('click',event=>librarySidebarPageClick('library',event,event.currentTarget));
  $('#library-dock-select').addEventListener('click',event=>selectLibraryGame(event,librarySidebarCurrentGame(),true));
  $('#library-dock-edit').addEventListener('click',()=>{const game=librarySidebarCurrentGame();if(game)openEdit(game);});

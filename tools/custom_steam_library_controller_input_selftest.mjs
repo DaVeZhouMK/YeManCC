@@ -21,8 +21,9 @@ const interactionCases=[720,800].map(height=>'vbs-and-management-feedback-'+heig
 const scanRootCases=[720,800].map(height=>'scan-root-removal-feedback-'+height);
 const steamCardFeedbackCases=[720,800].map(height=>'single-card-steam-feedback-'+height);
 const cardSelectionCases=[720,800].map(height=>'card-selection-feedback-'+height);
+const densityCases=[720,800].map(height=>'cover-density-feedback-'+height);
 const sidebarCaseNames=[[1280,720],[1280,800],[1920,1080]].map(([w,h])=>'single-card-action-row-and-controller-navigation-'+w+'x'+h).concat([...fs.readFileSync(fileURLToPath(import.meta.url),'utf8').matchAll(/await test\('([^']+)'\s*,/g)].map(match=>match[1]).filter(name=>!name.endsWith('-')));
-sidebarCaseNames.push(...editorSaveCases,...interactionCases,...scanRootCases,...steamCardFeedbackCases,...cardSelectionCases);
+sidebarCaseNames.push(...editorSaveCases,...interactionCases,...scanRootCases,...steamCardFeedbackCases,...cardSelectionCases,...densityCases);
 if(selectedSidebarCases)assert(Array.isArray(selectedSidebarCases)&&selectedSidebarCases.length>0&&new Set(selectedSidebarCases).size===selectedSidebarCases.length&&selectedSidebarCases.every(name=>sidebarCaseNames.includes(name)),'Unknown/empty/duplicate controller sidebar selection');
 const ui = process.env.YEMAN_LIBRARY_UI_DIRECTORY ? path.resolve(process.env.YEMAN_LIBRARY_UI_DIRECTORY) : path.join(repo, 'CustomSteamLibrary/workspace-ui');
 assert(ui === path.join(repo, 'CustomSteamLibrary/workspace-ui') || ui.startsWith(build + path.sep), 'UI override must be an isolated Build package');
@@ -677,7 +678,8 @@ try {
       await resetCommitFixture();
       check($('#edit-launch-open').classList.contains('hidden'),'Ordinary mode exposed the advanced VBS action');
       const buttons=[...document.querySelectorAll('.edit-actions button')].filter(isVisuallyPresent);
-      check(buttons.map(button=>button.id).join(',')==='edit-folder,edit-search-game,edit-save-content,edit-add-to-steam,edit-back-button','Incorrect action order');
+      const order=buttons.map(button=>button.id).join(',');
+      check(order==='edit-folder,edit-search-game,edit-save-content,edit-add-to-steam,edit-remove-game,edit-back-button','Incorrect action order: '+order);
       check(!$('#edit-add-to-steam').disabled,'Single-card action disabled');
       for(let i=0;i<buttons.length;i++){
         focusWorkspaceElement(buttons[i]);
@@ -1221,10 +1223,10 @@ try {
         check(action('accept')===5&&pageSelectionKeys().size===0,'Invert did not confirm an actual bulk change');
         check(action('navigate-left')===1&&document.activeElement===all,'Left did not return to select-all with one navigation result');
         check(action('accept')===5&&pageSelectionKeys().size===2&&selectMessages().length===0,'Select-all was silent or borrowed a second local result');
-        check(!fixtureCalls.some(call=>call.id>0),'Card selection sent a business IPC request');
+        check(!fixtureCalls.some(call=>call.id>0),'Card selection observed a business IPC request: '+fixtureCalls.filter(call=>call.id>0).map(call=>call.command).join(','));
         window.checkSelectionTouch=(expected,number)=>{
           check(selected()===expected&&selectMessages().length===number,'Trusted touch did not change selection with one local confirmation');
-          check(!fixtureCalls.some(call=>call.id>0),'Touch selection sent a business IPC request');
+          check(!fixtureCalls.some(call=>call.id>0),'Touch selection observed a business IPC request: '+fixtureCalls.filter(call=>call.id>0).map(call=>call.command).join(','));
         };
         window.selectionTouchPoint=target=>{
           const item=target==='card'?libraryCards().find(card=>card.dataset.directory===first):target==='all'?all:target==='invert'?invert:dock;
@@ -1238,6 +1240,59 @@ try {
           await evaluate(`checkSelectionTouch(${expected},${total})`);
         }
         await evaluate('delete window.checkSelectionTouch;delete window.selectionTouchPoint');
+      });
+    }
+    await command('Emulation.setTouchEmulationEnabled',{enabled:false});
+    await command('Emulation.setFocusEmulationEnabled',{enabled:false});
+  }
+  if(!selectedSidebarCases||densityCases.some(name=>selectedSidebarCases.includes(name))){
+    await command('Emulation.setFocusEmulationEnabled',{enabled:true});
+    await command('Emulation.setTouchEmulationEnabled',{enabled:true,maxTouchPoints:1});
+    for(const [index,height] of [720,800].entries()){
+      const name=densityCases[index];
+      if(selectedSidebarCases&&!selectedSidebarCases.includes(name))continue;
+      await command('Emulation.setDeviceMetricsOverride',{width:1280,height,deviceScaleFactor:1,mobile:false});
+      await test(name,`
+        librarySidebarPage();await prepareSidebarLayout(8);
+        fixtureEmit({kind:'event',event:'library-interaction-feedback'});fixtureCalls.length=0;
+        const action=key=>{lastDirectionalActionAt=0;const e=new CustomEvent('workspace-action',{detail:key});e.ymccFeedback=0;window.dispatchEvent(e);return e.ymccFeedback;};
+        const standard=$('button[data-library-density=standard]'),compact=$('button[data-library-density=compact]');
+        const cueCount=()=>fixtureCalls.filter(call=>call.command==='librarySelectionFeedback').length;
+        const density=()=>librarySidebarState().density;
+        const columns=()=>Number(library.style.getPropertyValue('--library-columns'));
+        standard.click();focusWorkspaceElement(standard);const before=columns();
+        check(document.activeElement===standard,'Fixture did not focus the standard button');
+        const reselect=action('accept');
+        check(reselect===0&&density()==='standard','Current density did not stay quiet: '+reselect+' density='+density()+' focus='+document.activeElement?.outerHTML.slice(0,220)+' modal='+activeWorkspaceModal()?.id);
+        check(action('navigate-right')===1&&document.activeElement===compact,'Direction did not reach compact with one navigation result');
+        const confirm=action('accept');
+        check(density()==='compact'&&columns()>before&&compact.getAttribute('aria-pressed')==='true','A did not change visible density');
+        check(confirm===5&&cueCount()===0,'Density changed without one A confirmation: '+confirm+' local='+cueCount());
+        check(action('accept')===0&&cueCount()===0,'Repeated density confirmation was audible');
+        check(action('navigate-left')===1&&document.activeElement===standard,'Direction did not reach standard with one navigation result');
+        const cover=askConfirm('Fixture cover','No underlying density change');await frames();
+        focusWorkspaceElement(standard);standard.click();
+        check(action('accept')===0&&density()==='compact'&&cueCount()===0,'Covered density control was still active');
+        closeConfirm(false);check(await cover===false,'Density action resolved its unrelated confirmation');await frames();
+        librarySidebarPage('sources');standard.click();
+        check(density()==='compact'&&cueCount()===0,'Hidden density control changed selection');
+        librarySidebarPage();focusWorkspaceElement(standard);standard.dataset.keyFeedbackSilent='';
+        check(action('accept')===0&&density()==='standard','Explicitly silent density blocked the layout change or produced sound');
+        delete standard.dataset.keyFeedbackSilent;
+        compact.click();check(density()==='compact'&&cueCount()===0,'Program click borrowed input feedback');
+        window.densityTouchPoint=()=>{const r=standard.getBoundingClientRect();return {x:r.x+r.width/2,y:r.y+r.height/2};};
+        window.checkDensityTouch=()=>{
+          check(density()==='standard'&&columns()===before&&cueCount()===1,'Trusted touch or reselect did not preserve one confirmation');
+          check(!fixtureCalls.some(call=>call.id>0),'Density observed a business IPC request: '+fixtureCalls.filter(call=>call.id>0).map(call=>call.command).join(','));
+        };
+      `,async()=>{
+        for(let tap=0;tap<2;tap++){
+          const point=await evaluate('densityTouchPoint()');
+          await command('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[point]});
+          await command('Input.dispatchTouchEvent',{type:'touchEnd',touchPoints:[]});
+          await evaluate('checkDensityTouch()');
+        }
+        await evaluate('delete window.densityTouchPoint;delete window.checkDensityTouch');
       });
     }
     await command('Emulation.setTouchEmulationEnabled',{enabled:false});
