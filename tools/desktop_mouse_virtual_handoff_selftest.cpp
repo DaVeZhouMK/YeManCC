@@ -180,8 +180,9 @@ static bool msiNativeForegroundSnapshot(HidHideVisibilitySnapshot& out){
     return snapshotOk;
 }
 static void msiNativeForegroundReceipt(const char*,const char*){}
-static bool msiNativeForegroundRestoreLocked(const char* reason,bool=false,bool failed=false){
-    ++restoreCalls;restoreReason=reason;sourceFailed=failed;return true;
+enum class NativeDesktopReturn { Normal, SourceFailed, OwnerRetired };
+static bool msiNativeForegroundRestoreLocked(const char* reason,bool=false,NativeDesktopReturn cause=NativeDesktopReturn::Normal){
+    ++restoreCalls;restoreReason=reason;sourceFailed=cause==NativeDesktopReturn::SourceFailed;return true;
 }
 static std::wstring hidHideCurrentModulePath(){return L"YMCC.exe";}
 static std::string W2U(const std::wstring& path){return {path.begin(),path.end()};}
@@ -330,7 +331,7 @@ static void testQueuedPhysicalReturnWithPendingUp(){
         g_msiNativeForegroundCyclePending=true;lateActions.clear();refreshedTargets.clear();
         const auto beforeQueue=queued,beforeReads=configReads,beforeSettle=configurationSettlements;
         failUp=ymccEmitting=ymccHeld=true;
-        need(!applyPhysicalReturn("fixture",false,sourceFailure)&&
+        need(!applyPhysicalReturn("fixture",false,sourceFailure?NativeDesktopReturn::SourceFailed:NativeDesktopReturn::Normal)&&
             claim->input==(sourceFailure?ExclusiveInputStopping:ExclusiveInputYielding)&&
             lateActions.empty()&&configReads==beforeReads,
             "restore never touches visibility until the claimed provider has disarmed");

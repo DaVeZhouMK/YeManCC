@@ -2030,7 +2030,9 @@ static bool msiPostHideMaintainOwner(const char* reason,bool exiting=false) {
     return true;
 }
 
-static bool msiNativeForegroundRestoreLocked(const char* reason,bool exitOwner=false,bool desktopSourceFailed=false) {
+enum class NativeDesktopReturn { Normal, SourceFailed, OwnerRetired };
+static bool msiNativeForegroundRestoreLocked(const char* reason,bool exitOwner=false,
+        NativeDesktopReturn desktopReturn=NativeDesktopReturn::Normal) {
     controllerIsolationHidWithdrawPermit();
     if(g_msiNativeForegroundLease.coldReturnCycle)return msiColdReturnCleanupLocked(reason);
     if(g_msiNativeForegroundLease.postHideCycle)return msiPostHideCleanupLocked(reason);
@@ -2051,10 +2053,19 @@ static bool msiNativeForegroundRestoreLocked(const char* reason,bool exitOwner=f
         // worker may confirm stop; never take its lock or wait for it here.
         auto prior=input.load(std::memory_order_acquire);
         for(;;){
+            const bool retireUnclaimed=desktopReturn==NativeDesktopReturn::OwnerRetired && !forceReturn &&
+                (prior==0 || prior==NativeDesktopMouseRequest::kFresh) && nativeDesktopMouseRequestCurrent(*s.desktopMouse);
             const int next=!forceReturn && (prior==NativeDesktopMouseRequest::kOutputClaimed ||
                 exclusiveProviderStopping(prior))?
-                (desktopSourceFailed || prior==ExclusiveInputStopping?ExclusiveInputStopping:ExclusiveInputYielding):-1;
+                (desktopReturn==NativeDesktopReturn::SourceFailed || prior==ExclusiveInputStopping?ExclusiveInputStopping:ExclusiveInputYielding):-1;
             if(!input.compare_exchange_weak(prior,next,std::memory_order_acq_rel))continue;
+            if(retireUnclaimed){
+                // No output to stop. Drop only the old request, not its lease:
+                // the same writer still owns the configuration and port return.
+                auto expected=s.desktopMouse;
+                if(g_nativeDesktopMouseRequest.compare_exchange_strong(expected,{},std::memory_order_seq_cst))
+                    g_msiNativeForegroundEdge.fetch_add(1,std::memory_order_acq_rel);
+            }
             if(prior!=next)nativeDesktopMouseInputChanged();
             if(exclusiveProviderStopping(next)){
                 if(prior!=next)msiNativeForegroundReceipt("restore-wait","desktop-mouse-provider-stop-pending");
@@ -2563,11 +2574,16 @@ static bool nativeDesktopMouseCompleteRefreshLocked() {
         nativeDesktopMouseRequestCurrent(*request) && nativeDesktopMouseRequestMatches(*request) &&
         msiNativeForegroundLeaseCurrent() && !g_sleepPowerDispatch.pendingSuspend();};
     const char* failure=nullptr;
+    auto returnCause=NativeDesktopReturn::Normal;
+    const auto retireOwner=[&]{
+        failure="desktop-refresh-owner-retired";
+        returnCause=NativeDesktopReturn::OwnerRetired;
+    };
     bool retryTopology=false;
     uint64_t notice=0;
     const unsigned passes=lease.desktopRefreshProofRetries?1:2;
     for(unsigned pass=0;pass<passes;++pass){
-        if(!current()){failure="desktop-refresh-owner-retired";break;}
+        if(!current()){retireOwner();break;}
         if(expired()){failure="desktop-refresh-topology-timeout";break;}
         // Spend only notices older than this snapshot. Clearing after the
         // snapshot could erase the sole wake for a concurrent filter change.
@@ -2602,7 +2618,7 @@ static bool nativeDesktopMouseCompleteRefreshLocked() {
         break;
     }
     if((!failure || retryTopology) && !current()){
-        failure="desktop-refresh-owner-retired";retryTopology=false;
+        retireOwner();retryTopology=false;
     }
     if(retryTopology && !expired() && lease.desktopRefreshProofRetries<3){
         // The helper is settled. Recheck on the existing lifecycle cadence
@@ -2619,7 +2635,7 @@ static bool nativeDesktopMouseCompleteRefreshLocked() {
     lease.desktopRefreshProofDeadline=0;lease.desktopRefreshProofRetries=0;
     if(failure){
         try{msiNativeForegroundReceipt("desktop-refresh-rejected",failure);}catch(...){}
-        (void)msiNativeForegroundRestoreLocked(failure);
+        (void)msiNativeForegroundRestoreLocked(failure,false,returnCause);
         return false;
     }
     request->topologyChecked.store(notice,std::memory_order_release);
@@ -2663,7 +2679,7 @@ static void nativeDesktopMouseRecheckTopologyLocked(bool suspendPending) {
         }
         if(leaf&&!leaf->empty())lease.gameSourceCandidate=std::move(*leaf);
         try{msiNativeForegroundReceipt("desktop-topology-changed",reason);}catch(...){}
-        (void)msiNativeForegroundRestoreLocked(reason,false,true);
+        (void)msiNativeForegroundRestoreLocked(reason,false,NativeDesktopReturn::SourceFailed);
         return;
     }
 }
@@ -2744,7 +2760,8 @@ static void msiNativeForegroundHandleWork(const MsiNativeForegroundReadyWork* re
             return;
         }
         if(s.restorePending || !leaseCurrent || (s.cycleIssued && !s.cycleAccepted && !g_msiNativeForegroundCyclePending)){
-            const bool restored=msiNativeForegroundRestoreLocked("foreground-or-config-transition");
+            const auto cause=!s.restorePending && !leaseCurrent ? NativeDesktopReturn::OwnerRetired : NativeDesktopReturn::Normal;
+            const bool restored=msiNativeForegroundRestoreLocked("foreground-or-config-transition",false,cause);
             if(!restored && !s.deferredVirtualWork.empty())(void)msiNativeForegroundVirtualHandoffLocked();
             if(!s.active && ymcc::msi::nativeForegroundMayEnter(msiNativeForegroundFacts()) &&
                 s.attemptedEdge!=g_msiNativeForegroundEdge.load(std::memory_order_acquire))msiNativeForegroundQueue();
@@ -2934,11 +2951,11 @@ static void msiNativeForegroundHandleWork(const MsiNativeForegroundReadyWork* re
         msiNativeForegroundReceipt("deferred","durable-native-hide-not-admitted");return;
     }
     if(!msiNativeForegroundLeaseCurrent()){
-        if(s.nativeVisibilitySession)(void)msiNativeForegroundRestoreLocked("native-owner-retired-after-reservation");
+        if(s.nativeVisibilitySession)(void)msiNativeForegroundRestoreLocked("native-owner-retired-after-reservation",false,NativeDesktopReturn::OwnerRetired);
         return;
     }
     if(s.desktopMouse && !nativeDesktopMouseBeginVisibilityLocked(*s.desktopMouse)){
-        if(s.nativeVisibilitySession)(void)msiNativeForegroundRestoreLocked("desktop-focus-retired-before-hide");
+        if(s.nativeVisibilitySession)(void)msiNativeForegroundRestoreLocked("desktop-focus-retired-before-hide",false,NativeDesktopReturn::OwnerRetired);
         return;
     }
     s.active=true;
@@ -2965,7 +2982,11 @@ static void msiNativeForegroundHandleWork(const MsiNativeForegroundReadyWork* re
     if(ok && s.desktopMouse && !s.desktopMouse->reader.empty())
         ok=hidHideContainsPath(after.applications,W2U(s.desktopMouse->reader));
     if(ok)for(const auto& target:targets)ok=hidHideContainsPath(after.hidden,target) && ok;
-    if(!ok || !msiNativeForegroundLeaseCurrent()){(void)msiNativeForegroundRestoreLocked("hide-failed-or-owner-changed");return;}
+    if(!ok || !msiNativeForegroundLeaseCurrent()){
+        (void)msiNativeForegroundRestoreLocked("hide-failed-or-owner-changed",false,
+            ok?NativeDesktopReturn::OwnerRetired:NativeDesktopReturn::Normal);
+        return;
+    }
     s.diagnosticHiddenConfiguration=msiNativeForegroundConfigurationEvidence(after,
         s.diagnosticSelectedPaths,s.diagnosticSelectedPathsComplete,s.owned);
     if(!s.desktopMouse && s.profile==ymcc::nativeForeground::Profile::Gpd &&

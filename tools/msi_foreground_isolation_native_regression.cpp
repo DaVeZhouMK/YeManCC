@@ -474,19 +474,26 @@ static unsigned desktopMouseLeaseChecks() {
     g_realStickTest.enabled=true;g_realStickTest.virtualTargetEnabled=false;g_realStickTest.virtualTargetPersona="disabled";
     g_hardwareWriteGate=true;g_inputReady=true;g_powerGeneration=3;g_powerLifecycle=PowerLifecycle::Ready;
     g_desktopMouseBackendSelected=true;g_mousePolicyMode=1;
-    enum class End { ProviderReturn, LifecycleYield, Exit, Uncovered, Suspend };
-    for(const auto end:{End::ProviderReturn,End::LifecycleYield,End::Exit,End::Uncovered,End::Suspend}){
+    enum class End { ProviderReturn, LifecycleYield, Exit, Uncovered, Suspend, OverlayBeforeProof, OverlayDuringProof };
+    for(const auto end:{End::ProviderReturn,End::LifecycleYield,End::Exit,End::Uncovered,
+                       End::OverlayBeforeProof,End::OverlayDuringProof,End::Suspend}){
         const bool recover=end!=End::Uncovered;
+        const bool overlayCase=end==End::OverlayBeforeProof || end==End::OverlayDuringProof;
         g_gpdPreHostFixtureTick+=1000000;
         std::vector<std::wstring> hidden{inherited};
         std::vector<std::string> forward,returned,filterReads;
-        bool replacement=false,complete=true,uncovered=false;
+        bool replacement=false,complete=true,uncovered=false,openInSnapshot=false,overlay=false;
         unsigned inventories=0,visibilityWrites=0;
         auto& io=g_msiNativeForegroundTestIo;
         g_msiForegroundTestIo.locations=[&](const std::string& candidate){
             return candidate==root?std::vector<std::wstring>{L"PCIROOT(0)#USBROOT(0)#USB(1)"}:std::vector<std::wstring>{};
         };
         io.coldReturn=[](const char*){return true;};
+        if(overlayCase){
+            g_controllerFrontendIsolationEnabled=true;
+            g_msiNativeForegroundObserverActive=true;
+            io.ui=[&]{return overlay;};
+        }
         io.candidates=[&]{
             HidHidePhysicalIdentity source;source.resolved=true;source.vendorId=0x045e;source.productId=0x028e;
             source.usagePage=1;source.usage=5;source.deviceInstanceId=original;
@@ -506,6 +513,7 @@ static unsigned desktopMouseLeaseChecks() {
             MsiNativeForegroundXusbInventory result;result.complete=true;result.interfaces={endpoint};return result;
         };
         io.snapshot=[&](HidHideVisibilitySnapshot& state){
+            if(openInSnapshot){openInSnapshot=false;overlay=true;}
             state.valid=state.cloaking=true;state.inverseRaw="off";state.hidden=hidden;
             state.applications={hidHideCurrentModulePath()};return true;
         };
@@ -556,7 +564,21 @@ static unsigned desktopMouseLeaseChecks() {
         (void)inputHostQueueLifecycleWork("msi-native-foreground");runOne();
         need("incidental work does not consume the one recheck",inventories==observed && lease.desktopMouse==request);
         complete=true;uncovered=!recover;g_gpdPreHostFixtureTick=due;
+        overlay=end==End::OverlayBeforeProof;
+        openInSnapshot=end==End::OverlayDuringProof;
         msiNativeForegroundMaintenance();runOne();
+        if(overlayCase){
+            need("overlay took ownership before the first output; return did not wait for a provider stop",
+                overlay && !openInSnapshot && !lease.active && request->input==-1 && hidden==std::vector<std::wstring>{inherited} &&
+                !g_nativeDesktopMouseRefreshed.load() && !(g_nativeDesktopMouseVisibilityEpoch.load()&1));
+            overlay=false;
+            g_msiNativeForegroundObserverActive=false;
+            need("closing the overlay can request Auto again without clearing a latched input loss",
+                !g_nativeDesktopMouseRequest.load() && nativeDesktopMouseState()==1 && g_mousePolicyMode==1);
+            if(!g_inputHostLifecycleWorkQueue.empty())runOne();
+            g_msiNativeForegroundTestIo={};g_msiForegroundTestIo={};
+            continue;
+        }
         if(recover){
             need("scheduled work refreshes only the queued HID and publishes verified topology",
                 forward==std::vector<std::string>{original,root,late} && returned.empty() &&
@@ -595,7 +617,8 @@ static unsigned desktopMouseLeaseChecks() {
             if(end==End::LifecycleYield){g_externalPrioritySourceMask=0;g_externalPriorityPolicyEnabled=false;}
         }else{
             need("a verified extra interface blocks the late helper and never claims input",
-                forward==std::vector<std::string>{original,root} && filterReads.empty() && !nativeDesktopMouseClaimOutput());
+                forward==std::vector<std::string>{original,root} && filterReads.empty() && !nativeDesktopMouseClaimOutput() &&
+                g_nativeDesktopMouseRequest.load()==request && nativeDesktopMouseState()==-1);
             nativeDesktopMouseReturn();runOne();
         }
         need("return preserves inherited filtering and retires the same lease",
