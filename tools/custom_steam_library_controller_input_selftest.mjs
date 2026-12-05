@@ -27,12 +27,13 @@ const manualScanCases=[720,800].map(height=>'manual-library-scan-feedback-'+heig
 const manualRefreshCases=[720,800].map(height=>'manual-library-refresh-feedback-'+height);
 const steamStatusCases=[720,800].map(height=>'steam-runtime-status-feedback-'+height);
 const identityCandidateCases=[720,800].map(height=>'identity-candidate-feedback-'+height);
+const inlineIdentityCases=[720,800].map(height=>'inline-identity-feedback-'+height);
 const libraryPickerCases=['sources','manual'].flatMap(page=>[720,800].map(height=>'library-picker-ownership-'+page+'-'+height));
 const gameRemovalCases=[720,800].map(height=>'library-game-removal-feedback-'+height);
 const steamRemovalCases=[720,800].map(height=>'library-steam-removal-feedback-'+height);
 const steamArtworkCases=[720,800].map(height=>'library-steam-artwork-feedback-'+height);
 const sidebarCaseNames=[[1280,720],[1280,800],[1920,1080]].map(([w,h])=>'single-card-action-row-and-controller-navigation-'+w+'x'+h).concat([...fs.readFileSync(fileURLToPath(import.meta.url),'utf8').matchAll(/await test\('([^']+)'\s*,/g)].map(match=>match[1]).filter(name=>!name.endsWith('-')));
-sidebarCaseNames.push(...editorSaveCases,...interactionCases,...scanRootCases,...steamCardFeedbackCases,...batchSteamCommitCases,...cardSelectionCases,...densityCases,...manualScanCases,...manualRefreshCases,...steamStatusCases,...identityCandidateCases,...libraryPickerCases,...gameRemovalCases,...steamRemovalCases,...steamArtworkCases);
+sidebarCaseNames.push(...editorSaveCases,...interactionCases,...scanRootCases,...steamCardFeedbackCases,...batchSteamCommitCases,...cardSelectionCases,...densityCases,...manualScanCases,...manualRefreshCases,...steamStatusCases,...identityCandidateCases,...inlineIdentityCases,...libraryPickerCases,...gameRemovalCases,...steamRemovalCases,...steamArtworkCases);
 if(selectedSidebarCases)assert(Array.isArray(selectedSidebarCases)&&selectedSidebarCases.length>0&&new Set(selectedSidebarCases).size===selectedSidebarCases.length&&selectedSidebarCases.every(name=>sidebarCaseNames.includes(name)),'Unknown/empty/duplicate controller sidebar selection');
 const ui = process.env.YEMAN_LIBRARY_UI_DIRECTORY ? path.resolve(process.env.YEMAN_LIBRARY_UI_DIRECTORY) : path.join(repo, 'CustomSteamLibrary/workspace-ui');
 assert(ui === path.join(repo, 'CustomSteamLibrary/workspace-ui') || ui.startsWith(build + path.sep), 'UI override must be an isolated Build package');
@@ -1799,6 +1800,73 @@ try {
         await command('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[point]});
         await command('Input.dispatchTouchEvent',{type:'touchEnd',touchPoints:[]});
         await evaluate('finishIdentityCandidateTouch();delete window.stageIdentityCandidateTouch;delete window.finishIdentityCandidateTouch;delete window.fixtureSearchIdentityReply;closeEdit();');
+      });
+    }
+    await command('Emulation.setTouchEmulationEnabled',{enabled:false});
+  }
+  if(!selectedSidebarCases||inlineIdentityCases.some(name=>selectedSidebarCases.includes(name))){
+    await command('Emulation.setFocusEmulationEnabled',{enabled:true});
+    await command('Emulation.setTouchEmulationEnabled',{enabled:true,maxTouchPoints:1});
+    for(const name of inlineIdentityCases){
+      if(selectedSidebarCases&&!selectedSidebarCases.includes(name))continue;
+      await command('Emulation.setDeviceMetricsOverride',{width:1280,height:Number(name.split('-').at(-1)),deviceScaleFactor:1,mobile:false});
+      await test(name,`
+        const select=$('#identity-name-candidates'),nameInput=$('#identity-name'),idInput=$('#identity-steam-id'),clear=$('#identity-steam-id-clear');
+        const game=structuredClone(fixtureGame),exe=normalizedUiPath(game.primaryExecutable),previousCandidates=snapshot.identityCandidates;
+        game.primaryProductName='Portal';game.steam={appId:620,suggestedName:'Portal'};
+        const act=key=>{lastDirectionalActionAt=0;const e=new CustomEvent('workspace-action',{detail:key});e.ymccFeedback=0;window.dispatchEvent(e);return e.ymccFeedback;};
+        const confirmations=()=>fixtureCalls.filter(call=>call.command==='librarySelectionFeedback').length;
+        const choice=()=>workspaceDropdownForSelect(select).menu.querySelector('[data-option-index="1"]');
+        const trigger=()=>workspaceDropdownTriggerForSelect(select);
+        const stage=async(appId='',target=game)=>{
+          if(editorOpen())closeEdit();
+          snapshot.identityCandidates={[exe]:{candidates:appId?[{name:'Portal',steamAppId:appId}]:[]}};
+          openEdit(structuredClone(target));await frames();fixtureCalls.length=0;
+        };
+        const open=()=>{focusWorkspaceElement(trigger());check(act('accept')===5&&choice(),'Candidate menu was not opened');return choice();};
+        const choose=()=>{open();check(act('navigate-down')===1&&document.activeElement===choice(),'Direction did not move to the candidate');return act('accept');};
+        const noWrites=()=>check(!fixtureCalls.some(call=>/^(saveEditor|saveManualName|clearManualSteamId|identifyOne|commit)$/.test(call.command)),'A draft action committed settings');
+        const point=element=>{element.scrollIntoView({block:'nearest'});const r=element.getBoundingClientRect();return{x:r.x+r.width/2,y:r.y+r.height/2};};
+        await stage(400);
+        focusWorkspaceElement(nameInput);
+        check(act('navigate-right')===1&&document.activeElement===trigger(),'Name candidate is not directionally reachable');
+        const nameResult=choose(),manualName=editDraft.game.override.name,manualId=editDraft.game.override.steamId;
+        focusWorkspaceElement(idInput);
+        check(act('navigate-right')===1&&document.activeElement===clear,'Clear is not directionally reachable');
+        const clearResult=act('accept'),cleared=editDraft.game.override.idCleared===true;
+        check(nameResult===5&&manualName==='Portal'&&manualId===400&&clearResult===5&&cleared,
+          'Draft actions: name feedback='+nameResult+', name='+manualName+', ID='+manualId+', clear feedback='+clearResult+', cleared='+cleared);
+        check(act('accept')===0&&confirmations()===0,'Repeat clear or handoff generated a duplicate confirmation');noWrites();
+        check(choose()===5&&draftSteamId()==='400'&&!steamIdClearPending&&!editDraft.game.override.idCleared,'Selecting a valid link did not replace the pending clear');
+        check(choose()===0&&confirmations()===0,'Already explicit candidate generated another confirmation');
+        await stage(2147483648);check(choose()===0&&draftSteamId()==='620'&&!editDraft.game.override.name,'Invalid AppID changed the draft');
+        const native=structuredClone(game);native.steamNative=true;native.steam.nativeSteamAppId=620;
+        const media=structuredClone(game);media.mediaOnly=true;media.gameMedia={appId:620};
+        for(const fixed of [native,media]){
+          await stage(400,fixed);check(choose()===5&&draftSteamId()==='620'&&!editDraft.game.override.steamId,'Candidate overwrote a fixed ID');
+          check(clear.disabled,'Clear was enabled for a fixed ID');
+        }
+        await stage(400);const stale=open();renderIdentityNameCandidates(editDraft.game);stale.click();
+        check(!editDraft.game.override.name&&workspaceDropdownForSelect(select).open,'Detached option wrote draft or closed current menu');
+        const covered=choice(),cover=askConfirm('Fixture cover','Stop underlay actions');await frames();
+        covered.click();clear.click();check(!editDraft.game.override.name&&draftSteamId()==='620','Covered edit changed the draft');
+        closeConfirm(false);await cover;closeWorkspaceDropdown(false);
+        const originalRoot=snapshot.dataRoot;snapshot.dataRoot='G:/Fixture/OtherInlineIdentityRoot';
+        check(choose()===0&&!editDraft.game.override.name,'Candidate wrote into another library root');
+        focusWorkspaceElement(clear);check(act('accept')===0&&draftSteamId()==='620','Clear applied to another library root');
+        snapshot.dataRoot=originalRoot;
+        open().click();check(editDraft.game.override.steamId===400&&confirmations()===0,'Programmatic selection either failed or sounded');
+        clear.click();check(draftSteamId()===''&&confirmations()===0,'Programmatic clear either failed or sounded');noWrites();
+        window.stageInlineIdentityTouch=async()=>{await stage(400);return point(open());};
+        window.finishInlineNameTouch=()=>{check(editDraft.game.override.steamId===400&&confirmations()===1,'Touch candidate did not give exactly one feedback');noWrites();return point(clear);};
+        window.finishInlineClearTouch=again=>{check(draftSteamId()===''&&editDraft.game.override.idCleared&&confirmations()===2,'Touch clear did not give exactly one feedback');noWrites();if(again)return point(clear);snapshot.identityCandidates=previousCandidates;};
+      `,async()=>{
+        for(const expression of ['stageInlineIdentityTouch()','finishInlineNameTouch()','finishInlineClearTouch(true)']){
+          const point=await evaluate(expression);
+          await command('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[point]});
+          await command('Input.dispatchTouchEvent',{type:'touchEnd',touchPoints:[]});
+        }
+        await evaluate('finishInlineClearTouch(false);delete window.stageInlineIdentityTouch;delete window.finishInlineNameTouch;delete window.finishInlineClearTouch;closeEdit();');
       });
     }
     await command('Emulation.setTouchEmulationEnabled',{enabled:false});

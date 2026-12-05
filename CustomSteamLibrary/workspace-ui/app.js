@@ -300,7 +300,7 @@ function closeWorkspaceDropdownAtBoundary(target) {
   if (element && (state.wrapper?.contains(element) || state.menu?.contains(element))) return false;
   return closeWorkspaceDropdown(false);
 }
-function workspaceDropdownSelect(state, index, item) {
+function workspaceDropdownSelect(state, index, item, click) {
   if (item && item.parentElement !== state.menu) return;
   if (!workspaceDropdownCurrent(state)) {
     if (state === openWorkspaceDropdownState) closeWorkspaceDropdown(false);
@@ -314,7 +314,9 @@ function workspaceDropdownSelect(state, index, item) {
   if (changed) {
     const event = new Event('change', { bubbles: true });
     event.workspaceUserSelection = workspaceFeedbackTarget(state.trigger);
+    event.workspaceTouchSelection = Boolean(click?.isTrusted && click.pointerType === 'touch' && event.workspaceUserSelection);
     state.select.dispatchEvent(event);
+    return event.selectionChanged === true && event.workspaceUserSelection;
   }
 }
 function workspaceDropdownMove(state, direction) {
@@ -359,7 +361,9 @@ function refreshWorkspaceDropdown(select) {
       state.menu.querySelectorAll('.workspace-dropdown-option').forEach(node => node.classList.remove('highlighted'));
       item.classList.add('highlighted');
     });
-    item.addEventListener('click', () => workspaceDropdownSelect(state, index, item));
+    item.addEventListener('click', event => {
+      if (state.select.options[index] === option) workspaceDropdownSelect(state, index, item, event);
+    });
     state.menu.appendChild(item);
   });
   if (state.open) {
@@ -411,7 +415,8 @@ function workspaceDropdownKey(event) {
     if (back) closeWorkspaceDropdown(true);
     else if (accept) {
       const focusedOption = !event.workspaceAction && state.menu.contains(eventTarget) ? eventTarget.closest('[data-option-index]') : null;
-      workspaceDropdownSelect(state, focusedOption ? Number(focusedOption.dataset.optionIndex) : state.highlight, focusedOption);
+      const changed = workspaceDropdownSelect(state, focusedOption ? Number(focusedOption.dataset.optionIndex) : state.highlight, focusedOption);
+      if (event.workspaceAction && event.acceptFeedback && changed) event.selectionChanged = true;
     }
     else if (event.key === 'ArrowUp' || event.key === 'ArrowDown') workspaceDropdownMove(state, event.key === 'ArrowDown' ? 1 : -1);
     return true;
@@ -2567,6 +2572,12 @@ function handleModalGamepadKey(event) {
       event.selectionChanged=selectIdentitySearchCandidate(active)&&feedback;
       return true;
     }
+    if(event.workspaceAction&&modal.id==='edit-modal'&&active.id==='identity-steam-id-clear'){
+      event.preventDefault();event.stopPropagation();
+      const feedback=event.acceptFeedback&&workspaceFeedbackTarget(active);
+      event.selectionChanged=clearIdentityDraftSteamId(active)&&feedback;
+      return true;
+    }
     if (event.workspaceAction && modal.id === 'steam-commit-modal' && active?.id === 'steam-commit-confirm') {
       event.preventDefault(); event.stopPropagation();
       void confirmBatchSteamCommit(event.acceptFeedback && workspaceFeedbackTarget(active));
@@ -3510,6 +3521,48 @@ function identityDraftSelectionState(game){
   const {name,steamId,igdbId,idCleared}=game.override||{};
   return [draftName(),draftSteamId(),String(name??'').trim(),String(steamId??''),String(igdbId??''),idCleared===true,steamIdClearPending];
 }
+function identityDraftSelectionChanged(game,before){
+  return identityDraftSelectionState(game).some((value,index)=>value!==before[index]);
+}
+function inlineIdentityDraftCurrent(control){
+  const modal=$('#edit-modal');
+  return editDraft?.game&&selectedActionGame===editDraft.game&&
+    editDraft.mediaDataRoot===normalizedUiPath(snapshot.dataRoot)&&libraryRenderAllowed()&&
+    activeWorkspaceModal()===modal&&modal.contains(control)&&workspaceInputTarget(control);
+}
+function selectInlineIdentityName(select){
+  const row=select.selectedIndex>0?select._nameRows?.[select.selectedIndex-1]:null;
+  const id=String(row?.steamAppId||'');
+  if(typeof row?.name!=='string'||!row.name.trim()||(id&&!validSteamAppIdInput(id))||
+     !inlineIdentityDraftCurrent(workspaceDropdownTriggerForSelect(select)))return false;
+  const game=editDraft.game,before=identityDraftSelectionState(game);
+  $('#identity-name').value=row.name;
+  if(id&&!isNativeSteamGame(game)&&!game.mediaOnly){
+    $('#identity-steam-id').value=id;
+    ++editDraft.steamIdEdits;
+    steamIdClearPending=false;
+  }
+  syncIdentityDraft('name');
+  renderEditDraft(game);
+  focusWorkspaceElement($('#identity-name'),false);
+  return identityDraftSelectionChanged(game,before);
+}
+function clearIdentityDraftSteamId(button){
+  if(!inlineIdentityDraftCurrent(button)||workspaceDropdownCurrent(openWorkspaceDropdownState))return false;
+  const game=editDraft.game;
+  if(!game.primaryExecutable||isNativeSteamGame(game)||game.mediaOnly||
+     (!draftSteamId()&&game.override?.idCleared===true))return false;
+  const before=identityDraftSelectionState(game);
+  steamIdClearPending=true;
+  $('#identity-steam-id').value='';
+  syncIdentityDraft('steamId');
+  const changed=identityDraftSelectionChanged(game,before);
+  if(changed){
+    renderEditDraft(game);
+    showNotice('Steam AppID 已清空并暂存；点击“保存内容”才会写入配置。', false, libraryNotice);
+  }
+  return changed;
+}
 function selectIdentitySearchCandidate(button){
   const choice=identitySearchChoices.get(button),modal=$('#identity-search-modal');
   if(!choice||!identitySearchOwnerCurrent(choice.owner)||!libraryRenderAllowed()||activeWorkspaceModal()!==modal||
@@ -3521,7 +3574,7 @@ function selectIdentitySearchCandidate(button){
   identifyCandidate(candidate);
   if(editDraft!==draft||activeWorkspaceModal()!==$('#edit-modal'))return false;
   focusWorkspaceElement($('#edit-search-game'),false);
-  return identityDraftSelectionState(draft.game).some((value,index)=>value!==before[index]);
+  return identityDraftSelectionChanged(draft.game,before);
 }
 function identifyCandidate(candidate) {
   if (!selectedActionGame || !candidate?.name) return;
@@ -4343,7 +4396,8 @@ async function persistEditDraft(onArtworkSaved,withFeedback=false) {
   else if(!name&&originalName)add('saveManualName',{executable:game.primaryExecutable,name:'',clearName:true,...nameBaseline});
   const originalId=String(formalSteamAppId(original)||''),id=game.override?.idCleared?'':String(game.override?.steamId||'');
   const igdbId=game.override?.idCleared?Number(game.override?.igdbId||0):0;
-  if(game.override?.idCleared&&(primaryChanged||originalId))add('clearManualSteamId',{executable:game.primaryExecutable});
+  if(game.primaryExecutable&&game.override?.idCleared&&(primaryChanged||originalId||original.override?.idCleared!==true))
+    add('clearManualSteamId',{executable:game.primaryExecutable});
   if(id&&(primaryChanged||id!==originalId||saved.steamIdEdits>0&&id!==String(original.override?.steamId||'')))add('identifyOne',{executable:game.primaryExecutable,manualName:name,steamId:id});
   else if(igdbId&&(primaryChanged||igdbId!==Number(original.override?.igdbId||0)))add('identifyOne',{executable:game.primaryExecutable,manualName:name,igdbId:String(igdbId)});
   const manualArtwork=artworkOverride(game),artworkChanges={...saved.artworkChanged};
@@ -5262,7 +5316,19 @@ $('#artwork-action-close').addEventListener('click', () => closeArtworkActionMen
 $('#artwork-search-close').addEventListener('click', cancelArtworkTask); $('#artwork-search-cancel').addEventListener('click', cancelArtworkTask); $('#identity-search-cancel').addEventListener('click', cancelIdentitySearch);
 $('#edit-primary-select').addEventListener('change', event => { if (!selectedActionGame || isNativeSteamGame(selectedActionGame) || !event.target.value) return; selectedActionGame.primaryExecutable = event.target.value; editDraft.primaryDirty = true; renderEditDraft(selectedActionGame); showNotice('主程序已暂存；点击“保存内容”才会写入配置。', false, libraryNotice); });
 $('#edit-bucket-select').addEventListener('change', event => { if (!selectedActionGame) return; editDraft.bucket = event.target.value; setBucketOptions(editDraft.bucket); renderEditDraft(selectedActionGame); showNotice('页面归类已暂存；点击“保存内容”才会写入配置。', false, libraryNotice); });
-$('#identity-form').addEventListener('submit', async event => { event.preventDefault(); syncIdentityDraft(); await searchGame(); }); $('#identity-name-candidates').addEventListener('change', event => { const selected = event.target.selectedIndex > 0 ? event.target._nameRows?.[event.target.selectedIndex - 1] : null; if (selected?.name) { $('#identity-name').value = selected.name; if (selected.steamAppId) { $('#identity-steam-id').value = String(selected.steamAppId); ++editDraft.steamIdEdits; } syncIdentityDraft('name'); renderEditDraft(selectedActionGame); $('#identity-name').focus(); } event.target.value = ''; }); $('#identity-steam-id-clear').addEventListener('click', async () => { if (!selectedActionGame?.primaryExecutable) return; if (editDraft) { steamIdClearPending = true; $('#identity-steam-id').value = ''; syncIdentityDraft('steamId'); renderEditDraft(selectedActionGame); showNotice('Steam AppID 已清空并暂存；点击“保存内容”才会写入配置。', false, libraryNotice); return; } steamIdClearPending = true; $('#identity-steam-id').value = ''; try { snapshot = await invoke('clearManualSteamId', { executable: selectedActionGame.primaryExecutable }); const refreshed = mergedGames().find(item => normalizedUiPath(item.primaryExecutable) === normalizedUiPath(selectedActionGame.primaryExecutable)); if (refreshed) { selectedActionGame = refreshed; openEdit(refreshed); } else { renderEntry(); if (!$('#library-view').classList.contains('hidden')) renderLibrary(); } showNotice('Steam AppID 已清空；已锁定为不自动恢复，点击保存内容可继续保存其他修改。', false, libraryNotice); } catch (error) { steamIdClearPending = false; showError(error, libraryNotice); } }); $('#identity-name').addEventListener('input', () => { syncIdentityDraft('name'); renderEditDraft(selectedActionGame); }); $('#identity-steam-id').addEventListener('input', () => { syncIdentityDraft('steamId'); renderEditDraft(selectedActionGame); });
+$('#identity-form').addEventListener('submit', async event => { event.preventDefault(); syncIdentityDraft(); await searchGame(); });
+$('#identity-name-candidates').addEventListener('change',event=>{
+  const select=event.currentTarget;
+  event.selectionChanged=selectInlineIdentityName(select);
+  select.value='';
+  if(event.selectionChanged&&event.workspaceTouchSelection)libraryInteractionMessage('librarySelectionFeedback');
+});
+$('#identity-steam-id-clear').addEventListener('click',event=>{
+  const button=event.currentTarget,feedback=workspaceTouchFeedback(event,button);
+  if(clearIdentityDraftSteamId(button)&&feedback)libraryInteractionMessage('librarySelectionFeedback');
+});
+$('#identity-name').addEventListener('input', () => { syncIdentityDraft('name'); renderEditDraft(selectedActionGame); });
+$('#identity-steam-id').addEventListener('input', () => { syncIdentityDraft('steamId'); renderEditDraft(selectedActionGame); });
 async function saveEditorContent(withFeedback) {
   if(!editorSaveFeedbackCurrent()||!workspaceInputTarget($('#edit-save-content')))return;
   if(!editDraft||!(selectedActionGame?.primaryExecutable||nativeEditorMissingPrimary(selectedActionGame)))return;

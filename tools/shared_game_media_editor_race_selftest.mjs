@@ -2784,6 +2784,34 @@ try{
 
  });
 
+ await run('empty Steam ID clear stays in the current draft until explicit save',async()=>{
+  const result=await page.evaluate(async()=>{
+   const game=structuredClone(editDraft.game),exe=normalizedUiPath(game.primaryExecutable),root=snapshot.dataRoot;
+   game.steam={};game.override={};closeEdit();openEdit(game);
+   const originalId=draftSteamId(),clear=$('#identity-steam-id-clear'),actual=invoke,calls=[];
+   invoke=async(command,args)=>{
+    if(!['saveEditor','clearManualSteamId','librarySelectionFeedback'].includes(command))return actual(command,args);
+    calls.push({command,args:structuredClone(args)});
+    if(calls.length===1)throw Error('fixture save rejection');
+    const next=structuredClone(snapshot);next.manualOverrides||={};next.manualOverrides.items||={};
+    next.manualOverrides.items[exe]={idCleared:true};return next;
+   };
+   clear.click();
+   const before={writes:calls.length,cleared:editDraft.game.override.idCleared,blank:!draftSteamId()};
+   snapshot.dataRoot='G:/Fixture/OtherClearRoot';
+   const wrongRoot=await persistEditDraft(),wrongRootWrites=calls.length;
+   snapshot.dataRoot=root;
+   const first=await persistEditDraft(),kept=editDraft.game.override.idCleared===true&&steamIdClearPending;
+   const retry=await persistEditDraft(),resaved=await persistEditDraft();
+   return {originalId,before,wrongRoot,wrongRootWrites,first,kept,retry,resaved,calls,exe,stored:snapshot.manualOverrides?.items?.[exe]};
+  });
+  check(!result.originalId&&result.before.cleared&&result.before.blank&&!result.before.writes,'First explicit clear did not stage an empty-ID tombstone');
+  check(!result.wrongRoot&&!result.wrongRootWrites&&!result.first&&result.kept,'Wrong root or refused save accepted the draft tombstone');
+  check(result.retry&&result.resaved&&result.stored?.idCleared===true&&result.calls.length===2&&result.calls.every(call=>
+    call.command==='saveEditor'&&call.args.operations.length===1&&call.args.operations[0].command==='clearManualSteamId'&&
+    normalizedForTest(call.args.operations[0].arguments.executable)===result.exe),'Explicit save did not own exactly one clear, or resave repeated it');
+ });
+
  await run('explicitly accepting the displayed name remains a manual edit',async()=>{
 
   const result=await page.evaluate(async()=>{const value=document.getElementById('identity-name').value;document.getElementById('identity-name').dispatchEvent(new Event('input',{bubbles:true}));const actual=invoke;let submitted;invoke=async(command,args={})=>{if(command==='saveEditor'){submitted=structuredClone(args);return structuredClone(__LIBRARY_H5_FIXTURE__.snapshot);}return actual(command,args);};await persistEditDraft();return {value,submitted};});
