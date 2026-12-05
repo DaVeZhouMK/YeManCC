@@ -13,7 +13,7 @@ const req=createRequire(path.join(root,'package.json'));
 const {build}=req('esbuild'),{parse,compileScript,compileStyle}=req('vue/compiler-sfc');
 const rt=process.env.YMCC_UI_BROWSER_MODULE_DIR||'C:/Users/DaVe/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules';
 const {chromium}=createRequire(path.join(rt,'fixture.cjs'))('playwright');
-const styles=[],sources=new Map(),cases=[],availabilityCases=[],rangeCases=[],conflictCases=[],screenshotHashes={};
+const styles=[],sources=new Map(),cases=[],availabilityCases=[],rangeCases=[],conflictCases=[],customCases=[],screenshotHashes={};
 const hash=value=>createHash('sha256').update(value).digest('hex');
 async function bound(file){const buf=await fs.readFile(file);const h=hash(buf);assert(!sources.has(file)||sources.get(file)===h,`changed: ${file}`);sources.set(file,h);return buf;}
 const presetTool=path.resolve(process.argv[3]);
@@ -38,6 +38,8 @@ const result=await build({stdin:{resolveDir:root,loader:'ts',contents:`
   import {getSharedPowerLifecycle,sharedPowerWriteScope} from '@/bridge/powerLifecycleState';
   import {acceptMouseModeState} from '@/bridge/mouseModeState';
   const presets=${JSON.stringify(presets)};let saved=structuredClone(presets[0]),sequence=0,inputSequence=0,mode='auto',backend='ymcc';
+  const custom=presets.map((p,i)=>({...structuredClone(p),preset:i+2}));
+  const profileState=()=>({profile:structuredClone(saved),presets,custom:structuredClone(custom)});
   const session='desktop-mouse-fixture';
   const persona=ref('disabled'),visible=ref(true);
   let rules={blacklist:[],whitelist:[]};
@@ -66,13 +68,14 @@ const result=await build({stdin:{resolveDir:root,loader:'ts',contents:`
       window.writes.push(profile);
       if(reply){await new Promise(resolve=>{window.releaseProfile=resolve;});window.releaseProfile=null;}
       if(reply==='denied')return {ok:false,error:'Fixture rejected profile save'};
-      if(reply==='mismatch')return {ok:true,profile:{...profile,speed:saved.speed},presets};
-      if(reply==='conflict')saved={...saved,preset:2,speed:140};
-      if(JSON.stringify(args.expected)!==JSON.stringify(saved))
-        return {ok:false,reason:'desktop-mouse-profile-conflict',profile:structuredClone(saved)};
+      if(reply==='mismatch')return {ok:true,...profileState(),profile:{...profile,speed:saved.speed}};
+      if(reply==='conflict')saved=custom[0]={...saved,preset:2,speed:140};
+      if(JSON.stringify(args.expected)!==JSON.stringify(saved)||JSON.stringify(args.expectedCustom)!==JSON.stringify(custom))
+        return {ok:false,reason:'desktop-mouse-profile-conflict',...profileState()};
+      if(profile.preset>=2)custom[profile.preset-2]=profile;
       saved=profile;
     }
-    if(name.startsWith('mouseMode.profile'))return {ok:true,profile:structuredClone(saved),presets};
+    if(name.startsWith('mouseMode.profile'))return {ok:true,...profileState()};
     if(name==='mouseMode.rules.get')return {ok:true,...rules};
     if(name==='mouseMode.rules.set'){
       if(JSON.stringify(args.expected)!==JSON.stringify(rules))return {ok:false,...rules};
@@ -185,7 +188,7 @@ try{
     };
     await trigger.tap();await bindA('鼠标中键');await secondary.tap();
     assert(await view.isDisabled());assert.equal(await view.innerText(),'切层键');
-    await bindA('Tab');await modal.getByRole('button',{name:'返回',exact:true}).tap();
+    await bindA('Tab');await modal.getByRole('button',{name:'取消',exact:true}).tap();
     await modal.waitFor({state:'detached'});
     assert.deepEqual(await writes(),[],'Abandoning two edited banks never saves');
     await trigger.tap();assert.equal(await a.innerText(),'鼠标左键');
@@ -246,7 +249,7 @@ try{
     const openSound=await pad('confirm');
     const modal=page.getByRole('dialog',{name:'编辑 YMCC 鼠标配置'});await modal.waitFor();
     await page.waitForFunction(()=>window.widths.some(w=>w.enabled&&w.scale===2));
-    assert.equal(await page.evaluate(()=>document.activeElement.textContent.trim()),'返回');
+    assert.equal(await page.evaluate(()=>document.activeElement.textContent.trim()),'取消');
     await pad('page-next');assert.equal(await page.evaluate(()=>window.navigated),undefined);
     await pad('nav-down');assert(await modal.evaluate(el=>el.contains(document.activeElement)));
     const primary=modal.getByRole('button',{name:'主键层'}),secondary=modal.getByRole('button',{name:'次键层'});
@@ -278,7 +281,7 @@ try{
     await modal.waitFor({state:'detached'});
     assert(await trigger.evaluate(el=>el===document.activeElement));
     assert.equal(await page.evaluate(()=>window.writes.length),0);
-    const returnButton=modal.getByRole('button',{name:'返回',exact:true});
+    const returnButton=modal.getByRole('button',{name:'取消',exact:true});
     for(const dismiss of ['confirm','click','escape']){
       assert.deepEqual(await pad('confirm'),sound('ShowModal'));
       await returnButton.focus();
@@ -312,7 +315,7 @@ try{
     await presetControl.focus();assert.deepEqual(await pad('confirm'),sound('DefaultOk'));
     assert.deepEqual(await pad('nav-up'),sound('BasicNav'));
     assert.deepEqual(await pad('confirm'),[],'Selecting a preset does not confirm while the write is pending');
-    await held();assert.equal(await presetControl.innerText(),'自定义');
+    await held();assert.equal(await presetControl.innerText(),'自定义 1');
     await release();await page.waitForFunction(()=>document.querySelector('[aria-label="鼠标配置"]:enabled')?.textContent.trim()==='Steam Xbox 桌面');
     assert.deepEqual(await sounds(),sound('DefaultOk'));
     await page.waitForFunction(()=>window.writes.length===2&&window.writes[1].right===1);
@@ -535,8 +538,37 @@ try{
     conflictCases.push({height,input,writes:1,cues:[],reopenedSpeed:140});
     await page.close();
   }
+  {
+    const page=await browser.newPage({viewport:{width:480,height:580},hasTouch:true});
+    await page.goto(`http://127.0.0.1:${server.address().port}`);
+    const editor=page.getByRole('dialog',{name:'编辑 YMCC 鼠标配置'});
+    const edit=page.getByRole('button',{name:'编辑配置',exact:true});
+    const pick=async(control,name)=>{
+      await control.tap();await page.getByRole('option',{name,exact:true}).tap();
+      await page.getByRole('listbox').waitFor({state:'detached'});
+    };
+    const open=async()=>{await edit.tap();await editor.waitFor();};
+    const cancel=async()=>{await editor.getByRole('button',{name:'取消',exact:true}).tap();await editor.waitFor({state:'detached'});};
+    const save=async()=>{await editor.getByRole('button',{name:'保存配置'}).tap();await editor.waitFor({state:'detached'});};
+    const template=editor.getByRole('button',{name:'预设模板',exact:true});
+    const repeat=editor.getByRole('button',{name:'方向键连发',exact:true});
+    const target=editor.getByRole('button',{name:'保存到',exact:true});
+    const active=page.getByRole('button',{name:'鼠标配置',exact:true});
+    await open();await pick(template,'Steam Xbox 桌面');await pick(repeat,'关闭');await cancel();
+    assert.equal(await active.innerText(),'JoyXoff 风格');assert.equal(await page.evaluate(()=>window.writes.length),0);
+    await open();await pick(repeat,'慢');await save();assert.equal(await active.innerText(),'自定义 1');
+    await open();await pick(template,'Steam Xbox 桌面');await pick(repeat,'快');await pick(target,'自定义 2');
+    const png=await page.screenshot({path:path.join(out,'mouse-editor-custom-480x580.png')});screenshotHashes.custom=hash(png);
+    await save();assert.equal(await active.innerText(),'自定义 2');
+    await open();await pick(template,'自定义 1');assert.equal(await repeat.innerText(),'慢');await save();
+    await open();await pick(template,'自定义 2');assert.equal(await repeat.innerText(),'快');await cancel();
+    assert.equal(await active.innerText(),'自定义 1');
+    assert.deepEqual(await page.evaluate(()=>window.writes.map(({preset,arrowRepeat})=>[preset,arrowRepeat])),[[2,1],[3,3],[2,1]]);
+    customCases.push('template cancel is read-only; both slots retain independent bindings and repeat');
+    await page.close();
+  }
   for(const [file,digest] of [...sources])assert.equal(hash(await fs.readFile(file)),digest,`source changed: ${file}`);
-  await fs.writeFile(path.join(out,'browser-result.json'),JSON.stringify({cases,availabilityCases,rangeCases,conflictCases,screenshotHashes,jsSha256:hash(js),sources:Object.fromEntries(sources)},null,2));
+  await fs.writeFile(path.join(out,'browser-result.json'),JSON.stringify({cases,availabilityCases,rangeCases,conflictCases,customCases,screenshotHashes,jsSha256:hash(js),sources:Object.fromEntries(sources)},null,2));
   for(const {height,retirement,confirmedSpeed,confirmedDeadzone,visual,savedSpeed,savedDeadzone} of rangeCases){
     if(retirement==='power')continue;
     if(retirement!=='unconfirmed-save')assert.equal(visual,confirmedDeadzone,`${height} ${retirement}: late input must not change a retired draft`);

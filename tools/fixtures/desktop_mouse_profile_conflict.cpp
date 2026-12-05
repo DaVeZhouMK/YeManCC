@@ -1,6 +1,7 @@
 #include "ymcc_desktop_mouse.h"
 #include "settings_baseline.h"
 #include "controller_persona_settings.h"
+#include "desktop_mouse_deck_proof.h"
 #include "shortcut_settings_sync.h"
 #include <cstdlib>
 #include <functional>
@@ -43,6 +44,8 @@ static bool sgWriteFileAtomic(const std::wstring& path, const std::string& value
     ++writes; files[path] = value; return true;
 }
 static void ymSettingsBootOwnerCommitted(const json&, const json&) {}
+using DesktopMouseDeckChange = ymcc::desktopMouse::DeckProof::Change;
+static ymcc::desktopMouse::DeckProof g_desktopMouseDeckProof;
 static std::mutex g_mouseModeMx;
 static auto g_desktopMouseProfile = defaults();
 static bool g_desktopMouseProfileLoaded = false;
@@ -51,7 +54,7 @@ static json mouseModeSteamDeckState(bool) { return {{"ok", false}}; }
 static bool desktopMousePhysicalDeck() { return false; }
 static json desktopMouseDeckRejection() { return {{"ok", false}}; }
 static std::string mouseModeSelectedBackend() { return "ymcc"; }
-static void desktopMouseBoundary() { ++boundaries; }
+static void desktopMouseBoundary() { require(locks == 0, "runtime published under file lock"); ++boundaries; }
 static struct MousePolicy { void wake() { ++wakes; } } g_mousePolicy;
 
 #include "production.inc"
@@ -70,12 +73,15 @@ static void registerShortcut() {
 }
 
 static json readProfile() { return desktopMouseProfileIPC(json::object(), false); }
-static json saveProfile(const json& next, const json& expected) {
-    return desktopMouseProfileIPC({{"profile", next}, {"expected", expected}}, true);
+static json saveProfile(const json& next, const json& baseline) {
+    return desktopMouseProfileIPC({{"profile", next}, {"expected", baseline.at("profile")},
+        {"expectedCustom", baseline.at("custom")}}, true);
 }
-static json document(const json& profile) {
-    return {{"schemaVersion", 1}, {"baselineId", "fixture"},
+static json document(const json& profile, const json& slots = nullptr) {
+    json result = {{"schemaVersion", 1}, {"baselineId", "fixture"},
         {"gamepad", {{"desktopMouseProfile", profile}, {"untouched", 83}}}, {"ui", {{"theme", "unchanged"}}}};
+    if (!slots.is_null()) result["gamepad"]["desktopMouseCustomProfiles"] = slots;
+    return result;
 }
 static void seed(const json& value) {
     files = {{YM_SETTINGS_FILE, value.dump()}};
@@ -84,60 +90,121 @@ static void seed(const json& value) {
 
 int main() {
     json cases = json::array();
-    const auto base = encode(defaults());
-    auto first = base, stale = base;
-    first["preset"] = stale["preset"] = 2;
-    first["speed"] = 140; stale["deadzone"] = 39;
+    const auto base = encode(defaults(0)), alternate = encode(defaults(1));
+    const auto presets = json::array({base, alternate});
+    auto slot1 = base, slot2 = alternate;
+    slot1["preset"] = 2; slot2["preset"] = 3;
+    const auto initialSlots = json::array({slot1, slot2});
+    const auto snapshot = [&](const json& active, const json& slots) {
+        return json{{"ok", true}, {"profile", active}, {"presets", presets}, {"custom", slots}};
+    };
+    const auto conflict = [&](const json& reply, const json& active, const json& slots) {
+        return reply.at("ok") == false && reply.at("reason") == "desktop-mouse-profile-conflict" &&
+            reply.at("profile") == active && reply.at("presets") == presets && reply.at("custom") == slots;
+    };
+    auto first = slot1, second = slot2, stale = slot1;
+    first["speed"] = 140; first["arrowRepeat"] = 3;
+    second["speed"] = 180; second["arrowRepeat"] = 0;
+    stale["deadzone"] = 39;
+    const auto firstSlots = json::array({first, slot2}), bothSlots = json::array({first, second});
     seed(document(base));
     const auto viewA = readProfile(), viewB = readProfile();
-    require(viewA.at("profile") == base && viewB.at("profile") == base && reads == 2, "healthy GETs read only main");
-    require(saveProfile(first, viewA.at("profile")).at("profile") == first, "first write rejected");
-    const auto refused = saveProfile(stale, viewB.at("profile"));
-    require(refused.at("ok") == false && refused.at("reason") == "desktop-mouse-profile-conflict" && refused.at("profile") == first, "stale writer not refused");
-    const auto after = json::parse(files.at(YM_SETTINGS_FILE));
-    require(after == document(first) && writes == 1 && backups == 1 && boundaries == 1 && wakes == 1, "conflict changed storage or runtime");
-    cases.push_back("two views: stale whole-profile edit does not erase earlier save");
+    require(viewA == snapshot(base, initialSlots) && viewB == viewA && reads == 2 && !writes && !backups,
+        "healthy GETs must supply both defaults without migrating disk");
+    const auto savedFirst = saveProfile(first, viewA);
+    require(savedFirst == snapshot(first, firstSlots), "first write rejected or changed custom 2");
+    require(conflict(saveProfile(stale, viewB), first, firstSlots), "stale writer not refused");
+    require(json::parse(files.at(YM_SETTINGS_FILE)) == document(first, firstSlots) && writes == 1 && backups == 1 &&
+        boundaries == 1 && wakes == 1, "conflict changed storage or runtime");
+    cases.push_back("stale active and custom snapshot receives both current slots without a write");
 
-    auto external = first; external["speed"] = 170;
-    files[YM_SETTINGS_FILE] = document(external).dump();
-    require(g_desktopMouseProfileLoaded && g_desktopMouseProfile.speed == 140 && readProfile().at("profile") == external, "GET borrowed cached runtime input");
-    cases.push_back("GET validates the saved profile independently of runtime cache");
+    const auto savedSecond = saveProfile(second, savedFirst);
+    require(savedSecond == snapshot(second, bothSlots) && json::parse(files.at(YM_SETTINGS_FILE)) == document(second, bothSlots) &&
+        g_desktopMouseProfileLoaded && encode(g_desktopMouseProfile) == second && writes == 2 && backups == 2 &&
+        boundaries == 2 && wakes == 2, "custom 2 and active must commit in one write without changing custom 1");
+    const auto switched = saveProfile(alternate, savedSecond);
+    require(switched == snapshot(alternate, bothSlots) && json::parse(files.at(YM_SETTINGS_FILE)) == document(alternate, bothSlots) &&
+        conflict(saveProfile(base, savedSecond), alternate, bothSlots) && writes == 3 && backups == 3 && boundaries == 3 && wakes == 3,
+        "builtin switch changed slots or accepted a stale active-only baseline");
+    require(saveProfile(first, switched) == snapshot(first, bothSlots) && readProfile() == snapshot(first, bothSlots),
+        "custom 1 could not be reselected after switching to a builtin");
+    cases.push_back("custom slots persist independently and builtin selection preserves both");
+
+    seed(document(base, bothSlots));
+    const auto staleSlotsView = readProfile();
+    auto externalSlots = bothSlots; externalSlots[1]["arrowRepeat"] = 1;
+    const auto external = document(base, externalSlots).dump();
+    files[YM_SETTINGS_FILE] = external;
+    require(conflict(saveProfile(first, staleSlotsView), base, externalSlots) && files.at(YM_SETTINGS_FILE) == external &&
+        !writes && !backups && !boundaries && !wakes, "stale inactive slot or arrowRepeat bypassed CAS");
+    require(encode(g_desktopMouseProfile) == first && readProfile() == snapshot(base, externalSlots), "GET borrowed cached runtime input");
+    cases.push_back("a change only to an inactive slot's arrowRepeat conflicts and is read from disk");
 
     seed(document(base));
-    require(desktopMouseProfileIPC({{"profile", first}}, true).at("ok") == false && writes == 0 && backups == 0, "old caller bypassed baseline");
-    require(saveProfile(first, nullptr).at("ok") == false && writes == 0, "invalid baseline accepted");
-    cases.push_back("legacy or malformed save request cannot bypass conflict check");
+    require(desktopMouseProfileIPC({{"profile", first}, {"expected", base}}, true).at("ok") == false,
+        "old caller bypassed custom baseline");
+    require(saveProfile(first, snapshot(nullptr, initialSlots)).at("ok") == false, "invalid active baseline accepted");
+    auto invalidRepeat = first; invalidRepeat["arrowRepeat"] = 1.5;
+    require(saveProfile(invalidRepeat, snapshot(base, initialSlots)).at("ok") == false, "noninteger arrowRepeat accepted");
+    for (const auto& invalid : {json(nullptr), json::array({slot1}), json::array({slot2, slot1}), json::array({slot1, slot1})})
+        require(saveProfile(first, snapshot(base, invalid)).at("ok") == false, "invalid custom baseline accepted");
+    require(!reads && !writes && !backups && !boundaries && !wakes, "invalid request entered the settings transaction");
+    cases.push_back("both baselines are required and slot identities and arrowRepeat are validated");
+
+    auto legacy = first; legacy.erase("arrowRepeat");
+    auto migrated = first; migrated["arrowRepeat"] = base.at("arrowRepeat");
+    const auto migratedSlots = json::array({migrated, slot2});
+    seed(document(legacy));
+    const auto legacyView = readProfile();
+    require(legacyView == snapshot(migrated, migratedSlots) && !writes && !backups && !boundaries && !wakes,
+        "legacy GET did not project the stored custom without writing");
+    require(saveProfile(alternate, legacyView) == snapshot(alternate, migratedSlots) &&
+        json::parse(files.at(YM_SETTINGS_FILE)) == document(alternate, migratedSlots) && writes == 1 && backups == 1,
+        "builtin activation discarded the legacy custom");
+    cases.push_back("legacy preset 2 migrates into custom 1 before builtin activation; missing arrowRepeat gets the codec default");
 
     seed(document(base)); files.clear();
-    require(readProfile().at("profile") == base && saveProfile(first, base).at("ok") == true, "first clean save broken");
+    const auto clean = readProfile();
+    require(clean == snapshot(base, initialSlots) && saveProfile(second, clean) == snapshot(second, json::array({slot1, second})),
+        "first clean save broken");
     cases.push_back("absent file uses original defaults and permits first save");
 
-    seed(document(base)); files[YM_SETTINGS_FILE] = "{broken"; files[YM_SETTINGS_BACKUP_FILE] = document(first).dump();
-    require(readProfile().at("profile") == first && reads == 2, "GET did not use compatible backup");
-    require(saveProfile(stale, base).at("profile") == first && writes == 0 && backups == 0, "backup didn't protect stale write");
-    require(saveProfile(external, first).at("ok") == true && writes == 1 && backups == 1 && boundaries == 1 && wakes == 1, "recovered baseline cannot save");
+    seed(document(base)); files[YM_SETTINGS_FILE] = "{broken"; files[YM_SETTINGS_BACKUP_FILE] = document(first, bothSlots).dump();
+    const auto recovered = readProfile();
+    require(recovered == snapshot(first, bothSlots) && reads == 2, "GET did not use compatible backup");
+    require(conflict(saveProfile(stale, snapshot(first, firstSlots)), first, bothSlots) && !writes && !backups,
+        "backup did not protect a stale slot");
+    require(saveProfile(stale, recovered) == snapshot(stale, json::array({stale, second})) && writes == 1 && backups == 1 &&
+        boundaries == 1 && wakes == 1, "recovered baseline cannot save");
     cases.push_back("compatible backup seeds both reads and serialized writes");
 
-    for (int scenario = 0; scenario < 3; ++scenario) {
+    for (int scenario = 0; scenario < 6; ++scenario) {
         seed(document(base));
         if (scenario == 0) files[YM_SETTINGS_FILE] = "";
         if (scenario == 1) files[YM_SETTINGS_FILE] = R"({"schemaVersion":99})";
         if (scenario == 2) files[YM_SETTINGS_FILE] = document(nullptr).dump();
-        if (scenario != 0) files[YM_SETTINGS_BACKUP_FILE] = document(first).dump();
+        if (scenario == 3) files[YM_SETTINGS_FILE] = document(base, json::array({slot2, slot1})).dump();
+        if (scenario == 4) files[YM_SETTINGS_FILE] = document(base, json::array({slot1, nullptr})).dump();
+        if (scenario == 5) files[YM_SETTINGS_FILE] = R"({"schemaVersion":1,"gamepad":false})";
+        if (scenario != 0) files[YM_SETTINGS_BACKUP_FILE] = document(first, bothSlots).dump();
         const auto original = files;
-        require(readProfile().at("ok") == false && saveProfile(stale, base).at("ok") == false, "confirmed an unwritable settings baseline");
+        require(readProfile().at("ok") == false && saveProfile(stale, snapshot(base, initialSlots)).at("ok") == false,
+            "confirmed an unwritable settings baseline");
         require(original == files && writes == 0 && backups == 0 && boundaries == 0 && wakes == 0, "broken settings side effect");
     }
-    cases.push_back("empty, future-schema and malformed profile documents are not defaults");
+    cases.push_back("empty, future-schema and malformed active or slot data are not defaults");
 
-    seed(document(base)); failWrite = true;
-    require(saveProfile(first, base).at("ok") == false && writes == 0 && boundaries == 0 && wakes == 0, "failed IO updated runtime");
+    seed(document(base, bothSlots)); failWrite = true;
+    const auto beforeFailure = files;
+    const auto runtimeBeforeFailure = g_desktopMouseProfile;
+    require(saveProfile(stale, snapshot(base, bothSlots)).at("ok") == false && files == beforeFailure &&
+        g_desktopMouseProfile == runtimeBeforeFailure && !writes && !boundaries && !wakes, "failed IO updated runtime");
     cases.push_back("failed persistence cannot change runtime or return success");
     json shortcutCases = json::array();
     registerShortcut();
     const auto table = json::array({{{"origin","native-default"},{"defaultKey","enabled"},
         {"enabled",true},{"actionId","window.summon"}}});
-    auto shortcutDoc = document(base);
+    auto shortcutDoc = document(base, bothSlots);
     shortcutDoc["input"] = {{"revision",7},{"buttonMapping",{{"rules",{{"shortcutRules",table}}}}}};
     const json request = {{"expectedRules",table}};
     auto newer = shortcutDoc;
@@ -161,7 +228,7 @@ int main() {
     seed(shortcutDoc); const auto applied=shortcutHandler(request);
     auto committed = json::parse(files.at(YM_SETTINGS_FILE));
     require(applied.at("ok")==true && applied.at("settings").at("enabled")==true && g_summonEnabled && !g_mouseToggle &&
-        readProfile().at("profile")==base && committed.at("input")==shortcutDoc.at("input") &&
+        readProfile()==snapshot(base,bothSlots) && committed.at("input")==shortcutDoc.at("input") &&
         committed.at("gamepad").at("untouched")==83 && writes==1 && backups==1 && shortcutPublications==1,
         "accepted shortcut changed unrelated data or false native readback");
     shortcutCases.push_back("one write and publication leave the input revision, mouse profile, and unrelated fields intact");

@@ -70072,6 +70072,8 @@ static ymcc::steamsession::ListenerExecutor g_mouseFocusReads;
 static std::optional<ULONGLONG> g_desktopMousePendingFocusSince; // policy worker
 static_assert(std::atomic<ymcc::desktopMouse::StickInterest>::is_always_lock_free);
 static std::atomic<ymcc::desktopMouse::StickInterest> g_desktopMouseStickInterest{};
+static_assert(std::atomic<ymcc::desktopMouse::RepeatInterest>::is_always_lock_free);
+static std::atomic<ymcc::desktopMouse::RepeatInterest> g_desktopMouseRepeatInterest{};
 static std::mutex g_desktopMouseSampleMx;
 static ymcc::desktopMouse::Inbox g_desktopMouseInbox;
 static ymcc::desktopMouse::Profile g_desktopMouseProfile=ymcc::desktopMouse::defaults();
@@ -70257,7 +70259,8 @@ static void desktopMousePhysicalFrame(const XINPUT_GAMEPAD& pad,ymcc::desktopMou
     const auto lease=g_desktopMouseBoundary.load(std::memory_order_acquire);
     const auto interest=g_desktopMouseStickInterest.load(std::memory_order_relaxed);
     Frame frame{pad,source,now,lease,live,g_desktopMouseSourceFence.publish(source,live)};
-    const auto admission=cadence.inspect(frame,session,interest,desktopMouseMotionTime);
+    const auto admission=cadence.inspect(frame,session,interest,desktopMouseMotionTime,
+        g_desktopMouseRepeatInterest.load(std::memory_order_relaxed));
     if(admission.active)g_desktopMouseLastHeldSeen.store(now,std::memory_order_relaxed);
     if(!admission.queue)return;
     bool wake=false;
@@ -70293,10 +70296,37 @@ static ymcc::input::identityRefresh::Update desktopMouseObserveXboxIdentity(DWOR
     return result;
 }
 
+static bool desktopMouseQueueScreenKeyboard() {
+    return gamepadSerialSubmitCurrentPower([power=g_desktopMousePower]{
+        if(!sharedPowerLifecycleCurrent(power))return;
+        wchar_t systemDirectory[MAX_PATH]{};
+        const UINT length=GetSystemDirectoryW(systemDirectory,MAX_PATH);
+        if(!length||length>=MAX_PATH){
+            const DWORD error=length?ERROR_INSUFFICIENT_BUFFER:GetLastError();
+            appendNativeLifecycleLog("desktop-mouse-osk-launch-failed",{{"win32Error",error}});
+            return;
+        }
+        auto exe=std::wstring(systemDirectory,length);
+        if(exe.back()!=L'\\')exe+=L'\\';
+        exe+=L"osk.exe";
+        SHELLEXECUTEINFOW launch{};
+        launch.cbSize=sizeof(launch);
+        launch.fMask=SEE_MASK_FLAG_NO_UI|SEE_MASK_NOASYNC;
+        launch.lpVerb=L"open";
+        launch.lpFile=exe.c_str();
+        launch.nShow=SW_SHOWNORMAL;
+        if(!sharedPowerLifecycleCurrent(power))return;
+        if(!ShellExecuteExW(&launch)){
+            const DWORD error=GetLastError();
+            appendNativeLifecycleLog("desktop-mouse-osk-launch-failed",{{"win32Error",error}});
+        }
+    });
+}
+
 static int desktopMouseSend(const ymcc::desktopMouse::Event& e) {
     using namespace ymcc::desktopMouse;
     if(e.kind==Event::Move)return 0; // Movement uses its checked screen point.
-    if(e.kind==Event::OpenKeyboard)return openTouchKeyboard()?1:0;
+    if(e.kind==Event::OpenKeyboard)return desktopMouseQueueScreenKeyboard()?1:0;
     INPUT input[2]{};
     UINT count=1;
     if(e.kind==Event::Wheel||e.action<=MiddleClick){
@@ -71487,14 +71517,52 @@ static void desktopMouseLoadProfileLocked() {
 }
 
 static bool desktopMouseStoredProfile(const json& gamepad,ymcc::desktopMouse::Profile& out) {
+    if(!gamepad.is_object())return false;
     const auto it=gamepad.find("desktopMouseProfile");
     if(it!=gamepad.end())return ymcc::desktopMouse::decode(*it,out);
     out=ymcc::desktopMouse::defaults();return true;
 }
 
-static json desktopMouseProfileReply(const ymcc::desktopMouse::Profile& profile) {
-    return {{"ok",true},{"profile",ymcc::desktopMouse::encode(profile)},
-        {"presets",{ymcc::desktopMouse::encode(ymcc::desktopMouse::defaults(0)),ymcc::desktopMouse::encode(ymcc::desktopMouse::defaults(1))}}};
+using DesktopMouseCustomProfiles=std::array<ymcc::desktopMouse::Profile,2>;
+static constexpr char desktopMouseCustomKey[]="desktopMouseCustomProfiles";
+
+struct DesktopMouseProfiles {
+    ymcc::desktopMouse::Profile active;
+    DesktopMouseCustomProfiles custom;
+};
+
+static bool desktopMouseDecodeCustom(const json& value,DesktopMouseCustomProfiles& custom) {
+    if(!value.is_array()||value.size()!=custom.size())return false;
+    for(size_t i=0;i<custom.size();++i)
+        if(!ymcc::desktopMouse::decode(value[i],custom[i])||custom[i].preset!=static_cast<int>(i)+2)return false;
+    return true;
+}
+
+static bool desktopMouseStoredProfiles(const json& gamepad,DesktopMouseProfiles& out) {
+    if(!desktopMouseStoredProfile(gamepad,out.active))return false;
+    const auto stored=gamepad.find(desktopMouseCustomKey);
+    if(stored!=gamepad.end())return desktopMouseDecodeCustom(*stored,out.custom);
+    for(size_t i=0;i<out.custom.size();++i){
+        out.custom[i]=ymcc::desktopMouse::defaults(static_cast<int>(i));
+        out.custom[i].preset=static_cast<int>(i)+2;
+    }
+    if(out.active.preset==2)out.custom[0]=out.active;
+    return true;
+}
+
+static json desktopMouseEncodeCustom(const DesktopMouseCustomProfiles& custom) {
+    return json::array({ymcc::desktopMouse::encode(custom[0]),ymcc::desktopMouse::encode(custom[1])});
+}
+
+static json desktopMouseProfileReply(const DesktopMouseProfiles& profiles,bool conflict=false) {
+    json reply={{"ok",!conflict},{"profile",ymcc::desktopMouse::encode(profiles.active)},
+        {"presets",{ymcc::desktopMouse::encode(ymcc::desktopMouse::defaults(0)),ymcc::desktopMouse::encode(ymcc::desktopMouse::defaults(1))}},
+        {"custom",desktopMouseEncodeCustom(profiles.custom)}};
+    if(conflict){
+        reply["reason"]="desktop-mouse-profile-conflict";
+        reply["error"]="鼠标配置已更新，本次未保存。";
+    }
+    return reply;
 }
 
 static json desktopMouseReadProfile() {
@@ -71508,10 +71576,10 @@ static json desktopMouseReadProfile() {
         if(raw.empty()&&backup.empty()&&!fspath::exists(YM_SETTINGS_FILE)&&!fspath::exists(YM_SETTINGS_BACKUP_FILE))
             document=json::object();
     }
-    ymcc::desktopMouse::Profile profile;
-    if(!ymcc::settingsBaseline::supported(document)||!desktopMouseStoredProfile(document.value("gamepad",json::object()),profile))
+    DesktopMouseProfiles profiles;
+    if(!ymcc::settingsBaseline::supported(document)||!desktopMouseStoredProfiles(document.value("gamepad",json::object()),profiles))
         return {{"ok",false},{"error","无法确认已保存的鼠标配置。"}};
-    return desktopMouseProfileReply(profile);
+    return desktopMouseProfileReply(profiles);
 }
 
 static json desktopMouseProfileIPC(const json& args,bool write) {
@@ -71520,25 +71588,40 @@ static json desktopMouseProfileIPC(const json& args,bool write) {
     if(desktopMousePhysicalDeck())return desktopMouseDeckRejection();
     if(mouseModeSelectedBackend()!="ymcc")return {{"ok",false},{"error","当前未选择 YMCC 鼠标。"}};
     if(!write)return desktopMouseReadProfile();
-    ymcc::desktopMouse::Profile next,expected;
-    if(!args.is_object()||!args.contains("profile")||!args.contains("expected")||
-       !ymcc::desktopMouse::decode(args["profile"],next)||!ymcc::desktopMouse::decode(args["expected"],expected))
+    ymcc::desktopMouse::Profile next;
+    DesktopMouseProfiles expected,observed;
+    if(!args.is_object()||!args.contains("profile")||!args.contains("expected")||!args.contains("expectedCustom")||
+       !ymcc::desktopMouse::decode(args["profile"],next)||!ymcc::desktopMouse::decode(args["expected"],expected.active)||
+       !desktopMouseDecodeCustom(args["expectedCustom"],expected.custom))
         return {{"ok",false},{"error","无效的鼠标配置。"}};
-    std::optional<ymcc::desktopMouse::Profile> conflict;
-    if(!ymSettingsPatchSection("gamepad",json{{"desktopMouseProfile",ymcc::desktopMouse::encode(next)}},[&](const json& gamepad){
-        ymcc::desktopMouse::Profile observed;
-        if(!desktopMouseStoredProfile(gamepad,observed))return false;
-        if(observed==expected)return true;
-        conflict=observed;
-        return false;
-    })){
-        if(conflict)return {{"ok",false},{"reason","desktop-mouse-profile-conflict"},
-            {"profile",ymcc::desktopMouse::encode(*conflict)},{"error","鼠标配置已更新，本次未保存。"}};
-        return {{"ok",false},{"error","鼠标配置未保存。"}};
+    {
+        SettingsFileGuard guard;
+        const auto raw=ymSettingsReadRaw(YM_SETTINGS_FILE);
+        const auto all=ymSettingsReadUnlocked();
+        bool restoringBackup=false;
+        if(!ymSettingsHasCompatibleWriteBase(raw,all,&restoringBackup))return {{"ok",false},{"error","鼠标配置未保存。"}};
+        auto gamepad=all.value("gamepad",json::object());
+        if(!desktopMouseStoredProfiles(gamepad,observed))return {{"ok",false},{"error","鼠标配置未保存。"}};
+        if(observed.active!=expected.active||observed.custom!=expected.custom)return desktopMouseProfileReply(observed,true);
+
+        auto patch=json{{"desktopMouseProfile",ymcc::desktopMouse::encode(next)}};
+        // Preserve legacy custom 1 before replacing the active profile, even on a builtin selection.
+        const auto stored=gamepad.find(desktopMouseCustomKey);
+        if(stored==gamepad.end())patch[desktopMouseCustomKey]=desktopMouseEncodeCustom(observed.custom);
+        if(next.preset>=2){
+            const auto slot=static_cast<size_t>(next.preset-2);
+            auto& custom=patch[desktopMouseCustomKey];
+            if(stored!=gamepad.end())custom=*stored;
+            custom[slot]=patch["desktopMouseProfile"];
+            observed.custom[slot]=next;
+        }
+        if(!ymSettingsPatchSectionUnlocked("gamepad",patch,raw,all,std::move(gamepad),restoringBackup))
+            return {{"ok",false},{"error","鼠标配置未保存。"}};
     }
     g_desktopMouseProfile=next;g_desktopMouseProfileLoaded=true;
     desktopMouseBoundary();g_mousePolicy.wake();
-    return desktopMouseProfileReply(next);
+    observed.active=next;
+    return desktopMouseProfileReply(observed);
 }
 
 static json mouseModeStateLocked() {
@@ -71883,6 +71966,7 @@ static json mouseModeApplyState(bool enabled,const std::function<bool()>& stillV
             desktopMouseLoadProfileLocked();
             g_desktopMouseActiveProfile=g_desktopMouseProfile;
             g_desktopMouseStickInterest.store(ymcc::desktopMouse::stickInterest(g_desktopMouseActiveProfile),std::memory_order_relaxed);
+            g_desktopMouseRepeatInterest.store(ymcc::desktopMouse::repeatInterest(g_desktopMouseActiveProfile),std::memory_order_relaxed);
             g_desktopMouseContext=std::move(context);
             g_desktopMousePower=power;g_desktopMousePowerCancellation=std::move(cancellation);
             if(!desktopMouseCurrent()||!nativeDesktopMouseClaimOutput()){

@@ -18,8 +18,8 @@ function block(start, after) {
 }
 const bodies = [
   block('static json ymSettingsReadUnlocked() {', '// A durable settings transaction'),
-  block('static bool ymSettingsHasCompatibleWriteBase(const std::string& mainRaw, const json& recovered) {', '// Inspect the prior backup'),
-  block('static bool ymSettingsPatchSectionUnlocked(const char* section, const json& patch,', '// ================================================================'),
+  block('static bool ymSettingsHasCompatibleWriteBase(const std::string& mainRaw, const json& recovered,', '// Inspect the prior backup'),
+  block('static bool ymSettingsPatchSectionUnlocked(const char* section, const json& patch,', 'static json ymSettingsWriteFanBootPreference('),
   block('static bool desktopMouseStoredProfile(', 'static json mouseModeStateLocked() {'),
   block('    ipc_on("summon.syncShortcutRules", [](const json& a) -> json {', '    ipc_on("summon.set",'),
 ];

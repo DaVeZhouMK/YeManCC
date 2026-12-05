@@ -3,7 +3,7 @@ import { computed, inject, nextTick, onActivated, onBeforeUnmount, onDeactivated
 import Dropdown from './Dropdown.vue';
 import Slider from './Slider.vue';
 import InlineIcon from './InlineIcon.vue';
-import { desktopMouseProfile, DesktopMouseProfileConflict, mouseActions, mouseButtons, mousePresetNames, mouseSticks, writeDesktopMouseProfile, type DesktopMouseProfile } from '@/bridge/desktopMouseProfile';
+import { desktopMouseProfile, DesktopMouseProfileConflict, mouseActions, mouseArrowRepeat, mouseButtons, mousePresetNames, mouseSticks, writeDesktopMouseProfile, type DesktopMouseProfile, type DesktopMouseProfileState } from '@/bridge/desktopMouseProfile';
 import { captureKeyFeedbackActivationPower, captureKeyFeedbackGamepadPower, captureKeyFeedbackPopupActivation, createPopupKeyFeedback, feedbackOnChange, sendKeyFeedback, type KeyFeedbackScope } from '@/bridge/keyFeedback';
 import { focusGamepadElement } from '@/gamepad/focus';
 import { isControlAvailable, topGamepadModal } from '@/gamepad/controlScope';
@@ -14,10 +14,11 @@ import { isUiVisible, onUiVisibilityChange } from '@/bridge/uiLifecycle';
 import { getSharedPowerLifecycle, isUiPowerReady, onSharedPowerLifecycle, sharedPowerOperationKey, type SharedPowerLifecycleSnapshot } from '@/bridge/powerLifecycleState';
 
 const props = defineProps<{ disabled?: boolean }>();
-const current = ref<DesktopMouseProfile>();
-const presets = ref<DesktopMouseProfile[]>([]);
+const state = shallowRef<DesktopMouseProfileState>();
+const current = computed(()=>state.value?.profile);
 const draft = ref<DesktopMouseProfile>();
-let draftBase: DesktopMouseProfile | undefined;
+let draftBase: DesktopMouseProfileState | undefined;
+const destination = ref(0);
 const busy = ref(false);
 const error = ref('');
 const profileRoot = ref<HTMLElement>();
@@ -37,11 +38,18 @@ let stopSliderPower: (() => void) | undefined;
 let stopSliderVisibility: (() => void) | undefined;
 const clone = (p:DesktopMouseProfile) => ({...p,buttons:[...p.buttons],alternate:[...p.alternate]});
 function sameProfile(expected:DesktopMouseProfile,actual:DesktopMouseProfile|undefined){
-  return !!actual && (['version','preset','left','right','speed','deadzone'] as const).every(key=>expected[key]===actual[key]) &&
+  return !!actual && (['version','preset','left','right','speed','deadzone','arrowRepeat'] as const).every(key=>expected[key]===actual[key]) &&
     (['buttons','alternate'] as const).every(key=>Array.isArray(actual[key])&&expected[key].length===actual[key].length&&
       expected[key].every((action,index)=>action===actual[key][index]));
 }
-const options = computed(() => mousePresetNames.slice(0,current.value?.preset===2?3:2).map((label,value)=>({label,value})));
+const options = mousePresetNames.map((label,value)=>({label,value}));
+function profileAt(base:DesktopMouseProfileState|undefined,id:number){
+  return id<2?base?.presets[id]:base?.custom[id-2];
+}
+const originalTemplate = computed(()=>draft.value && draft.value.preset<2 && sameProfile(draft.value,profileAt(state.value,draft.value.preset)));
+const destinations = computed(()=>options.filter(option=>option.value>=2 || (originalTemplate.value && option.value===draft.value?.preset)));
+const saveTarget = computed(()=>destinations.value.some(option=>option.value===destination.value)?destination.value:
+  (draftBase?.profile.preset===3?3:2));
 const asset = (name:string) => `/desktop-mouse-glyphs/${name}.png`;
 const left = [4,6,8], right = [5,7,9];
 const groups = [{name:'左摇杆',stick:'left',glyph:'shared_lstick',buttons:[10]},
@@ -85,26 +93,27 @@ async function refresh(){
   try {
     const reply=await desktopMouseProfile(task.signal);
     if(!operationCurrent(task))return;
-    current.value=reply.profile;presets.value=reply.presets;
+    state.value=reply;
     error.value='';
   }
   catch(e){if(operationCurrent(task))error.value=(e as Error).message;}
   finally{if(operation===task){operation=undefined;if(scopeCurrent())busy.value=false;}}
 }
-async function save(profile:DesktopMouseProfile,expected:DesktopMouseProfile){
+async function save(profile:DesktopMouseProfile,expected:DesktopMouseProfileState){
   if(props.disabled||busy.value||!scopeCurrent())return false;
   const task=operation=new AbortController();
   busy.value=true;error.value='';
   try {
-    const reply=await writeDesktopMouseProfile(profile,clone(expected),task.signal);
+    const reply=await writeDesktopMouseProfile(profile,expected,task.signal);
     if(!operationCurrent(task))return false;
-    if(!sameProfile(profile,reply.profile))throw Error('鼠标配置回读与本次保存不一致');
-    current.value=reply.profile;
+    if(!sameProfile(profile,reply.profile)||!reply.custom.every((p,i)=>sameProfile(p,i+2===profile.preset?profile:expected.custom[i])))
+      throw Error('鼠标配置回读与本次保存不一致');
+    state.value=reply;
     return true;
   }
   catch(e){
     if(operationCurrent(task)){
-      if(e instanceof DesktopMouseProfileConflict){current.value=e.profile;if(draft.value)close();}
+      if(e instanceof DesktopMouseProfileConflict){state.value=e.state;if(draft.value)close();}
       error.value=(e as Error).message;
     }
     return false;
@@ -112,24 +121,31 @@ async function save(profile:DesktopMouseProfile,expected:DesktopMouseProfile){
   finally{if(operation===task){operation=undefined;if(scopeCurrent())busy.value=false;}}
 }
 async function preset(value:string|number,accepted:()=>void){
-  const p=presets.value[Number(value)],expected=current.value;
-  if(!p||!expected||p.preset===expected.preset||!await save(clone(p),expected)||props.disabled||!scopeCurrent())return;
+  const expected=state.value,p=profileAt(expected,Number(value));
+  if(!p||!expected||sameProfile(p,expected.profile)||!await save(clone(p),expected)||props.disabled||!scopeCurrent())return;
   const root=profileRoot.value;
   if(!root?.isConnected)return;
   const modal=topGamepadModal(document);
   if(!modal||modal.contains(root))accepted();
 }
 function open(event:MouseEvent){
-  if(!current.value||draft.value||props.disabled||busy.value||!scopeCurrent())return;
+  if(!state.value||draft.value||props.disabled||busy.value||!scopeCurrent())return;
   const origin=captureKeyFeedbackPopupActivation(event);
-  draftBase=current.value;
-  error.value='';layer.value=0;draft.value=clone(draftBase);
+  draftBase=state.value;
+  destination.value=draftBase.profile.preset;
+  error.value='';layer.value=0;draft.value=clone(draftBase.profile);
   const opened=draft.value;
   void nextTick(()=>{
     if(!alive||draft.value!==opened)return;
     feedback.show(dialog.value??null,origin);
     focusGamepadElement(cancelButton.value);
   });
+}
+function selectTemplate(value:string|number){
+  const p=profileAt(draftBase,Number(value));
+  if(!draft.value||!p||props.disabled||busy.value||!scopeCurrent())return;
+  retireSlider();
+  layer.value=0;error.value='';destination.value=p.preset;draft.value=clone(p);
 }
 function close(origin:KeyFeedbackScope|null=null){
   feedback.close(origin!==null,origin);
@@ -160,8 +176,9 @@ async function applyDraft(event:MouseEvent){
   const opened=draft.value,expected=draftBase;
   if(!opened||!expected||props.disabled||busy.value)return;
   retireSlider();
-  if(sameProfile(opened,expected)){close();return;}
-  const profile={...clone(opened),preset:2};
+  const profile={...clone(opened),preset:saveTarget.value};
+  if(sameProfile(profile,expected.profile)&&
+     (profile.preset<2||sameProfile(profile,profileAt(expected,profile.preset)))){close();return;}
   const origin=captureKeyFeedbackPopupActivation(event);
   if(!await save(profile,expected)||draft.value!==opened)return;
   const panel=dialog.value;
@@ -242,7 +259,7 @@ watch(()=>!!draft.value,open=>{
 },{flush:'sync'});
 function retireScope(){
   operation?.abort();operation=undefined;
-  current.value=undefined;presets.value=[];busy.value=false;error.value='';
+  state.value=undefined;busy.value=false;error.value='';
   retireSlider();
   if(draft.value){feedback.close(false);draft.value=undefined;draftBase=undefined;}
 }
@@ -285,8 +302,16 @@ onBeforeUnmount(()=>{
   <Teleport to="body">
     <div v-if="draft" class="editor-backdrop">
       <section ref="dialog" class="editor" role="dialog" aria-modal="true" aria-label="编辑 YMCC 鼠标配置" data-gp-modal @keydown.esc="back">
-        <header class="editor-bar"><h2>编辑 YMCC 鼠标配置</h2><button ref="cancelButton" type="button" :disabled="busy" data-key-feedback-own-cue @click="cancel">返回</button></header>
+        <header class="editor-bar"><h2>编辑 YMCC 鼠标配置</h2></header>
         <div class="editor-body">
+          <div class="profile-controls">
+            <div class="profile-field"><span>预设模板</span>
+              <Dropdown :model-value="draft.preset" :options="options" aria-label="预设模板" :disabled="disabled || busy" @change="selectTemplate" />
+            </div>
+            <div class="profile-field"><span>方向键连发</span>
+              <Dropdown :model-value="draft.arrowRepeat" :options="mouseArrowRepeat" aria-label="方向键连发" :disabled="disabled || busy" @change="draft.arrowRepeat=Number($event)" />
+            </div>
+          </div>
           <div class="layers" role="group" aria-label="按键层">
             <button type="button" :aria-pressed="layer===0" :disabled="busy" data-key-feedback-own-cue @click="selectLayer(0,$event)">主键层</button>
             <button type="button" :aria-pressed="layer===1" :disabled="busy || !hasAlternateLayer" data-key-feedback-own-cue @click="selectLayer(1,$event)">次键层</button>
@@ -316,7 +341,16 @@ onBeforeUnmount(()=>{
               @gp:slider-edit-cancel="cancelSliderEvent" @gp:slider-edit-end="endSlider" @update:model-value="previewSlider(range.field,$event)" @commit="commitSlider(range.field,$event)" />
           </div>
         </div>
-        <footer class="editor-bar"><p v-if="error" class="error" role="alert">{{error}}</p><button class="apply" type="button" :disabled="disabled || busy" data-key-feedback-own-cue @click="applyDraft"><InlineIcon name="check" /> 保存配置</button></footer>
+        <footer class="editor-bar">
+          <p v-if="error" class="error" role="alert">{{error}}</p>
+          <div class="profile-field"><span>保存到</span>
+            <Dropdown :model-value="saveTarget" :options="destinations" aria-label="保存到" :disabled="disabled || busy" @change="destination=Number($event)" />
+          </div>
+          <div class="editor-actions">
+            <button ref="cancelButton" type="button" :disabled="busy" data-key-feedback-own-cue @click="cancel">取消</button>
+            <button class="apply" type="button" :disabled="disabled || busy" data-key-feedback-own-cue @click="applyDraft"><InlineIcon name="check" /> 保存配置</button>
+          </div>
+        </footer>
       </section>
     </div>
   </Teleport>
@@ -331,7 +365,11 @@ onBeforeUnmount(()=>{
 .editor-backdrop{position:fixed;inset:0;z-index:1040;display:grid;place-items:center;background:rgb(0 0 0/.62);padding:14px}
 .editor{width:min(100%,1120px);max-height:calc(100dvh - 28px);display:flex;flex-direction:column;min-width:0;background:var(--bg-card,#181b1f);color:var(--text,#f1f1f1);border:1px solid var(--console-line,#343840);border-radius:8px;overflow:hidden}
 .editor-bar{display:flex;justify-content:space-between;align-items:center;gap:8px;padding:9px 14px;border-block-end:1px solid var(--console-line,#343840)}
-footer.editor-bar{justify-content:flex-end;border-block-end:0;border-block-start:1px solid var(--console-line,#343840)}
+footer.editor-bar{justify-content:space-between;flex-wrap:wrap;border-block-end:0;border-block-start:1px solid var(--console-line,#343840)}
+footer .error{flex-basis:100%}.editor-actions{display:flex;gap:8px;margin-inline-start:auto}
+.profile-controls{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px 14px;margin-block-end:10px}
+.profile-field{display:grid;grid-template-columns:max-content minmax(0,1fr);align-items:center;gap:6px;font-size:13px}
+footer .profile-field{width:min(270px,100%)}
 .editor h2{font-size:16px;margin:0}.editor h3{font-size:13px;margin:0;color:var(--text-dim,#bdbfc4)}
 .editor button{min-height:34px;padding:5px 13px;border:1px solid var(--console-line,#343840);border-radius:6px;background:var(--bg-input,#232629);color:inherit;cursor:pointer;font:inherit;font-size:13px}
 .editor button[aria-pressed=true],.editor .apply{border-color:var(--accent-border);background:var(--accent-surface);color:var(--accent)}
@@ -342,4 +380,5 @@ footer.editor-bar{justify-content:flex-end;border-block-end:0;border-block-start
 .bindings{display:grid;gap:6px;align-self:start}.controller .bindings{align-self:center}.binding{display:grid;grid-template-columns:25px minmax(0,1fr);gap:6px;align-items:center}
 .binding img{width:24px;height:24px;object-fit:contain}.sliders{display:grid;grid-template-columns:1fr 1fr;gap:12px}
 @media(max-width:590px){.controller{grid-template-columns:1fr 1fr;grid-template-areas:'pad pad' 'left right'}.groups,.sliders{grid-template-columns:1fr 1fr}}
+@media(max-width:430px){.profile-controls{grid-template-columns:minmax(0,1fr)}}
 </style>

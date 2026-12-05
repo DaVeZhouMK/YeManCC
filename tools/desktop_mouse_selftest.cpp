@@ -3,12 +3,14 @@
 #include "../native/mouse_mode_foreground_rules.h"
 #include <cstdlib>
 #include <iostream>
+#include <utility>
 #include <vector>
 
 using namespace ymcc::desktopMouse;
 using E=Event;
 int main(int argc,char** argv){
-    if(argc==2&&std::string_view(argv[1])=="--presets"){
+    const auto mode=argc==2?std::string_view(argv[1]):std::string_view{};
+    if(mode=="--presets"){
         std::cout<<Json::array({encode(defaults()),encode(defaults(1))}).dump()<<'\n';return 0;
     }
     unsigned checks=0;
@@ -18,16 +20,34 @@ int main(int argc,char** argv){
     verify(steam.buttons[RT]==LeftClick&&steam.buttons[LT]==RightClick&&steam.buttons[A]==Enter&&steam.right==Pointer,"Steam Xbox preset");
     Profile decoded;
     verify(decode(encode(steam),decoded)&&encode(steam)==encode(decoded),"profile round trip");
+    for(int preset=0;preset<=3;++preset)for(int rate=0;rate<=3;++rate){
+        auto p=defaults(preset);p.arrowRepeat=rate;const auto wire=encode(p);
+        verify(wire.size()==9&&wire.at("version")==1&&wire.at("arrowRepeat")==rate&&decode(wire,decoded)&&decoded==p,
+            "v1 round trip for both stock presets, both custom slots, and all repeat rates");
+    }
+    auto legacy=encode(defaults(2));legacy.erase("arrowRepeat");decoded.arrowRepeat=0;
+    verify(legacy.size()==8&&decode(legacy,decoded)&&decoded==defaults(2)&&decoded.arrowRepeat==2,
+        "legacy v1 custom slot retains identity and defaults to normal repeat");
     auto bad=encode(joy);bad["speed"]=99999;verify(!decode(bad,decoded),"bounded speed");
     bad=encode(joy);bad["alternate"][A]=Layer;verify(!decode(bad,decoded),"no nested layer");
     bad=encode(joy);bad["buttons"][A]=1.5;verify(!decode(bad,decoded),"integer wire actions");
+    for(const auto& rate:{Json(-1),Json(4),Json(2.0),Json(true),Json("2"),Json(nullptr)}){
+        bad=encode(joy);bad["arrowRepeat"]=rate;
+        verify(!decode(bad,decoded)&&decoded==defaults(2),"invalid repeat rate leaves destination unchanged");
+    }
+    bad=encode(joy);bad["preset"]=4;verify(!decode(bad,decoded),"bounded preset slots");
+    bad=encode(joy);bad["extra"]=0;verify(!decode(bad,decoded),"reject tenth field");
+    bad=legacy;bad["extra"]=0;verify(!decode(bad,decoded),"ninth field must be arrowRepeat");
+    bad=legacy;bad.erase("speed");bad["extra"]=0;verify(!decode(bad,decoded),"eighth field cannot replace a legacy field");
+    bad=encode(joy);bad.erase("speed");bad["extra"]=0;verify(!decode(bad,decoded),"ninth field cannot replace a required field");
 
     SampleCadence cadence;
     Frame input{{},{12,1,1},100,1,true};
     unsigned motionReads=0;
     const auto readMotion=[&]{++motionReads;return input.tick*1000;};
-    auto accept=[&](std::uint64_t session){const auto a=cadence.inspect(input,session,joy.deadzone,readMotion);
-        if(a.queue)cadence.accepted(input,session,joy.deadzone);
+    const auto sticks=stickInterest(joy);
+    auto accept=[&](std::uint64_t session,RepeatInterest repeats={}){const auto a=cadence.inspect(input,session,sticks,readMotion,repeats);
+        if(a.queue)cadence.accepted(input,session,sticks);
         return a;
     };
     verify(accept(1).edge&&motionReads==1,"first neutral sampled and timestamped for arm");
@@ -38,7 +58,7 @@ int main(int argc,char** argv){
     verify(accept(1).edge&&motionReads==2,"button down timestamps and queues immediately");
     unsigned heldSamples=0;
     for(unsigned i=0;i<125;++i){input.tick+=8;const auto a=accept(1);if(a.queue)++heldSamples;}
-    verify(heldSamples==0&&cadence.inspect(input,1,joy.deadzone,readMotion).active&&motionReads==2,
+    verify(heldSamples==0&&cadence.inspect(input,1,sticks,readMotion).active&&motionReads==2,
         "held digital stays live without waking worker or reading motion clock");
     input.pad.wButtons=0;
     verify(accept(1).edge&&motionReads==3,"button release timestamps and queues even in same tick");
@@ -49,12 +69,12 @@ int main(int argc,char** argv){
     verify(moves==62&&motionReads==129,"steady analog still reads the clock and is paced to 16 ms per sample");
     SampleCadence precise;
     auto sameTick=input;sameTick.motionUs=300000;
-    precise.accepted(sameTick,1,joy.deadzone);
+    precise.accepted(sameTick,1,sticks);
     std::uint64_t preciseTime=308000;
     const auto readPrecise=[&]{return preciseTime;};
-    verify(!precise.inspect(sameTick,1,joy.deadzone,readPrecise).queue,"8 ms within the analog budget does not wake the worker");
+    verify(!precise.inspect(sameTick,1,sticks,readPrecise).queue,"8 ms within the analog budget does not wake the worker");
     preciseTime+=8000;
-    verify(precise.inspect(sameTick,1,joy.deadzone,readPrecise).queue&&sameTick.motionUs==preciseTime,
+    verify(precise.inspect(sameTick,1,sticks,readPrecise).queue&&sameTick.motionUs==preciseTime,
         "analog step arrives in 16 ms on the same clock even if the coarse tick does not advance");
     input.pad.sThumbLX=0;
     verify(accept(1).edge&&accept(2).edge,"analog neutral and renewed session both queue");
@@ -64,6 +84,26 @@ int main(int argc,char** argv){
     const auto beforeDisconnect=motionReads;
     verify(accept(2).edge&&!accept(2).active&&motionReads==beforeDisconnect,
         "disconnect queues once without reporting held input or reading motion clock");
+    Profile bindings;bindings.buttons[DUp]=Up;bindings.buttons[LT]=Left;
+    bindings.alternate[A]=Right;bindings.alternate[RT]=Down;
+    const auto repeats=repeatInterest(bindings);
+    verify(repeats.buttons==(XINPUT_GAMEPAD_DPAD_UP|XINPUT_GAMEPAD_A|0x30000u),"repeat mask includes both banks and both triggers");
+    bindings.arrowRepeat=0;verify(repeatInterest(bindings).buttons==0,"repeat off publishes zero mask");
+    input.live=true;input.pad.wButtons=XINPUT_GAMEPAD_B;
+    verify(accept(2,repeats).edge,"non-arrow press is an edge even with the mask enabled");
+    input.tick+=100;const auto nonArrow=accept(2,repeats);
+    verify(nonArrow.active&&!nonArrow.queue&&input.motionUs==0,"non-arrow steady hold remains active without queueing");
+    input.pad.bRightTrigger=XINPUT_GAMEPAD_TRIGGER_THRESHOLD;
+    verify(accept(2,repeats).edge,"alternate-only trigger queues its initial edge");
+    const auto beforeRepeat=motionReads;
+    input.tick+=39;const auto waiting=accept(2,repeats);
+    verify(waiting.active&&!waiting.queue&&motionReads==beforeRepeat,"steady arrow hold reads no clock before cadence");
+    ++input.tick;const auto periodic=accept(2,repeats);
+    verify(periodic.active&&periodic.queue&&!periodic.edge&&motionReads==beforeRepeat+1,"steady arrow queues at 40 ms as a coalescible sample");
+    verify(!accept(2,repeats).queue,"same-tick snapshots cannot queue another repeat sample");
+    input.tick+=400;verify(!accept(2).queue,"optional mask omitted leaves a steady arrow edge-only");
+    verify(accept(2,repeats).queue&&!accept(2,repeats).queue,"late sample queues once without backfill");
+    input.pad={};verify(accept(2,repeats).edge&&!accept(2,repeats).active,"arrow release immediately queues and ends held status");
 
     Inbox inbox;
     Frame tap{{},{12,1,1},80,1,true};
@@ -86,6 +126,81 @@ int main(int argc,char** argv){
         motion.frames[1].pad.sThumbLX==23020,"coalesce steady motion, never overwrite an edge");
     for(int i=0;i<20;++i)inbox.push(tap,true);
     verify(inbox.take().interrupted&&inbox.take().size==0,"overflow marks discontinuity; drain clears it");
+
+    Mapper arrowMapper;Profile arrowProfile=defaults();Frame arrowFrame{{},{12,1,Xbox},0,1,true};
+    using KeyEvent=std::pair<E::Kind,int>;
+    std::vector<KeyEvent> trace;
+    const auto record=[&](const Event& e){trace.emplace_back(e.kind,e.action);return 1;};
+    const auto step=[&](std::uint64_t tick,bool pointerOnly=false){
+        trace.clear();arrowFrame.tick=tick;arrowFrame.motionUs+=1000000;
+        verify(arrowMapper.frame(arrowFrame,arrowProfile,pointerOnly,record),"arrow frame dispatch succeeds");
+    };
+    const auto key=[&](E::Kind kind,int action){return trace==std::vector<KeyEvent>{{kind,action}};};
+    constexpr std::array<unsigned,4> initial{0,450,330,250},interval{0,150,90,55};
+    for(int rate=0;rate<=3;++rate){
+        arrowProfile.arrowRepeat=rate;
+        const auto start=static_cast<std::uint64_t>(rate)*10000;
+        step(start);arrowFrame.pad.wButtons=XINPUT_GAMEPAD_DPAD_UP;
+        const auto downAt=start+1;
+        step(downAt);verify(key(E::Down,Up),"first arrow down is immediate at every rate");
+        if(rate){
+            auto due=downAt+initial[rate];
+            step(due-1);verify(trace.empty(),"no repeat before initial deadline, regardless of motion clock");
+            step(due);verify(key(E::Down,Up),"first repeat is a down only");
+            due+=interval[rate];step(due-1);verify(trace.empty(),"repeat interval not elapsed");
+            step(due);verify(key(E::Down,Up),"next repeat is exactly at the configured interval");
+            const auto late=due+1000;step(late);verify(key(E::Down,Up),"large tick jump emits just one down");
+            step(late-1);verify(trace.empty(),"backward sample cannot underflow the deadline");
+            step(late+interval[rate]-1);verify(trace.empty(),"late repeat schedules the next one from its actual sample");
+        }else{step(downAt+1000);verify(trace.empty(),"off holds without repeats");}
+        arrowFrame.pad={};step(start+2000);verify(key(E::Up,Up)&&!arrowMapper.hasHeldInputs(),"one up ends the original owned hold");
+        step(start+2001);verify(trace.empty(),"neutral does not repeat or send another up");
+    }
+
+    arrowProfile.left=Arrows;arrowProfile.right=Disabled;
+    arrowProfile.buttons[LT]=Left;arrowProfile.alternate[LT]=Left;arrowProfile.alternate[A]=Down;
+    arrowFrame.pad.bLeftTrigger=255;step(40000);verify(key(E::Down,Left),"trigger arrow presses immediately");
+    arrowFrame.pad.wButtons=XINPUT_GAMEPAD_BACK|XINPUT_GAMEPAD_A;step(40250);
+    verify(key(E::Down,Down),"entering layer starts its new arrow but suppresses a due surviving arrow");
+    arrowFrame.pad.sThumbLX=26000;step(40300);verify(key(E::Down,Right),"stick arrow presses immediately with other arrows held");
+    step(40500);verify(trace==std::vector<KeyEvent>{{E::Down,Down},{E::Down,Left}},"trigger and alternate arrows repeat on their own deadline");
+    step(40550);verify(key(E::Down,Right),"stick repeats on its independent deadline");
+    arrowFrame.pad.wButtons=0;step(40605);verify(key(E::Up,Down),"leaving layer releases only its removed arrow and restarts surviving arrows");
+    step(40854);verify(trace.empty(),"no surviving arrow repeat before the restarted delay");
+    step(40855);verify(trace==std::vector<KeyEvent>{{E::Down,Left},{E::Down,Right}},"both surviving arrows repeat after the fresh delay");
+    arrowFrame.pad.bLeftTrigger=0;arrowFrame.pad.wButtons=XINPUT_GAMEPAD_DPAD_LEFT;
+    step(40910);verify(trace==std::vector<KeyEvent>{{E::Down,Left},{E::Down,Right}},"changing physical origin retains the held arrow action");
+    step(40965,true);verify(trace==std::vector<KeyEvent>{{E::Up,Left},{E::Up,Right}},"pointer-only policy releases arrows without a due repeat");
+    arrowFrame.pad={};step(41000);
+    arrowProfile.buttons[A]=Enter;arrowProfile.buttons[LB]=PageUp;arrowProfile.buttons[RB]=Ctrl;
+    arrowFrame.pad.wButtons=XINPUT_GAMEPAD_A|XINPUT_GAMEPAD_LEFT_SHOULDER|XINPUT_GAMEPAD_RIGHT_SHOULDER;
+    step(41100);verify(trace==std::vector<KeyEvent>{{E::Down,Enter},{E::Down,PageUp},{E::Down,Ctrl}},"non-arrow keys still get their initial downs");
+    step(42100);verify(trace.empty(),"non-arrow keys do not repeat");
+    arrowFrame.pad={};step(42200);
+    arrowFrame.pad.wButtons=XINPUT_GAMEPAD_DPAD_UP;step(42300);
+    ++arrowFrame.sourceSerial;step(42550);verify(key(E::Up,Up),"source serial change releases instead of repeating");
+    step(43000);verify(trace.empty(),"new source must observe neutral before generating any arrow event");
+    arrowFrame.pad={};step(43001);arrowFrame.pad.wButtons=XINPUT_GAMEPAD_DPAD_UP;
+    step(43002);verify(key(E::Down,Up),"fresh press after source change starts a new hold");
+    step(43251);verify(trace.empty(),"source change discarded the old due time");
+    trace.clear();arrowFrame.tick=43252;
+    verify(!arrowMapper.frame(arrowFrame,arrowProfile,false,[&](Event e){record(e);return 0;})&&key(E::Down,Up),
+        "rejected repeat follows existing dispatch failure handling without pulsing up");
+    trace.clear();verify(arrowMapper.reset(record)&&key(E::Up,Up),"reset after failed repeat releases the original owned down once");
+    step(43500);verify(trace.empty(),"held input cannot re-arm after explicit reset");
+
+    arrowProfile.buttons[Y]=None; // Preserve a digital edge without adding a mapped action.
+    arrowFrame.pad={};step(43600);
+    arrowFrame.pad.wButtons=XINPUT_GAMEPAD_DPAD_UP;step(43700);
+    const auto queueHeld=[&](std::uint64_t tick,bool edge){arrowFrame.tick=tick;inbox.push(arrowFrame,edge);};
+    const auto drainHeld=[&]{
+        trace.clear();const auto batch=inbox.take();
+        for(size_t i=0;i<batch.size;++i)verify(arrowMapper.frame(batch.frames[i],arrowProfile,false,record),"queued arrow frame succeeds");
+    };
+    queueHeld(43950,false);arrowFrame.pad.wButtons|=XINPUT_GAMEPAD_Y;queueHeld(43955,true);queueHeld(44030,false);
+    drainHeld();verify(key(E::Down,Up),"only newest frame in a batch can emit a repeat, even across preserved edges");
+    queueHeld(44085,false);arrowFrame.pad={};queueHeld(44090,true);
+    drainHeld();verify(key(E::Up,Up),"newer release prevents replay of an older held repeat");
 
     using ymcc::mousePolicy::startMenuPointerSurface;
     constexpr auto start11=L"c:\\program files (x86)\\stardock\\start11\\start11_64.exe";
@@ -135,7 +250,7 @@ int main(int argc,char** argv){
         events.clear();
         verify(mapper.reset([&](Event e){events.push_back(e);return 1;})&&one(E::Up,action),"handoff releases the old click");
         ++frame.lease;
-        mapper.resumePointer(*continuation);
+        mapper.resumePointer(*continuation,frame.tick);
         sample(button,24000);
         verify(events.empty(),"fresh foreground cannot replay the held click or accumulate old motion time");
         sample(button,24000);
@@ -145,6 +260,9 @@ int main(int argc,char** argv){
         sample(0,24000,0,false,2,false);
         verify(!mapper.pointerContinuation(),"a never-delivered gesture does not earn continuation");
         mapper.reset([](Event){return 1;});
+    }
+    if(mode=="--arrow-repeat-only"){
+        std::cout<<"DESKTOP_MOUSE_ARROW_REPEAT_CHECKS="<<checks<<'\n';return 0;
     }
 
     using namespace ymcc::mousePolicy;

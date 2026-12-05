@@ -22,9 +22,12 @@ inline constexpr std::array<WORD,ButtonCount> buttonMasks{XINPUT_GAMEPAD_A,XINPU
     XINPUT_GAMEPAD_DPAD_UP,XINPUT_GAMEPAD_DPAD_DOWN,XINPUT_GAMEPAD_DPAD_LEFT,XINPUT_GAMEPAD_DPAD_RIGHT};
 inline constexpr std::array<WORD,ActionCount> keys{0,0,0,0,0,0,VK_RETURN,VK_BACK,VK_SPACE,VK_PRIOR,
     VK_NEXT,VK_UP,VK_DOWN,VK_LEFT,VK_RIGHT,VK_CONTROL,VK_MENU,VK_SHIFT,VK_TAB,VK_ESCAPE,VK_LWIN,0,0};
+inline constexpr bool arrowAction(int a) noexcept {return a>=Up&&a<=Right;}
+inline constexpr std::uint32_t buttonBit(unsigned k) noexcept {return k==LT?0x10000u:k==RT?0x20000u:buttonMasks[k];}
 struct Profile {
     std::array<int,ButtonCount> buttons{},alternate{};
-    int left=Pointer,right=Scroll,speed=100,deadzone=22,preset=0;
+    int left=Pointer,right=Scroll,speed=100,deadzone=22,preset=0; // stock 0-1, custom slots 2-3
+    int arrowRepeat=2; // off, slow, normal, fast
     bool operator==(const Profile&)const=default;
 };
 inline Profile defaults(int preset=0) {
@@ -42,9 +45,10 @@ inline Profile defaults(int preset=0) {
     return p;
 }
 inline Json encode(const Profile& p){return {{"version",1},{"preset",p.preset},{"buttons",p.buttons},
-    {"alternate",p.alternate},{"left",p.left},{"right",p.right},{"speed",p.speed},{"deadzone",p.deadzone}};}
+    {"alternate",p.alternate},{"left",p.left},{"right",p.right},{"speed",p.speed},{"deadzone",p.deadzone},
+    {"arrowRepeat",p.arrowRepeat}};}
 inline bool decode(const Json& value,Profile& out){
-    if(!value.is_object()||value.size()!=8)return false;
+    if(!value.is_object()||(value.size()!=8&&value.size()!=9))return false;
     auto number=[](const Json& j,int min,int max,int& target){
         if(!j.is_number_integer()||j<min||j>max)return false;
         target=j.get<int>();return true;
@@ -56,14 +60,23 @@ inline bool decode(const Json& value,Profile& out){
         for(size_t k=0;k<target.size();++k)if(!number((*i)[k],0,max,target[k]))return false;
         return true;
     };
-    if(!field("version",1,1,version)||!field("preset",0,2,p.preset)||!field("left",0,StickCount-1,p.left)||
+    if(!field("version",1,1,version)||!field("preset",0,3,p.preset)||!field("left",0,StickCount-1,p.left)||
        !field("right",0,StickCount-1,p.right)||!field("speed",25,250,p.speed)||!field("deadzone",12,45,p.deadzone)||
        !bank("buttons",p.buttons,ActionCount-1)||!bank("alternate",p.alternate,Keyboard))return false;
+    if(value.size()==9&&!field("arrowRepeat",0,3,p.arrowRepeat))return false;
     out=p;return true;
 }
 inline std::uint32_t digital(const XINPUT_GAMEPAD& p){
-    return (p.wButtons&0xf3ffu)|(p.bLeftTrigger>=XINPUT_GAMEPAD_TRIGGER_THRESHOLD?0x10000u:0u)|
-        (p.bRightTrigger>=XINPUT_GAMEPAD_TRIGGER_THRESHOLD?0x20000u:0u);
+    return (p.wButtons&0xf3ffu)|(p.bLeftTrigger>=XINPUT_GAMEPAD_TRIGGER_THRESHOLD?buttonBit(LT):0u)|
+        (p.bRightTrigger>=XINPUT_GAMEPAD_TRIGGER_THRESHOLD?buttonBit(RT):0u);
+}
+struct RepeatInterest {std::uint32_t buttons=0;};
+inline constexpr RepeatInterest repeatInterest(const Profile& p) noexcept {
+    RepeatInterest interest;
+    if(p.arrowRepeat>0&&p.arrowRepeat<=3)
+        for(unsigned k=0;k<ButtonCount;++k)
+            if(arrowAction(p.buttons[k])||arrowAction(p.alternate[k]))interest.buttons|=buttonBit(k);
+    return interest;
 }
 inline bool outside(SHORT x,SHORT y,int deadzone){
     const int d=32767*deadzone/100;
@@ -91,6 +104,7 @@ inline constexpr std::uint64_t InputSilenceLimitMs=400;
 struct Frame {
     XINPUT_GAMEPAD pad{};Source source{};
     std::uint64_t tick=0,lease=0;bool live=false;std::uint64_t sourceSerial=0,motionUs=0;
+    bool repeatEligible=true;
     std::uint64_t motionTime() const noexcept {return motionUs?motionUs:tick*1000;}
     bool fresh(std::uint64_t now) const noexcept {return now>=tick&&now-tick<=100;}
 };
@@ -121,24 +135,27 @@ public:
 
 struct SampleCadence {
     static constexpr std::uint64_t analogIntervalUs=15000;
+    static constexpr std::uint64_t repeatSampleIntervalMs=40;
     struct Admission {bool edge=false,queue=false,active=false;unsigned activeSticks=0;};
     template<class MotionClock>
-    Admission inspect(Frame& f,std::uint64_t session,StickInterest interest,MotionClock readMotion) const noexcept {
+    Admission inspect(Frame& f,std::uint64_t session,StickInterest interest,MotionClock readMotion,
+                      RepeatInterest repeats={}) const noexcept {
         const auto buttons=f.live?digital(f.pad):0;
         const auto sticks=f.live?interest.activeMask(f.pad):0;
         const bool edge=session!=session_||f.lease!=lease_||f.live!=live_||f.source!=source_||
             f.sourceSerial!=sourceSerial_||buttons!=buttons_||sticks!=sticks_;
-        // Every delivered live frame shares the same clock; unchanged neutral/buttons need no timestamp.
-        f.motionUs=f.live&&(edge||sticks)?readMotion():0;
+        const bool repeatDue=!edge&&(buttons&repeats.buttons)&&f.tick>=frameTick_&&f.tick-frameTick_>=repeatSampleIntervalMs;
+        // Repeat-only samples use the coarse clock for admission and read the motion clock only when queued.
+        f.motionUs=f.live&&(edge||sticks||repeatDue)?readMotion():0;
         const auto time=f.motionTime();
-        return {edge,edge||(sticks&&time>=tick_&&time-tick_>=analogIntervalUs),buttons!=0||sticks!=0,sticks};
+        return {edge,edge||repeatDue||(sticks&&time>=motionTick_&&time-motionTick_>=analogIntervalUs),buttons!=0||sticks!=0,sticks};
     }
     void accepted(const Frame& f,std::uint64_t session,StickInterest interest) noexcept {
-        session_=session;lease_=f.lease;tick_=f.motionTime();source_=f.source;sourceSerial_=f.sourceSerial;live_=f.live;
+        session_=session;lease_=f.lease;frameTick_=f.tick;motionTick_=f.motionTime();source_=f.source;sourceSerial_=f.sourceSerial;live_=f.live;
         buttons_=f.live?digital(f.pad):0;sticks_=f.live?interest.activeMask(f.pad):0;
     }
 private:
-    std::uint64_t session_=0,lease_=0,tick_=0,sourceSerial_=0;
+    std::uint64_t session_=0,lease_=0,frameTick_=0,motionTick_=0,sourceSerial_=0;
     Source source_{};
     std::uint32_t buttons_=0;
     unsigned sticks_=0;
@@ -146,7 +163,7 @@ private:
 };
 
 // The sampler and policy worker share the mailbox lock. Preserve digital,
-// source and neutral transitions; coalesce only steady analog motion.
+// source and neutral transitions; coalesce steady samples.
 class Inbox {
 public:
     struct Batch {std::array<Frame,16> frames{};size_t size=0;bool interrupted=false;};
@@ -160,7 +177,12 @@ public:
         replaceable_=!transition;
         return wake;
     }
-    Batch take(){auto batch=pending_;clear();return batch;}
+    Batch take(){
+        auto batch=pending_;clear();
+        // Older frames still deliver edges, but must not replay typematic downs.
+        for(size_t i=1;i<batch.size;++i)batch.frames[i-1].repeatEligible=false;
+        return batch;
+    }
     void clear(){pending_.size=0;pending_.interrupted=false;replaceable_=false;}
 private:
     Batch pending_;
@@ -169,6 +191,9 @@ private:
 
 // Retain ownership only of successfully submitted downs, including a partial pulse.
 class Mapper {
+    struct ArrowHold {std::uint64_t since=0;unsigned delay=0;};
+    struct RepeatTiming {unsigned initial,interval;};
+    static constexpr std::array<RepeatTiming,4> repeatTimings_{{{0,0},{450,150},{330,90},{250,55}}};
     std::bitset<ActionCount> held_,previous_;
     Source source_{};
     bool armed_=false,haveSource_=false,failed_=false,pointerProven_=false,awaitDigitalNeutral_=false;
@@ -176,6 +201,9 @@ class Mapper {
     std::uint64_t tick_=0,sourceSerial_=0;
     std::optional<std::uint64_t> handoffStartedAt_;
     std::array<double,3> remainder_{};
+    std::array<ArrowHold,Right-Up+1> arrowHolds_{};
+    int arrowRepeat_=0;
+    bool alternate_=false;
     static bool pointerAction(int a){return a>=LeftClick&&a<=WheelDown;}
     static bool pointerButtons(const std::bitset<ActionCount>& actions) noexcept {
         return actions[LeftClick]||actions[RightClick]||actions[MiddleClick];
@@ -200,6 +228,7 @@ public:
     template<class Send> bool reset(Send&& send){
         armed_=haveSource_=pointerProven_=awaitDigitalNeutral_=false;
         awaitStickNeutral_={};previous_.reset();handoffStartedAt_.reset();tick_=0;remainder_={};
+        arrowHolds_={};arrowRepeat_=0;alternate_=false;
         for(int a=1;a<ActionCount;++a)if(held_[a]&&send({Event::Up,a})!=0)held_.reset(a);
         return held_.none();
     }
@@ -216,7 +245,7 @@ public:
         if(!armed_){armed_=d==0&&!stickInterest(p).activeMask(f.pad);tick_=time;return true;}
         const auto dt=static_cast<double>(std::min<std::uint64_t>(tick_&&time>tick_?time-tick_:0,32000))*.001;tick_=time;
         std::bitset<ActionCount> desired;
-        auto pressed=[&](unsigned k){return (d&(k==LT?0x10000u:k==RT?0x20000u:buttonMasks[k]))!=0;};
+        auto pressed=[&](unsigned k){return (d&buttonBit(k))!=0;};
         bool alternate=false;
         for(unsigned k=0;k<ButtonCount;++k)if(p.buttons[k]==Layer&&pressed(k))alternate=true;
         for(unsigned k=0;k<ButtonCount;++k){
@@ -258,19 +287,36 @@ public:
         // Wheel packets own no held input. A rejected wheel route must not
         // reset otherwise valid cursor motion or release an unrelated button.
         if(mw&&send({Event::Wheel,0,0,mw})!=1)remainder_[2]=0;
+        const int repeat=p.arrowRepeat>0&&p.arrowRepeat<=3?p.arrowRepeat:0;
+        const auto timing=repeatTimings_[repeat];
+        const bool restartRepeat=alternate!=alternate_||repeat!=arrowRepeat_;
         for(int a=1;a<ActionCount&&!failed_;++a)if(desired[a]){
             if(a>=LeftClick&&a<=MiddleClick){
                 // A denied click must not latch the stick or replay a down on
                 // a different hit target while the physical button is held.
                 if(!held_[a]&&!previous_[a]&&send({Event::Down,a})==1)held_.set(a);
-            }else if(!momentary(a)){if(!held_[a]&&emit({Event::Down,a},1)==1)held_.set(a);}
-            else if(!previous_[a]){
+            }else if(!momentary(a)){
+                if(!held_[a]){
+                    if(emit({Event::Down,a},1)==1){
+                        held_.set(a);
+                        if(repeat&&arrowAction(a))arrowHolds_[a-Up]={f.tick,timing.initial};
+                    }
+                }else if(repeat&&arrowAction(a)){
+                    auto& hold=arrowHolds_[a-Up];
+                    if(restartRepeat)hold={f.tick,timing.initial};
+                    else if(f.repeatEligible&&f.tick>=hold.since&&f.tick-hold.since>=hold.delay){
+                        // Keep the original down owned; schedule from this sample, not a missed deadline.
+                        if(emit({Event::Down,a},1)==1)hold={f.tick,timing.interval};
+                    }
+                }
+            }else if(!previous_[a]){
                 if(a==Win){if(emit({Event::Pulse,a},2)==1)held_.set(a);}
                 else if(a==Keyboard)emit({Event::OpenKeyboard,a},1);
                 else send({Event::Wheel,a,0,a==WheelUp?1:-1});
             }
         }
         previous_=desired;
+        alternate_=alternate;arrowRepeat_=repeat;
         return !failed_;
     }
 };
