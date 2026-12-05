@@ -310,6 +310,18 @@ try{
     assert.equal(await speed.inputValue(),'100');
     await pad('confirm');await pad('slider-increase');await pad('confirm');assert(Number(await speed.inputValue())>100);
     const save=modal.getByRole('button',{name:'保存配置'});
+    const addCover=()=>page.evaluate(()=>{
+      const cover=document.createElement('section');cover.id='mouse-action-cover';cover.dataset.gpModal='';
+      cover.style.cssText='position:fixed;inset:0;z-index:1100';cover.tabIndex=0;document.body.append(cover);
+    });
+    const removeCover=()=>page.locator('#mouse-action-cover').evaluate(el=>el.remove());
+    const writesBeforeCover=await page.evaluate(()=>window.writes.length);
+    await save.focus();await addCover();await clear();await page.keyboard.press('Space');
+    assert.equal(await page.evaluate(()=>window.writes.length),writesBeforeCover,'Covered Space cannot dispatch the old save');
+    await returnButton.focus();await page.keyboard.press('Space');await page.keyboard.press('Escape');
+    assert(await modal.isVisible(),'Covered Space and Escape cannot dismiss the editor');
+    assert.deepEqual(await sounds(),[],'Covered actions yield no cue');
+    await removeCover();
     await reply('accepted');await save.focus();
     assert.deepEqual(await pad('confirm'),[],'Saving a draft must wait for its Native receipt');
     await held();assert.deepEqual(await sounds(),[]);assert(await modal.isVisible());

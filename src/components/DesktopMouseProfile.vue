@@ -6,7 +6,7 @@ import InlineIcon from './InlineIcon.vue';
 import { desktopMouseProfile, DesktopMouseProfileConflict, mouseActions, mouseArrowRepeat, mouseButtons, mousePresetNames, mouseSticks, writeDesktopMouseProfile, type DesktopMouseProfile, type DesktopMouseProfileState } from '@/bridge/desktopMouseProfile';
 import { captureKeyFeedbackActivationPower, captureKeyFeedbackGamepadPower, captureKeyFeedbackPopupActivation, createPopupKeyFeedback, feedbackOnChange, sendKeyFeedback, type KeyFeedbackScope } from '@/bridge/keyFeedback';
 import { focusGamepadElement } from '@/gamepad/focus';
-import { isControlAvailable, topGamepadModal } from '@/gamepad/controlScope';
+import { gamepadTargetInCurrentLayer, isControlAvailable, openGamepadDropdown, topGamepadModal } from '@/gamepad/controlScope';
 import { windowApi } from '@/bridge/api';
 import { isNativeRuntime } from '@/bridge/ipc';
 import { controllerEditorBackgroundHoldKey } from '@/bridge/backgroundPolicy';
@@ -128,8 +128,11 @@ async function preset(value:string|number,accepted:()=>void){
   const modal=topGamepadModal(document);
   if(!modal||modal.contains(root))accepted();
 }
+function ownsAction(target:EventTarget|null|undefined):target is HTMLElement {
+  return target instanceof HTMLElement&&isControlAvailable(target)&&gamepadTargetInCurrentLayer(target);
+}
 function open(event:MouseEvent){
-  if(!state.value||draft.value||props.disabled||busy.value||!scopeCurrent())return;
+  if(!state.value||draft.value||props.disabled||busy.value||!scopeCurrent()||!ownsAction(event.currentTarget))return;
   const origin=captureKeyFeedbackPopupActivation(event);
   draftBase=state.value;
   destination.value=draftBase.profile.preset;
@@ -138,7 +141,7 @@ function open(event:MouseEvent){
   void nextTick(()=>{
     if(!alive||draft.value!==opened)return;
     feedback.show(dialog.value??null,origin);
-    focusGamepadElement(cancelButton.value);
+    if(ownsAction(cancelButton.value))focusGamepadElement(cancelButton.value);
   });
 }
 function selectTemplate(value:string|number){
@@ -150,11 +153,12 @@ function selectTemplate(value:string|number){
 function close(origin:KeyFeedbackScope|null=null){
   feedback.close(origin!==null,origin);
   retireSlider();draft.value=undefined;draftBase=undefined;
-  void nextTick(()=>focusGamepadElement(editButton.value));
+  void nextTick(()=>{if(ownsAction(editButton.value))focusGamepadElement(editButton.value);});
 }
-function cancel(event:MouseEvent){if(!busy.value)close(captureKeyFeedbackPopupActivation(event));}
+function cancel(event:MouseEvent){if(!busy.value&&ownsAction(event.currentTarget))close(captureKeyFeedbackPopupActivation(event));}
 function back(event:Event){
-  if(!draft.value||event.defaultPrevented||!dialog.value?.getClientRects().length||document.querySelector('.dd-open'))return;
+  const panel=dialog.value;
+  if(!draft.value||event.defaultPrevented||!panel||!isControlAvailable(panel)||topGamepadModal(document)!==panel||openGamepadDropdown(panel))return;
   event.preventDefault();
   if(!busy.value)close(event instanceof KeyboardEvent?captureKeyFeedbackActivationPower(event):captureKeyFeedbackGamepadPower());
 }
@@ -174,7 +178,8 @@ function selectLayer(value:0|1,event:MouseEvent){
 }
 async function applyDraft(event:MouseEvent){
   const opened=draft.value,expected=draftBase;
-  if(!opened||!expected||props.disabled||busy.value)return;
+  const target=event.currentTarget;
+  if(!opened||!expected||props.disabled||busy.value||!ownsAction(target))return;
   retireSlider();
   const profile={...clone(opened),preset:saveTarget.value};
   if(sameProfile(profile,expected.profile)&&
@@ -182,7 +187,7 @@ async function applyDraft(event:MouseEvent){
   const origin=captureKeyFeedbackPopupActivation(event);
   if(!await save(profile,expected)||draft.value!==opened)return;
   const panel=dialog.value;
-  if(origin&&!props.disabled&&panel?.isConnected&&isControlAvailable(panel)&&topGamepadModal(document)===panel)
+  if(origin&&!props.disabled&&panel?.contains(target)&&ownsAction(target))
     sendKeyFeedback('DefaultOk',panel,origin);
   close();
 }
@@ -192,7 +197,7 @@ function sliderPower(state=getSharedPowerLifecycle()){
 }
 function ownsSlider(input:HTMLInputElement){
   return !props.disabled&&!busy.value&&isUiVisible()&&input.isConnected&&isControlAvailable(input)&&
-    dialog.value?.contains(input)&&topGamepadModal(document)===dialog.value;
+    dialog.value?.contains(input)&&gamepadTargetInCurrentLayer(input);
 }
 function cancelSlider(){
   sliderDraft.value=undefined;
