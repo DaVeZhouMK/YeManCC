@@ -6,6 +6,7 @@
 #include <new>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <string_view>
 #include <string>
@@ -115,19 +116,36 @@ inline Result observe(const std::wstring& executable) {
     return {snapshot.known, !snapshot.processes.empty(), snapshot.known,
         snapshot.error, snapshot.known ? "process-observed" : "process-query-failed"};
 }
-struct CloseWindowRequest { DWORD pid; };
+// Until the first successful close or termination, discovery can be retired
+// without changing the process.
+struct StopAdmission {
+    const std::function<bool()>* current;
+    bool submitted = false;
+    bool allowed() const noexcept {
+        try { return submitted || !current || !*current || (*current)(); }
+        catch (...) { return false; }
+    }
+};
+struct CloseWindowRequest { DWORD pid; StopAdmission& admission; bool deferred = false; };
 inline BOOL CALLBACK closeWindow(HWND window, LPARAM parameter) {
-    const auto* request = reinterpret_cast<const CloseWindowRequest*>(parameter);
+    auto* request = reinterpret_cast<CloseWindowRequest*>(parameter);
     DWORD pid = 0;
     GetWindowThreadProcessId(window, &pid);
-    if (pid == request->pid) PostMessageW(window, WM_CLOSE, 0, 0);
+    if (pid == request->pid) {
+        const bool checking = request->admission.current && !request->admission.submitted;
+        if (!request->admission.allowed()) { request->deferred = true; return FALSE; }
+        if (checking && (!GetWindowThreadProcessId(window, &pid) || pid != request->pid)) return TRUE;
+        if (PostMessageW(window, WM_CLOSE, 0, 0)) request->admission.submitted = true;
+    }
     return TRUE;
 }
 using ProcessCreator = decltype(&::CreateProcessW);
 using LaunchAdmission = bool(*)() noexcept;
 inline constexpr char LaunchDeferred[] = "launch-deferred";
+inline constexpr char StopDeferred[] = "stop-deferred";
 inline Result set(const std::wstring& executable, bool enabled,
-                  ProcessCreator create = &::CreateProcessW, LaunchAdmission launchAllowed = nullptr) {
+                  ProcessCreator create = &::CreateProcessW, LaunchAdmission launchAllowed = nullptr,
+                  const std::function<bool()>* stopCurrent = nullptr) {
     ymcc::processInventory::invalidate();
     auto before = inspect(executable);
     if (!before.known) return {false, !before.processes.empty(), false, before.error, "process-query-failed"};
@@ -158,10 +176,12 @@ inline Result set(const std::wstring& executable, bool enabled,
         }
         actual.reason = "process-started"; return actual;
     }
+    StopAdmission stop{stopCurrent};
     for (auto& process : before.processes) {
         if (WaitForSingleObject(process.value, 0) != WAIT_TIMEOUT) continue;
-        const CloseWindowRequest request{GetProcessId(process.value)};
-        EnumWindows(closeWindow, reinterpret_cast<LPARAM>(&request));
+        CloseWindowRequest request{GetProcessId(process.value), stop};
+        if (request.pid) EnumWindows(closeWindow, reinterpret_cast<LPARAM>(&request));
+        if (request.deferred) return {false, true, true, 0, StopDeferred};
     }
     const ULONGLONG deadline = GetTickCount64() + 1000;
     for (auto& process : before.processes) {
@@ -177,11 +197,13 @@ inline Result set(const std::wstring& executable, bool enabled,
             GetProcessTimes(process.value, &originalCreated, &exited, &kernel, &user) &&
             GetProcessTimes(terminate.value, &created, &exited, &kernel, &user) &&
             CompareFileTime(&created, &originalCreated) == 0 && samePath(terminate.value, executable);
+        if (sameInstance && !stop.allowed()) return {false, true, true, 0, StopDeferred};
         if (!sameInstance || !TerminateProcess(terminate.value, 0)) {
             const DWORD error = GetLastError();
             auto actual = observe(executable); actual.ok = false;
             actual.error = error; actual.reason = "stop-process-failed"; return actual;
         }
+        stop.submitted = true;
         if (WaitForSingleObject(terminate.value, 500) != WAIT_OBJECT_0) {
             auto actual = observe(executable); actual.ok = false;
             actual.reason = "stop-process-timeout"; return actual;

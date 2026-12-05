@@ -45,6 +45,7 @@ assert.ok(exactRootRefresh>refresh.indexOf('if(lease.desktopMouse && !restoring)
 assert.equal(refreshDispatch.match(/!nativeDesktopMouseCompleteRefreshLocked\(\)/g)?.length,2);
 assert.match(refreshDispatch,/else if\(s.desktopRefreshProofDeadline\)\{\s*if\(nativeDesktopMouseCompleteRefreshLocked\(\)\)/);
 const apply=extract(main,'mouseModeApplyState').code;
+assert.match(apply,/const bool guardJoyStop=!enabled&&backend=="joyxoff";\s*const auto stopped = ymcc::mouseProcess::set\(JOYXOFF_EXE,false,&ymcc::processEfficiency::createProcess,\s*nullptr,guardJoyStop\?&stillValid:nullptr\);\s*if \(std::string_view\(stopped\.reason\)==ymcc::mouseProcess::StopDeferred\) return requestRetired\(\);/);
 const withdrawal=apply.match(/\n    const bool targetChanged = mouseModeSteamDeckBlocked\(\);[\s\S]*?\n    }\r?\n    auto state = mouseModeStateLocked\(\);/)?.[0];
 assert.ok(withdrawal,'Expected production post-enable withdrawal and receipt');
 assert.match(apply,/const bool stopBuiltinOnly=!enabled&&backend=="ymcc"&&!g_desktopMouseOwnsJoyHandoff;/);

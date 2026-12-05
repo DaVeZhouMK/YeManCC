@@ -460,15 +460,53 @@ static void launchAdmissionCases(const std::wstring& owned){
         "restart-after-return-admission");
     need(set(owned,false).ok,"isolated-launch-admission-child-cleaned");
 }
+static void stopAdmissionCases(const std::wstring& owned){
+    using namespace ymcc::mouseProcess;
+    const auto window=CreateWindowExW(0,L"STATIC",L"",WS_POPUP,0,0,1,1,nullptr,nullptr,GetModuleHandleW(nullptr),nullptr);
+    need(window!=nullptr,"create-hidden-close-receiver");
+    struct WindowOwner { HWND window; ~WindowOwner(){DestroyWindow(window);} } owner{window};
+    unsigned checks=0;
+    bool focusConfirmed=false;
+    const std::function<bool()> current=[&]{++checks;return focusConfirmed;};
+    StopAdmission admission{&current};
+    CloseWindowRequest close{GetCurrentProcessId(),admission};
+    const auto post=[&]{return closeWindow(window,reinterpret_cast<LPARAM>(&close));};
+    const auto received=[&]{MSG message{};return PeekMessageW(&message,window,WM_CLOSE,WM_CLOSE,PM_REMOVE)!=FALSE;};
+    need(!post()&&close.deferred&&!received()&&checks==1&&!admission.submitted,
+        "stale-auto-stop-does-not-post-WM_CLOSE");
+    close.deferred=false;focusConfirmed=true;
+    need(post()&&!close.deferred&&received()&&checks==2&&admission.submitted,
+        "confirmed-auto-stop-posts-WM_CLOSE");
+    focusConfirmed=false;
+    need(post()&&received()&&checks==2,"already-submitted-stop-does-not-reopen-admission");
+
+    need(set(owned,true).ok,"start-windowless-owned-stop-fixture");
+    const auto live=inspect(owned);
+    need(live.known&&live.processes.size()==1,"observe-owned-instance-before-stop");
+    const auto value=set(owned,false,&ymcc::processEfficiency::createProcess,nullptr,&current);
+    need(!value.ok&&value.reason==StopDeferred&&checks==3&&
+        WaitForSingleObject(live.processes.front().value,0)==WAIT_TIMEOUT,
+        "stale-auto-stop-does-not-terminate-windowless-instance");
+    focusConfirmed=true;
+    const auto stopped=set(owned,false,&ymcc::processEfficiency::createProcess,nullptr,&current);
+    need(stopped.ok&&checks==4&&WaitForSingleObject(live.processes.front().value,0)==WAIT_OBJECT_0,
+        "confirmed-auto-stop-terminates-the-same-windowless-instance");
+}
 int wmain(int argc, wchar_t** argv) {
     const bool launchAdmissionOnly=argc==5&&std::wstring_view(argv[4])==L"--launch-admission-only";
-    if (argc != 4 && !launchAdmissionOnly) return 3;
+    const bool stopAdmissionOnly=argc==5&&std::wstring_view(argv[4])==L"--stop-admission-only";
+    if (argc != 4 && !launchAdmissionOnly && !stopAdmissionOnly) return 3;
     const std::wstring owned=argv[1], foreign=argv[2], exits=argv[3];
     struct Cleanup {
         std::wstring a,b;
         ~Cleanup(){ymcc::mouseProcess::set(a,false);ymcc::mouseProcess::set(b,false);}
     } cleanup{owned,foreign};
     try {
+        if(stopAdmissionOnly){
+            stopAdmissionCases(owned);
+            std::cout<<"{\"status\":\"PASS\",\"cases\":"<<cases<<",\"boundary\":\"isolated-owned-win32-stop-admission\"}";
+            return 0;
+        }
         if(launchAdmissionOnly){
             launchAdmissionCases(owned);
             std::cout<<"{\"status\":\"PASS\",\"cases\":"<<cases<<",\"boundary\":\"isolated-owned-win32-launch-admission\"}";
@@ -514,6 +552,7 @@ int wmain(int argc, wchar_t** argv) {
         need(set(owned,true).ok,"restart-after-stop");
         need(set(owned,false).ok && set(foreign,false).ok,"isolated-children-cleaned");
         launchAdmissionCases(owned);
+        stopAdmissionCases(owned);
         std::vector<DWORD> pids;DWORD error=0;
         const auto supported=basicCandidates(L"YMCC-No-Such-Backend-1e283d60.exe",pids,error);
         const std::wstring missing=owned+L".cpu-query-missing";

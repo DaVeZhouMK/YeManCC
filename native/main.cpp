@@ -71990,7 +71990,10 @@ static json mouseModeApplyState(bool enabled,const std::function<bool()>& stillV
     // starts the new provider, and explicit OFF settles both providers.
     if ((!enabled || backend == "ymcc" || prepare) && joy.running) {
         if (!requestCurrent()) return requestRetired();
-        const auto stopped = ymcc::mouseProcess::set(JOYXOFF_EXE, false, &ymcc::processEfficiency::createProcess);
+        const bool guardJoyStop=!enabled&&backend=="joyxoff";
+        const auto stopped = ymcc::mouseProcess::set(JOYXOFF_EXE,false,&ymcc::processEfficiency::createProcess,
+            nullptr,guardJoyStop?&stillValid:nullptr);
+        if (std::string_view(stopped.reason)==ymcc::mouseProcess::StopDeferred) return requestRetired();
         if (!stopped.ok) return failure("joyxoff_stop_failed", "JoyXoff 关闭未确认，已停止本次切换。");
     }
     g_desktopMouseOwnsJoyHandoff=false;
