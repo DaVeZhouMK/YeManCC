@@ -124,8 +124,10 @@ inline BOOL CALLBACK closeWindow(HWND window, LPARAM parameter) {
     return TRUE;
 }
 using ProcessCreator = decltype(&::CreateProcessW);
+using LaunchAdmission = bool(*)() noexcept;
+inline constexpr char LaunchDeferred[] = "launch-deferred";
 inline Result set(const std::wstring& executable, bool enabled,
-                  ProcessCreator create = &::CreateProcessW) {
+                  ProcessCreator create = &::CreateProcessW, LaunchAdmission launchAllowed = nullptr) {
     ymcc::processInventory::invalidate();
     auto before = inspect(executable);
     if (!before.known) return {false, !before.processes.empty(), false, before.error, "process-query-failed"};
@@ -140,6 +142,7 @@ inline Result set(const std::wstring& executable, bool enabled,
         // also overrides its first ShowWindow(settings), hiding a user-opened
         // settings dialog. CREATE_NO_WINDOW still avoids a console carrier.
         PROCESS_INFORMATION info{};
+        if (launchAllowed && !launchAllowed()) return {false, false, true, 0, LaunchDeferred};
         if (!create(executable.c_str(), buffer.data(), nullptr, nullptr, FALSE,
                     CREATE_NO_WINDOW, nullptr, directory.c_str(), &startup, &info))
             return {false, false, true, GetLastError(), "create-process-failed"};

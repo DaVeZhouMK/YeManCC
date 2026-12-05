@@ -437,14 +437,43 @@ static Cost inspectCost(const std::wstring& path,BasicQuery query) {
     QueryPerformanceCounter(&to);QueryThreadCycleTime(GetCurrentThread(),&after);
     return {static_cast<double>(to.QuadPart-from.QuadPart)*1000.0/frequency.QuadPart,after-before};
 }
+static void launchAdmissionCases(const std::wstring& owned){
+    using namespace ymcc::mouseProcess;
+    static unsigned launchChecks=0;
+    const auto denyLaunch=+[]() noexcept {++launchChecks;return false;};
+    const auto allowLaunch=+[]() noexcept {++launchChecks;return true;};
+    need(set(owned,true).ok,"owned-test-process-started");
+    auto initial=inspect(owned);
+    need(initial.known&&initial.processes.size()==1,"known-single-instance-before-handoff");
+    const auto pid=GetProcessId(initial.processes.front().value);
+    auto value=set(owned,true,&ymcc::processEfficiency::createProcess,denyLaunch);
+    const auto retained=inspect(owned);
+    need(value.ok&&value.running&&!launchChecks&&retained.processes.size()==1&&
+         GetProcessId(retained.processes.front().value)==pid,"launch-admission-keeps-the-same-existing-process");
+    value=set(owned,false,&ymcc::processEfficiency::createProcess,denyLaunch);
+    need(value.ok&&!value.running&&!launchChecks,"confirmed-stop-ignores-launch-admission");
+    // A previous observation saw the process. The action now sees it absent.
+    value=set(owned,true,&ymcc::processEfficiency::createProcess,denyLaunch);
+    need(!value.ok&&value.known&&!value.running&&value.reason==LaunchDeferred&&launchChecks==1&&!observe(owned).running,
+        "stale-running-observation-cannot-start-a-replacement-during-return");
+    need(set(owned,true,&ymcc::processEfficiency::createProcess,allowLaunch).ok&&launchChecks==2,
+        "restart-after-return-admission");
+    need(set(owned,false).ok,"isolated-launch-admission-child-cleaned");
+}
 int wmain(int argc, wchar_t** argv) {
-    if (argc != 4) return 3;
+    const bool launchAdmissionOnly=argc==5&&std::wstring_view(argv[4])==L"--launch-admission-only";
+    if (argc != 4 && !launchAdmissionOnly) return 3;
     const std::wstring owned=argv[1], foreign=argv[2], exits=argv[3];
     struct Cleanup {
         std::wstring a,b;
         ~Cleanup(){ymcc::mouseProcess::set(a,false);ymcc::mouseProcess::set(b,false);}
     } cleanup{owned,foreign};
     try {
+        if(launchAdmissionOnly){
+            launchAdmissionCases(owned);
+            std::cout<<"{\"status\":\"PASS\",\"cases\":"<<cases<<",\"boundary\":\"isolated-owned-win32-launch-admission\"}";
+            return 0;
+        }
         foregroundObserverCases();
         APTTYPE apartmentType; APTTYPEQUALIFIER qualifier;
         need(CoGetApartmentType(&apartmentType,&qualifier)==CO_E_NOTINITIALIZED,"fixture-starts-without-com");
@@ -484,6 +513,7 @@ int wmain(int argc, wchar_t** argv) {
         value=set(owned+L".missing",true);need(!value.ok && !value.running,"missing-executable-is-not-success");
         need(set(owned,true).ok,"restart-after-stop");
         need(set(owned,false).ok && set(foreign,false).ok,"isolated-children-cleaned");
+        launchAdmissionCases(owned);
         std::vector<DWORD> pids;DWORD error=0;
         const auto supported=basicCandidates(L"YMCC-No-Such-Backend-1e283d60.exe",pids,error);
         const std::wstring missing=owned+L".cpu-query-missing";

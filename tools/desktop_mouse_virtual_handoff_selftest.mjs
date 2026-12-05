@@ -13,7 +13,7 @@ const requestGuard=fs.readFileSync(process.argv[4]??path.join(root,'native/main.
 const consumer=['ascii_lower','inputHostLifecycleWorkIsCleanup','inputHostDeferForDesktopMouse',
   'inputHostDesktopMouseStopped','mousePolicyRelease','desktopMouseStopAndReturn','focusLightFallbackMatches',
   'desktopMouseRetireUnselectedLeaseLocked','desktopMouseRetireUnselectedLease',
-  'desktopMouseWaitToStartJoy',
+  'desktopMouseJoyLaunchAllowed','desktopMouseJoyStartPending',
   'desktopMouseGameProofRemaining','desktopMouseGameClear','nativeDesktopMouseClaimOutput',
   'nativeDesktopMouseColdFocusCurrent','nativeDesktopMouseCommitVisibility','desktopMouseRetainExclusiveFeed',
   'desktopMouseGameProofRenewed','nativeValveStoreObservation'].map(name=>extract(main,name).code)
@@ -60,7 +60,9 @@ assert.match(extract(main,'mousePolicySet').code,/if\(bootContext\)g_desktopMous
 assert.match(apply,/if\(!targetChanged&&!virtualChanged&&exclusiveFeedUnchanged&&desktopMouseRetainExclusiveFeed\(exclusiveClaim\)\)\{[^}]*\["exclusiveFeedUnchanged"\]=true;/);
 assert.equal(apply.includes('next->reader='),false);
 const joyStart=apply.slice(apply.indexOf('if (backend == "joyxoff") {'),apply.indexOf('auto context=mouseModeObserveForeground();'));
-assert.match(joyStart,/if\(const auto pending=desktopMouseWaitToStartJoy\(joy\.running\)\)return \*pending;\s*const auto started = ymcc::mouseProcess::set\(JOYXOFF_EXE, true,/);
+assert.match(joyStart,/if\(!joy\.running&&!desktopMouseJoyLaunchAllowed\(\)\)return desktopMouseJoyStartPending\(\);/);
+assert.match(joyStart,/mouseProcess::set\(JOYXOFF_EXE, true,\s*&ymcc::processEfficiency::createProcess,&desktopMouseJoyLaunchAllowed\)/);
+assert.match(joyStart,/if\(std::string_view\(started\.reason\)==ymcc::mouseProcess::LaunchDeferred\)return desktopMouseJoyStartPending\(\);/);
 assert.doesNotMatch(joyStart,/nativeDesktopMouse(?:SetRequest|BeginVisibility)/);
 assert.match(extract(main,'mousePolicyStart').code,/if\(backend=="ymcc"&&nativeDesktopMouseSupported\(\)\)/);
 assert.ok(refreshDispatch.includes('!s.active && !desktop && facts.uiOwned && msiNativeForegroundWaitForLightDecision()'));

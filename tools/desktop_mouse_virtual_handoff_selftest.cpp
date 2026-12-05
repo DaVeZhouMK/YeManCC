@@ -652,10 +652,10 @@ static void testJoyLaunchVisibilityReturn(bool finishDuringApply){
     lease.owned={L"HID",L"XUSB"};observedConfig.hidden={L"HID",L"XUSB",L"FOREIGN"};
     g_msiNativeForegroundCyclePending=true;
     queuePhysicalReturn();
-    need(!g_nativeDesktopMouseRequest.load()&&desktopMouseWaitToStartJoy(false)&&!desktopMouseWaitToStartJoy(true),
-        "queued request withdrawal waits only to start a new JoyXoff process");
+    need(!g_nativeDesktopMouseRequest.load()&&!desktopMouseJoyLaunchAllowed(),
+        "queued request withdrawal does not grant launch admission");
     snapshotOk=false;
-    need(!applyPhysicalReturn("configuration readback failure")&&!lease.configurationReturned&&desktopMouseWaitToStartJoy(false),
+    need(!applyPhysicalReturn("configuration readback failure")&&!lease.configurationReturned&&!desktopMouseJoyLaunchAllowed(),
         "failed visibility readback does not admit a new JoyXoff process");
     snapshotOk=true;
     const auto complete=[&]{return !applyPhysicalReturn("configuration returned")&&lease.active&&lease.configurationReturned&&
@@ -672,7 +672,7 @@ static void testJoyLaunchVisibilityReturn(bool finishDuringApply){
     deps.apply=[&](bool on,const auto& valid){
         if(!on||!valid())return Json{{"ok",false}};
         if(finishDuringApply&&!starts)completedInsideApply=complete();
-        if(const auto pending=desktopMouseWaitToStartJoy(false))return *pending;
+        if(!desktopMouseJoyLaunchAllowed())return desktopMouseJoyStartPending();
         if(!starts)++starts;
         return Json{{"ok",true},{"on",true},{"stateKnown",true},{"controlAllowed",true},
             {"backend","joyxoff"},{"provider","ymcc"}};
@@ -693,7 +693,7 @@ static void testJoyLaunchVisibilityReturn(bool finishDuringApply){
     need(!applyPhysicalReturn("duplicate return")&&desktopProofWakes==wakes,"duplicate return is quiet");
     // The lifecycle can hold an obsolete pointer while the request slot was withdrawn.
     request->visibilityStarted=false;
-    need(!nativeDesktopMouseBeginVisibilityLocked(*request)&&!request->visibilityStarted&&!desktopMouseWaitToStartJoy(false),
+    need(!nativeDesktopMouseBeginVisibilityLocked(*request)&&!request->visibilityStarted&&desktopMouseJoyLaunchAllowed(),
         "withdrawal before visibility admission prevents a late hide");
     g_msiNativeForegroundLease={};g_msiNativeForegroundCyclePending=false;
     queued=initialQueued;configReads=initialReads;desktopProofWakes=initialWakes;g_msiNativeForegroundEdge=initialEdge;

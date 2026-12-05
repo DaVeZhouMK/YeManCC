@@ -71925,9 +71925,12 @@ static bool desktopMouseStopAndReturn(bool keepFailure) {
     return released;
 }
 
-static std::optional<json> desktopMouseWaitToStartJoy(bool running) {
-    if(running||!(g_nativeDesktopMouseVisibilityEpoch.load(std::memory_order_seq_cst)&1))return {};
-    return json{{"ok",true},{"backend","joyxoff"},{"provider","ymcc"},{"on",false},
+static bool desktopMouseJoyLaunchAllowed() noexcept {
+    return !(g_nativeDesktopMouseVisibilityEpoch.load(std::memory_order_seq_cst)&1);
+}
+
+static json desktopMouseJoyStartPending() {
+    return {{"ok",true},{"backend","joyxoff"},{"provider","ymcc"},{"on",false},
         {"stateKnown",false},{"controlAllowed",true},{"desktopInputPending",true},
         {"reason","desktop_visibility_return_pending"}};
 }
@@ -72025,8 +72028,11 @@ static json mouseModeApplyState(bool enabled,const std::function<bool()>& stillV
         if (stillValid && !stillValid()) return failure("foreground_changed", "前台已变化，本次开启已取消。");
         if (mouseModeSteamDeckBlocked()) return mouseModeSteamDeckState(true);
         if (backend == "joyxoff") {
-            if(const auto pending=desktopMouseWaitToStartJoy(joy.running))return *pending;
-            const auto started = ymcc::mouseProcess::set(JOYXOFF_EXE, true, &ymcc::processEfficiency::createProcess);
+            if(!joy.running&&!desktopMouseJoyLaunchAllowed())return desktopMouseJoyStartPending();
+            // The later process read can lose the instance seen above.
+            const auto started = ymcc::mouseProcess::set(JOYXOFF_EXE, true,
+                &ymcc::processEfficiency::createProcess,&desktopMouseJoyLaunchAllowed);
+            if(std::string_view(started.reason)==ymcc::mouseProcess::LaunchDeferred)return desktopMouseJoyStartPending();
             if (!started.ok) {
                 return failure(started.reason, "JoyXoff 未能保持运行，启动未确认。");
             }
