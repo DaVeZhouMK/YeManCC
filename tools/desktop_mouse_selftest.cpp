@@ -1,5 +1,6 @@
 #include "../native/ymcc_desktop_mouse.h"
 #include "../native/mouse_mode_policy.h"
+#include "../native/mouse_mode_application_rules.h"
 #include "../native/mouse_mode_foreground_rules.h"
 #include <cstdlib>
 #include <iostream>
@@ -280,30 +281,51 @@ int main(int argc,char** argv){
     verify(!noGame.current(99,11,21,31)&&!noGame.current(30100,11,21,31),"future and expired observations fail closed");
     verify(!noGame.current(100,12,21,31)&&!noGame.current(100,11,22,31)&&!noGame.current(100,11,21,32),
         "rules, power and inventory independently revoke game absence");
-    Context c{};c.desktopOnly=true;c.window=10;c.pid=40;c.identityKnown=true;c.classificationKnown=true;c.foregroundImage="explorer.exe";
-    for(auto policy:{Mode::Auto,Mode::On}){
-        c.customRule=1;
-        verify(!decide(policy,c).on,"unknown new app cannot borrow an empty receipt or mouse whitelist");
-        c.desktop=true;c.customRule=0;
-        verify(decide(policy,c).on,"known desktop surface");
-        c.customRule=1;c.game=true;verify(!decide(policy,c).on,"whitelist never overrides a game");c.game=false;
-        c.gameRunning=true;verify(!decide(policy,c).on,"game running behind foreground");c.gameRunning=false;
-        c.ymcc=true;verify(!decide(policy,c).on,"summon/foreground");c.ymcc=false;
-        c.powerReady=false;verify(!decide(policy,c).on,"sleep");c.powerReady=true;
-        c.physicalDeck=true;verify(!decide(policy,c).on,"physical Steam Deck");c.physicalDeck=false;
-        c.steam=true;verify(!decide(policy,c).on,"Steam Deck persona");c.steam=false;
-        c.classificationKnown=false;verify(!decide(policy,c).on,"unknown application is not admitted");c.classificationKnown=true;
-        c.desktop=true;c.pointerOnly=true;c.classificationKnown=false;
-        verify(!decide(policy,c).on,"desktop and Start11 do not bypass pending game proof");
-        c.classificationKnown=true;
-        verify(decide(policy,c).on,"Start11 admitted on current no-game proof");
-        c.identityKnown=false;verify(!decide(policy,c).on,"shell hint cannot replace foreground identity");
-        c.desktop=false;c.pointerOnly=false;c.identityKnown=true;
+    const std::wstring title=L"c:\\games\\title.exe";
+    GameContextRules target;
+    target.targetPid=40;target.targetCreated=500;target.targetPath=title;target.observation="selected";
+    Context c;c.desktopOnly=true;c.window=10;c.pid=40;c.created=500;
+    c.identityKnown=c.desktop=c.explorer=true;c.foregroundImage="c:\\windows\\explorer.exe";
+    for(bool builtin:{false,true}){
+        auto shell=c;shell.desktopOnly=builtin;shell.pid=41;
+        shell.exclusiveDesktop=builtin;shell.exclusiveInput=builtin?2:0;
+        const auto explorer=classifyApplications(shell,L"c:\\windows\\explorer.exe",target);
+        verify(!explorer.game&&!explorer.classificationKnown&&decide(Mode::Auto,explorer).on,
+            "a background game or an unsettled game inventory cannot stop either backend on Explorer");
+        auto foreground=shell;
+        foreground.desktop=foreground.explorer=false;foreground.pid=40;foreground.foregroundImage="c:\\games\\title.exe";
+        auto pending=foreground;pending.identityKnown=false;pending.foregroundPending=true;
+        pending.foregroundImage.clear();
+        verify(!classifyApplications(pending,title,target).game,"a matching PID without identity is not a game verdict");
+        verify(builtin?decide(Mode::Auto,pending).on:awaitForeground(Mode::Auto,pending),
+            "unresolved focus admits the YMCC feed or permits retention of running JoyXoff");
+        auto reused=foreground;reused.created=501;
+        auto notGame=classifyApplications(reused,title,target);
+        verify(!notGame.game&&decide(Mode::Auto,notGame).on,"same PID and path with a different birth do not yield");
+        notGame=classifyApplications(foreground,L"d:\\games\\title.exe",target);
+        verify(!notGame.game&&decide(Mode::Auto,notGame).on,"same PID and birth with a different full path do not yield");
+        AutoOverrides mouseRules;mouseRules.whitelist={title};
+        const auto game=classifyApplications(applyAutoOverrides(foreground,title,mouseRules),title,target);
+        verify(game.game&&game.customRule==1&&!decide(Mode::Auto,game).on&&decide(Mode::On,game).on,
+            "only Auto yields to the confirmed foreground game even when the mouse whitelist matches");
+        verify(!decide(Mode::Off,game).on,"explicit Off wins even when whitelisted");
+        mouseRules.whitelist.clear();mouseRules.blacklist={L"explorer.exe"};
+        const auto blocked=applyAutoOverrides(explorer,L"c:\\windows\\explorer.exe",mouseRules);
+        verify(!decide(Mode::Auto,blocked).on&&decide(Mode::On,blocked).on!=builtin,
+            "Auto obeys the mouse blacklist and manual YMCC keeps its blacklist boundary");
+        auto steam=shell;steam.desktop=steam.explorer=false;steam.foregroundImage="c:\\steam\\steam.exe";
+        const auto platform=classifyApplications(steam,L"c:\\steam\\steam.exe",target);
+        verify(platform.gameLibrary&&!decide(Mode::Auto,platform).on&&!decide(Mode::On,platform).on,
+            "confirmed platform yields in both modes");
+        for(auto policy:{Mode::Auto,Mode::On}){
+            for(auto reason:{&Context::ymcc,&Context::virtualController,&Context::physicalDeck,&Context::steam}){
+                auto hard=pending;hard.*reason=true;
+                verify(!decide(policy,hard).on&&!awaitForeground(policy,hard),"hard ownership fences preempt unresolved focus");
+            }
+            auto suspended=pending;suspended.powerReady=false;
+            verify(!decide(policy,suspended).on&&!awaitForeground(policy,suspended),"sleep preempts unresolved focus");
+        }
     }
-    verify(!decide(Mode::Off,c).on,"off blocks even when whitelisted");
-    c.desktopOnly=false;c.game=true;c.customRule=0;
-    verify(decide(Mode::On,c).on&&!decide(Mode::Auto,c).on,"JoyXoff policy unchanged");
-    c.desktopOnly=true;c.game=false;c.desktop=true;c.pointerOnly=true;
     std::atomic<bool> sleeping{false},steamOwner{false};
     std::atomic<unsigned> pumps{0},steamReleases{0};
     std::atomic<unsigned> foregroundReads{0};
