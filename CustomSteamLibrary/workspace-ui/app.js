@@ -722,6 +722,7 @@ async function cancelActiveTask() {
   libraryScanRootRemovalFeedback = null;
   libraryGameRemovalFeedback = null;
   if(librarySteamCardCommitFeedback?.artworkCurrent)librarySteamCardCommitFeedback=null;
+  if(librarySteamCardCommitFeedback?.batchCurrent)librarySteamCardCommitFeedback=null;
   retireLibraryPathPicker();
   const owner = busyOwner;
   cancelInFlight = true;
@@ -2540,6 +2541,11 @@ function handleModalGamepadKey(event) {
     return moveContainerFocus(modal, key);
   }
   if (key === 'Enter' || key === ' ') {
+    if (event.workspaceAction && modal.id === 'steam-commit-modal' && active?.id === 'steam-commit-confirm') {
+      event.preventDefault(); event.stopPropagation();
+      void confirmBatchSteamCommit(event.acceptFeedback && workspaceFeedbackTarget(active));
+      return true;
+    }
     if(event.workspaceAction&&modal.id==='steam-delete-modal'&&active?.id==='steam-delete-confirm'){
       event.preventDefault();event.stopPropagation();
       if(workspaceInputTarget(active))void confirmBatchSteamRemoval(event.acceptFeedback&&workspaceFeedbackTarget(active));
@@ -4470,8 +4476,9 @@ function presentSteamAdd(result, directories, dataRoot, gameName = '', singleTas
   presentLibraryAction(()=>showSteamAddNotice(message,Boolean(warning||counts.failed||counts.skipped||counts.partial||counts.unknown||!outcomes.size),dataRoot), 'steam-commit-notice-presentation');
   return {outcomes,accountStates};
 }
-async function runBusy(command, title, detail, args = {}, success = '', onSnapshot, gameRemovalFeedback) {
+async function runBusy(command, title, detail, args = {}, success = '', onSnapshot, gameRemovalFeedback, steamCommitFeedback) {
   const context = captureSteamActionContext(), owner = { kind: 'command', context };
+  if (steamCommitFeedback && librarySteamCardCommitFeedback === steamCommitFeedback) steamCommitFeedback.busyOwner = owner;
   const artworkReturn = command === 'refreshSteamArtwork' && editorOpen() && activeWorkspaceModal() === $('#edit-modal')
     ? { context, epoch: editPresentationEpoch, page: librarySidebarState()?.page, tab: activeTab } : null;
   const combinedSteamRemoval = command==='removeGame'&&args.removeSteamShortcut===true;
@@ -4535,6 +4542,12 @@ async function runBusy(command, title, detail, args = {}, success = '', onSnapsh
       if(current())++silentSteamReconcileRevision;
     }
     if (command === 'commit' && current() && matches(result)) present(() => {
+      const intent = librarySteamCardCommitFeedback;
+      if (intent?.busyOwner === owner && !cancelInFlight && steamCardCommitInputCurrent(intent) &&
+          normalizedUiPath(result.dataRoot) === context.dataRoot && steamCardCommitConfirmed(result, intent, false)) {
+        librarySteamCardCommitFeedback = null;
+        libraryInteractionMessage('librarySteamCardCommitFeedback', { sequence: intent.sequence, committed: true });
+      }
       presentSteamAdd(result, args.selectedGameDirectories || [], context.dataRoot);
       refreshCardOperationState();
     });
@@ -4838,10 +4851,6 @@ function closeSteamAddNotice() {
 }
 $('#steam-add-notice-close').addEventListener('click', closeSteamAddNotice);
 $('#steam-add-notice-confirm').addEventListener('click', closeSteamAddNotice);
-async function commitSelectedGames(target) {
-  await runBusy('commit', '正在事务写入 Steam',
-    '逐账户备份、暂存、写入并重新解析 shortcuts.vdf。', target);
-}
 async function closeSteamOnly(expectedClient) {
   const steamClient = captureSteamClient({ steamClient: expectedClient });
   if (!steamClient || !steamClientCurrent(steamClient)) {
@@ -4883,34 +4892,57 @@ function closeSteamCommit() {
 function presentPendingSteamCommit() {
   const request=pendingSteamCommitArguments;
   if(!request||!libraryRenderAllowed()||!busy.classList.contains('hidden')||steamDecisionVisible()||steamActionContextCurrent(steamCommitConfirmationPreflight)||!$('#steam-add-notice-modal').classList.contains('hidden'))return;
-  if(!steamActionContextCurrent(request.context)){pendingSteamCommitArguments=null;return;}
+  if(!request.current()){pendingSteamCommitArguments=null;return;}
+  if(activeWorkspaceModal()||workspaceDropdownCurrent(openWorkspaceDropdownState))return;
   $('#commit-summary').textContent = '将把 '+request.target.selectedGameDirectories.length+' 个已选中项目同步到全部 Steam 大屏用户。';
   $('#commit-target').textContent = '目标：所有已发现的 Steam 用户（逐账户事务写入）';
   $('#steam-commit-modal').classList.remove('hidden');
   focusModalItem($('#steam-commit-modal'));
 }
-async function requestSteamCommit(directories = selectedCommitDirectories()) {
+function batchSteamCommitPrimaries(directories) {
+  const wanted = new Set(directories.map(normalizedUiPath)), primaries = new Map();
+  for (const game of mergedGames()) {
+    const key = keyFor(game);
+    if (!wanted.has(key)) continue;
+    const primary = normalizedUiPath(game.primaryExecutable);
+    if (!primary || primaries.has(key) || isNativeSteamGame(game) || !pageSelectable(game) || !librarySidebarMatches(game)) return null;
+    primaries.set(key, primary);
+  }
+  return primaries.size === directories.length ? primaries : null;
+}
+async function requestSteamCommit() {
   if (steamActionContextCurrent(steamCommitRequestInFlight)||steamActionContextCurrent(pendingSteamCommitArguments?.context)||steamActionContextCurrent(steamCommitConfirmationPreflight)||!$('#steam-commit-modal').classList.contains('hidden')) return;
+  if (!libraryRenderAllowed() || activeWorkspaceModal() || workspaceDropdownCurrent(openWorkspaceDropdownState) ||
+      !workspaceInputTarget($('#commit-button'))) return;
   // Capture the exact selection and page before any asynchronous preflight.
-  const target = selectedTargetArguments(directories), context = captureSteamActionContext();
+  const target = selectedTargetArguments(), context = captureSteamActionContext();
+  const page = librarySidebarState()?.page, tab = activeTab;
+  const primaries = batchSteamCommitPrimaries(target.selectedGameDirectories);
+  const samePage = () => steamActionContextCurrent(context) && page === librarySidebarState()?.page && tab === activeTab &&
+    !$('#commit-button').closest('.hidden');
+  const current = () => {
+    if (!samePage() || !primaries) return false;
+    const selected = batchSteamCommitPrimaries(selectedCommitDirectories());
+    return selected?.size === primaries.size && [...primaries].every(([key, primary]) => selected.get(key) === primary);
+  };
   const count = target.selectedGameDirectories.length;
   if (!count) return showSteamAddNotice('当前页面没有已选中的项目。', true);
   steamCommitRequestInFlight = context;
   try {
     const preflight = await invoke('steamCommitPreflight');
-    if (!steamActionContextCurrent(context)) return;
+    if (!current() || !libraryRenderAllowed() || activeWorkspaceModal() || workspaceDropdownCurrent(openWorkspaceDropdownState)) return;
     applySteamRuntimeState(preflight);
     if (preflight?.steamRunning === true) {
       const steamClient = captureSteamClient(preflight);
       if (!steamClient) throw new Error('无法确认 Steam 实例身份，未请求关闭或写入，请重新检测。');
       const accepted = await askConfirm('Steam 正在运行',
         'Steam 正在运行，确认后只请求 Steam 温和退出，不会启动游戏；关闭完成后请再次点击加入按钮。',
-        '关闭 Steam', { current: () => steamActionContextCurrent(context) && steamClientCurrent(steamClient) });
-      if (accepted && steamActionContextCurrent(context)) await closeSteamOnly(steamClient);
+        '关闭 Steam', { current: () => current() && steamClientCurrent(steamClient) });
+      if (accepted && current()) await closeSteamOnly(steamClient);
       return;
     }
     if (preflight?.steamRunning !== false) throw new Error('无法确认 Steam 是否已关闭，未写入，请重新检测。');
-    pendingSteamCommitArguments = { target, context };
+    pendingSteamCommitArguments = { target, context, primaries, samePage, current };
     presentPendingSteamCommit();
   } catch (error) { if (steamActionContextCurrent(context)) showSteamAddNotice(error?.message || String(error), true, context.dataRoot); }
   finally { if (steamCommitRequestInFlight === context) steamCommitRequestInFlight = false; }
@@ -4918,6 +4950,7 @@ async function requestSteamCommit(directories = selectedCommitDirectories()) {
 $('#commit-button').addEventListener('click', () => requestSteamCommit());
 function steamCardCommitInputCurrent(intent) {
   if(intent.artworkCurrent)return intent.artworkCurrent();
+  if(intent.batchCurrent)return intent.batchCurrent();
   return steamActionContextCurrent(intent.context)&&editPresentationEpoch===intent.epoch&&editDraft===intent.draft&&
     keyFor(selectedActionGame)===intent.key&&normalizedUiPath(selectedActionGame?.primaryExecutable)===intent.primary&&
     !editDraft?.primaryDirty&&!editDraft?.launchEdits&&editorSaveFeedbackCurrent();
@@ -4930,24 +4963,29 @@ function steamCardCommitConfirmed(result,intent,updating) {
      result.steamAccountWriteWarning||receipt.accountReadWarning||receipt.accountCommitWarning||
      receipt.partialSteamAccounts||receipt.displayAccountCompletionConfirmed===false||!Array.isArray(receipt.accountResults))return false;
   const accounts=new Set(), files=new Set();
+  const expected = intent.primaries || new Map([[intent.key, intent.primary]]);
   let changed=false;
   for(const account of receipt.accountResults){
     const file=normalizedUiPath(account?.shortcutsVdf);
     if(account?.mode!=='steam-library-add-commit'||account.schemaVersion!==1||typeof account.accountId!=='string'||!account.accountId||
        !file||accounts.has(account.accountId)||files.has(file)||normalizedUiPath(account.dataRoot)!==intent.context.dataRoot||
-       !Array.isArray(account.requestedSelections)||account.requestedSelections.length!==1||
-       normalizedUiPath(account.requestedSelections[0])!==intent.key||!Array.isArray(account.items))return false;
+       !Array.isArray(account.requestedSelections)||account.requestedSelections.length!==expected.size||!Array.isArray(account.items))return false;
+    const requested = new Set(account.requestedSelections.map(normalizedUiPath));
+    if (requested.size !== expected.size || [...requested].some(key => !expected.has(key))) return false;
     accounts.add(account.accountId);files.add(file);
-    let selected;
+    const seen = new Set();
+    let accountChanged = false;
     for(const item of account.items){
-      if(normalizedUiPath(item?.gameDirectory)!==intent.key)continue;
-      if(selected)return false;
-      selected=item;
+      const key = normalizedUiPath(item?.gameDirectory);
+      if (!expected.has(key)) continue;
+      if (seen.has(key) || item.selectedForAdd !== true || normalizedUiPath(item.primaryExecutable) !== expected.get(key) || item.launchError) return false;
+      seen.add(key);
+      if (item.status === 'added-to-steam' || (updating && item.status === 'already-in-steam' && item.launchUpdated === true)) accountChanged = true;
+      else if (item.status !== 'already-in-steam' || item.launchUpdated === true) return false;
     }
-    if(!selected||selected.selectedForAdd!==true||normalizedUiPath(selected.primaryExecutable)!==intent.primary||selected.launchError)return false;
-    if(account.committed===true&&account.shortcutsVdfModified===true&&
-       (selected.status==='added-to-steam'||(updating&&selected.status==='already-in-steam'&&selected.launchUpdated===true)))changed=true;
-    else if(!(account.committed===false&&account.reason==='nothing-ready-to-add'&&selected.status==='already-in-steam'&&selected.launchUpdated!==true))return false;
+    if (seen.size !== expected.size) return false;
+    if (accountChanged && account.committed === true && account.shortcutsVdfModified === true) changed = true;
+    else if (accountChanged || account.committed !== false || account.reason !== 'nothing-ready-to-add' || account.shortcutsVdfModified === true) return false;
   }
   return changed;
 }
@@ -5003,33 +5041,49 @@ $('#steam-runtime-state')?.addEventListener('click', async () => {
   if (steamRuntimeState.running === true) await closeSteamOnly(captureSteamClient(steamRuntimeState));
   else if (steamRuntimeState.running === false) await refreshSteamRuntimeState(true);
 });
-$('#steam-commit-close').addEventListener('click', closeSteamCommit); $('#steam-commit-cancel').addEventListener('click', closeSteamCommit); $('#steam-commit-confirm').addEventListener('click', async () => {
-  if ($('#steam-commit-modal').classList.contains('hidden')) return;
+$('#steam-commit-close').addEventListener('click', closeSteamCommit); $('#steam-commit-cancel').addEventListener('click', closeSteamCommit);
+$('#steam-commit-confirm').addEventListener('click', event => confirmBatchSteamCommit(workspaceTouchFeedback(event, event.currentTarget)));
+async function confirmBatchSteamCommit(withFeedback = false) {
+  const modal = $('#steam-commit-modal');
+  if (!libraryRenderAllowed() || activeWorkspaceModal() !== modal || !workspaceInputTarget($('#steam-commit-confirm'))) return;
   const request = pendingSteamCommitArguments;
   closeSteamCommit();
   if (!request?.target.selectedGameDirectories.length) return;
-  const { target, context } = request;
-  if (!steamActionContextCurrent(context)) return showSteamAddNotice('游戏库或页面已变化，请重新选择要加入的游戏。', true);
+  const { target, context, primaries, current, samePage } = request;
+  if (!current()) return showSteamAddNotice('游戏库或页面已变化，请重新选择要加入的游戏。', true);
+  let intent;
+  if (withFeedback && context.dataRoot) {
+    const pending = { sequence: ++librarySteamCardCommitSequence, context, primaries,
+      batchCurrent: () => libraryRenderAllowed() && samePage() && !workspaceDropdownCurrent(openWorkspaceDropdownState) &&
+        (pending.busyOwner ? busyOwner === pending.busyOwner && activeWorkspaceModal() === busy :
+          steamCommitConfirmationPreflight === context && !activeWorkspaceModal()) };
+    if (libraryInteractionMessage('librarySteamCardCommitFeedback', { sequence: pending.sequence, committed: false }))
+      librarySteamCardCommitFeedback = intent = pending;
+  }
   try {
     let preflight;
     steamCommitConfirmationPreflight=context;
     try { preflight=await invoke('steamCommitPreflight'); }
     finally { if(steamCommitConfirmationPreflight===context)steamCommitConfirmationPreflight=null; }
-    if (!steamActionContextCurrent(context)) return;
+    if (!current() || !libraryRenderAllowed() || activeWorkspaceModal() || workspaceDropdownCurrent(openWorkspaceDropdownState)) return;
     applySteamRuntimeState(preflight);
     if (preflight?.steamRunning === true) {
       const steamClient = captureSteamClient(preflight);
       if (!steamClient) throw new Error('无法确认 Steam 实例身份，未请求关闭或写入，请重新检测。');
       const accepted = await askConfirm('Steam 正在运行',
         'Steam 在确认期间重新启动了，当前不能导入。确认后只关闭 Steam，关闭完成后请再次点击加入按钮。',
-        '关闭 Steam', { current: () => steamActionContextCurrent(context) && steamClientCurrent(steamClient) });
-      if (!accepted || !steamActionContextCurrent(context)) return;
+        '关闭 Steam', { current: () => current() && steamClientCurrent(steamClient) });
+      if (!accepted || !current()) return;
       await closeSteamOnly(steamClient);
-    } else if (preflight?.steamRunning === false) await commitSelectedGames(target);
+    } else if (preflight?.steamRunning === false) await runBusy('commit', '正在事务写入 Steam',
+      '逐账户备份、暂存、写入并重新解析 shortcuts.vdf。', target, '', undefined, undefined, intent);
     else throw new Error('无法确认 Steam 是否已关闭，未写入，请重新检测。');
   } catch (error) { if (steamActionContextCurrent(context)) showSteamAddNotice(error?.message || String(error), true, context.dataRoot); }
-  finally { presentQueuedConfirmations(); }
-});
+  finally {
+    if (intent && librarySteamCardCommitFeedback === intent) librarySteamCardCommitFeedback = null;
+    presentQueuedConfirmations();
+  }
+}
 function closeSteamDelete() {
   $('#steam-delete-modal').classList.add('hidden');
   pendingSteamDeleteArguments = null;

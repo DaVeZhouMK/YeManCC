@@ -20,6 +20,7 @@ const editorSaveCases=[720,800].map(height=>'editor-save-feedback-'+height);
 const interactionCases=[720,800].map(height=>'vbs-and-management-feedback-'+height);
 const scanRootCases=[720,800].map(height=>'scan-root-removal-feedback-'+height);
 const steamCardFeedbackCases=[720,800].map(height=>'single-card-steam-feedback-'+height);
+const batchSteamCommitCases=[720,800].map(height=>'batch-steam-commit-feedback-'+height);
 const cardSelectionCases=[720,800].map(height=>'card-selection-feedback-'+height);
 const densityCases=[720,800].map(height=>'cover-density-feedback-'+height);
 const manualScanCases=[720,800].map(height=>'manual-library-scan-feedback-'+height);
@@ -28,7 +29,7 @@ const gameRemovalCases=[720,800].map(height=>'library-game-removal-feedback-'+he
 const steamRemovalCases=[720,800].map(height=>'library-steam-removal-feedback-'+height);
 const steamArtworkCases=[720,800].map(height=>'library-steam-artwork-feedback-'+height);
 const sidebarCaseNames=[[1280,720],[1280,800],[1920,1080]].map(([w,h])=>'single-card-action-row-and-controller-navigation-'+w+'x'+h).concat([...fs.readFileSync(fileURLToPath(import.meta.url),'utf8').matchAll(/await test\('([^']+)'\s*,/g)].map(match=>match[1]).filter(name=>!name.endsWith('-')));
-sidebarCaseNames.push(...editorSaveCases,...interactionCases,...scanRootCases,...steamCardFeedbackCases,...cardSelectionCases,...densityCases,...manualScanCases,...libraryPickerCases,...gameRemovalCases,...steamRemovalCases,...steamArtworkCases);
+sidebarCaseNames.push(...editorSaveCases,...interactionCases,...scanRootCases,...steamCardFeedbackCases,...batchSteamCommitCases,...cardSelectionCases,...densityCases,...manualScanCases,...libraryPickerCases,...gameRemovalCases,...steamRemovalCases,...steamArtworkCases);
 if(selectedSidebarCases)assert(Array.isArray(selectedSidebarCases)&&selectedSidebarCases.length>0&&new Set(selectedSidebarCases).size===selectedSidebarCases.length&&selectedSidebarCases.every(name=>sidebarCaseNames.includes(name)),'Unknown/empty/duplicate controller sidebar selection');
 const ui = process.env.YEMAN_LIBRARY_UI_DIRECTORY ? path.resolve(process.env.YEMAN_LIBRARY_UI_DIRECTORY) : path.join(repo, 'CustomSteamLibrary/workspace-ui');
 assert(ui === path.join(repo, 'CustomSteamLibrary/workspace-ui') || ui.startsWith(build + path.sep), 'UI override must be an isolated Build package');
@@ -1078,9 +1079,13 @@ try {
     const expected=selectedCommitDirectories();check(expected.length===3,'Batch fixture missing');
     $('#commit-button').click();await waitFor(()=>!$('#steam-commit-modal').classList.contains('hidden'));
     check($('#commit-summary').textContent.includes('3 个'),'Batch kept single-card count');
-    $('#steam-commit-confirm').click();await waitFor(()=>commitCalls().length===1&&$('#busy').classList.contains('hidden'));
-    check(JSON.stringify(commitCalls()[0].arguments.selectedGameDirectories)===JSON.stringify(expected),'Single target leaked into batch');
-    check(activeWorkspaceModal()?.id==='steam-add-notice-modal'&&$('#steam-add-notice-message').textContent.includes('已加入 Steam'),'Batch result did not use the same popup');
+    fixtureSnapshot.steamAddCompletion={mode:'steam-library-add-commit',committed:true,
+      items:fixtureSnapshot.steamPlan.items.map(row=>({...row,status:'added-to-steam'}))};
+    try {
+      $('#steam-commit-confirm').click();await waitFor(()=>commitCalls().length===1&&activeWorkspaceModal()?.id==='steam-add-notice-modal');
+      check(JSON.stringify(commitCalls()[0].arguments.selectedGameDirectories)===JSON.stringify(expected),'Single target leaked into batch');
+      check($('#steam-add-notice-message').textContent.includes('新加入 3 项'),'Batch result did not report every selected card');
+    } finally {delete fixtureSnapshot.steamAddCompletion;}
   `);
   await test('running-Steam-shows-popup-and-B-returns-to-editor', `
     await resetCommitFixture();fixtureSteamRunning=true;const key=keyFor(selectedActionGame);await openSingleCommit();await waitFor(()=>steamCommitTasks.get(key)?.phase==='failed');await frames();
@@ -1182,6 +1187,102 @@ try {
         steamAddNotices.length=0;
         if(!$('#steam-add-notice-modal').classList.contains('hidden'))closeSteamAddNotice();
       `);
+    }
+    await command('Emulation.setTouchEmulationEnabled',{enabled:false});
+    await command('Emulation.setFocusEmulationEnabled',{enabled:false});
+  }
+  if(!selectedSidebarCases||batchSteamCommitCases.some(name=>selectedSidebarCases.includes(name))){
+    await command('Emulation.setFocusEmulationEnabled',{enabled:true});
+    await command('Emulation.setTouchEmulationEnabled',{enabled:true,maxTouchPoints:1});
+    await evaluate(`
+      window.batchAct=action=>{lastDirectionalActionAt=0;controllerBackLastAt=0;return routeWorkspaceAction(action,true);};
+      window.batchCalls=command=>fixtureCalls.filter(call=>call.command===command);
+      window.batchCues=(starts,ends)=>{
+        const cues=batchCalls('librarySteamCardCommitFeedback').map(call=>call.arguments);
+        check(cues.filter(cue=>!cue.committed).length===starts&&cues.filter(cue=>cue.committed).length===ends&&
+          (!ends||cues[0].sequence===cues[1].sequence),'Wrong batch cues '+JSON.stringify(cues));
+      };
+      window.reachBatchControl=(origin,target)=>{
+        const routes=[{node:origin,path:[]}],seen=new Set([origin]);
+        for(const {node,path} of routes){
+          if(node===target){
+            focusWorkspaceElement(origin);
+            for(const direction of path)check(batchAct(direction)===1,'Batch navigation did not emit exactly one move cue');
+            check(path.length&&document.activeElement===target,'Batch route did not land on its target');return;
+          }
+          for(const direction of ['navigate-up','navigate-down','navigate-left','navigate-right']){
+            focusWorkspaceElement(node);
+            const cue=batchAct(direction),next=document.activeElement;
+            if(next!==node&&cue===1&&!seen.has(next)){seen.add(next);routes.push({node:next,path:[...path,direction]});}
+          }
+        }
+        throw Error('No audible direction path to '+target.id+' from '+origin.id);
+      };
+      window.stageBatchCommit=async(mutate=()=>{})=>{
+        await resetCommitFixture();closeEdit();librarySidebarPage('library');
+        fixtureSnapshot.dataRoot='G:/Fixture/SteamBatch';
+        const games=fixtureSnapshot.library.games.slice(0,2);
+        const dirs=games.map(keyFor);selectedGameDirectories=new Set(dirs);
+        const account=(id,changed)=>({schemaVersion:1,mode:'steam-library-add-commit',accountId:id,
+          dataRoot:fixtureSnapshot.dataRoot,shortcutsVdf:'G:/Fixture/Steam/userdata/'+id+'/config/shortcuts.vdf',
+          requestedSelections:dirs,committed:changed,shortcutsVdfModified:changed,...(!changed?{reason:'nothing-ready-to-add'}:{}),
+          items:games.map((game,index)=>({gameDirectory:game.gameDirectory,primaryExecutable:game.primaryExecutable,
+            selectedForAdd:true,status:changed&&index===0?'added-to-steam':'already-in-steam'}))});
+        delete fixtureSnapshot.steamAccountWriteWarning;delete fixtureSnapshot.steamPlanSource;
+        fixtureSnapshot.steamAddCompletion={mode:'steam-library-add-commit-all-accounts',allSteamAccounts:true,
+          accountResults:[account('1000',true),account('1001',false)]};
+        mutate(fixtureSnapshot.steamAddCompletion);
+        applyLibrarySnapshot(structuredClone(fixtureSnapshot));applySteamRuntimeState({steamRunning:false});
+        await frames();reachBatchControl($('#library-sidebar .page-tab.active'),$('#commit-button'));
+        fixtureEmit({kind:'event',event:'library-interaction-feedback'});fixtureCalls.length=0;
+        check(batchAct('accept')===0,'Starting batch preflight played an immediate confirm');
+        await waitFor(()=>activeWorkspaceModal()?.id==='steam-commit-modal');
+        check(batchCalls('commit').length===0,'Opening batch consent wrote Steam');batchCues(0,0);
+        return dirs;
+      };
+      window.focusBatchConsent=()=>reachBatchControl($('#steam-commit-close'),$('#steam-commit-confirm'));
+      window.finishBatch=async()=>{
+        await waitFor(()=>activeWorkspaceModal()?.id==='steam-add-notice-modal');
+        check(batchAct('back')===4,'Batch result did not close with one close cue');
+      };
+    `);
+    for(const [index,height] of [720,800].entries()){
+      const name=batchSteamCommitCases[index];
+      if(selectedSidebarCases&&!selectedSidebarCases.includes(name))continue;
+      await command('Emulation.setDeviceMetricsOverride',{width:1280,height,deviceScaleFactor:1,mobile:false});
+      await test(name,`
+        const start=()=>{focusBatchConsent();check(batchAct('accept')===0,'Consent emitted an immediate confirmation');};
+        const dirs=await stageBatchCommit();start();await finishBatch();
+        const writes=batchCalls('commit');
+        check(writes.length===1&&JSON.stringify([...writes[0].arguments.selectedGameDirectories].sort())===JSON.stringify([...dirs].sort()),
+          'Batch wrote the wrong selection '+JSON.stringify({expected:dirs,writes:writes.map(call=>call.arguments.selectedGameDirectories)}));
+        batchCues(1,1);
+        for(const mutate of [
+          receipt=>{const first=receipt.accountResults[0];first.committed=false;first.shortcutsVdfModified=false;first.reason='nothing-ready-to-add';first.items[0].status='already-in-steam';},
+          receipt=>{receipt.partialSteamAccounts=true;},
+          receipt=>{receipt.accountResults[0].items.pop();},
+          receipt=>{receipt.accountResults[0].items[1].primaryExecutable='G:/Fixture/Wrong.exe';},
+          receipt=>{receipt.accountResults[0].items[1].status='launch-file-error';},
+          receipt=>{const first=receipt.accountResults[0];first.requestedSelections=[first.requestedSelections[0],first.requestedSelections[0]];}
+        ]){await stageBatchCommit(mutate);start();await finishBatch();batchCues(1,0);}
+        await stageBatchCommit();focusBatchConsent();check(batchAct('back')===4,'B did not cancel');
+        check(batchCalls('commit').length===0,'B wrote Steam');batchCues(0,0);
+        await stageBatchCommit();focusBatchConsent();
+        selectedGameDirectories=new Set(fixtureSnapshot.library.games.slice(1).map(keyFor));renderLibrary();
+        batchAct('accept');await finishBatch();check(batchCalls('commit').length===0,'Changed same-size selection still wrote Steam');batchCues(0,0);
+        await stageBatchCommit();window.fixtureHoldCommit=true;
+        start();await waitFor(()=>fixtureCommitReleases.length===1);batchCues(1,0);
+        window.dispatchEvent(new Event('blur'));fixtureCommitReleases.shift()();window.fixtureHoldCommit=false;
+        await finishBatch();check(batchCalls('commit').length===1,'Late feedback replayed or cancelled the accepted write');batchCues(1,0);
+        await stageBatchCommit();
+        $('#steam-commit-confirm').click();await finishBatch();batchCues(0,0);
+      `,async()=>{
+        const point=await evaluate(`stageBatchCommit().then(()=>{focusBatchConsent();const r=$('#steam-commit-confirm').getBoundingClientRect();return{x:r.x+r.width/2,y:r.y+r.height/2};})`);
+        await command('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[point]});
+        await command('Input.dispatchTouchEvent',{type:'touchEnd',touchPoints:[]});
+        await evaluate(`finishBatch().then(()=>{batchCues(1,1);check(batchCalls('commit').length===1,'Touch duplicated the batch write');})`);
+      });
+      await evaluate(`delete fixtureSnapshot.steamAddCompletion;`);
     }
     await command('Emulation.setTouchEmulationEnabled',{enabled:false});
     await command('Emulation.setFocusEmulationEnabled',{enabled:false});
