@@ -15,7 +15,7 @@ using Json=nlohmann::json;
 enum class Mode { Off, Auto, On };
 enum class ModeChange { Direct, Cycle, Toggle };
 inline constexpr int ForegroundTransientGraceMs=250;
-inline constexpr int JoyForegroundRetryMs=80;
+inline constexpr int ForegroundIdentityRetryMs=80;
 inline constexpr int ExclusiveInputStopping=-2;
 inline constexpr int ExclusiveInputYielding=-3;
 constexpr bool exclusiveProviderStopping(int state) noexcept {
@@ -270,6 +270,12 @@ class Runtime {
     std::lock_guard lock(mx);settled=rev;cv.notify_all();continue;
    }
    if(context.virtualStopPending)guard.reset();
+   // Share the existing worker wait, without extending JoyXoff's hold.
+   if(m==Mode::Auto&&context.foregroundPending&&context.foregroundRetryAt&&deps.desktopProofClock){
+    const auto tick=deps.desktopProofClock();
+    const auto delay=tick<context.foregroundRetryAt?context.foregroundRetryAt-tick:0;
+    nextPeriodic=std::min(nextPeriodic,std::chrono::steady_clock::now()+std::chrono::milliseconds(delay));
+   }
     if(!guard&&!forced.load()&&m==priorMode&&backendEpoch.load()==confirmedStateEpoch&&
        confirmedState.value("on",false)&&deps.desktopProofClock&&canRetainDuringDesktopProofRenewal(m,previous,context)){
      const auto tick=deps.desktopProofClock();
@@ -290,18 +296,7 @@ class Runtime {
      const auto backend=confirmedState.value("backend",std::string{});
      const bool handoff=!backend.empty()&&((backend=="ymcc")!=context.desktopOnly);
      focusExpired=now>=focusDue;
-     if(!handoff&&!focusExpired){
-      // Pull the policy wait forward for the already budgeted retry; a slow
-      // read or a new foreground must not extend the original grace.
-      if(context.foregroundRetryAt&&deps.desktopProofClock){
-       const auto tick=deps.desktopProofClock();
-       if(tick<context.foregroundRetryAt){
-        const auto delay=std::min<std::uint64_t>(context.foregroundRetryAt-tick,ForegroundTransientGraceMs);
-        nextPeriodic=std::min(nextPeriodic,now+std::chrono::milliseconds(delay));
-       }
-      }
-      continue;
-     }
+     if(!handoff&&!focusExpired)continue;
     }else {focusDue=std::chrono::steady_clock::time_point::max();focusExpired=false;}
    // Legacy providers retain their existing activation grace. YMCC can use it
    // only after retiring output, to avoid clearing the pointer continuation.

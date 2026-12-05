@@ -72787,7 +72787,7 @@ static ymcc::mousePolicy::Context desktopMouseObserveIdentity(std::uint64_t epoc
             (mode!=Mode::Auto&&!g_desktopMouseFeeding.load(std::memory_order_acquire)))return cached->context;
         if(!cached->retryAfter)return pending;
         if(GetTickCount64()<cached->retryAfter){
-            if(!desktopOnly&&mode==Mode::Auto)pending.foregroundRetryAt=cached->retryAfter;
+            if(mode==Mode::Auto)pending.foregroundRetryAt=cached->retryAfter;
             return pending;
         }
         delayedRetry=true;
@@ -72814,7 +72814,7 @@ static ymcc::mousePolicy::Context desktopMouseObserveIdentity(std::uint64_t epoc
             if(matches(retried))context=std::move(retried);
         }
         const ULONGLONG retryAfter=mode==Mode::Auto&&!delayedRetry&&!context.identityKnown&&!context.ymcc?
-            GetTickCount64()+(desktopOnly?1000:JoyForegroundRetryMs):0;
+            GetTickCount64()+ForegroundIdentityRetryMs:0;
         g_desktopMouseFocusIdentity.store(std::make_shared<const DesktopMouseFocusIdentity>(
             DesktopMouseFocusIdentity{epoch,boundary,window,pid,desktopOnly,mode,std::move(context),retryAfter}),std::memory_order_release);
     },[]{
