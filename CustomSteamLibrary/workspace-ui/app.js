@@ -2927,6 +2927,14 @@ function renderIdentityNameCandidates(game) {
 }
 function cloneEditGame(game) { return JSON.parse(JSON.stringify(game || {})); }
 function editorIdentityName(game) { const formal=game?.resolvedIdentity?.formalName||game?.steam?.formalName; return String(game?.override?.name || (formal&&!executableLikeName(formal)?formal:'') || game?.steam?.suggestedName || game?.primaryProductName || game?.directoryName || ''); }
+function editorPrimaryNameBaselines(game) {
+  const names={};
+  if(!isNativeSteamGame(game))for(const candidate of game.candidates||[]){
+    const key=normalizedUiPath(candidate?.path);
+    if(key&&candidate.role!=='mod-manager'&&!Object.hasOwn(names,key))names[key]=manualOverride(candidate.path).name||'';
+  }
+  return names;
+}
 function draftFor(game) {
   const cloned = cloneEditGame(game);
   cloned.override = { ...(cloned.override || {}) };
@@ -2934,7 +2942,7 @@ function draftFor(game) {
   const bucket=manualBucket(game);
   return { game: cloned, mediaDataRoot: normalizedUiPath(snapshot.dataRoot), original: cloneEditGame(game), originalBucket: bucket, bucket, bucketEdits: 0, artworkDirty: false, artworkChanged: { cover: false, long: false, wallpaper: false }, identityDirty: false, primaryDirty: false,
     identityBaseline: {name:editorIdentityName(game).trim(),steamId:String(formalSteamAppId(game)||'')},nameEdits:0,steamIdEdits:0,launchEdits:0,primaryEdits:0,
-    artworkBaseline:editorArtworkBaseline(game),artworkEdits:0 };
+    artworkBaseline:editorArtworkBaseline(game),primaryNameBaselines:editorPrimaryNameBaselines(game),artworkEdits:0 };
 }
 function canConfigureEditLaunch(game) {
   return Boolean(game?.gameDirectory&&game?.primaryExecutable&&!game.mediaOnly&&!isNativeSteamGame(game));
@@ -4473,20 +4481,26 @@ async function persistEditDraft(onArtworkSaved,withFeedback=false) {
   const submittedFields={name:draftName(),steamId:draftSteamId()};
   const operations=[],missingPrimary=nativeEditorMissingPrimary(game);
   const add=(command,args)=>{if(!missingPrimary||command==='setBucket')operations.push({command,arguments:args});};
-  const primaryChanged=normalizedUiPath(game.primaryExecutable)!==normalizedUiPath(original.primaryExecutable);
+  const target=normalizedUiPath(game.primaryExecutable),primaryChanged=target!==normalizedUiPath(original.primaryExecutable);
   if(primaryChanged)add('setPrimary',{gameDirectory:game.gameDirectory,executable:game.primaryExecutable,previousExecutable:original.primaryExecutable||''});
   const originalName=original.override?.name||'',name=game.override?.name||'';
-  const nameBaseline=primaryChanged?{}:{editorExpectedName:originalName};
-  if(name&&(primaryChanged||name!==originalName))add('saveManualName',{executable:game.primaryExecutable,name,...nameBaseline});
-  else if(!name&&originalName)add('saveManualName',{executable:game.primaryExecutable,name:'',clearName:true,...nameBaseline});
+  const targetName=primaryChanged?saved.primaryNameBaselines?.[target]:originalName;
+  const explicitName=saved.nameEdits>0||submittedFields.name!==saved.identityBaseline.name;
+  if(primaryChanged&&typeof targetName!=='string'){
+    showNotice('无法确认候选主程序的名称配置，请重新打开这张卡片后再保存。',true,libraryNotice);return false;
+  }
+  // Carry an old name only into an empty target; only explicit edits may replace or clear it.
+  if(primaryChanged?(explicitName||Boolean(name&&!targetName)):name!==targetName)
+    add('saveManualName',{executable:game.primaryExecutable,name,clearName:!name,editorExpectedName:targetName,
+      ...(primaryChanged?{gameDirectory:game.gameDirectory}:{})});
   const originalId=String(formalSteamAppId(original)||''),id=game.override?.idCleared?'':String(game.override?.steamId||'');
   const igdbId=game.override?.idCleared?Number(game.override?.igdbId||0):0;
   const identityBaseline=primaryChanged?{}:{editorExpectedIdentity:editorManualIdentity(original.override)};
   if(game.primaryExecutable&&game.override?.idCleared&&(primaryChanged||originalId||original.override?.idCleared!==true))
     add('clearManualSteamId',{executable:game.primaryExecutable,...identityBaseline});
   if(id&&(primaryChanged||id!==originalId||saved.steamIdEdits>0&&id!==String(original.override?.steamId||'')))
-    add('identifyOne',{executable:game.primaryExecutable,manualName:primaryChanged?name:'',steamId:id,...identityBaseline});
-  else if(igdbId&&(primaryChanged||igdbId!==Number(original.override?.igdbId||0)))add('identifyOne',{executable:game.primaryExecutable,manualName:name,igdbId:String(igdbId)});
+    add('identifyOne',{executable:game.primaryExecutable,manualName:'',steamId:id,...identityBaseline});
+  else if(igdbId&&(primaryChanged||igdbId!==Number(original.override?.igdbId||0)))add('identifyOne',{executable:game.primaryExecutable,manualName:primaryChanged?'':name,igdbId:String(igdbId)});
   const manualArtwork=artworkOverride(game),artworkChanges={...saved.artworkChanged};
   if(primaryChanged)for(const type of ['cover','long','wallpaper']){
     const entry=manualArtwork[type],deleted=manualArtwork.artworkProtection?.[type]==='deleted';

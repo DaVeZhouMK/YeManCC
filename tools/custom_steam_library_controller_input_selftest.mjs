@@ -232,7 +232,10 @@ try {
             data.dataRoot='G:/Fixture/Data';data.manualOverrides={items:{[key]:{name:'Saved name',launchConfiguration:{mode:'direct',source:'',workingDirectory:'',command:''}}}};
             const bucketKey=normalizedUiPath(fixtureGame.gameDirectory);
             const alternate=fixtureGame.primaryExecutable.slice(0,-'Game.exe'.length)+'Alternate.exe';
-            if(kind==='primary'||kind==='primary-and-name'){
+            const targetKey=normalizedUiPath(alternate),targetAlias=alternate.replaceAll(String.fromCharCode(92),'/');
+            const occupied=kind.startsWith('primary-name-');
+            if(occupied)data.manualOverrides.items[targetAlias]={name:'Independent name'};
+            if(kind.startsWith('primary')){
               data.library.games[0].candidates=[{path:fixtureGame.primaryExecutable},{path:alternate}];
               if(kind==='primary')delete data.manualOverrides.items[key];
             }
@@ -245,7 +248,7 @@ try {
             applyLibrarySnapshot(data);openEdit(mergedGames()[0]);await frames();
             check(document.hasFocus()&&activeWorkspaceModal()?.id==='edit-modal','Editor is not the current foreground layer');
             const next=structuredClone(data),config={mode:'manual',source:'',workingDirectory:'',command:'game.exe'};
-            if(kind==='primary'||kind==='primary-and-name'){
+            if(kind.startsWith('primary')){
               const dropdown=workspaceDropdownForSelect($('#edit-primary-select'));
               focusWorkspaceElement(dropdown.trigger);check(saveAction('accept')===5,'Could not open primary dropdown');
               await frames();lastDirectionalActionAt=0;
@@ -255,7 +258,16 @@ try {
               if(reply==='foreign-inventory')next.library.games[0].primaryExecutable=fixtureGame.primaryExecutable;
               if(reply!=='missing-primary-config')next.config.manualPrimary={[bucketKey]:{gameDirectory:fixtureGame.gameDirectory,
                 exe:reply==='foreign-primary-config'?fixtureGame.primaryExecutable:alternate,source:'user',locked:reply!=='unlocked-primary-config',protectedFromAutomaticOverwrite:true}};
-              if(kind==='primary-and-name')next.manualOverrides.items[normalizedUiPath(alternate)]={name:'Saved name'};
+              if(kind==='primary-and-name')next.manualOverrides.items[targetKey]={name:reply==='foreign-name'?'Different name':'Saved name'};
+              if(['primary-name-explicit','primary-name-clear','primary-name-same'].includes(kind)){
+                const name=kind==='primary-name-clear'?'':kind==='primary-name-same'?'Independent name':'New target name';
+                $('#identity-name').value=name;$('#identity-name').dispatchEvent(new Event('input',{bubbles:true}));
+                next.manualOverrides.items[targetKey]=name?{name}:{};
+              }
+              if(reply==='concurrent-name'){
+                const nearer=structuredClone(data);nearer.manualOverrides.items[targetKey]={name:'External edit'};
+                applyLibrarySnapshot(nearer);
+              }
             }
             if(['name','name-and-id','name-and-bucket','name-and-artwork'].includes(kind)){$('#identity-name').value='New name';$('#identity-name').dispatchEvent(new Event('input',{bubbles:true}));next.manualOverrides.items[key].name=reply==='foreign'?'Different name':'New name';}
             if(['artwork','name-and-artwork','native-cover'].includes(kind)){
@@ -298,7 +310,8 @@ try {
               if(reply==='no-bucket')delete next.config.manualBuckets;
               else next.config.manualBuckets={[bucketKey]:{gameDirectory:reply==='foreign-bucket-owner'?'G:/Other':fixtureGame.gameDirectory,bucket:reply==='foreign-bucket'?'unclassified':wanted}};
             }
-            if(kind!=='none'&&reply!=='missing')next.editorSaveFeedback={operations:kind.startsWith('name-and-')||kind==='primary-and-name'?2:1,changed:reply==='zero'?0:reply==='malformed'?'1':1};
+            if(kind!=='none'&&reply!=='missing')next.editorSaveFeedback={operations:kind.startsWith('name-and-')||
+              ['primary-and-name','primary-name-explicit','primary-name-clear','primary-name-same'].includes(kind)?2:1,changed:reply==='zero'?0:reply==='malformed'?'1':1};
             if(reply==='wrong-root')next.dataRoot='G:/Fixture/Other';
             window.fixtureSaveReply=next;
             focusWorkspaceElement($(kind==='native-cover'?'#edit-folder':'#edit-search-game'));
@@ -366,8 +379,26 @@ try {
             const select=$('#edit-primary-select');select.value=value;select.dispatchEvent(new Event('change',{bubbles:true}));
           }
           fixtureReleaseSave();await checkSave(false);
-          await stageSave('primary-and-name');pressSave();await checkSave(false,false);
-          check(saveRequests()[0].arguments.operations.map(op=>op.command).join(',')==='setPrimary,saveManualName','Unverified transfer did not use the original batch');
+          await stageSave('primary-and-name');pressSave();await checkSave(true);
+          const carried=saveRequests()[0].arguments.operations;
+          check(carried.map(op=>op.command).join(',')==='setPrimary,saveManualName'&&carried[1].arguments.editorExpectedName===''&&
+            carried[1].arguments.gameDirectory===fixtureGame.gameDirectory,'Name transfer lost its opening target or baseline');
+          await stageSave('primary-name-preserved');pressSave();await checkSave(true);
+          check(saveRequests()[0].arguments.operations.length===1&&selectedActionGame.override.name==='Independent name','Name transfer overwrote the existing alias');
+          for(const kind of ['primary-name-explicit','primary-name-clear','primary-name-same']){
+            await stageSave(kind);pressSave();await checkSave(true);
+            const name=saveRequests()[0].arguments.operations.at(-1).arguments;
+            check(name.editorExpectedName==='Independent name'&&name.clearName===(kind==='primary-name-clear'),'Explicit name edit did not use the target alias baseline');
+          }
+          await stageSave('primary-and-name','foreign-name');pressSave();await checkSave(false);
+          await stageSave('primary-and-name','concurrent-name');fixtureFailures.saveEditor='主程序已保存，但其余内容未全部保存。';
+          pressSave();await checkSave(false);delete fixtureFailures.saveEditor;
+          check(saveRequests()[0].arguments.operations.at(-1).arguments.editorExpectedName===''&&
+            editorSaveTasks.get(normalizedUiPath(fixtureGame.gameDirectory)).phase==='failed','Concurrent name edit silently replaced the opening baseline');
+          await stageSave('primary-and-name');fixtureHoldSave=true;pressSave();
+          const primarySelect=$('#edit-primary-select'),selected=editDraft.game.primaryExecutable;
+          for(const value of [fixtureGame.primaryExecutable,selected]){primarySelect.value=value;primarySelect.dispatchEvent(new Event('change',{bubbles:true}));}
+          fixtureReleaseSave();await checkSave(false);
           for(const kind of ['artwork','name-and-artwork','native-cover']){
             await stageSave(kind);pressSave();await checkSave(true);
             const op=saveRequests()[0].arguments.operations.at(-1);
@@ -388,7 +419,7 @@ try {
         await command('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[artworkPoint]});
         await command('Input.dispatchTouchEvent',{type:'touchEnd',touchPoints:[]});
         await evaluate(`(async()=>{await waitFor(()=>saveRequests().length===1);await checkSave(true);closeEdit();})()`);
-        await evaluate(`stageSave('primary')`);
+        await evaluate(`stageSave('primary-and-name')`);
         const primaryPoint=await evaluate(`(()=>{const r=$('#edit-save-content').getBoundingClientRect();return {x:r.x+r.width/2,y:r.y+r.height/2};})()`);
         await command('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[primaryPoint]});
         await command('Input.dispatchTouchEvent',{type:'touchEnd',touchPoints:[]});

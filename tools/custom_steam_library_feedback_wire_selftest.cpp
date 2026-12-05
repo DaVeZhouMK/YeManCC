@@ -253,8 +253,11 @@ void checkPrimaryWrites(const fs::path& root,const fs::path& worker) {
     writeJsonWithLocalBackup(inventory,{{"schemaVersion",1},{"games",json::array({
         {{"gameDirectory",dir},{"primaryExecutable",oldExe},{"status","ready"}}
     })}},false);
-    const auto save=[&](const std::string& previous,const std::string& executable){return executeWorkspaceCommand("saveEditor",
-        {{"operations",json::array({{{"command","setPrimary"},{"arguments",{{"gameDirectory",dir},{"executable",executable},{"previousExecutable",previous}}}}})}});};
+    const auto save=[&](const std::string& previous,const std::string& executable,const json& name=json(nullptr)){
+        auto operations=json::array({{{"command","setPrimary"},{"arguments",{{"gameDirectory",dir},{"executable",executable},{"previousExecutable",previous}}}}});
+        if(name.is_object())operations.push_back({{"command","saveManualName"},{"arguments",name}});
+        return executeWorkspaceCommand("saveEditor",{{"operations",operations}});
+    };
     const auto saved=save(oldExe,newExe);
     check(saved.at("editorSaveFeedback")==json{{"operations",1},{"changed",1}},"Real Worker change was not accepted by Host");
     const auto key=toUtf8(normalizedPathKey(directory));
@@ -266,6 +269,35 @@ void checkPrimaryWrites(const fs::path& root,const fs::path& worker) {
     const auto original=readText(inventory,64*1024,true);
     bool refused=false;try{(void)save(oldExe,oldExe);}catch(const std::runtime_error&){refused=true;}
     check(refused&&readText(inventory,64*1024,true)==original,"Stale primary save changed the inventory");
+    const auto overridesPath=g_dataRoot/L"config"/L"manual-overrides.json";
+    auto alias=oldExe;std::replace(alias.begin(),alias.end(),'\\','/');
+    auto overrides=json{{"schemaVersion",1},{"items",{{alias,{{"name","Independent"},{"steamId",620},{"unknown","preserve"}}}}}};
+    writeJsonWithLocalBackup(overridesPath,overrides,false);
+    json name={{"gameDirectory",dir},{"executable",oldExe},{"name","Explicit change"},{"editorExpectedName","Independent"}};
+    auto foreign=name;foreign["executable"]=newExe;
+    refused=false;try{(void)save(newExe,oldExe,foreign);}catch(const std::runtime_error&){refused=true;}
+    check(refused&&readText(inventory,64*1024,true)==original,"Mismatched name target changed the primary");
+    auto unguarded=name;unguarded.erase("editorExpectedName");
+    refused=false;try{(void)save(newExe,oldExe,unguarded);}catch(const std::runtime_error&){refused=true;}
+    check(refused&&readText(inventory,64*1024,true)==original,"An unguarded mixed name changed the primary");
+    overrides["items"][alias]["name"]="External edit";
+    writeJsonWithLocalBackup(overridesPath,overrides,false);
+    const auto changedBytes=readText(overridesPath,64*1024,true);
+    std::string reason;
+    try{(void)save(newExe,oldExe,name);}catch(const std::runtime_error& error){reason=error.what();}
+    check(reason.find("主程序已保存")!=std::string::npos&&readText(overridesPath,64*1024,true)==changedBytes&&
+        readJson(inventory,json::object()).at("games").at(0).at("primaryExecutable")==oldExe,"Name conflict lost the concurrent alias or hid a partial commit");
+    // A reopened editor sees the current primary and the external name.
+    name["editorExpectedName"]="External edit";
+    const auto retry=executeWorkspaceCommand("saveEditor",{{"operations",json::array({{{"command","saveManualName"},{"arguments",name}}})}});
+    check(retry.at("editorSaveFeedback")==json{{"operations",1},{"changed",1}}&&
+        readJson(overridesPath,json::object()).at("items").at(toUtf8(normalizedPathKey(old)))==json{
+            {"name","Explicit change"},{"steamId",620},{"unknown","preserve"},{"source","manual"},
+            {"updatedAt",retry.at("manualOverrides").at("items").at(toUtf8(normalizedPathKey(old))).at("updatedAt")}},"Explicit retry did not retain independent alias fields");
+    name["executable"]=newExe;name["editorExpectedName"]="";
+    const auto mixed=save(oldExe,newExe,name);
+    check(mixed.at("editorSaveFeedback")==json{{"operations",2},{"changed",2}}&&
+        mixed.at("manualOverrides").at("items").at(toUtf8(normalizedPathKey(next))).at("name")=="Explicit change","Mixed primary and name save did not produce a complete readback");
     std::cout<<"EDITOR_PRIMARY_REAL_WORKER_WRITES_OK\n";
 }
 void checkLaunchFileWrites(const fs::path& root) {

@@ -4210,9 +4210,9 @@ static json editorArtworkSlot(const json& row,const char* slot) {
         {"revision",std::string_view(slot)=="wallpaper"?value(row,"wallpaperSourceRevision"):json(nullptr)}};
 }
 
-static json editorArtworkOwner(const json& arguments,const fs::path& executable) {
+static json requireWorkspaceEditorTarget(const json& arguments,const fs::path& executable) {
     const fs::path directory(toWide(jsonStringOr(arguments,"gameDirectory")));
-    if(!directory.is_absolute()||!executable.is_absolute())throw std::runtime_error("缺少有效的素材保存目标");
+    if(!directory.is_absolute()||!executable.is_absolute())throw std::runtime_error("缺少有效的游戏编辑目标");
     const auto scan=readJson(g_dataRoot/L"state"/L"library-scan.json",json::object());
     json matched;
     const auto dirKey=hostRootLexicalKey(directory),exeKey=hostRootLexicalKey(executable);
@@ -4222,10 +4222,10 @@ static json editorArtworkOwner(const json& arguments,const fs::path& executable)
         const bool ownsExe=primary.is_absolute()&&hostRootLexicalKey(primary)==exeKey;
         if(!ownsDir&&!ownsExe)continue;
         if(!ownsDir||!ownsExe||!matched.is_null()||jsonBoolOr(row,"nativeSteamScanUnconfirmed",false))
-            throw std::runtime_error("游戏素材目标已变化，请重新打开编辑后再保存");
+            throw std::runtime_error("游戏编辑目标已变化，请重新打开编辑后再保存");
         matched=row;
     }
-    if(matched.is_null())throw std::runtime_error("游戏素材目标已不在当前库存");
+    if(matched.is_null())throw std::runtime_error("游戏编辑目标已不在当前库存");
     return matched;
 }
 
@@ -5852,16 +5852,38 @@ static json executeWorkspaceCommand(
         for(const auto& operation:operations)if(!operation.is_object()||!allowed.contains(jsonStringOr(operation,"command"))||!operation.contains("arguments")||!operation["arguments"].is_object())throw std::runtime_error("编辑保存项目无效");
         for(size_t i=0;i<operations.size();++i)if(jsonStringOr(operations[i],"command")=="setPrimary"&&i!=0)throw std::runtime_error("请先保存主程序选择，再保存名称和素材");
         for(const auto& operation:operations)if(jsonStringOr(operation,"command")=="identifyOne")validateManualIdentityIds(operation["arguments"]);
+        if(!operations.empty()&&jsonStringOr(operations.front(),"command")=="setPrimary"&&operations.front()["arguments"].contains("previousExecutable")){
+            const auto& selection=operations.front()["arguments"];
+            bool nameSeen=false;
+            for(const auto& operation:operations){
+                const auto action=jsonStringOr(operation,"command");
+                const auto& args=operation["arguments"];
+                if(action=="identifyOne"&&!jsonStringOr(args,"manualName").empty())
+                    throw std::runtime_error("请通过名称保存项目更换游戏名称。");
+                if(action!="saveManualName")continue;
+                if(nameSeen||!args.contains("editorExpectedName")||!args["editorExpectedName"].is_string()||
+                   workspaceBucketPathKey(toWide(jsonStringOr(args,"executable")))!=workspaceBucketPathKey(toWide(jsonStringOr(selection,"executable")))||
+                   workspaceBucketPathKey(toWide(jsonStringOr(args,"gameDirectory")))!=workspaceBucketPathKey(toWide(jsonStringOr(selection,"gameDirectory"))))
+                    throw std::runtime_error("名称保存目标与所选主程序不一致，请重新打开编辑。");
+                nameSeen=true;
+            }
+        }
         json launchSave, artworkSave;
         size_t confirmedEditorChanges=0;
-        bool verifiableEditorSave=!operations.empty();
+        bool verifiableEditorSave=!operations.empty(),primaryPublished=false;
         for(const auto& operation:operations) {
             const auto action=jsonStringOr(operation,"command");
             auto args=operation["arguments"];args["deferSnapshot"]=true;
-            auto receipt=executeWorkspaceCommand(action,args,action=="saveLaunchConfiguration"?backgroundJob:nullptr);
+            json receipt;
+            try{
+                receipt=executeWorkspaceCommand(action,args,action=="saveLaunchConfiguration"?backgroundJob:nullptr);
+            }catch(const std::exception& error){
+                if(!primaryPublished)throw;
+                throw std::runtime_error(std::string("主程序已保存，但其余内容未全部保存。请刷新游戏库并重新打开编辑后再重试。\n")+error.what());
+            }
             if(action=="setPrimary"&&args.contains("previousExecutable")&&jsonBoolOr(receipt,"saved",false)&&
                receipt.contains("editorPrimaryChanged")&&receipt["editorPrimaryChanged"].is_boolean()){
-                if(receipt["editorPrimaryChanged"].get<bool>())++confirmedEditorChanges;
+                if(receipt["editorPrimaryChanged"].get<bool>()){primaryPublished=true;++confirmedEditorChanges;}
             }else if(action=="saveManualName"&&args.contains("editorExpectedName")&&jsonBoolOr(receipt,"saved",false)){
                 if(!jsonBoolOr(receipt,"unchanged",false))++confirmedEditorChanges;
             }else if((action=="clearManualSteamId"||(action=="identifyOne"&&!jsonStringOr(args,"steamId").empty()))&&
@@ -6503,6 +6525,8 @@ static json executeWorkspaceCommand(
         if (!fs::is_regular_file(executable)) throw std::runtime_error("游戏主程序不存在");
         const auto overridesPath = g_dataRoot / L"config" / L"manual-overrides.json";
         HostDataTransaction configTransaction;
+        if(arguments.contains("editorExpectedName")&&arguments.contains("gameDirectory"))
+            (void)requireWorkspaceEditorTarget(arguments,executable);
 
         auto overrides = readJson(overridesPath, json{{"schemaVersion", 1}, {"items", json::object()}});
         if (!overrides.is_object()) overrides = json::object();
@@ -6834,7 +6858,7 @@ static json executeWorkspaceCommand(
             if(guarded&&!jsonStringOr(*nativeRecord,"primaryExecutable").empty())throw std::runtime_error("原生 Steam 主程序已确认，请重新打开编辑后再保存");
         }
         else if(guarded){
-            auto owner=editorArtworkOwner(arguments,executable);
+            auto owner=requireWorkspaceEditorTarget(arguments,executable);
             if(isNativeSteamRecord(owner)){
                 const auto appId=nativeSteamAppIdFromRecord(owner);
                 if(appId<=0||!nativeSteamManifestMatches(owner,fs::path(toWide(jsonStringOr(owner,"gameDirectory"))),appId))
