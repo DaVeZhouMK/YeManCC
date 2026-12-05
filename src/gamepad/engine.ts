@@ -35,7 +35,7 @@ import { residentNavigationRoutes } from '@/bridge/residentNavigation';
 import { spatialNavigationTarget, createSpatialMeasurements, type SpatialMeasurements } from '@/gamepad/spatial';
 import { InputOwnerRuntime, type RuntimeStopReason } from '@/bridge/inputOwnerRuntime';
 import { withGamepadActivation } from '@/gamepad/activationEvidence';
-import { GAMEPAD_DROPDOWN_MENU, isGamepadFocusCandidate, openGamepadDropdown, topGamepadModal } from '@/gamepad/controlScope';
+import { GAMEPAD_DROPDOWN_MENU, gamepadTargetInCurrentLayer, isGamepadFocusCandidate, openGamepadDropdown, topGamepadModal } from '@/gamepad/controlScope';
 
 export interface GamepadEngineOptions {
   router: Router;
@@ -1376,10 +1376,21 @@ function adjustSlider(delta: number) {
       v = base + (delta > 0 ? Math.floor(index) + delta : Math.ceil(index) + delta) * step;
     }
     v = Math.max(min, Math.min(max, v));
+    const power = captureKeyFeedbackPower();
     inp.value = String(v);
+    const proposed = inp.valueAsNumber;
     inp.dispatchEvent(new Event('input', { bubbles: true }));
-    if (v !== original) sendKeyFeedback(v > original ? 'SliderUp' : 'SliderDown', inp);
-    else sendKeyFeedback('FailedNav', inp);
+    // A synchronous input handler can retire the draft or hand focus to a new layer.
+    const stillEditing = sliderEditMode === inp;
+    if (!stillEditing || document.activeElement !== inp || !isGamepadFocusCandidate(inp) || !gamepadTargetInCurrentLayer(inp)) {
+      // Vue can batch the step and cancel into an unchanged model prop.
+      if ((stillEditing || !sliderEditMode) && inp.isConnected && inp.valueAsNumber === proposed) inp.value = String(original);
+      if (stillEditing) cancelPerformanceSliderEdit();
+      return;
+    }
+    const accepted = inp.valueAsNumber;
+    if (accepted !== original) sendKeyFeedback(accepted > original ? 'SliderUp' : 'SliderDown', inp, power);
+    else if (proposed === original) sendKeyFeedback('FailedNav', inp, power);
     // 不立即 dispatch change；按 A 应用并退出滑块编辑模式。
   }
 }

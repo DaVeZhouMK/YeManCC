@@ -128,8 +128,8 @@ try {
     cases.push({ height, path: 'an armed range cannot bypass an open dropdown or consume its first B' });
 
     const cover = page.locator('#direction-cover button');
-    async function addCover(onFocusSelector) {
-      await page.evaluate(onFocusSelector => {
+    async function addCover(selector, event = 'focus') {
+      await page.evaluate(({ selector, event }) => {
         const add = () => {
           const layer = document.createElement('div');
           layer.id = 'direction-cover';
@@ -138,9 +138,9 @@ try {
           const button = document.createElement('button');
           button.textContent = 'Cover'; layer.append(button); document.body.append(layer);
         };
-        if (onFocusSelector) document.querySelector(onFocusSelector).addEventListener('focus', add, { once: true, capture: true });
+        if (selector) document.querySelector(selector).addEventListener(event, add, { once: true, capture: true });
         else add();
-      }, onFocusSelector);
+      }, { selector, event });
     }
     const uncover = () => page.locator('#direction-cover').evaluate(el => el.remove());
     await selected.focus();
@@ -222,6 +222,43 @@ try {
     assert.equal(await preset.inputValue(), original);
     assert.equal(await writes(), priorWrites, 'An interrupted edit cannot save a preset');
     cases.push({ height, path: 'an armed range cannot step, sound, consume A or B, or save from under a new modal' });
+
+    // Put the layer handoff inside the real range's synchronous input dispatch,
+    // after initial admission but before the engine can send a slider cue.
+    for (const action of ['nav-right', 'slider-increase']) {
+      await preset.focus();
+      assert.deepEqual(await input('confirm'), cue('DefaultOk'));
+      await addCover('input[aria-label="数据预设"]', 'input');
+      assert.deepEqual(await input(action), [], 'A step covered during input cannot send a slider cue');
+      await cover.waitFor();
+      assert.equal(await preset.inputValue(), original, 'The retired step must restore the draft');
+      await uncover();
+    }
+    await preset.focus();
+    assert.deepEqual(await input('confirm'), cue('DefaultOk'));
+    await preset.evaluate(el => el.addEventListener('input', () => {
+      const panel = el.closest('[data-gp-slider-draft]');
+      // A context owner drops its draft before sending this notification.
+      el.dispatchEvent(new CustomEvent('gp:slider-edit-cancel', { bubbles: true }));
+      panel.dispatchEvent(new CustomEvent('gp:slider-edit-invalidated', { bubbles: true }));
+    }, { once: true }));
+    assert.deepEqual(await input('nav-right'), [], 'A draft invalidated during input cannot make a step cue');
+    assert.equal(await preset.inputValue(), original);
+    assert.deepEqual(await input('slider-increase'), [], 'The next trigger does not rearm the invalidated draft');
+    assert.deepEqual(await input('confirm'), cue('DefaultOk'));
+    await preset.evaluate(el => {
+      const old = el.value;
+      el.addEventListener('input', () => { el.value = old; }, { once: true, capture: true });
+    });
+    assert.deepEqual(await input('nav-right'), [], 'A reverted step is neither a slider cue nor a boundary cue');
+    assert.equal(await preset.inputValue(), original);
+    assert.deepEqual(await input('nav-left'), cue('FailedNav'), 'A genuine boundary keeps its existing cue');
+    assert.deepEqual(await input('nav-right'), cue('SliderUp'), 'A fresh accepted step still sounds');
+    assert.deepEqual(await input('nav-left'), cue('SliderDown'), 'The new live draft uses the actual downward step');
+    assert.deepEqual(await input('back'), []);
+    assert.equal(await preset.inputValue(), original);
+    assert.equal(await writes(), priorWrites, 'Rejection and cancellation do not save a preset');
+    cases.push({ height, path: 'horizontal and trigger feedback recheck the step after synchronous input callbacks' });
 
     const appearance = modal.locator('[data-settings-section="appearance"]');
     const contrast = modal.getByRole('slider', { name: '文字对比度/饱和度', exact: true });
