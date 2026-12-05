@@ -664,12 +664,65 @@ static void desktopSpeedCases(){
  }
 }
 
+static void joySpeedCases(){
+ using Clock=std::chrono::steady_clock;
+ using namespace std::chrono_literals;
+ for(const auto mode:{Mode::Auto,Mode::On}){
+  enum Phase{Overlay,Desktop,IdentityPending,Game};
+  std::atomic<Phase> phase{Overlay};
+  std::promise<void> paused,enabled,game;
+  auto pausedSignal=paused.get_future(),enabledSignal=enabled.get_future(),gameSignal=game.get_future();
+  std::atomic<int> opens{0},closes{0};
+  std::atomic<bool> pendingSeen{false};
+  auto edge=Clock::now();
+  auto elapsed=0ms;
+  Runtime runtime;
+  runtime.start({[&]{
+     Context c;c.window=1;c.compatibilityDesktop=true;
+     const auto current=phase.load();
+     c.ymcc=current==Overlay;c.foregroundPending=current==IdentityPending;
+     c.identityKnown=c.classificationKnown=current==Desktop||current==Game;
+     c.desktop=current==Desktop;c.game=current==Game;
+     if(c.foregroundPending)pendingSeen=true;
+     return c;
+    },[&](bool on,const auto& stillValid){
+     if(on&&stillValid()){
+      if(++opens==1)elapsed=std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now()-edge);
+     }else if(!on)++closes;
+     return Json{{"ok",true},{"on",on},{"stateKnown",true},{"controlAllowed",true},{"backend","joyxoff"}};
+    },[]{return Json{{"ok",true},{"on",false}};},[&](const Json& state){
+     if(state.value("on",false)&&phase.load()==Desktop)enabled.set_value();
+     if(state.value("scene",std::string{})=="ymcc")paused.set_value();
+     if(state.value("scene",std::string{})=="game"&&!state.value("on",false))game.set_value();
+    },[](const Json& state){return state.value("on",false);}},mode);
+  need(pausedSignal.wait_for(2s)==std::future_status::ready,"joy-speed-yields-to-ymcc");
+  if(mode==Mode::Auto){
+   phase=IdentityPending;runtime.foregroundChanged();
+   need(until([&]{return pendingSeen.load();})&&opens==0,"joy-speed-does-not-cold-start-on-pending-auto-identity");
+  }
+  edge=Clock::now();phase=Desktop;runtime.foregroundChanged();
+  need(enabledSignal.wait_for(2s)==std::future_status::ready,"joy-speed-starts-after-confirmed-desktop");
+  need(elapsed<175ms,"joy-speed-start-must-not-debounce");
+  if(mode==Mode::Auto){
+   pendingSeen=false;const auto oldCloses=closes.load();phase=IdentityPending;runtime.foregroundChanged();
+   need(until([&]{return pendingSeen.load();})&&closes==oldCloses,"joy-speed-keeps-running-on-pending-auto-identity");
+   phase=Game;runtime.foregroundChanged();
+   need(gameSignal.wait_for(2s)==std::future_status::ready&&closes==oldCloses+1,"joy-speed-yields-to-confirmed-auto-game");
+  }
+  runtime.stop();
+ }
+}
+
 int main(int argc,char** argv){try{
  if(argc!=1){
   if(argc!=3||std::string(argv[1])!="--selected")throw std::runtime_error("unknown-mouse-policy-selection");
   const std::string selection=argv[2],prefix="release-retry:";
   if(selection=="desktop-speed"){
    desktopSpeedCases();
+   std::cout<<Json{{"status","PASS"},{"cases",cases},{"selection",selection},{"hardware","NOT_TOUCHED"}}.dump();return 0;
+  }
+  if(selection=="joy-speed"){
+   joySpeedCases();
    std::cout<<Json{{"status","PASS"},{"cases",cases},{"selection",selection},{"hardware","NOT_TOUCHED"}}.dump();return 0;
   }
   if(selection=="isolation-stop"){
@@ -802,16 +855,15 @@ int main(int argc,char** argv){try{
  move(desktop);need(until(on),"leaving-sd-restores-selected-manual-mode");
  runtime.set(Mode::Off);move(desktop);runtime.set(Mode::Auto);move(unknown);need(until([&]{return !on()&&runtime.state().value("scene",std::string{})=="unknown";}),"unknown-foreground-disables");
  // A same-HWND/PID identity change invalidates an old instance.
- auto recycled=desktop;recycled.created=999;move(desktop);move(recycled);need(until(on),"fresh-desktop-instance-qualifies-after-debounce");
+ auto recycled=desktop;recycled.created=999;move(desktop);move(recycled);need(until(on),"fresh-desktop-instance-qualifies");
  // Off failure must remain visible and must never appear as a confirmed stop.
  {std::lock_guard lock(io);failStop=true;}
  const auto failed=runtime.set(Mode::Off);need(!failed.value("ok",true)&&failed.value("on",false),"failed-close-remains-on-with-error");
  {std::lock_guard lock(io);failStop=false;}
  runtime.set(Mode::Off);need(!on(),"explicit-retry-settles-provider");
  move(desktop);runtime.set(Mode::Off);
- auto older=std::async(std::launch::async,[&]{return runtime.set(Mode::Auto);});
- std::this_thread::sleep_for(std::chrono::milliseconds(25));
- const auto newer=runtime.set(Mode::Off);const auto late=older.get();
+ const auto older=runtime.request(Mode::Auto);
+ const auto newer=runtime.set(Mode::Off);const auto late=runtime.wait(Mode::Auto,older);
  need(newer.value("mode",std::string{})=="off"&&!on(),"newer-explicit-off-wins-over-auto");
  need(late.value("mode",std::string{})=="off"&&late.value("superseded",false),"old-response-cannot-relabel-newer-mode");need(runtime.records().size()>8,"native-transition-history-recorded");runtime.stop();need(!events.empty(),"native-consumer-publishes-receipts");
  semiStaticOffCases();requestRegression::run();

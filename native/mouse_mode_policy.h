@@ -359,7 +359,7 @@ class Runtime {
    if(releasePending&&retryNow()<releaseDue){std::lock_guard lock(mx);settled=rev;cv.notify_all();continue;}
    if(!refresh&&!first&&!focusRetry&&context==previous&&m==priorMode&&!releasePending&&!migrationPending){std::lock_guard lock(mx);settled=rev;cv.notify_all();continue;}
    first=false;focusRetry=false;previous=context;priorMode=m;
-   // Only enable after the same desktop identity remains stable. Off is immediate.
+   // Use the current classification; revalidate ownership at provider IO.
    const auto d=decide(m,context);
    // A new unresolved HWND cannot extend the spent Auto grace. The stop
    // still re-observes its owner and cancels if an allowed desktop arrives.
@@ -409,9 +409,6 @@ class Runtime {
     continue;
    }
    confirmedState=Json::object();
-   // YMCC prepares its lease asynchronously and fences output at the claim.
-   // Do not debounce either half of that operation on the policy worker.
-   if(d.on&&m!=Mode::Off&&!context.desktopOnly){std::unique_lock lock(mx);if(cv.wait_for(lock,std::chrono::milliseconds(180),[&]{return stopping.load()||revision.load()!=rev||!focusFresh();})){first=true;continue;}}
    const auto revisionCurrent=[&]{return !stopping.load()&&revision.load()==rev&&selected.load()==m&&focusFresh();};
    bool explicitOffFocusChanged=false;
    const auto current=[&](Context* latest=nullptr){
