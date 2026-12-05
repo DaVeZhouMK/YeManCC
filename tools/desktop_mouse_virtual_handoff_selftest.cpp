@@ -1047,6 +1047,64 @@ static void testAutoForeground(bool joy,bool exclusive=true){
         "confirmed game overrides pending foreground immediately for either backend");
     worker.stop();
 }
+static void testAutoPendingInputFlow(bool joy){
+    enum Phase { Explorer, ResolvingGame, Game, ExplorerAfterGame };
+    std::atomic<Phase> phase{Explorer};
+    std::atomic<bool> active{false};
+    std::atomic<unsigned> pendingReads{0},pendingTurnsCompleted{0},starts{0},stops{0},offAttempts{0},offWhilePending{0};
+    std::atomic<unsigned> offered{0},forwarded{0};
+    Runtime worker;
+    Deps deps;
+    deps.observe=[&]{
+        Context c;
+        c.desktopOnly=!joy;c.exclusiveDesktop=!joy;c.exclusiveInput=joy?0:2;c.exclusiveSource=joy?0:91;
+        c.rulesEpoch=c.desktopBoundary=c.desktopSafety=c.desktopDeckToken=1;
+        const auto p=phase.load();
+        const bool gameWindow=p==ResolvingGame||p==Game;
+        c.pid=gameWindow?20:10;c.window=gameWindow?200:100;c.desktopFocusEpoch=p+1;
+        // The same game remains selected even after Explorer regains focus.
+        c.gameTargetPid=20;c.foregroundPending=p==ResolvingGame;
+        c.identityKnown=c.classificationKnown=!c.foregroundPending;
+        c.game=p==Game;c.desktop=c.explorer=!gameWindow;
+        if(c.identityKnown){c.created=c.pid;c.foregroundImage=gameWindow?"title.exe":"explorer.exe";}
+        if(c.foregroundPending)++pendingReads;
+        return c;
+    };
+    deps.apply=[&](bool on,const auto& valid){
+        if(!on){++offAttempts;if(phase==ResolvingGame)++offWhilePending;}
+        const bool current=valid();
+        if(current){active=on;if(on)++starts;else ++stops;}
+        return Json{{"ok",current},{"on",active.load()},{"stateKnown",true},{"controlAllowed",true},
+            {"provider","ymcc"},{"backend",joy?"joyxoff":"ymcc"}};
+    };
+    deps.retainConfirmedState=[](const Json&){return true;};
+    if(!joy)deps.desktopSample=[&]{if(active)forwarded=offered.load();};
+    deps.desktopDeadline=[&]{
+        pendingTurnsCompleted=pendingReads.load();
+        return std::chrono::steady_clock::time_point::max();
+    };
+    worker.start(std::move(deps),Mode::Auto);
+    need(until([&]{return worker.state().value("on",false);})&&starts==1,"Auto confirms desktop before pending input flow");
+    phase=ResolvingGame;worker.foregroundChanged();
+    need(until([&]{return pendingTurnsCompleted>0;}),"game window is first handled without identity");
+    if(!joy){
+        for(unsigned next=1;next<=4;++next){
+            offered=next;worker.desktopSampleReady();
+            need(until([&]{return forwarded==next;}),"pending foreground does not starve the YMCC sample pump");
+        }
+    }else{
+        // Let the original bounded identity grace elapse while JoyXoff is active.
+        need(until([&]{return pendingTurnsCompleted>1;}),"JoyXoff handles unresolved foreground again without another WinEvent");
+    }
+    need(active&&starts==1&&offAttempts==0&&offWhilePending==0,"unresolved game identity leaves the active provider alone");
+    phase=Game;worker.desktopProviderAvailable(); // classifier completion, not a new foreground event
+    need(until([&]{return worker.state().value("policyReason",std::string{})=="game_foreground";})&&
+        offAttempts==1&&stops==1&&!active,"same-window game confirmation returns the controller once");
+    phase=ExplorerAfterGame;worker.foregroundChanged();
+    need(until([&]{const auto state=worker.state();return state.value("foregroundWindow",std::string{})=="100"&&state.value("on",false);})&&
+        active&&starts==2&&stops==1&&offWhilePending==0,"Explorer reacquires while the confirmed game remains selected");
+    worker.stop();
+}
 static void testFocusEventStillFencesEnable(){
     Context desktop;desktop.window=1;desktop.identityKnown=desktop.classificationKnown=desktop.desktop=true;
     std::atomic<unsigned> attempts{0},starts{0},rejected{0};
@@ -2268,5 +2326,6 @@ int main(){try{
     testExclusiveModeReadbackRace(false,true);
     testExplicitOffDuringFocusChurn(false);testExplicitOffDuringFocusChurn(true);
     testAutoForeground(false);testAutoForeground(true);testAutoForeground(true,false);
+    testAutoPendingInputFlow(false);testAutoPendingInputFlow(true);
     std::cout<<json{{"status","PASS"},{"checks",checks},{"hardware","NOT_TOUCHED"}}.dump()<<'\n';return 0;
 }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}}
