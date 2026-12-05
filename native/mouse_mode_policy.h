@@ -92,7 +92,8 @@ struct Context {
 };
 struct Decision {bool on=false;const char* scene="unknown";const char* reason="foreground_unconfirmed";};
 inline bool awaitForeground(Mode m,const Context& c){
- return m==Mode::Auto&&!c.desktopOnly&&c.foregroundPending&&c.exclusiveInput>=0&&!c.virtualController&&!c.steam&&!c.ymcc&&c.powerReady&&
+ return m==Mode::Auto&&!c.desktopOnly&&(c.foregroundPending||(!c.window&&!c.identityKnown))&&
+  c.exclusiveInput>=0&&!c.virtualController&&!c.steam&&!c.ymcc&&c.powerReady&&
   !c.physicalDeck&&c.desktopDeckKnown&&!c.game&&!c.gameRunning&&!c.emulator&&!c.gameLibrary;
 }
 inline bool confirmedForegroundPlatform(const Context& c){return c.identityKnown&&!c.explorer&&c.gameLibrary;}
@@ -213,7 +214,6 @@ struct Deps {
  std::function<void()> desktopSample;
  std::function<std::chrono::steady_clock::time_point()> desktopDeadline;
  std::function<FocusRebind(const Context&,const std::function<bool()>&)> desktopFocus{};
- std::function<bool(const Context&)> desktopFocusGap{};
  std::function<std::uint64_t()> desktopProofClock{};
 };
 class Runtime {
@@ -252,7 +252,6 @@ class Runtime {
   const auto retryNow=[&]{return deps.now?deps.now():std::chrono::steady_clock::now();};
   const auto clearRelease=[&]{releasePending=false;releaseDelay=ReleaseRetryInitialMs;releaseReceipt=Json::object();};
    const auto clearMigration=[&]{migrationRetries=0;migrationDue={};};
-  std::chrono::steady_clock::time_point unknownSince{};
    auto focusDue=std::chrono::steady_clock::time_point::max();bool focusExpired=false;
   auto nextPeriodic=std::chrono::steady_clock::now()+std::chrono::seconds(1);
   while(!stopping.load()){
@@ -299,30 +298,11 @@ class Runtime {
     // events cannot renew the grace, and a provider switch cannot inherit it.
     const bool waitingForForeground=awaitForeground(m,context);
     if(waitingForForeground){
-     unknownSince={};
      const auto now=std::chrono::steady_clock::now();
      if(focusDue==std::chrono::steady_clock::time_point::max())focusDue=now+std::chrono::milliseconds(ForegroundTransientGraceMs);
      focusExpired=now>=focusDue;
      if(!focusExpired&&!forced.load())continue;
     }else {focusDue=std::chrono::steady_clock::time_point::max();focusExpired=false;}
-   // Legacy providers retain their existing activation grace. YMCC can use it
-   // only after retiring output, to avoid clearing the pointer continuation.
-     const bool nullForeground=m==Mode::Auto&&!context.desktopOnly&&!context.foregroundPending&&!context.window&&!context.virtualController&&!context.steam&&!context.ymcc&&
-      context.exclusiveInput>=0&&
-      context.powerReady&&!context.game&&!context.gameRunning&&(!first||focusRetry);
-   const bool retiredDesktop=nullForeground&&context.desktopOnly&&!context.ymcc&&context.powerReady&&
-     !context.physicalDeck&&context.desktopDeckKnown&&!context.gameRunning&&!context.game&&
-     !guard&&!forced.load()&&(focusRetry||confirmedState.value("on",false))&&confirmedState.value("backend",std::string{})=="ymcc"&&
-     deps.desktopFocusGap&&deps.desktopFocusGap(previous);
-   if(nullForeground&&(!context.desktopOnly||retiredDesktop)){
-    const auto now=std::chrono::steady_clock::now();
-    if(unknownSince==std::chrono::steady_clock::time_point{})unknownSince=now;
-    const auto elapsed=std::chrono::duration_cast<std::chrono::milliseconds>(now-unknownSince).count();
-    if(elapsed<ForegroundTransientGraceMs){
-     std::unique_lock lock(mx);cv.wait_for(lock,std::chrono::milliseconds(ForegroundTransientGraceMs-elapsed),[&]{return stopping.load()||revision.load()!=rev||dirty;});
-     dirty=true;continue;
-    }
-   }else unknownSince={};
    // A foreground read replaces cached evidence. Reconcile a changed or unknown
    // provider state; the read itself never becomes periodic backend probing.
    if(backendEpoch.load()!=confirmedStateEpoch){

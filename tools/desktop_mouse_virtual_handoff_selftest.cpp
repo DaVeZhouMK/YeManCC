@@ -1284,7 +1284,7 @@ static void testForegroundRetryWakesBeforeRelease(bool joy,bool recovered,bool g
     }
     worker.stop();
 }
-static void testRunningJoyDuringUnresolvedFocus(int confirmed){
+static void testRunningJoyDuringUnresolvedFocus(int confirmed,bool noWindow=false){
     using namespace std::chrono;
     Context desktop;
     desktop.window=1;desktop.pid=2;desktop.created=3;desktop.identityKnown=desktop.classificationKnown=desktop.desktop=true;
@@ -1301,9 +1301,9 @@ static void testRunningJoyDuringUnresolvedFocus(int confirmed){
             if(confirmed==2){context.ymcc=true;return context;}
         }
         const auto read=++pendingReads;
-        context.window=100+read;context.pid=200+read;context.desktopFocusEpoch=read;
+        context.window=noWindow?0:100+read;context.pid=noWindow?0:200+read;context.desktopFocusEpoch=noWindow?1:read;
         context.identityKnown=context.classificationKnown=context.desktop=false;
-        context.foregroundPending=true;
+        context.foregroundPending=!noWindow;
         return context;
     };
     deps.apply=[&](bool on,const auto& valid){
@@ -1327,6 +1327,34 @@ static void testRunningJoyDuringUnresolvedFocus(int confirmed){
     const char* reason=confirmed==1?"game_foreground":confirmed==2?"ymcc_foreground_paused":"manual_off";
     need(until([&]{return worker.state().value("policyReason",std::string{})==reason;})&&stops==1&&
         !worker.state().value("on",true),"a real boundary stops JoyXoff once after unresolved focus");
+    worker.stop();
+}
+static void testJoyPhysicalDeckWithoutForeground(){
+    Context desktop;
+    desktop.window=1;desktop.pid=2;desktop.created=3;desktop.identityKnown=desktop.desktop=true;
+    std::atomic<bool> deck{false};
+    std::atomic<unsigned> deckReads{0},readsAtStop{0},starts{0},stops{0};
+    Runtime worker;
+    Deps deps;
+    deps.observe=[&]{
+        if(!deck)return desktop;
+        ++deckReads;
+        Context blocked;blocked.physicalDeck=true;return blocked;
+    };
+    deps.apply=[&](bool on,const auto& valid){
+        if(!on&&!readsAtStop)readsAtStop=deckReads.load();
+        const bool ok=valid();
+        if(ok)++(on?starts:stops);
+        return Json{{"ok",ok},{"on",starts.load()>stops.load()},{"stateKnown",true},{"controlAllowed",true},
+            {"provider","ymcc"},{"backend","joyxoff"}};
+    };
+    deps.retainConfirmedState=[](const Json&){return true;};
+    worker.start(std::move(deps),Mode::Auto);
+    need(until([&]{return worker.state().value("on",false);})&&starts==1,"JoyXoff running before the physical device exclusion");
+    deck=true;worker.foregroundChanged();
+    need(until([&]{return worker.state().value("policyReason",std::string{})=="physical_steamdeck";})&&stops==1,
+        "known physical Steam Deck stops JoyXoff with no foreground");
+    need(readsAtStop==2,"known physical exclusion uses first observation and pre-action validation without a foreground wait");
     worker.stop();
 }
 static void testJoyModeReadbackRace(bool beforeApply,bool newerOff){
@@ -2398,6 +2426,8 @@ int main(){try{
         testForegroundRetryWakesBeforeRelease(joy,true,true,Mode::On);
     }
     for(int confirmed:{0,1,2})testRunningJoyDuringUnresolvedFocus(confirmed);
+    for(int confirmed:{0,1,2})testRunningJoyDuringUnresolvedFocus(confirmed,true);
+    testJoyPhysicalDeckWithoutForeground();
     testJoyModeReadbackRace(false,false);
     testJoyModeReadbackRace(true,false);
     testJoyModeReadbackRace(false,true);
