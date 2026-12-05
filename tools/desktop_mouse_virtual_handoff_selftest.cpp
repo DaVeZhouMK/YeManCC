@@ -30,9 +30,11 @@ static std::atomic<bool> ymccEmitting{false},returnedWhileEmitting{false},keptFa
 static bool steamDeckBlocked=false,g_desktopMouseOwnsJoyHandoff=false;
 static bool mouseModeSteamDeckBlocked(){return steamDeckBlocked;}
 static void (*afterDisarm)()=nullptr;
+static void (*afterNativeReturn)(bool)=nullptr;
 static bool desktopMouseDisarm(){ymccEmitting=false;if(afterDisarm)afterDisarm();if(failUp.load())return false;ymccHeld=false;return true;}
 static void nativeDesktopMouseReturn(bool keepFailure=false){
     returnedWhileEmitting=ymccEmitting.load();keptFailureOnReturn=keepFailure;++observedReturns;
+    if(afterNativeReturn)afterNativeReturn(keepFailure);
 }
 static bool retireLegacyGamebarMouse(){return true;}
 static const char* JOYXOFF_EXE="test leaf";
@@ -69,6 +71,18 @@ struct NativeDesktopMouseRequest {
 };
 struct HidHidePhysicalIdentity {std::string deviceInstanceId,baseContainerDeviceInstanceId;};
 struct NativeForegroundRefreshTarget {HidHidePhysicalIdentity source;bool xusb=false;};
+struct HidHideVisibilitySnapshot {
+    bool valid=true,cloaking=true;
+    std::string inverseRaw="off";
+    std::vector<std::wstring> applications{L"YMCC.exe",L"JoyXoff.exe"},hidden{L"HID",L"XUSB"};
+};
+namespace ymcc::nativeRefreshWriter {enum class VisibilityPathPhase {MayHaveIssued};}
+struct TestVisibilityJournal {
+    struct Path {ymcc::nativeRefreshWriter::VisibilityPathPhase phase;std::string instanceId;};
+    struct Visibility {std::vector<Path> paths;};
+    std::optional<Visibility> nativeVisibility;
+    const TestVisibilityJournal* record()const{return this;}
+};
 namespace ymcc::nativeForeground {
 enum class Profile {Gpd,Msi};
 static bool nativeRootPortCycleAllowed(Profile,const std::string&){return false;}
@@ -89,18 +103,20 @@ struct MsiNativeForegroundLease {
     std::uint64_t desktopRefreshProofDeadline=0;
     unsigned desktopRefreshProofRetries=0;
     ymcc::nativeForeground::Profile profile=ymcc::nativeForeground::Profile::Gpd;
+    bool coldReturnCycle=false,postHideCycle=false,active=false,restorePending=false,configurationReturned=false;
+    bool cloakChanged=false,diagnosticSelectedPathsComplete=false,cycleIssued=false,virtualContinuationEnded=false,refreshFailed=false;
+    std::uint64_t power=2,suspendSerial=0,refreshAttemptEdge=0;
+    std::vector<std::string> pendingGameSources,deferredVirtualWork;
+    std::string retiredNativeWriterAttempt;
+    HidHideVisibilitySnapshot before,diagnosticReturnConfiguration;
+    std::optional<TestVisibilityJournal> nativeVisibilitySession;
 } g_msiNativeForegroundLease;
 static auto nativeForegroundProfile(){return ymcc::nativeForeground::Profile::Gpd;}
 static std::atomic<std::uint64_t> g_msiNativeForegroundEdge{1};
 static std::atomic<std::uint64_t> g_desktopRefreshProofDue{0};
-static bool g_msiNativeForegroundCyclePending=false,g_inputReady=true,g_msiNativeForegroundPowerHold=false;
+static std::atomic<bool> g_msiNativeForegroundCyclePending{false},g_msiNativeForegroundPowerHold{false},g_inputReady{true};
 static std::atomic<std::shared_ptr<const NativeDesktopMouseRequest>> g_nativeDesktopMouseRequest,g_nativeDesktopMouseRefreshed;
 static bool nativeDesktopMouseSupported(){return true;}
-struct HidHideVisibilitySnapshot {
-    bool valid=true,cloaking=true;
-    std::string inverseRaw="off";
-    std::vector<std::wstring> applications{L"YMCC.exe",L"JoyXoff.exe"},hidden{L"HID",L"XUSB"};
-};
 static HidHideVisibilitySnapshot observedConfig;
 static bool snapshotOk=true,ownerCurrent=true,retireDuringSnapshot=false,topologyComplete=true,sourceFailed=false;
 static unsigned lateNotices=0;
@@ -191,7 +207,7 @@ static bool msiNativeForegroundDurableHide(const HidHidePhysicalIdentity& source
 static bool msiNativeForegroundBeforeHideDispatch(const std::string& path){lateActions.push_back("mark:"+path);return markOk;}
 static bool msiNativeForegroundVisibility(const std::wstring& path,bool hide){
     lateActions.push_back(std::string(hide?"hide:":"unhide:")+W2U(path));
-    if(hideOk)observedConfig.hidden.push_back(path);
+    if(hideOk){if(hide)observedConfig.hidden.push_back(path);else std::erase(observedConfig.hidden,path);}
     return hideOk;
 }
 static bool inputHostQueueLifecycleWork(const char* reason){lateActions.push_back(std::string("queue:")+reason);return queueOk;}
@@ -252,6 +268,31 @@ static bool nativeDesktopMouseSameRoute(DWORD slot,unsigned identity,std::uint64
 }
 #include "desktop_mouse_virtual_handoff_consumer.inc"
 
+// Ports for the real restore routine. Keep a live helper to check visibility
+// settlement independently of its physical endpoint refresh.
+static void controllerIsolationHidWithdrawPermit(){}
+static bool msiColdReturnCleanupLocked(const char*){throw std::runtime_error("unexpected cold return");}
+static bool msiPostHideCleanupLocked(const char*){throw std::runtime_error("unexpected post-hide return");}
+static std::atomic<std::uint64_t> g_sharedPowerSuspendSerial{0},g_desktopReturnRetryDue{0};
+enum class PowerLifecycle {Ready};
+static std::atomic<PowerLifecycle> g_powerLifecycle{PowerLifecycle::Ready};
+static bool g_msiNativeForegroundWatchGameSources=false,g_inputHostProcess=false,g_inputHostReleaseQuarantined=false;
+static struct {bool active=false;} g_hidHideVisibilityJournal;
+static bool msiNativeForegroundCloak(bool cloaking){observedConfig.cloaking=cloaking;return true;}
+static HidHideVisibilitySnapshot msiNativeForegroundConfigurationEvidence(const HidHideVisibilitySnapshot& returned,
+    const std::vector<std::wstring>&,bool,const std::vector<std::wstring>&){return returned;}
+static unsigned configurationSettlements=0;
+static bool msiNativeForegroundDurableReturn(const HidHideVisibilitySnapshot& returned){
+    if(returned.hidden!=std::vector<std::wstring>{L"FOREIGN"})return false;
+    ++configurationSettlements;return true;
+}
+static void msiNativeForegroundClearLeaseLocked(){g_msiNativeForegroundLease={};}
+static bool msiNativeForegroundGpdVirtualIntentCurrentLocked(){return false;}
+static bool msiNativeForegroundGpdTerminalGameWriterReturnedLocked(){return false;}
+static bool inputHostRuntimeRecoveryNativeWriterMayReturnLocked(const std::string&){return false;}
+static std::atomic<bool> g_msiNativeForegroundWorkPowerDeferred{false};
+#include "desktop_mouse_physical_return.inc"
+
 static int checks=0;
 static void need(bool value,const char* label){if(!value)throw std::runtime_error(label);++checks;}
 static void testNativeStopReturnsWithPendingUp(){
@@ -267,6 +308,40 @@ static void testNativeStopReturnsWithPendingUp(){
             "normal return preserves the failure fence and exit clears it without touching JoyXoff");
         failUp=false;ymccHeld=false;joyRunning=false;
     }
+}
+static void testQueuedPhysicalReturnWithPendingUp(){
+    using R=NativeDesktopMouseRequest;
+    const auto initialQueued=queued,initialReads=configReads,initialWakes=desktopProofWakes;
+    const auto initialEdge=g_msiNativeForegroundEdge.load();
+    afterNativeReturn=queuePhysicalReturn;
+    for(const bool sourceFailure:{false,true}){
+        auto claim=std::make_shared<R>();claim->input=R::kOutputClaimed;claim->visibilityStarted=true;
+        g_nativeDesktopMouseRequest=claim;g_nativeDesktopMouseRefreshed=claim;
+        auto& lease=g_msiNativeForegroundLease;lease={};lease.active=true;lease.desktopMouse=claim;
+        lease.owned={L"HID",L"XUSB"};observedConfig.hidden={L"HID",L"XUSB",L"FOREIGN"};
+        g_msiNativeForegroundCyclePending=true;lateActions.clear();refreshedTargets.clear();
+        const auto beforeQueue=queued,beforeReads=configReads,beforeSettle=configurationSettlements;
+        failUp=ymccEmitting=ymccHeld=true;
+        need(!applyPhysicalReturn("fixture",false,sourceFailure)&&
+            claim->input==(sourceFailure?ExclusiveInputStopping:ExclusiveInputYielding)&&
+            lateActions.empty()&&configReads==beforeReads,
+            "restore never touches visibility until the claimed provider has disarmed");
+        need(!desktopMouseStopAndReturn(true)&&ymccHeld&&!ymccEmitting&&claim->input==-1&&queued==beforeQueue+1,
+            "provider disarm queues physical return with synthetic Up still owed");
+        need((g_nativeDesktopMouseRequest.load()==claim)==sourceFailure,
+            "source fault keeps only its retired failure fence; ordinary focus yield withdraws the request");
+        need(!applyPhysicalReturn("queued fixture")&&lease.configurationReturned&&
+            configurationSettlements==beforeSettle+1&&configReads==beforeReads+3&&
+            observedConfig.hidden==std::vector<std::wstring>{L"FOREIGN"}&&
+            lateActions==std::vector<std::string>({"unhide:HID","unhide:XUSB"}),
+            "queued return reads back only this controller's configuration even while Up is owed");
+        need(ymccHeld&&!g_nativeDesktopMouseRefreshed.load()&&lease.active&&refreshedTargets.empty(),
+            "configuration settlement is not physical refresh or successful synthetic release");
+    }
+    afterNativeReturn=nullptr;queued=initialQueued;ymccHeld=failUp=false;
+    configReads=initialReads;desktopProofWakes=initialWakes;g_msiNativeForegroundEdge=initialEdge;
+    g_nativeDesktopMouseRequest={};g_msiNativeForegroundLease={};g_msiNativeForegroundCyclePending=false;
+    observedConfig={};lateActions.clear();
 }
 static json mouseModeSteamDeckState(bool){return {{"provider","steam"}};}
 static json settleEnable(const std::string& backend,const std::shared_ptr<const NativeDesktopMouseRequest>& exclusiveClaim,
@@ -1716,6 +1791,7 @@ int main(){try{
     testJoyWithoutReceiptDuringPendingFocus(true,true);testJoyWithoutReceiptDuringPendingFocus(false,false);
     testJoyUnknownReadbackDuringPendingFocus(false);testJoyUnknownReadbackDuringPendingFocus(true);
     testNativeStopReturnsWithPendingUp();
+    testQueuedPhysicalReturnWithPendingUp();
     testStaleEnableReturnsWithPendingUp();
     for(bool up:{true,false})for(bool joy:{false,true})testPostApplyFocusReturn(up,joy);
     testFallbackReturnBoundaries();

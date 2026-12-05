@@ -25,6 +25,11 @@ const consumer=['ascii_lower','inputHostLifecycleWorkIsCleanup','inputHostDeferF
     'msiNativeForegroundWaitForLightDecision','msiNativeForegroundResumeAfterLightDecision']
     .map(name=>extract(isolation,name).code)).join('\n');
 const refreshDispatch=extract(isolation,'msiNativeForegroundHandleWork').code;
+const physicalReturn=[extract(isolation,'nativeDesktopMouseSetRequest').code,
+  extract(main,'nativeDesktopMouseFail').code,extract(main,'nativeDesktopMouseReturn').code,
+  extract(isolation,'msiNativeForegroundRestoreLocked').code]
+  .join('\n').replaceAll('msiNativeForegroundRestoreLocked(', 'applyPhysicalReturn(')
+  .replaceAll('nativeDesktopMouseReturn(', 'queuePhysicalReturn(');
 assert.match(refreshDispatch,/s\.attemptedEdge==facts\.edge\s*&&\s*\(!desktop \|\| s\.desktopMouse!=desktop \|\| !g_msiNativeForegroundSourceRetryNeeded \|\|\s*!nativeDesktopMouseRetryMissingSourceLocked\(\*desktop,GetTickCount64\(\)\)\)/);
 assert.match(refreshDispatch,/if\(s\.desktopMouse && candidates\.empty\(\)\)\s*nativeDesktopMouseScheduleMissingSourceRetryLocked\(/);
 const refresh=extract(isolation,'nativeForegroundRefreshLocked').code;
@@ -103,6 +108,7 @@ const results={};
 for(const [variant,flags] of [['Checked','/Od /RTC1 /MDd'],['Optimized','/O2 /MD']]){
   const dir=path.join(out,variant);fs.mkdirSync(dir,{recursive:true});
   fs.writeFileSync(path.join(dir,'desktop_mouse_virtual_handoff_consumer.inc'),consumer);
+  fs.writeFileSync(path.join(dir,'desktop_mouse_physical_return.inc'),physicalReturn);
   fs.writeFileSync(path.join(dir,'desktop_mouse_stale_enable.inc'),withdrawal);
   fs.writeFileSync(path.join(dir,'desktop_mouse_focus_identity_type.inc'),identity);
   fs.writeFileSync(path.join(dir,'desktop_mouse_focus_identity_consumer.inc'),identityConsumer);
