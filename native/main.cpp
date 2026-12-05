@@ -73191,13 +73191,6 @@ static ymcc::mousePolicy::Context mouseModeObserveForeground() {
     context=applyAutoOverrides(std::move(context),image,g_mouseAutoRules.load(std::memory_order_acquire)->overrides);
     GameContextRules rules;
     rules.observation=target?nativeGameDiscoveryStateName(target->discoveryState):"unavailable";
-    if(target&&target->generation&&(!desktopOnly||(target->qualificationObservedAt&&
-        target->discoveryState==NativeGameDiscoveryState::Complete))){
-        // A selected game can classify the foreground only after the async
-        // identity read: a reused PID alone must not stop ordinary input.
-        rules.targetPid=target->game.pid;rules.targetCreated=target->game.processCreated;
-        rules.targetPath=lower(target->game.path);
-    }
     // Focus never triggers disk IO on the mouse policy worker.
     static std::shared_ptr<const NativeGameRulesSnapshot> autoRules;
     static unsigned long long autoRulesEpoch=0;
@@ -73212,10 +73205,17 @@ static ymcc::mousePolicy::Context mouseModeObserveForeground() {
     if(autoRules&&autoRules->known)rules.rulesEpoch=autoRulesEpoch;
     if(!rules.rulesEpoch)rules.observation="rules-unavailable";
     const bool rulesCurrent=rules.rulesEpoch&&g_gameRulesEpoch.load(std::memory_order_acquire)==rules.rulesEpoch;
+    if(rulesCurrent&&target&&target->generation&&target->rulesEpoch==rules.rulesEpoch&&
+        target->qualificationObservedAt&&target->discoveryState==NativeGameDiscoveryState::Complete){
+        // The shared owner must qualify the game under current rules. The
+        // classifier then matches the asynchronously read PID, birth and path.
+        rules.targetPid=target->game.pid;rules.targetCreated=target->game.processCreated;
+        rules.targetPath=lower(target->game.path);
+    }
     rules.observationKnown=rulesCurrent&&(desktopScoped
         ? desktopMouseGameClear(target.get(),GetTickCount64(),rules.rulesEpoch,desktopPower.generation,context.desktopInventory)
         : target&&target->generation!=0&&target->rulesEpoch==rules.rulesEpoch&&target->discoveryState==NativeGameDiscoveryState::Complete);
-    const auto* knownAutoRules=autoRules&&autoRules->known&&(!desktopOnly||rulesCurrent)?autoRules.get():nullptr;
+    const auto* knownAutoRules=rulesCurrent?autoRules.get():nullptr;
     auto classified=classifyApplicationsBorrowed(context,image,rules,
         knownAutoRules?knownAutoRules->whitelist:rules.whitelist,
         knownAutoRules?knownAutoRules->configured:rules.configured);
@@ -73225,6 +73225,7 @@ static ymcc::mousePolicy::Context mouseModeObserveForeground() {
             (classified.classificationKnown&&!classified.game&&!classified.emulator&&!classified.gameLibrary);
     }
     if(GetForegroundWindow()!=reinterpret_cast<HWND>(context.window)||
+        (rulesCurrent&&rules.rulesEpoch!=g_gameRulesEpoch.load(std::memory_order_acquire))||
         (async&&(focusAtStart!=g_desktopMouseFocusEpoch.load(std::memory_order_acquire)||
          epochAtStart!=g_desktopMouseBoundary.load(std::memory_order_acquire)||
          desktopOnly!=g_desktopMouseBackendSelected.load(std::memory_order_acquire)||mode!=g_mousePolicy.current()))||

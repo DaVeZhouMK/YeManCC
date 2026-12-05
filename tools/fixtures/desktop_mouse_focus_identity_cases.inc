@@ -282,6 +282,42 @@ static void testBackgroundGameRoundTrip(){
     }
 }
 
+static void testGameQualificationAfterRuleChange(){
+    const auto originalRules=::g_gameRulesEpoch.load();
+    const auto revision=originalRules+1;
+    for(const bool builtIn:{false,true}){
+        g_desktopMouseBackendSelected=builtIn;g_mousePolicy.selected=Mode::Auto;
+        g_desktopMouseFocusIdentity.store({});simulatedLeaseState=2;readable=true;
+        foreground=&windowB;foregroundPid=19;foregroundBirth=500;
+        foregroundExplorer=false;foregroundImage="C:\\Games\\title.exe";
+        ++g_desktopMouseFocusEpoch;
+        ::g_gameRulesEpoch.store(revision);
+        GameObservation game{{19,500,L"C:\\Games\\title.exe"},9,100,NativeGameDiscoveryState::Complete};
+        const auto publish=[&]{g_gameValveObservation.store(std::make_shared<const GameObservation>(game));};
+        game.rulesEpoch=originalRules;publish();
+        need(mouseModeObserveForeground().foregroundPending&&g_mouseFocusReads.read,
+            "after a rule change both backends still read foreground identity asynchronously");
+        g_mouseFocusReads.finishRead()();
+        const auto old=mouseModeObserveForeground();
+        need(old.identityKnown&&!old.game&&!old.gameTargetPid&&decide(Mode::Auto,old).on,
+            "a previously qualified game from old rules cannot stop Auto");
+        game.rulesEpoch=revision;game.qualificationObservedAt=0;publish();
+        const auto unqualified=mouseModeObserveForeground();
+        need(!unqualified.game&&!unqualified.gameTargetPid&&decide(Mode::Auto,unqualified).on,
+            "a snapshot with revoked qualification cannot stop either backend");
+        game.qualificationObservedAt=101;game.discoveryState=NativeGameDiscoveryState::Pending;publish();
+        const auto pending=mouseModeObserveForeground();
+        need(!pending.game&&!pending.gameTargetPid&&decide(Mode::Auto,pending).on,
+            "a pending observation is not a game stop even when its process identity matches");
+        game.discoveryState=NativeGameDiscoveryState::Complete;publish();
+        const auto verified=mouseModeObserveForeground();
+        need(verified.game&&hasConfirmedFocusRelease(Mode::Auto,verified)&&!decide(Mode::Auto,verified).on&&
+            !g_mouseFocusReads.read,"current game qualification yields without another window event or identity read");
+    }
+    ::g_gameRulesEpoch.store(originalRules);
+    g_gameValveObservation.store({});
+}
+
 static void test(){
     const auto reset=[] {
         g_desktopMouseFocusEpoch=1;g_desktopMouseBoundary=1;g_desktopMouseFocusIdentity.store({});
@@ -390,6 +426,7 @@ static void test(){
     need(observe().identityKnown&&g_mousePolicy.wakes==3&&!g_mousePolicy.invalidations&&reads==2,
         "late Auto completion does not invalidate an already qualified On decision");
     testBackgroundGameRoundTrip();
+    testGameQualificationAfterRuleChange();
     testLateGamePublicationWithoutFocusEvent(false);
     testLateGamePublicationWithoutFocusEvent(true,true);
     testLateGamePublicationWithoutFocusEvent(true);
