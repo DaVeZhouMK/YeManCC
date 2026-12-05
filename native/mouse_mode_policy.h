@@ -116,9 +116,6 @@ inline bool sameConfirmedFocusRelease(Mode m,const Context& before,const Context
  // isolation owner when the new observation still confirms the focused game.
  return hasConfirmedFocusRelease(m,before)&&hasConfirmedFocusRelease(m,now)&&sameForegroundProviderOwner(before,now);
 }
-inline bool samePendingHandoff(const Context& before,const Context& now){
- return awaitForeground(Mode::Auto,before)&&awaitForeground(Mode::Auto,now)&&sameForegroundReleaseOwner(before,now);
-}
 // Explicit Off addresses the provider, not whichever window currently has focus.
 inline bool sameExplicitOffRoute(const Context& before,const Context& now){
  return before.desktopOnly==now.desktopOnly&&before.steam==now.steam&&
@@ -300,15 +297,12 @@ class Runtime {
     // Keep the current provider while focus is unresolved. Repeated focus
     // events cannot renew the grace, and a provider switch cannot inherit it.
     const bool waitingForForeground=awaitForeground(m,context);
-    bool pendingProviderHandoff=false;
     if(waitingForForeground){
      unknownSince={};
      const auto now=std::chrono::steady_clock::now();
      if(focusDue==std::chrono::steady_clock::time_point::max())focusDue=now+std::chrono::milliseconds(ForegroundTransientGraceMs);
-     const auto backend=confirmedState.value("backend",std::string{});
-     pendingProviderHandoff=!backend.empty()&&((backend=="ymcc")!=context.desktopOnly);
      focusExpired=now>=focusDue;
-     if(!pendingProviderHandoff&&!focusExpired&&!forced.load())continue;
+     if(!focusExpired&&!forced.load())continue;
     }else {focusDue=std::chrono::steady_clock::time_point::max();focusExpired=false;}
    // Legacy providers retain their existing activation grace. YMCC can use it
    // only after retiring output, to avoid clearing the pointer continuation.
@@ -370,7 +364,7 @@ class Runtime {
      }
      continue;
     }
-    if(!pendingProviderHandoff&&!focusExpired)continue;
+    if(!focusExpired)continue;
    }
    const bool refresh=forced.exchange(false);
    // Ordinary wakes cannot accelerate a failed release. New authority always
@@ -378,8 +372,7 @@ class Runtime {
    const bool providerChanged=releasePending&&!context.steam&&!releaseReceipt.value("backend",std::string{}).empty()&&
      deps.retainConfirmedState&&!deps.retainConfirmedState(releaseReceipt);
    const bool sameRelease=releasePending&&m==priorMode&&(m==Mode::Off?
-     sameExplicitOffRoute(previous,context):sameYmccPause(previous,context)||sameConfirmedFocusRelease(m,previous,context)||
-     (pendingProviderHandoff&&samePendingHandoff(previous,context)));
+     sameExplicitOffRoute(previous,context):sameYmccPause(previous,context)||sameConfirmedFocusRelease(m,previous,context));
    if(refresh||first||(context!=previous&&!sameRelease)||m!=priorMode||providerChanged){if(providerChanged)first=true;clearRelease();}
    // Only the unconfirmed legacy cleanup can defer a desktop enable. Reuse
    // the existing policy cadence; never spin or carry it to another owner.
@@ -392,10 +385,10 @@ class Runtime {
    first=false;focusRetry=false;previous=context;priorMode=m;
    // Use the current classification; revalidate ownership at provider IO.
    const auto d=decide(m,context);
-   // A real provider handoff may retire the old route while identity is pending.
-   // Re-observe its owner before dispatch even if the HWND has changed.
+   // A confirmed stop still applies if another observation proves the same
+   // owner needs to stop, even if the HWND has changed.
     const auto focusFence=(m!=Mode::Auto||context.virtualStopPending||(d.on&&context.desktopOnly)||
-      (!d.on&&(hasYmccPause(context)||hasConfirmedFocusRelease(m,context)||pendingProviderHandoff)))?0:focusRev;
+      (!d.on&&(hasYmccPause(context)||hasConfirmedFocusRelease(m,context))))?0:focusRev;
    const auto focusFresh=[&]{return !focusFence||focusRevision.load()==focusFence;};
    const auto expired=[&](Json result=Json::object()){
     guard->expired.store(true);clearRelease();clearMigration();confirmedState=Json::object();
@@ -410,9 +403,10 @@ class Runtime {
     publish(std::move(result),m,context,rev,d,backendEpoch.load(),observed,focusFence);
    };
    if(guard&&!guard->valid()){expired();continue;}
-   if(waitingForForeground&&!pendingProviderHandoff){
+   if(waitingForForeground){
     // Report a settled policy selection without treating unreadable focus as
-    // an OFF command. JoyXoff may be running even without a usable receipt.
+    // an OFF command. The pump retires a previous YMCC lease separately, so
+    // even a receipt from the previous backend cannot stop JoyXoff here.
     Json observed;
     {std::lock_guard lock(mx);
      if(last.value("backend",std::string{})=="joyxoff"&&knownOff(last)&&last.value("controlAllowed",false))observed=last;
@@ -463,8 +457,7 @@ class Runtime {
       explicitOffFocusChanged=true;
       }else if(d.on){
        if((m!=Mode::On&&!context.desktopOnly)||!sameForegroundReleaseOwner(context,live)||!decide(m,live).on)return false;
-      }else if(!sameYmccPause(context,live)&&!sameConfirmedFocusRelease(m,context,live)&&
-               !(pendingProviderHandoff&&samePendingHandoff(context,live)))return false;
+      }else if(!sameYmccPause(context,live)&&!sameConfirmedFocusRelease(m,context,live))return false;
     }
     if((guard&&!guard->valid())||!revisionCurrent())return false;
     if(latest){

@@ -1269,6 +1269,47 @@ static void testJoyWithoutReceiptDuringPendingFocus(bool alreadyRunning,bool ent
     need(until([&]{return worker.state().value("stateKnown",false);})&&commands==1&&
         stops==(enterGame?1u:0u)&&running!=enterGame,"the first settled identity still commands the correct JoyXoff state");
 }
+static void testJoySwitchWithOldYmccReceipt(bool enterGame){
+    enum Phase { Builtin, Pending, Desktop, Game };
+    std::atomic<Phase> phase{Builtin};
+    std::atomic<bool> joyRunning{enterGame};
+    std::atomic<unsigned> joyCommands{0},joyStops{0},releases{0};
+    Runtime worker;
+    Deps deps;
+    deps.observe=[&]{
+        const auto current=phase.load();Context c;c.window=1;c.pid=2;
+        c.desktopOnly=current==Builtin;
+        c.foregroundPending=current==Pending;c.identityKnown=current!=Pending;
+        c.desktop=current==Builtin||current==Desktop;c.game=current==Game;
+        return c;
+    };
+    deps.apply=[&](bool on,const auto& valid){
+        if(!valid())return Json{{"ok",false}};
+        const bool ymcc=phase.load()==Builtin;
+        if(!ymcc){++joyCommands;if(!on)++joyStops;joyRunning=on;}
+        return Json{{"ok",true},{"controlAllowed",true},{"stateKnown",true},{"on",ymcc?on:joyRunning.load()},
+            {"provider","ymcc"},{"backend",ymcc?"ymcc":"joyxoff"}};
+    };
+    deps.release=[&]{++releases;return Json{{"ok",true},{"on",false}};};
+    deps.retainConfirmedState=[&](const Json& result){
+        return result.value("backend",std::string{})==(phase.load()==Builtin?"ymcc":"joyxoff");
+    };
+    worker.start(std::move(deps),Mode::Auto);
+    need(until([&]{const auto before=worker.state();return before.value("on",false)&&
+        before.value("backend",std::string{})=="ymcc";}),"YMCC publishes the old provider receipt before switching to JoyXoff");
+    phase=Pending;
+    const auto pending=worker.refresh();
+    need(!joyCommands&&!releases&&joyRunning==enterGame&&
+        pending.value("backend",std::string{})=="joyxoff"&&!pending.value("stateKnown",true)&&
+        !pending.value("pending",true)&&pending.value("policyReason",std::string{})=="foreground_unconfirmed",
+        "an old YMCC receipt does not issue a JoyXoff command while Auto identity is pending");
+    phase=enterGame?Game:Desktop;worker.foregroundChanged();
+    need(until([&]{const auto after=worker.state();return after.value("stateKnown",false)&&
+        after.value("policyReason",std::string{})==(enterGame?"game_foreground":"desktop_foreground");})&&
+        joyCommands==1&&joyStops==(enterGame?1u:0u)&&joyRunning!=enterGame&&!releases,
+        "the first confirmed foreground commands the new provider exactly once after switching");
+    worker.stop();
+}
 static void testExclusiveModeReadbackRace(bool leaveDesktop,bool changedOutput){
     Context base;
     base.desktopOnly=base.exclusiveDesktop=base.desktopDeckKnown=true;base.exclusiveInput=2;
@@ -1875,6 +1916,7 @@ static void testRelease(bool joy,bool steam){
 #include "fixtures/desktop_mouse_focus_identity_cases.inc"
 
 int main(){try{
+    testJoySwitchWithOldYmccReceipt(true);testJoySwitchWithOldYmccReceipt(false);
     testJoyWithoutReceiptDuringPendingFocus(true,true);testJoyWithoutReceiptDuringPendingFocus(false,false);
     testJoyUnknownReadbackDuringPendingFocus(false);testJoyUnknownReadbackDuringPendingFocus(true);
     testNativeStopReturnsWithPendingUp();
