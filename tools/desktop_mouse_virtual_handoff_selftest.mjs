@@ -61,10 +61,15 @@ const observe=extract(main,'mouseModeObserveForeground').code;
 const summon=observe.match(/^[ \t]*const bool summon=enabled&&[^;]+;/m)?.[0];
 assert.ok(summon,'Expected the production non-activating overlay observation');
 const presentation=[extract(main,'desktopMouseYmccPresentation').code,
+  extract(main,'desktopMouseSummonHidden').code,
   extract(main,'desktopMousePresentationChanged').code,
   `static bool observedSummon(bool enabled,bool desktopOnly){ (void)desktopOnly; ${summon} return summon; }`].join('\n');
 const surface=fs.readFileSync(path.join(root,'native/game_overlay_surface.h'),'utf8');
 assert.match(surface,/if\(returnBinding->originalUiInput&&!active\)desktopMousePresentationChanged\(\);/);
+const overlay=extract(main,'gameOverlayTryBegin').code;
+assert.match(overlay,/focusPrepareSummonSession\(&mouseSummonTicket\)/);
+assert.match(overlay,/if\(samePresentation&&g_gameOverlay\.snapshot\(\)==presentation\)\s*desktopMouseSummonHidden\(mouseSummonTicket,presentation->carrier\);/);
+assert.match(surface,/try\{if\(ended\)ended\(\);\}catch[\s\S]*?if\(returnBinding->originalUiInput&&!active\)desktopMousePresentationChanged\(\);/);
 assert.match(surface,/if\(begun && !observation && IsWindowVisible\(display\)\) \{\s*if\(returnBinding->originalUiInput\)desktopMousePresentationChanged\(\);/);
 assert.match(observe,/exclusiveDesktop=enabled&&desktopOnly&&exclusiveSupported;/);
 assert.match(observe,/const bool desktopScoped=desktopOnly;/);

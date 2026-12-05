@@ -1041,7 +1041,8 @@ static std::atomic<bool> g_desktopMouseFeeding{false};
 static std::atomic<std::uint64_t> g_desktopMouseFeedSession{0};
 static void desktopMouseBoundary() noexcept;
 static void desktopMouseVirtualOwnerChanged();
-static void desktopMouseSummonBoundary() noexcept;
+static std::uint64_t desktopMouseSummonBoundary() noexcept;
+static void desktopMouseSummonHidden(std::uint64_t ticket,HWND carrier) noexcept;
 static void desktopMousePresentationChanged() noexcept;
 static void desktopMousePhysicalFrame(const XINPUT_GAMEPAD&,ymcc::desktopMouse::Source,bool,ULONGLONG,std::uint64_t) noexcept;
 static void desktopMouseRetireExcludedXbox(DWORD,ULONGLONG,std::uint64_t) noexcept;
@@ -11057,12 +11058,13 @@ static void focusClearSession(bool retainFloatingPresentation) {
 }
 
 static bool focusTargetHasPauseMarker(DWORD pid);
-static bool focusPrepareSummonSession() {
+static bool focusPrepareSummonSession(std::uint64_t* mouseSummonTicket=nullptr) {
     ymcc::sleeppower::SharedPowerV1 power;
     if (!ymcc::sleeppower::capturePowerObservation(&readSharedSystemPower, power) ||
         !focusIsolationSharedPowerChanged(power) ||
         !focusSessionPowerAllowsAction(&power)) return false;
-    desktopMouseSummonBoundary();
+    const auto ticket=desktopMouseSummonBoundary();
+    if(mouseSummonTicket)*mouseSummonTicket=ticket;
     focusPrepareIsolationBeforeShow();
     if (g_focusSession.lightNoGame && g_focusSession.active && !g_focusSession.returning &&
         focusMainWindowIsForeground() && focusLightIsolationCurrent()) return true;
@@ -64531,13 +64533,17 @@ static GameOverlayAttempt gameOverlayTryBegin(const FocusTargetSnapshot& target,
     KillTimer(g_hwnd,SUMMON_FOCUS_TIMER_ID);KillTimer(g_hwnd,RETURN_GAME_FOCUS_TIMER_ID);
     focusClearSession();
     g_pendingSummonTarget=target;
-    if(!focusPrepareSummonSession()){focusEndIsolationOnUi();return refuse("original-ui-session-unavailable");}
+    std::uint64_t mouseSummonTicket=0;
+    if(!focusPrepareSummonSession(&mouseSummonTicket)){focusEndIsolationOnUi();return refuse("original-ui-session-unavailable");}
     const auto originalUiToken=g_summonGeneration;
-    const auto releaseOriginal=[originalUiToken]{
+    const auto releaseOriginal=[originalUiToken,mouseSummonTicket]{
         const auto presentation=g_gameOverlay.snapshot();
+        const bool samePresentation=presentation&&presentation->originalUiInput&&presentation->originalUiToken==originalUiToken;
         if(g_summonRegistrationGeneration.load(std::memory_order_acquire)!=originalUiToken&&
-           (!presentation||!presentation->originalUiInput||presentation->originalUiToken!=originalUiToken))return;
+           !samePresentation)return;
         focusClearSession();focusEndIsolationOnUi();msiNativeForegroundUiEvent(true);
+        if(samePresentation&&g_gameOverlay.snapshot()==presentation)
+            desktopMouseSummonHidden(mouseSummonTicket,presentation->carrier);
     };
     b.originalUiToken=g_summonGeneration;
     g_summonRegistrationGeneration.store(b.originalUiToken,std::memory_order_release);
@@ -70080,6 +70086,7 @@ static bool g_desktopMouseInputActive=false; // policy worker
 static bool g_desktopMouseOwnsJoyHandoff=false; // provider operation mutex
 static std::atomic<std::uint64_t> g_desktopMouseLastHeldSeen{0};
 static std::atomic<ULONGLONG> g_desktopMouseSummonUntil{0};
+static std::uint64_t g_desktopMouseSummonTicket=0; // UI lane only
 static std::atomic<unsigned> g_desktopMouseGameLaunches{0};
 static std::atomic<ULONGLONG> g_desktopMouseGameProofAfterLaunch{0};
 static std::atomic<std::uint64_t> g_desktopMouseCursorEpoch{1};
@@ -70217,11 +70224,20 @@ static void nativeDesktopMouseFail() noexcept {
     }
 }
 
-static void desktopMouseSummonBoundary() noexcept {
+static std::uint64_t desktopMouseSummonBoundary() noexcept {
+    const auto ticket=++g_desktopMouseSummonTicket;
     g_desktopMouseSummonUntil.store(GetTickCount64()+1200,std::memory_order_release);
     desktopMouseBoundary();
     if(g_desktopMouseFeeding.load(std::memory_order_acquire)||g_mousePolicyMode.load(std::memory_order_acquire)==1||
        g_nativeDesktopMouseRequest.load(std::memory_order_acquire))g_mousePolicy.wake();
+    return ticket;
+}
+
+static void desktopMouseSummonHidden(std::uint64_t ticket,HWND carrier) noexcept {
+    // The carrier hides before its end callback. Keep a newer summon armed;
+    // the existing presentation notification wakes the mouse policy on close.
+    if(carrier&&!IsWindowVisible(carrier)&&ticket&&ticket==g_desktopMouseSummonTicket)
+        g_desktopMouseSummonUntil.store(0,std::memory_order_release);
 }
 
 static std::uint64_t desktopMouseMotionTime() noexcept {

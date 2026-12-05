@@ -1,6 +1,7 @@
 // Retired light isolation: actual source consumers with inert OS/UI ports.
 #include "sleep_power_state.h"
 #include "sleep_power_observation.h"
+[[maybe_unused]] static std::uint64_t desktopMouseSummonBoundary() noexcept {return 1;}
 #ifndef FOCUS_CONTROLLER_DIAGNOSTIC
 #define FOCUS_CONTROLLER_DIAGNOSTIC 0
 #endif
@@ -344,7 +345,7 @@ static ymcc::idle::Accumulator g_inputIdleActivity;
 namespace ymcc::idle::detail {struct AccumulatorTestAccess {
 static void lock(Accumulator& a){a.mx_.lock();}static void unlock(Accumulator& a){a.mx_.unlock();}
 };}
-static bool focusPrepareSummonSession();
+static bool focusPrepareSummonSession(std::uint64_t* mouseSummonTicket);
 static void appendNativeLifecycleLog(const char*,const json& value){fake::controls.push_back("lifecycle-log");fake::error=999;fake::lifecycleRows.push_back(value);}
 static void appendDomainLog(const char* domain,const char* event,const json& row){if(std::string(event)!="focus-shortcut-input")throw std::runtime_error("wrong event");fake::error=123;if(fake::throwSink)throw std::runtime_error("fake sink failure");fake::domains.emplace_back(domain);fake::rows.push_back(row);}
 static void controllerIsolationSummonEvidence(const char*,unsigned long long,bool) noexcept {}
@@ -354,7 +355,7 @@ static void focusLightHandoffCancel(){++fake::handoffCancels;}
 static void focusReleaseOwnedTopmost(){++fake::topmostReleases;}
 static FocusTargetSnapshot focusCaptureTarget(HWND h){FocusTargetSnapshot t;t.hwnd=h;t.valid=true;return t;}
 static void focusBeginReturnToPreviousWindow(ULONGLONG){fake::controls.push_back("return-request");fake::foregroundPid=444;fake::error=333;}
-static void bringToFront(HWND,bool){fake::controls.push_back("bringToFront");if(fake::integrated)fake::check(focusPrepareSummonSession(),"ordinary focus preparation failed");if(fake::onBring)fake::onBring();fake::foregroundPid=9848;fake::error=444;}
+static void bringToFront(HWND,bool){fake::controls.push_back("bringToFront");if(fake::integrated)fake::check(focusPrepareSummonSession(nullptr),"ordinary focus preparation failed");if(fake::onBring)fake::onBring();fake::foregroundPid=9848;fake::error=444;}
 static json nativeSummonCandidateSnapshot(const FocusTargetSnapshot& t,unsigned long long){return {{"valid",t.valid}};}
 static void ipc_emit(const char* name,const json& value){fake::controls.push_back("ipc_emit");fake::events.emplace_back(name,value);fake::error=555;}
 static void queueSummonGameRegistration(const FocusTargetSnapshot&,unsigned long long){++fake::registrationCalls;fake::controls.push_back("queue-registration");fake::error=666;}

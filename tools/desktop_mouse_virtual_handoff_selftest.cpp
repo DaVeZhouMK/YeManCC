@@ -369,9 +369,11 @@ static bool until(auto test){
     return false;
 }
 namespace mousePresentationFixture {
+using HWND=int;
 static std::atomic<bool> visible{false},g_desktopMouseBackendSelected{false};
 static std::atomic<int> g_mousePolicyMode{0};
 static std::atomic<std::uint64_t> g_desktopMouseSummonUntil{0};
+static std::uint64_t g_desktopMouseSummonTicket=1;
 static std::uint64_t GetTickCount64(){return 5000;}
 static bool IsWindowVisible(int carrier){return carrier==9&&visible.load();}
 struct Binding {bool originalUiInput;int carrier;};
@@ -440,7 +442,15 @@ static void test(){
         need(until([&]{return worker.state().value("policyReason",std::string{})=="ymcc_foreground_paused";})&&
             stops==1&&!worker.state().value("on",true),"provider stops while the original Explorer still owns foreground");
         before=g_mousePolicy.wakes;
+        g_desktopMouseSummonUntil=6200;
+        const auto shortSummon=++g_desktopMouseSummonTicket;
+        desktopMouseSummonHidden(shortSummon,9);
+        need(g_desktopMouseSummonUntil==6200,"a visible carrier cannot clear its summon guard");
         visible=false;
+        desktopMouseSummonHidden(shortSummon-1,9);
+        need(observedSummon(true,desktopOnly),"an old dismissal cannot clear a newer guard");
+        desktopMouseSummonHidden(shortSummon,9);
+        need(!observedSummon(true,desktopOnly),"a short dismissal clears its guard before the time limit");
         desktopMousePresentationChanged();
         need(g_mousePolicy.wakes==before+1,"overlay close wakes both enabled providers without a foreground change");
         need(until([&]{return worker.state().value("on",false);})&&starts==2&&stops==1,"closing the overlay restores mouse on Explorer");
