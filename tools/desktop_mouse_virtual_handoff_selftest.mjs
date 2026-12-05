@@ -36,6 +36,8 @@ assert.ok(exactRootRefresh>refresh.indexOf('if(lease.desktopMouse && !restoring)
 assert.equal(refreshDispatch.match(/!nativeDesktopMouseCompleteRefreshLocked\(\)/g)?.length,2);
 assert.match(refreshDispatch,/else if\(s.desktopRefreshProofDeadline\)\{\s*if\(nativeDesktopMouseCompleteRefreshLocked\(\)\)/);
 const apply=extract(main,'mouseModeApplyState').code;
+const withdrawal=apply.match(/\n    const bool targetChanged = mouseModeSteamDeckBlocked\(\);[\s\S]*?\n    }\r?\n    auto state = mouseModeStateLocked\(\);/)?.[0];
+assert.ok(withdrawal,'Expected production post-enable withdrawal and receipt');
 assert.match(apply,/const bool stopBuiltinOnly=!enabled&&backend=="ymcc"&&!g_desktopMouseOwnsJoyHandoff;/);
 const builtinStop=apply.indexOf('if(stopBuiltinOnly&&!desktopMouseStopAndReturn(true))');
 assert.ok(builtinStop>apply.indexOf('||!requestCurrent())')&&builtinStop<apply.indexOf('if(!retireLegacyGamebarMouse('));
@@ -100,6 +102,7 @@ const results={};
 for(const [variant,flags] of [['Checked','/Od /RTC1 /MDd'],['Optimized','/O2 /MD']]){
   const dir=path.join(out,variant);fs.mkdirSync(dir,{recursive:true});
   fs.writeFileSync(path.join(dir,'desktop_mouse_virtual_handoff_consumer.inc'),consumer);
+  fs.writeFileSync(path.join(dir,'desktop_mouse_stale_enable.inc'),withdrawal);
   fs.writeFileSync(path.join(dir,'desktop_mouse_focus_identity_type.inc'),identity);
   fs.writeFileSync(path.join(dir,'desktop_mouse_focus_identity_consumer.inc'),identityConsumer);
   fs.writeFileSync(path.join(dir,'desktop_mouse_presentation_consumer.inc'),presentation);

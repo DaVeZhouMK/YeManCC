@@ -72062,7 +72062,11 @@ static json mouseModeApplyState(bool enabled,const std::function<bool()>& stillV
         bool withdrawn = false;
         if (backend == "joyxoff") withdrawn = ymcc::mouseProcess::set(JOYXOFF_EXE, false, &ymcc::processEfficiency::createProcess).ok;
         else withdrawn=desktopMouseDisarm();
-        if(withdrawn)nativeDesktopMouseReturn();
+        // Disarm has closed the mapper even if synthetic key-up is still owed.
+        // Return only this built-in claim; a takeover keeps its full stop handshake.
+        if(withdrawn||(!targetChanged&&!virtualChanged&&backend=="ymcc"&&exclusiveClaim&&exclusiveClaim->reader.empty()&&
+            g_nativeDesktopMouseRequest.load(std::memory_order_acquire)==exclusiveClaim&&
+            !mouseModeSteamDeckBlocked()&&!g_desktopMouseTakeover.view().owned()))nativeDesktopMouseReturn();
         auto state = targetChanged ? mouseModeSteamDeckState(true) : mouseModeStateLocked();
         state["ok"] = false;
         state["reason"] = foregroundChanged ? (withdrawn ? "foreground_changed" : "foreground_cleanup_failed") : withdrawn ? "steamdeck_target_changed" : "steamdeck_cleanup_failed";
