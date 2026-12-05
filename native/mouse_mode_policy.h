@@ -409,7 +409,9 @@ class Runtime {
     continue;
    }
    confirmedState=Json::object();
-   if(d.on&&m!=Mode::Off){std::unique_lock lock(mx);if(cv.wait_for(lock,std::chrono::milliseconds(180),[&]{return stopping.load()||revision.load()!=rev||!focusFresh();})){first=true;continue;}}
+   // YMCC prepares its lease asynchronously and fences output at the claim.
+   // Do not debounce either half of that operation on the policy worker.
+   if(d.on&&m!=Mode::Off&&!context.desktopOnly){std::unique_lock lock(mx);if(cv.wait_for(lock,std::chrono::milliseconds(180),[&]{return stopping.load()||revision.load()!=rev||!focusFresh();})){first=true;continue;}}
    const auto revisionCurrent=[&]{return !stopping.load()&&revision.load()==rev&&selected.load()==m&&focusFresh();};
    bool explicitOffFocusChanged=false;
    const auto current=[&](Context* latest=nullptr){
@@ -585,6 +587,10 @@ public:
  Json state(){std::lock_guard lock(mx);auto out=last;out["mode"]=name(selected.load());out["pending"]=settled<revision.load();return out;}
  Json records(){std::lock_guard lock(mx);return history;}
  Mode current()const{return selected.load();}
- void stop(){stopping.store(true);cv.notify_all();if(worker.joinable())worker.join();}
+ void requestStop(){
+  {std::lock_guard lock(mx);stopping.store(true);}
+  cv.notify_all();
+ }
+ void stop(){requestStop();if(worker.joinable())worker.join();}
 };
 }

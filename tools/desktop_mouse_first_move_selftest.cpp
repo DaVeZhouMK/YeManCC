@@ -100,6 +100,7 @@ int main(){
         flags=CURSOR_SHOWING;demand=false;gameClear=sourceCurrent=cursorKnown=shape=true;
         failSubmit=menuAtSubmission=loseFocusAtSubmission=moveFocusAtSubmission=false;foregroundMatches=true;
         g_desktopMousePendingFocusSince.reset();g_mousePolicyMode=1;
+        g_desktopMouseCursorEvents=true;
         reads=positions=wakes=firstWakes=guiReads=buttonOutputs=0;
     };
     const auto move=[](bool positionOnly=false){guiReads=0;return desktopMouseDispatch({Event::Move,LeftClick,2,0,positionOnly},{});};
@@ -179,8 +180,19 @@ int main(){
     check(!rightClick()&&buttonOutputs==1,"click through the fallback still cannot target YMCC");
     reset(1,"GameWindow");flags=CURSOR_SUPPRESSED;
     check(unboundMove()&&wakes==1&&firstWakes==1,"manual route wakes a suppressed pointer in the active root");
+    reset(1,"CabinetWClass");flags=CURSOR_SUPPRESSED;originWindow=window(2);targetWindow=window(3);
+    check(unboundMove()&&wakes==1&&firstWakes==1&&reads==1,"first suppressed movement wakes across Explorer and taskbar roots");
+    flags=CURSOR_SHOWING;
+    for(unsigned i=0;i<128;++i){now+=8;unboundMove();}
+    check(wakes==1&&reads==2,"hooked motion does not periodically recheck cursor visibility");
+    flags=CURSOR_SUPPRESSED;++g_desktopMouseCursorEpoch;now+=8;
+    check(unboundMove()&&wakes==2&&reads==3,"cursor event starts a new bounded wake");
+    reset(1,"CabinetWClass");flags=CURSOR_SUPPRESSED;targetWindow=window(9);
+    check(unboundMove()&&!wakes&&positions==1,"cursor wake does not inject on a YMCC window");
     reset(1,"GameWindow");flags=CURSOR_SUPPRESSED;guiFlags=GUI_POPUPMENUMODE;
     check(unboundMove()&&positions==1&&!wakes,"manual route moves without injecting a wake across a menu");
+    for(unsigned i=0;i<60;++i){now+=8;unboundMove();}
+    check(positions==61&&!wakes&&guiReads==2&&reads==3,"menu capture does not lead to per-frame wake probes");
     reset(1,"CabinetWClass");sourceCurrent=false;
     check(!unboundMove()&&!rightClick()&&!positions&&!buttonOutputs,"fallback rejects a revoked physical input source");
     std::cout<<total<<" checks, "<<failed<<" failed\n";

@@ -9700,6 +9700,7 @@ static void hidHideSweepAllHiddenDevices(const char* reason);
 static void msiNativeForegroundExitCleanup();
 static void msiNativeForegroundIdentityReady();
 static void nativeDesktopMouseReleaseForExit();
+static void mousePolicyRequestStopForExit();
 
 // 2026-09-23 W3 批 103（裁决 D-27，必须修复的生命周期缺陷）：**退出终态闸门**。
 // 现场证据（批 96 包 20:24:59~20:25:03）：`input-host-stop-request{reason=app-exit}` 之后仍
@@ -9906,6 +9907,7 @@ static void beginAsyncExit(HWND hwnd, WPARAM code, const char* trigger) {
     if (!hwnd || !IsWindow(hwnd)) return;
     bool expected = false;
     if (!g_exitRequested.compare_exchange_strong(expected, true)) return;
+    mousePolicyRequestStopForExit();
     closeSharedPowerMirrors();
     g_gamepadSerialEventMailbox->retire();
     GameSteamContext::cancelCompletionNotice();
@@ -61006,6 +61008,7 @@ static bool inputCaptureAwaitStopForExit() {
 static void inputCaptureBeginExitOwner(WPARAM code,const char* reason) {
     bool expected=false;
     if(g_exitRequested.compare_exchange_strong(expected,true)){
+        mousePolicyRequestStopForExit();
         closeSharedPowerMirrors();
         g_gamepadSerialEventMailbox->retire();
     GameSteamContext::cancelCompletionNotice();
@@ -70818,7 +70821,7 @@ struct DesktopCursorObservation {
         confirmAt=recheckAt;
     }
 };
-static DesktopCursorObservation* desktopMouseCursorVisibility(bool mayRead) {
+static DesktopCursorObservation* desktopMouseCursorVisibility(bool mayRead,bool eventDriven=false) {
     struct Cache {std::uint64_t epoch=0;ULONGLONG checkedAt=0,lastMove=0;bool newGesture=true;DesktopCursorObservation observed;};
     static Cache cache; // policy worker only
     const auto now=GetTickCount64();
@@ -70831,8 +70834,9 @@ static DesktopCursorObservation* desktopMouseCursorVisibility(bool mayRead) {
     cache.newGesture|=desktopMouseSetCursorDemand(true);
     const auto epoch=g_desktopMouseCursorEpoch.load(std::memory_order_acquire);
     const bool confirm=cache.observed.confirmAt&&now>=cache.observed.confirmAt;
-    const ULONGLONG fallbackMs=cache.observed.state==DesktopCursor::Visible&&g_desktopMouseCursorEvents.load(std::memory_order_relaxed)?500:250;
-    if(cache.epoch!=epoch||cache.newGesture||confirm||now-cache.checkedAt>=fallbackMs){
+    const bool hooked=g_desktopMouseCursorEvents.load(std::memory_order_relaxed);
+    const ULONGLONG fallbackMs=cache.observed.state==DesktopCursor::Visible&&hooked?500:250;
+    if(cache.epoch!=epoch||cache.newGesture||confirm||((!eventDriven||!hooked)&&now-cache.checkedAt>=fallbackMs)){
         CURSORINFO cursorInfo{};cursorInfo.cbSize=sizeof(cursorInfo);
         const auto state=!GetCursorInfo(&cursorInfo)?DesktopCursor::Unknown:
             (cursorInfo.flags&CURSOR_SUPPRESSED)?DesktopCursor::Suppressed:
@@ -71230,8 +71234,8 @@ static int desktopMouseDispatch(const ymcc::desktopMouse::Event& e,const ymcc::d
     return desktopMouseSend(e);
 }
 
-// Only the special cursor wake needs a matching active window. Normal mouse
-// delivery follows Windows' current pointer, capture and keyboard focus.
+// Only the cursor wake consults menu/capture state. Normal delivery follows
+// Windows' current pointer, capture and keyboard focus.
 static int desktopMouseDispatchUnbound(const ymcc::desktopMouse::Event& e,const ymcc::desktopMouse::Frame& frame) {
     using namespace ymcc::desktopMouse;
     const auto current=[&]{return frame.fresh(GetTickCount64())&&desktopMouseSourceCurrent(frame)&&desktopMouseCurrent();};
@@ -71251,23 +71255,29 @@ static int desktopMouseDispatchUnbound(const ymcc::desktopMouse::Event& e,const 
     const POINT target{std::clamp(start.x+e.x,clip.left,clip.right-1),std::clamp(start.y+e.y,clip.top,clip.bottom-1)};
     if(!MonitorFromPoint(target,MONITOR_DEFAULTTONULL))return 0;
     const auto cursorEpoch=g_desktopMouseCursorEpoch.load(std::memory_order_acquire);
-    const auto observation=desktopMouseCursorVisibility(true);
+    const auto observation=desktopMouseCursorVisibility(true,true);
     if(observation&&observation->state!=DesktopCursor::Visible&&observation->wakeDue()){
+        const bool first=observation->firstMove;
+        // Even a blocked wake spends this attempt; do not query menu/capture
+        // on every frame while the cursor remains hidden.
+        observation->submitted(GetTickCount64()+125);
         const auto foreground=GetForegroundWindow();
         const auto safeWake=[&]{
             if(!foreground||GetForegroundWindow()!=foreground)return false;
             GUITHREADINFO gui{};gui.cbSize=sizeof(gui);
-            return GetGUIThreadInfo(0,&gui)&&gui.hwndActive==foreground&&!gui.hwndCapture&&!gui.hwndMenuOwner&&
-                !(gui.flags&(GUI_INMENUMODE|GUI_POPUPMENUMODE|GUI_SYSTEMMENUMODE|GUI_INMOVESIZE))&&
-                GetAncestor(WindowFromPoint(start),GA_ROOT)==foreground&&GetAncestor(WindowFromPoint(target),GA_ROOT)==foreground;
+            if(!GetGUIThreadInfo(0,&gui)||gui.hwndActive!=foreground||gui.hwndCapture||gui.hwndMenuOwner||
+               (gui.flags&(GUI_INMENUMODE|GUI_POPUPMENUMODE|GUI_SYSTEMMENUMODE|GUI_INMOVESIZE)))return false;
+            // The cursor may be on Explorer while another window owns focus.
+            DWORD from=0,to=0;
+            return GetWindowThreadProcessId(WindowFromPoint(start),&from)&&
+                GetWindowThreadProcessId(WindowFromPoint(target),&to)&&
+                from!=GetCurrentProcessId()&&to!=GetCurrentProcessId();
         };
         if(safeWake())if(const auto input=desktopMousePrepareCursorWake(target)){
             POINT last{};
             if(safeWake()&&GetCursorPos(&last)&&last.x==start.x&&last.y==start.y&&current()&&
                cursorEpoch==g_desktopMouseCursorEpoch.load(std::memory_order_acquire)){
                 auto packet=*input;
-                const bool first=observation->firstMove;
-                observation->submitted(GetTickCount64()+125);
                 if(SendInput(1,&packet,sizeof(INPUT))==1){
                     desktopMouseRecordRouteFact(RouteFact::WakeSubmitted);
                     if(first)desktopMouseRecordRouteFact(RouteFact::FirstMoveWakeSubmitted);
@@ -71770,8 +71780,15 @@ static json mouseModeApplyState(bool enabled,const std::function<bool()>& stillV
     };
     const bool exclusive=backend=="ymcc"&&nativeDesktopMouseSupported();
     if(enabled&&g_desktopMouseTakeover.view().owned())return requestRetired();
+    const auto exclusiveClaim=enabled&&exclusive?g_nativeDesktopMouseRequest.load(std::memory_order_acquire):nullptr;
+    const auto topologyAtClaim=exclusiveClaim?exclusiveClaim->topologyNotice.load(std::memory_order_acquire):0;
     const int exclusiveState=exclusive?nativeDesktopMouseState():0;
     const bool prepare=enabled&&exclusive&&exclusiveState!=2;
+    const auto inputPending=[&]() -> json {
+        return {{"ok",true},{"backend",backend},{"provider","ymcc"},{"on",false},
+            {"stateKnown",false},{"controlAllowed",true},{"desktopInputPending",true},
+            {"reason","desktop_exclusive_input_pending"}};
+    };
     if(!retireLegacyGamebarMouse(stillValid)){
         if(!requestCurrent())return requestRetired();
         return failure("legacy_mouse_retirement_failed","旧鼠标映射未确认清除，未启动其他鼠标方案。");
@@ -71823,9 +71840,7 @@ static json mouseModeApplyState(bool enabled,const std::function<bool()>& stillV
                 }
             }
         }
-        return {{"ok",true},{"backend",backend},{"provider","ymcc"},{"on",false},
-            {"stateKnown",false},{"controlAllowed",true},{"desktopInputPending",true},
-            {"reason","desktop_exclusive_input_pending"}};
+        return inputPending();
     }
     bool joyEnableUnchanged=false;
     if (enabled) {
@@ -71854,7 +71869,26 @@ static json mouseModeApplyState(bool enabled,const std::function<bool()>& stillV
             g_desktopMouseStickInterest.store(ymcc::desktopMouse::stickInterest(g_desktopMouseActiveProfile),std::memory_order_relaxed);
             g_desktopMouseContext=std::move(context);
             g_desktopMousePower=power;g_desktopMousePowerCancellation=std::move(cancellation);
-            if(!desktopMouseCurrent()||!nativeDesktopMouseClaimOutput()){desktopMouseDisarm();return requestRetired();}
+            if(!desktopMouseCurrent()||!nativeDesktopMouseClaimOutput()){
+                desktopMouseDisarm();
+                // A topology notice can cross the first claim. Do not undo
+                // the same isolated source while its queued proof runs.
+                if(exclusiveClaim&&g_nativeDesktopMouseRequest.load(std::memory_order_acquire)==exclusiveClaim&&
+                   g_nativeDesktopMouseRefreshed.load(std::memory_order_acquire)==exclusiveClaim&&
+                   exclusiveClaim->input.load(std::memory_order_acquire)==NativeDesktopMouseRequest::kFresh&&
+                   nativeDesktopMouseRequestMatches(*exclusiveClaim)&&
+                   nativeDesktopMouseRequestCurrent(*exclusiveClaim)&&!g_desktopMouseTakeover.view().owned()&&
+                   sharedPowerLifecycleCurrent(power)&&!desktopMouseYmccForeground()){
+                    const bool ready=exclusiveClaim->startupTopologyReady();
+                    if(!ready||topologyAtClaim!=exclusiveClaim->topologyNotice.load(std::memory_order_acquire)){
+                        // The same proof may already have completed. Its
+                        // wake, or this ready edge, retries without re-hiding.
+                        if(ready)nativeDesktopMouseInputChanged();
+                        return inputPending();
+                    }
+                }
+                return requestRetired();
+            }
             const auto armedAt=GetTickCount64();
             desktopMouseResumePointer(focusResume,armedAt);
             g_desktopMouseArmedAt.store(armedAt,std::memory_order_relaxed);
@@ -71919,6 +71953,9 @@ static HWINEVENTHOOK g_mouseForegroundHook=nullptr;
 static HWINEVENTHOOK g_mouseCursorHook=nullptr;
 static std::atomic<HWND> g_desktopMouseCursorHookWindow{nullptr};
 static bool g_mousePolicyStarted=false;
+static void mousePolicyRequestStopForExit() {
+    g_mousePolicy.requestStop();
+}
 static void mousePolicyJoinForExit() {
     static std::mutex joinMx;
     std::lock_guard lock(joinMx);

@@ -631,10 +631,47 @@ namespace requestRegression {
  }
 }
 
+static void desktopSpeedCases(){
+ using Clock=std::chrono::steady_clock;
+ using namespace std::chrono_literals;
+ for(const auto mode:{Mode::Auto,Mode::On}){
+  std::atomic<int> phase{0};
+  std::promise<void> paused,prepared,enabled;
+  auto pausedSignal=paused.get_future(),preparedSignal=prepared.get_future(),enabledSignal=enabled.get_future();
+  auto edge=Clock::now();
+  auto elapsed=0ms;
+  Runtime runtime;
+  runtime.start({[&]{Context c;c.desktopOnly=c.exclusiveDesktop=true;c.desktop=true;c.window=1;
+                   const auto observed=phase.load();c.ymcc=observed==0;c.exclusiveInput=observed==2?2:1;return c;},
+    [&](bool on,const auto& stillValid){
+     if(!on||!stillValid())return Json{{"ok",true},{"on",false},{"stateKnown",true}};
+     elapsed=std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now()-edge);
+     if(phase.load()==1)return Json{{"ok",true},{"on",false},{"desktopInputPending",true}};
+     return Json{{"ok",true},{"on",true},{"stateKnown",true},{"controlAllowed",true}};
+    },[]{return Json{{"ok",true},{"on",false}};},[&](const Json& state){
+     if(state.value("on",false))enabled.set_value();
+     else if(state.value("desktopInputPending",false))prepared.set_value();
+     else if(state.value("scene",std::string{})=="ymcc")paused.set_value();
+    },{}},mode);
+  need(pausedSignal.wait_for(2s)==std::future_status::ready,"desktop-speed-policy-pauses-for-ymcc");
+  edge=Clock::now();phase=1;runtime.desktopProviderAvailable();
+  need(preparedSignal.wait_for(2s)==std::future_status::ready,"desktop-speed-prepares-after-hide");
+  need(elapsed<175ms,"desktop-speed-prepare-must-not-debounce");
+  edge=Clock::now();phase=2;runtime.desktopProviderAvailable();
+  need(enabledSignal.wait_for(2s)==std::future_status::ready,"desktop-speed-ready-edge-enables");
+  need(elapsed<175ms,"desktop-speed-claim-must-not-debounce");
+  runtime.requestStop();runtime.stop();
+ }
+}
+
 int main(int argc,char** argv){try{
  if(argc!=1){
   if(argc!=3||std::string(argv[1])!="--selected")throw std::runtime_error("unknown-mouse-policy-selection");
   const std::string selection=argv[2],prefix="release-retry:";
+  if(selection=="desktop-speed"){
+   desktopSpeedCases();
+   std::cout<<Json{{"status","PASS"},{"cases",cases},{"selection",selection},{"hardware","NOT_TOUCHED"}}.dump();return 0;
+  }
   if(selection=="isolation-stop"){
    isolationStopCases();
    std::cout<<Json{{"status","PASS"},{"cases",cases},{"selection",selection},{"hardware","NOT_TOUCHED"}}.dump();return 0;
@@ -659,6 +696,7 @@ int main(int argc,char** argv){try{
  need(decide(Mode::Auto,desktop).on,"confirmed-desktop-enable");need(!decide(Mode::Auto,windowed).on,"windowed-game-off");need(!decide(Mode::Auto,full).on,"fullscreen-game-off");need(!decide(Mode::Auto,ymcc).on,"ymcc-pauses-auto");need(!decide(Mode::Auto,unknown).on,"null-foreground-never-desktop");need(decide(Mode::On,full).on,"manual-on-allows-game");need(!decide(Mode::Off,desktop).on,"manual-off-ignores-desktop");auto sd=desktop;sd.steam=true;need(!decide(Mode::On,sd).on,"sd-admission-before-manual-on");
  applicationScopeCases();
  isolationStopCases();
+ desktopSpeedCases();
  auto virtualDesktop=desktop;virtualDesktop.desktopOnly=true;virtualDesktop.virtualController=true;
  for(const auto mode:{Mode::On,Mode::Auto}){
   const auto decision=decide(mode,virtualDesktop);
