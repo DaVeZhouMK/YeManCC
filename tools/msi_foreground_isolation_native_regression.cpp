@@ -470,15 +470,19 @@ static unsigned desktopMouseLeaseChecks() {
     const std::string other="HID\\VID_045E&PID_028E&IG_04\\FIXTURE";
     const std::wstring inherited=L"HID\\EXTERNAL-HIDDEN";
     auto& lease=g_msiNativeForegroundLease;
-    const auto runOne=[&]{
+    const auto runOne=[&](bool sharedReadyFirst=false){
+        std::optional<MsiNativeForegroundReadyWork> ready;
         {
             std::lock_guard lock(g_inputHostLifecycleWorkMx);
-            need("one native foreground lifecycle item is queued",g_inputHostLifecycleWorkQueue.size()==1 &&
-                 g_inputHostLifecycleWorkQueue.front().reason=="msi-native-foreground");
+            const auto& queue=g_inputHostLifecycleWorkQueue;
+            need(sharedReadyFirst?"shared Ready precedes the due native foreground item":"one native foreground lifecycle item is queued",
+                 queue.size()==(sharedReadyFirst?2:1) && queue.front().reason=="msi-native-foreground" &&
+                 queue.front().foregroundReady.has_value()==sharedReadyFirst);
+            ready=g_inputHostLifecycleWorkQueue.front().foregroundReady;
             g_inputHostLifecycleWorkQueue.pop_front();
-            g_inputHostLifecycleWorkRequested=false;
+            g_inputHostLifecycleWorkRequested=!g_inputHostLifecycleWorkQueue.empty();
         }
-        msiNativeForegroundHandleWork();
+        msiNativeForegroundHandleWork(ready?&*ready:nullptr);
     };
     // These cases run no application startup. The production lease, visibility
     // fence, queue, terminal poll and provider claim consume inert device facts.
@@ -488,15 +492,19 @@ static unsigned desktopMouseLeaseChecks() {
     g_realStickTest.enabled=true;g_realStickTest.virtualTargetEnabled=false;g_realStickTest.virtualTargetPersona="disabled";
     g_hardwareWriteGate=true;g_inputReady=true;g_powerGeneration=3;g_powerLifecycle=PowerLifecycle::Ready;
     g_desktopMouseBackendSelected=true;g_mousePolicyMode=1;
-    enum class End { ProviderReturn, LifecycleYield, Exit, Uncovered, Suspend, OverlayBeforeProof, OverlayDuringProof };
+    enum class End { ProviderReturn, LifecycleYield, Exit, Uncovered, Suspend, OverlayBeforeProof, OverlayDuringProof,
+                     ReturnRetry, ReturnMissing, ReturnWhileSuspendPending, ReturnAtExit };
     for(const auto end:{End::ProviderReturn,End::LifecycleYield,End::Exit,End::Uncovered,
-                       End::OverlayBeforeProof,End::OverlayDuringProof,End::Suspend}){
+                       End::OverlayBeforeProof,End::OverlayDuringProof,End::ReturnRetry,End::ReturnMissing,
+                       End::ReturnWhileSuspendPending,End::ReturnAtExit,End::Suspend}){
         const bool recover=end!=End::Uncovered;
         const bool overlayCase=end==End::OverlayBeforeProof || end==End::OverlayDuringProof;
+        const bool retryReturn=end==End::ReturnRetry || end==End::ReturnMissing ||
+            end==End::ReturnWhileSuspendPending || end==End::ReturnAtExit;
         g_gpdPreHostFixtureTick+=1000000;
         std::vector<std::wstring> hidden{inherited};
         std::vector<std::string> forward,returned,filterReads;
-        bool replacement=false,complete=true,uncovered=false,openInSnapshot=false,overlay=false;
+        bool replacement=false,complete=true,uncovered=false,openInSnapshot=false,overlay=false,emptyInventory=false;
         unsigned inventories=0,visibilityWrites=0;
         auto& io=g_msiNativeForegroundTestIo;
         g_msiForegroundTestIo.locations=[&](const std::string& candidate){
@@ -516,6 +524,7 @@ static unsigned desktopMouseLeaseChecks() {
         };
         io.inventory=[&](const HidHidePhysicalIdentity&){
             ++inventories;
+            if(emptyInventory)return std::vector<HidHideInterfaceRecord>{};
             HidHideInterfaceRecord item;item.instanceId=replacement?late:original;item.baseContainerDeviceInstanceId=root;
             item.vendorId=0x045e;item.productId=0x028e;item.usagePage=1;item.usage=5;
             std::vector rows{item};if(uncovered){item.instanceId=other;rows.push_back(item);}return rows;
@@ -656,6 +665,72 @@ static unsigned desktopMouseLeaseChecks() {
                 need("admitted suspend revokes the claim and returns visibility without issuing a device refresh",
                     request->input==-1 && hidden==std::vector<std::wstring>{inherited} && returned.empty() &&
                     !nativeDesktopMouseClaimOutput() && !(g_nativeDesktopMouseVisibilityEpoch.load()&1));
+            }else if(retryReturn){
+                // Exercise both incomplete and complete-but-empty return inventories.
+                emptyInventory=end==End::ReturnMissing;
+                complete=emptyInventory;
+                const auto readsBeforeReturn=inventories;
+                nativeDesktopMouseReturn();runOne();
+                const auto returnDue=g_desktopRefreshProofDue.load();
+                const auto returnEdge=g_msiNativeForegroundEdge.load();
+                const auto returnedWrites=visibilityWrites;
+                need("failed return inventory schedules one wake after configuration is returned",
+                    returnDue>g_gpdPreHostFixtureTick && lease.active && lease.configurationReturned &&
+                    lease.desktopMouse==request && inventories==readsBeforeReturn+1 &&
+                    hidden==std::vector<std::wstring>{inherited} && returned.empty() &&
+                    !g_msiNativeForegroundCyclePending && !nativeDesktopMouseClaimOutput());
+                g_gpdPreHostFixtureTick=returnDue-1;
+                msiNativeForegroundMaintenance();
+                need("return retry stays off the work queue before its deadline",g_inputHostLifecycleWorkQueue.empty());
+                msiNativeForegroundQueue();runOne();
+                need("unrelated work neither rereads return inventory nor rewrites visibility early",
+                    inventories==readsBeforeReturn+1 && visibilityWrites==returnedWrites &&
+                    g_desktopRefreshProofDue==returnDue && returned.empty());
+
+                if(end==End::ReturnAtExit){
+                    complete=true;
+                    g_exitRequested=true;
+                    msiNativeForegroundExitCleanup();
+                    g_exitRequested=false;
+                    need("exit settles the returned device without waiting for the scheduled retry",
+                        !lease.active && !g_desktopRefreshProofDue && g_gpdPreHostFixtureTick==returnDue-1);
+                }else{
+                    g_gpdPreHostFixtureTick=returnDue;
+                    if(end==End::ReturnWhileSuspendPending){
+                        const auto pending=g_sleepPowerDispatch.window(PBT_APMQUERYSUSPEND,g_gpdPreHostFixtureTick);
+                        msiNativeForegroundMaintenance();
+                        need("pending suspend parks the due retry without queuing a device refresh",
+                            pending && g_sleepPowerDispatch.pendingSuspend() && g_inputHostLifecycleWorkQueue.empty() &&
+                            g_desktopRefreshProofDue==returnDue && inventories==readsBeforeReturn+1 && returned.empty());
+                        msiNativeForegroundQueue();runOne();
+                        need("queued work cannot bypass pending suspend",
+                            inventories==readsBeforeReturn+1 && visibilityWrites==returnedWrites && returned.empty());
+                        g_sleepPowerDispatch.complete(pending);
+                        const auto cancelled=g_sleepPowerDispatch.window(PBT_APMQUERYSUSPENDFAILED,++g_gpdPreHostFixtureTick);
+                        g_sleepPowerDispatch.complete(cancelled);
+                        need("cancelled suspend releases the shared gate",cancelled && !g_sleepPowerDispatch.pendingSuspend());
+                    }
+                    complete=true;
+                    msiNativeForegroundMaintenance();
+                    if(end==End::ReturnWhileSuspendPending)runOne(true);
+                    runOne();
+                    need("the original lifecycle queue retries without a new focus or device event",
+                        g_msiNativeForegroundEdge==returnEdge && !g_desktopRefreshProofDue);
+                }
+                // Repeated idle maintenance must not replenish the retry budget.
+                g_gpdPreHostFixtureTick+=1000;
+                msiNativeForegroundMaintenance();msiNativeForegroundMaintenance();
+                need("return rechecks the inventory exactly once and never repeats visibility writes",
+                    inventories==readsBeforeReturn+2 && visibilityWrites==returnedWrites &&
+                    g_inputHostLifecycleWorkQueue.empty() && !g_desktopRefreshProofDue);
+                if(end==End::ReturnMissing){
+                    need("a still-empty inventory retains the returned configuration without launching a helper",
+                        lease.active && lease.configurationReturned && lease.refreshFailed && returned.empty());
+                    // A real new lifecycle edge can continue the failed lease, unlike idle maintenance.
+                    emptyInventory=false;msiNativeForegroundUiEvent(true);runOne();
+                }
+                need("return refresh runs only the current HID and its original root once",
+                    returned==std::vector<std::string>{late,root} && visibilityWrites==returnedWrites);
             }else{
                 nativeDesktopMouseReturn();runOne();
             }
