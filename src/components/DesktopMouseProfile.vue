@@ -302,19 +302,33 @@ onBeforeUnmount(()=>{
   <Teleport to="body">
     <div v-if="draft" class="editor-backdrop">
       <section ref="dialog" class="editor" role="dialog" aria-modal="true" aria-label="编辑 YMCC 鼠标配置" data-gp-modal @keydown.esc="back">
-        <header class="editor-bar"><h2>编辑 YMCC 鼠标配置</h2></header>
-        <div class="editor-body">
+        <header class="editor-header">
+          <div class="editor-bar">
+            <h2>编辑 YMCC 鼠标配置</h2>
+            <div class="editor-actions">
+              <button ref="cancelButton" type="button" :disabled="busy" data-key-feedback-own-cue @click="cancel">取消</button>
+              <button class="apply" type="button" :disabled="disabled || busy" data-key-feedback-own-cue @click="applyDraft"><InlineIcon name="check" /> 保存配置</button>
+            </div>
+          </div>
           <div class="profile-controls">
             <div class="profile-field"><span>预设模板</span>
               <Dropdown :model-value="draft.preset" :options="options" aria-label="预设模板" :disabled="disabled || busy" @change="selectTemplate" />
             </div>
+            <div class="profile-field"><span>保存到</span>
+              <Dropdown :model-value="saveTarget" :options="destinations" aria-label="保存到" :disabled="disabled || busy" @change="destination=Number($event)" />
+            </div>
+          </div>
+          <p v-if="error" class="error" role="alert">{{error}}</p>
+        </header>
+        <div class="editor-body">
+          <div class="mapping-controls">
+            <div class="layers" role="group" aria-label="按键层">
+              <button type="button" :aria-pressed="layer===0" :disabled="busy" data-key-feedback-own-cue @click="selectLayer(0,$event)">主键层</button>
+              <button type="button" :aria-pressed="layer===1" :disabled="busy || !hasAlternateLayer" data-key-feedback-own-cue @click="selectLayer(1,$event)">次键层</button>
+            </div>
             <div class="profile-field"><span>方向键连发</span>
               <Dropdown :model-value="draft.arrowRepeat" :options="mouseArrowRepeat" aria-label="方向键连发" :disabled="disabled || busy" @change="draft.arrowRepeat=Number($event)" />
             </div>
-          </div>
-          <div class="layers" role="group" aria-label="按键层">
-            <button type="button" :aria-pressed="layer===0" :disabled="busy" data-key-feedback-own-cue @click="selectLayer(0,$event)">主键层</button>
-            <button type="button" :aria-pressed="layer===1" :disabled="busy || !hasAlternateLayer" data-key-feedback-own-cue @click="selectLayer(1,$event)">次键层</button>
           </div>
           <div class="controller">
             <div class="bindings" v-for="(column,index) in [left,right]" :key="index" :class="index?'right':'left'">
@@ -341,16 +355,6 @@ onBeforeUnmount(()=>{
               @gp:slider-edit-cancel="cancelSliderEvent" @gp:slider-edit-end="endSlider" @update:model-value="previewSlider(range.field,$event)" @commit="commitSlider(range.field,$event)" />
           </div>
         </div>
-        <footer class="editor-bar">
-          <p v-if="error" class="error" role="alert">{{error}}</p>
-          <div class="profile-field"><span>保存到</span>
-            <Dropdown :model-value="saveTarget" :options="destinations" aria-label="保存到" :disabled="disabled || busy" @change="destination=Number($event)" />
-          </div>
-          <div class="editor-actions">
-            <button ref="cancelButton" type="button" :disabled="busy" data-key-feedback-own-cue @click="cancel">取消</button>
-            <button class="apply" type="button" :disabled="disabled || busy" data-key-feedback-own-cue @click="applyDraft"><InlineIcon name="check" /> 保存配置</button>
-          </div>
-        </footer>
       </section>
     </div>
   </Teleport>
@@ -364,12 +368,12 @@ onBeforeUnmount(()=>{
 .profile .error{grid-column:1/-1}.error{color:var(--danger);margin:0;font-size:13px;overflow-wrap:anywhere}
 .editor-backdrop{position:fixed;inset:0;z-index:1040;display:grid;place-items:center;background:rgb(0 0 0/.62);padding:14px}
 .editor{width:min(100%,1120px);max-height:calc(100dvh - 28px);display:flex;flex-direction:column;min-width:0;background:var(--bg-card,#181b1f);color:var(--text,#f1f1f1);border:1px solid var(--console-line,#343840);border-radius:8px;overflow:hidden}
-.editor-bar{display:flex;justify-content:space-between;align-items:center;gap:8px;padding:9px 14px;border-block-end:1px solid var(--console-line,#343840)}
-footer.editor-bar{justify-content:space-between;flex-wrap:wrap;border-block-end:0;border-block-start:1px solid var(--console-line,#343840)}
-footer .error{flex-basis:100%}.editor-actions{display:flex;gap:8px;margin-inline-start:auto}
-.profile-controls{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px 14px;margin-block-end:10px}
+.editor-header{flex:0 0 auto;display:grid;gap:8px;padding:9px 14px;border-block-end:1px solid var(--console-line,#343840)}
+.editor-bar{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px}
+.editor-actions{display:flex;gap:8px;margin-inline-start:auto;white-space:nowrap}
+.profile-controls,.mapping-controls{display:grid;grid-template-columns:repeat(2,minmax(0,270px));gap:8px 14px;align-items:center}
+.mapping-controls{grid-template-columns:max-content minmax(0,270px);margin-block-end:8px}
 .profile-field{display:grid;grid-template-columns:max-content minmax(0,1fr);align-items:center;gap:6px;font-size:13px}
-footer .profile-field{width:min(270px,100%)}
 .editor h2{font-size:16px;margin:0}.editor h3{font-size:13px;margin:0;color:var(--text-dim,#bdbfc4)}
 .editor button{min-height:34px;padding:5px 13px;border:1px solid var(--console-line,#343840);border-radius:6px;background:var(--bg-input,#232629);color:inherit;cursor:pointer;font:inherit;font-size:13px}
 .editor button[aria-pressed=true],.editor .apply{border-color:var(--accent-border);background:var(--accent-surface);color:var(--accent)}
@@ -380,5 +384,5 @@ footer .profile-field{width:min(270px,100%)}
 .bindings{display:grid;gap:6px;align-self:start}.controller .bindings{align-self:center}.binding{display:grid;grid-template-columns:25px minmax(0,1fr);gap:6px;align-items:center}
 .binding img{width:24px;height:24px;object-fit:contain}.sliders{display:grid;grid-template-columns:1fr 1fr;gap:12px}
 @media(max-width:590px){.controller{grid-template-columns:1fr 1fr;grid-template-areas:'pad pad' 'left right'}.groups,.sliders{grid-template-columns:1fr 1fr}}
-@media(max-width:430px){.profile-controls{grid-template-columns:minmax(0,1fr)}}
+@media(max-width:430px){.profile-controls,.mapping-controls{grid-template-columns:minmax(0,1fr)}}
 </style>

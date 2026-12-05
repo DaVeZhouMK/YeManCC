@@ -151,7 +151,8 @@ let browser;
 try{
   browser=await chromium.launch({headless:true,executablePath:process.env.YMCC_UI_BROWSER_EXE||'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'});
   const retryOnly=process.argv.includes('--retry-only'),rangesOnly=process.argv.includes('--ranges-only');
-  if(!rangesOnly){
+  const toolbarOnly=process.argv.includes('--toolbar-only');
+  if(!toolbarOnly&&!rangesOnly){
     const page=await browser.newPage({viewport:{width:1280,height:720}});
     await page.goto('http://127.0.0.1:'+server.address().port);
     const black=page.locator('[data-mouse-rule-list="blacklist"]'),white=page.locator('[data-mouse-rule-list="whitelist"]');
@@ -166,7 +167,7 @@ try{
     await page.close();
     console.log('YMCC_MOUSE_SHARED_RULES=PASS');
   }
-  if(!retryOnly&&!rangesOnly){
+  if(!toolbarOnly&&!retryOnly&&!rangesOnly){
     const page=await browser.newPage({viewport:{width:1280,height:720},hasTouch:true});
     const errors=[];page.on('pageerror',error=>errors.push(error.message));
     await page.goto(`http://127.0.0.1:${server.address().port}`);
@@ -203,7 +204,7 @@ try{
     assert.deepEqual(errors,[]);await page.close();
     console.log('YMCC_MOUSE_BUTTON_EDIT=PASS');
   }
-  if(!retryOnly&&!rangesOnly)for(const height of [720,800]){
+  if(!toolbarOnly&&!retryOnly&&!rangesOnly)for(const height of [720,800]){
     const page=await browser.newPage({viewport:{width:1280,height},hasTouch:true});
     const errors=[];page.on('pageerror',e=>errors.push(e.message));
     await page.goto(`http://127.0.0.1:${server.address().port}`);
@@ -412,7 +413,7 @@ try{
     assert.deepEqual(errors,[]);cases.push({width:1280,height,passed:true,editorOpenCue:openSound,editorBackCue:backSound});await page.close();
   }
   const power=[3,2,10],sound=cue=>[{cue,document:'desktop-mouse-fixture',power}];
-  if(!rangesOnly){
+  if(!toolbarOnly&&!rangesOnly){
     const page=await browser.newPage({viewport:{width:1280,height:720}});
     const errors=[];page.on('pageerror',error=>errors.push(error.message));
     await page.goto(`http://127.0.0.1:${server.address().port}`);
@@ -445,7 +446,7 @@ try{
     availabilityCases.push({personaSequence:['disabled','steamdeck','elite','dualsense-edge','disabled'],reads:first+4,noWrites:true,staleSteamRejected:true});
     await page.close();
   }
-  if(!retryOnly)for(const height of [720,800])for(const retirement of ['back','hidden','power','blur','unconfirmed-save']){
+  if(!toolbarOnly&&!retryOnly)for(const height of [720,800])for(const retirement of ['back','hidden','power','blur','unconfirmed-save']){
     const page=await browser.newPage({viewport:{width:1280,height},hasTouch:true});
     const errors=[];page.on('pageerror',error=>errors.push(error.message));
     await page.goto(`http://127.0.0.1:${server.address().port}`);
@@ -459,10 +460,7 @@ try{
     const save=modal.getByRole('button',{name:'保存配置'});
     const speed=modal.getByRole('slider',{name:'指针速度'}),deadzone=modal.getByRole('slider',{name:'摇杆死区'});
     const startSpeed=Number(await speed.inputValue()),startDeadzone=Number(await deadzone.inputValue());
-    await save.focus();assert.deepEqual(await pad('nav-up'),sound('BasicNav'));
-    assert.ok(await deadzone.evaluate(active)||await speed.evaluate(active),'Direction from footer reaches the range row');
-    if(!await speed.evaluate(active))assert.deepEqual(await pad('nav-left'),sound('BasicNav'));
-    assert.ok(await speed.evaluate(active));
+    await speed.focus();
     assert.deepEqual(await pad('confirm'),sound('DefaultOk'));
     assert.deepEqual(await pad('slider-increase'),sound('SliderUp'));
     const confirmedSpeed=Number(await speed.inputValue());assert.ok(confirmedSpeed>startSpeed);
@@ -512,7 +510,7 @@ try{
     rangeCases.push({height,retirement,confirmedSpeed,confirmedDeadzone,pending,visual,savedSpeed:writes[0].speed,savedDeadzone:writes[0].deadzone});
     await page.close();
   }
-  if(!retryOnly)for(const height of [720,800])for(const input of ['A','touch']){
+  if(!toolbarOnly&&!retryOnly)for(const height of [720,800])for(const input of ['A','touch']){
     const page=await browser.newPage({viewport:{width:1280,height},hasTouch:true});
     await page.goto(`http://127.0.0.1:${server.address().port}`);
     const pad=action=>page.evaluate(({action,stamp})=>window.pad(action,stamp),{action,stamp:power});
@@ -538,8 +536,8 @@ try{
     conflictCases.push({height,input,writes:1,cues:[],reopenedSpeed:140});
     await page.close();
   }
-  {
-    const page=await browser.newPage({viewport:{width:480,height:580},hasTouch:true});
+  for(const [width,height] of [[1280,720],[480,580],[360,540]]){
+    const page=await browser.newPage({viewport:{width,height},hasTouch:true});
     await page.goto(`http://127.0.0.1:${server.address().port}`);
     const editor=page.getByRole('dialog',{name:'编辑 YMCC 鼠标配置'});
     const edit=page.getByRole('button',{name:'编辑配置',exact:true});
@@ -552,19 +550,43 @@ try{
     const save=async()=>{await editor.getByRole('button',{name:'保存配置'}).tap();await editor.waitFor({state:'detached'});};
     const template=editor.getByRole('button',{name:'预设模板',exact:true});
     const repeat=editor.getByRole('button',{name:'方向键连发',exact:true});
+    const binding=editor.getByRole('button',{name:'Y',exact:true});
     const target=editor.getByRole('button',{name:'保存到',exact:true});
     const active=page.getByRole('button',{name:'鼠标配置',exact:true});
-    await open();await pick(template,'Steam Xbox 桌面');await pick(repeat,'关闭');await cancel();
+    await open();
+    const toolbar=editor.locator('header');
+    const body=editor.locator('.editor-body');
+    const actions=[template,target,editor.getByRole('button',{name:'取消',exact:true}),editor.getByRole('button',{name:'保存配置'})];
+    for(const control of actions)assert.ok(await control.evaluate(el=>!!el.closest('header')),'Keep the full profile toolbar at the top');
+    const pad=action=>page.evaluate(({action,power})=>window.pad(action,power),{action,power});
+    const focused=el=>el===document.activeElement;
+    await actions[3].focus();
+    assert.deepEqual(await pad('nav-left'),sound('BasicNav'));
+    assert.ok(await actions[2].evaluate(focused),'Cancel is reachable next to Save');
+    assert.deepEqual(await pad('nav-down'),sound('BasicNav'));
+    assert.ok(await template.evaluate(focused)||await target.evaluate(focused),'Down enters the profile selectors');
+    const before=await toolbar.boundingBox();
+    assert.ok(before.y+before.height<=(await body.boundingBox()).y,'Toolbar must not cover the mappings');
+    await body.evaluate(el=>{el.scrollTop=el.scrollHeight;});
+    if(width<590)assert.ok(await body.evaluate(el=>el.scrollTop>0),'Mappings should scroll independently');
+    assert.deepEqual(await toolbar.boundingBox(),before,'Toolbar must stay fixed as mappings scroll');
+    for(const control of actions){
+      const rect=await control.boundingBox();
+      assert.ok(rect.x>=before.x&&rect.x+rect.width<=before.x+before.width,'Toolbar controls must fit without clipping');
+    }
+    await page.getByRole('img',{name:'Xbox 手柄示意图'}).evaluate(el=>el.decode());
+    await pick(template,'Steam Xbox 桌面');await pick(repeat,'关闭');await cancel();
     assert.equal(await active.innerText(),'JoyXoff 风格');assert.equal(await page.evaluate(()=>window.writes.length),0);
-    await open();await pick(repeat,'慢');await save();assert.equal(await active.innerText(),'自定义 1');
+    await open();await pick(repeat,'慢');await pick(binding,'空格');await save();assert.equal(await active.innerText(),'自定义 1');
     await open();await pick(template,'Steam Xbox 桌面');await pick(repeat,'快');await pick(target,'自定义 2');
-    const png=await page.screenshot({path:path.join(out,'mouse-editor-custom-480x580.png')});screenshotHashes.custom=hash(png);
-    await save();assert.equal(await active.innerText(),'自定义 2');
-    await open();await pick(template,'自定义 1');assert.equal(await repeat.innerText(),'慢');await save();
-    await open();await pick(template,'自定义 2');assert.equal(await repeat.innerText(),'快');await cancel();
+    const size=`${width}x${height}`;
+    const png=await page.screenshot({path:path.join(out,`mouse-editor-custom-${size}.png`)});screenshotHashes[`custom-${size}`]=hash(png);
+    await pick(binding,'Page Down');await save();assert.equal(await active.innerText(),'自定义 2');
+    await open();await pick(template,'自定义 1');assert.equal(await repeat.innerText(),'慢');assert.equal(await binding.innerText(),'空格');await save();
+    await open();await pick(template,'自定义 2');assert.equal(await repeat.innerText(),'快');assert.equal(await binding.innerText(),'Page Down');await cancel();
     assert.equal(await active.innerText(),'自定义 1');
     assert.deepEqual(await page.evaluate(()=>window.writes.map(({preset,arrowRepeat})=>[preset,arrowRepeat])),[[2,1],[3,3],[2,1]]);
-    customCases.push('template cancel is read-only; both slots retain independent bindings and repeat');
+    customCases.push(`${size}: toolbar stays visible; cancel is read-only; both slots retain independent bindings and repeat`);
     await page.close();
   }
   for(const [file,digest] of [...sources])assert.equal(hash(await fs.readFile(file)),digest,`source changed: ${file}`);
@@ -574,7 +596,7 @@ try{
     if(retirement!=='unconfirmed-save')assert.equal(visual,confirmedDeadzone,`${height} ${retirement}: late input must not change a retired draft`);
     assert.deepEqual([savedSpeed,savedDeadzone],[confirmedSpeed,confirmedDeadzone],`${height} ${retirement}: save only confirmed values`);
   }
-  console.log(`DESKTOP_MOUSE_BROWSER=${cases.length} VIEWPORTS; AVAILABILITY_CASES=${availabilityCases.length}; RANGE_CASES=${rangeCases.length}; CONFLICT_CASES=${conflictCases.length}`);
+  console.log(`DESKTOP_MOUSE_BROWSER=${cases.length} VIEWPORTS; AVAILABILITY_CASES=${availabilityCases.length}; RANGE_CASES=${rangeCases.length}; CONFLICT_CASES=${conflictCases.length}; TOOLBAR_CASES=${customCases.length}`);
 }finally{
   await browser?.close();
   await new Promise(resolve=>server.close(resolve));
