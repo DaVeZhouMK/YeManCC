@@ -100,16 +100,21 @@ inline bool hasConfirmedFocusRelease(Mode m,const Context& c){
   ((!c.desktopOnly&&c.gameRunning)||(c.game&&c.identityKnown&&!c.explorer))))&&c.powerReady&&!c.steam&&!c.ymcc&&!c.physicalDeck&&
   !c.virtualController&&!c.virtualStopPending;
 }
-inline bool sameForegroundReleaseOwner(const Context& before,const Context& now){
+inline bool sameForegroundProviderOwner(const Context& before,const Context& now){
  return before.desktopOnly==now.desktopOnly&&before.exclusiveDesktop==now.exclusiveDesktop&&
   before.compatibilityDesktop==now.compatibilityDesktop&&
   before.desktopBoundary==now.desktopBoundary&&before.desktopSafety==now.desktopSafety&&
   before.desktopDeckKnown==now.desktopDeckKnown&&before.desktopDeckToken==now.desktopDeckToken&&
-  before.desktopInventory==now.desktopInventory&&before.exclusiveInput==now.exclusiveInput&&before.exclusiveSource==now.exclusiveSource;
+  before.exclusiveInput==now.exclusiveInput&&before.exclusiveSource==now.exclusiveSource;
+}
+inline bool sameForegroundReleaseOwner(const Context& before,const Context& now){
+ return sameForegroundProviderOwner(before,now)&&before.desktopInventory==now.desktopInventory;
 }
 // Both observations must still prove a game or platform that owns the focus.
 inline bool sameConfirmedFocusRelease(Mode m,const Context& before,const Context& now){
- return hasConfirmedFocusRelease(m,before)&&hasConfirmedFocusRelease(m,now)&&sameForegroundReleaseOwner(before,now);
+ // An inventory refresh can invalidate an enable, but is not a change of
+ // isolation owner when the new observation still confirms the focused game.
+ return hasConfirmedFocusRelease(m,before)&&hasConfirmedFocusRelease(m,now)&&sameForegroundProviderOwner(before,now);
 }
 inline bool sameExpiredAutoRelease(const Context& before,const Context& now){
  return awaitForeground(Mode::Auto,before)&&awaitForeground(Mode::Auto,now)&&sameForegroundReleaseOwner(before,now);

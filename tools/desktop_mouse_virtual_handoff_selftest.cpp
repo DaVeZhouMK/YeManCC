@@ -836,12 +836,12 @@ static void testCompatibleDesktopAdmission(){
     }
     need(!decide(Mode::Off,joy).on,"explicit Off stops the compatibility provider");
 }
-static void testConfirmedGameDuringFocusChurn(bool joy,bool sharedGame){
+static void testConfirmedGameDuringFocusChurn(bool joy,bool sharedGame,bool inventoryChurn=false){
     Context desktop;desktop.desktopOnly=!joy;desktop.exclusiveDesktop=true;desktop.exclusiveInput=2;
     desktop.window=1;desktop.pid=2;desktop.created=3;desktop.identityKnown=desktop.classificationKnown=desktop.desktop=true;
     desktop.rulesEpoch=desktop.desktopSafety=desktop.desktopBoundary=1;
     std::atomic<bool> game{false},active{false};
-    std::atomic<unsigned> reads{0},starts{0},stops{0};
+    std::atomic<unsigned> reads{0},starts{0},stops{0},firstStopRead{0};
     Runtime worker;
     Deps deps;
     deps.observe=[&]{
@@ -849,6 +849,7 @@ static void testConfirmedGameDuringFocusChurn(bool joy,bool sharedGame){
         if(game){
             const auto read=++reads;
             context.window=100+read;context.desktopFocusEpoch=read;
+            if(inventoryChurn)context.desktopInventory=std::min(read,12u);
             context.gameRunning=sharedGame;context.game=!sharedGame;context.desktop=false;
             if(read<=4)worker.foregroundChanged();
         }
@@ -856,7 +857,7 @@ static void testConfirmedGameDuringFocusChurn(bool joy,bool sharedGame){
     };
     deps.apply=[&](bool on,const auto& valid){
         const bool ok=valid();
-        if(ok){active=on;if(on)++starts;else ++stops;}
+        if(ok){active=on;if(on)++starts;else {if(!stops)firstStopRead=reads.load();++stops;}}
         return Json{{"ok",ok},{"on",active.load()},{"stateKnown",true},{"controlAllowed",true},
             {"provider","ymcc"},{"backend",joy?"joyxoff":"ymcc"}};
     };
@@ -866,9 +867,27 @@ static void testConfirmedGameDuringFocusChurn(bool joy,bool sharedGame){
     game=true;worker.foregroundChanged();
     need(until([&]{return worker.state().value("scene",std::string{})=="game";})&&stops==1&&!active,
         "confirmed game release survives a change of its foreground window");
+    if(inventoryChurn)need(firstStopRead.load()==3,
+        "confirmed foreground game must return the pad on the first attempt despite inventory refresh");
     game=false;worker.foregroundChanged();
     need(until([&]{return worker.state().value("on",false);})&&starts==2,
         "ordinary desktop resumes after confirmed game release");
+}
+static void testConfirmedReleaseStillFencesOwnership(){
+    Context game;game.game=game.identityKnown=game.desktopOnly=game.exclusiveDesktop=true;
+    game.exclusiveInput=2;game.exclusiveSource=91;game.desktopBoundary=10;game.desktopSafety=11;game.desktopDeckToken=12;
+    for(const auto member:{&Context::desktopBoundary,&Context::desktopSafety,&Context::desktopDeckToken,&Context::exclusiveSource}){
+        auto newer=game;++(newer.*member);
+        need(!sameConfirmedFocusRelease(Mode::Auto,game,newer),"confirmed stop cannot use another isolation owner");
+    }
+    auto newer=game;newer.virtualStopPending=1;
+    need(!sameConfirmedFocusRelease(Mode::Auto,game,newer),"confirmed game stop cannot take over virtual cleanup");
+    newer=game;newer.powerReady=false;
+    need(!sameConfirmedFocusRelease(Mode::Auto,game,newer),"confirmed game stop cannot take over sleep cleanup");
+    newer=game;newer.game=false;newer.identityKnown=false;newer.foregroundPending=true;
+    need(!sameConfirmedFocusRelease(Mode::Auto,game,newer),"unresolved focus cannot admit a stale confirmed game stop");
+    newer=game;++newer.desktopInventory;
+    need(!sameForegroundReleaseOwner(game,newer),"enable revalidation still needs the same inventory");
 }
 static void testForegroundRetryWakesBeforeRelease(bool joy,bool recovered,bool game=false){
     using namespace std::chrono;
@@ -1690,6 +1709,8 @@ int main(){try{
     testCompatibleDesktopAdmission();
     testConfirmedGameDuringFocusChurn(false,false);
     for(bool tracked:{false,true})testConfirmedGameDuringFocusChurn(true,tracked);
+    testConfirmedGameDuringFocusChurn(false,false,true);
+    testConfirmedReleaseStillFencesOwnership();
     for(bool joy:{false,true}){
         for(bool recovered:{false,true})testForegroundRetryWakesBeforeRelease(joy,recovered);
         testForegroundRetryWakesBeforeRelease(joy,true,true);
