@@ -371,6 +371,7 @@ function openWorkspaceDropdown(state, fromGamepad = false, initialDirection = 0)
   if (state.open) return true;
   state.open = true;
   libraryEditorSaveFeedback=null;
+  manualScanFeedback=null;
   const revision = state.openRevision = (state.openRevision || 0) + 1;
   openWorkspaceDropdownState = state;
   state.wrapper.classList.add('is-open');
@@ -633,6 +634,7 @@ function normalizeWorkspaceSnapshot(value, previous = {}) {
   next.mediaDownloads=selectMediaDownloadDisplay(value.mediaDownloads,previous.mediaDownloads,dataRoot,previousDataRoot);
   return preserveNewerEditorMedia(next,previous);
 }
+const manualScanReceiptRoots = new WeakMap();
 function workspaceBridgeResult(command, result) {
   const snapshotCommands = new Set(['state', 'scan', 'prepare', 'openLibrary', 'plan', 'commit', 'saveEditor', 'deleteFromSteam', 'refreshSteamArtwork', 'removeGame']);
   if (['deleteFromSteam','refreshSteamArtwork','removeGame'].includes(command) && result?.steamWriteViewUnavailable===true && typeof result.dataRoot==='string') {
@@ -643,6 +645,9 @@ function workspaceBridgeResult(command, result) {
   if (!isSnapshot && snapshotCommands.has(command)) throw new Error('游戏库没有返回有效快照；已保留当前数据。');
   if (!isSnapshot) return result;
   const next = normalizeWorkspaceSnapshot(result, snapshot);
+  if (command === 'scan' && result.readOnly !== true && typeof result.dataRoot === 'string' &&
+      result.scanRequest?.mode === 'manual-scan' && result.scanRequest.started === true)
+    manualScanReceiptRoots.set(next, normalizedUiPath(result.dataRoot));
   if (command === 'commit') {
     // Cached and deduplicated plan rows may be useful for display, but are not proof of this write.
     const receipt = result.steamAddCompletion ?? (result.steamPlanSource === 'verified-steam-add-completion' ? result.steamPlan : null);
@@ -2602,7 +2607,11 @@ function handleLibraryGamepadKey(event) {
   if (key === 'Enter' || key === ' ') {
     event.preventDefault(); event.stopPropagation();
     const active = document.activeElement;
-    if (event.selectionFeedback && active?.matches('.game-card.selection-enabled,#library-dock-select,#page-select-all,#page-invert-selection,button[data-library-density]')) {
+    if (event.workspaceAction && active?.id === 'scan-library-button') {
+      void startManualLibraryScan(active, event.acceptFeedback && workspaceFeedbackTarget(active));
+      return true;
+    }
+    if (event.acceptFeedback && active?.matches('.game-card.selection-enabled,#library-dock-select,#page-select-all,#page-invert-selection,button[data-library-density]')) {
       event.selectionTarget = active;
       const prior = workspaceSelectionAction;
       workspaceSelectionAction = event;
@@ -4623,12 +4632,20 @@ scanLibraryButton.className = 'button steam menu-panel-action';
 scanLibraryButton.textContent = '扫描游戏库';
 $('#pick-root-button')?.before(scanLibraryButton);
 let scanLibraryRequestInFlight = false;
+let manualScanFeedback = null, manualScanFeedbackSequence = 0;
 function syncLibraryScanControl() {
   scanLibraryButton.disabled = Boolean(scanLibraryRequestInFlight && steamActionContextCurrent(scanLibraryRequestInFlight));
 }
-scanLibraryButton.addEventListener('click', async () => {
+async function startManualLibraryScan(target, withFeedback) {
+  if (librarySidebarState()?.page !== 'sources' || !workspaceInputTarget(target) || activeWorkspaceModal() ||
+      workspaceDropdownCurrent(openWorkspaceDropdownState)) return;
   if (scanLibraryRequestInFlight && steamActionContextCurrent(scanLibraryRequestInFlight)) return;
   const context = captureSteamActionContext();scanLibraryRequestInFlight = context;syncLibraryScanControl();
+  let intent = null;
+  if (withFeedback && libraryRenderAllowed() && context.dataRoot && libraryInteractionFeedbackAvailable) {
+    const sequence = ++manualScanFeedbackSequence;
+    if (libraryInteractionMessage('libraryManualScanFeedback',{sequence,committed:false})) manualScanFeedback = intent = {sequence,dataRoot:context.dataRoot};
+  }
   showNotice('正在扫描游戏库；页面保持可操作。', false, libraryNotice);
   try {
     const next = await invoke('scan');
@@ -4637,12 +4654,19 @@ scanLibraryButton.addEventListener('click', async () => {
       if (steamActionContextCurrent(context)) throw new Error('扫描结果不属于当前游戏库，已保留当前列表。');
       return;
     }
+    if (intent && manualScanFeedback === intent && libraryRenderAllowed() && !activeWorkspaceModal() &&
+        !workspaceDropdownCurrent(openWorkspaceDropdownState) && manualScanReceiptRoots.get(next) === intent.dataRoot)
+      libraryInteractionMessage('libraryManualScanFeedback',{sequence:intent.sequence,committed:true});
     snapshot = preserveNewerEditorMedia(next);
     presentLibraryAction(() => { if (libraryRenderAllowed()) { renderEntry();renderLibrary(); } else silentRenderPending = true; }, 'scan-library-presentation');
     void refreshSteamAccountDiscovery(true);
   } catch (error) { if (scanLibraryRequestInFlight === context && steamActionContextCurrent(context)) showError(error, libraryNotice); }
-  finally { if (scanLibraryRequestInFlight === context) { scanLibraryRequestInFlight = false;syncLibraryScanControl(); } }
-});
+  finally {
+    if (manualScanFeedback === intent) manualScanFeedback = null;
+    if (scanLibraryRequestInFlight === context) { scanLibraryRequestInFlight = false;syncLibraryScanControl(); }
+  }
+}
+scanLibraryButton.addEventListener('click', event => startManualLibraryScan(scanLibraryButton,workspaceTouchFeedback(event,scanLibraryButton)));
 $('#pick-root-button').addEventListener('click', () => pickAndAddLibraryPath('pickDirectory', 'addRoot', '正在添加扫描目录', '正在保存所选文件夹并扫描游戏库。', '扫描目录已保存。'));
 $('#pick-game-button').addEventListener('click', () => pickAndAddLibraryPath('pickExecutable', 'addGame', '正在手动加入游戏', '正在读取所选 EXE 所在的游戏目录。', '游戏已加入，自动规则不会覆盖。'));
 const steamAddNotices = [];
@@ -5164,7 +5188,7 @@ function routeWorkspaceAction(action, feedback = false) {
     key,
     code: key === 'Escape' ? 'Escape' : key,
     workspaceAction: true,
-    selectionFeedback: feedback && actionName === 'accept',
+    acceptFeedback: feedback && actionName === 'accept',
     preventDefault() {},
     stopPropagation() {}
   };
@@ -5262,13 +5286,15 @@ function resumeSilentRefresh(){
   else if(silentRenderPending)renderSilentSnapshot();
 }
 window.addEventListener('focus',resumeSilentRefresh);
-document.addEventListener('visibilitychange',()=>{if(document.hidden){libraryPlaybackFeedback=null;libraryEditorSaveFeedback=null;libraryScanRootRemovalFeedback=null;librarySteamCardCommitFeedback=null;if(editLaunchMenu)editLaunchMenu.feedback=null;suspendCardOperationState();cancelEditReturnFocus();}resumeSilentRefresh();});
+document.addEventListener('visibilitychange',()=>{if(document.hidden){libraryPlaybackFeedback=null;libraryEditorSaveFeedback=null;libraryScanRootRemovalFeedback=null;manualScanFeedback=null;librarySteamCardCommitFeedback=null;if(editLaunchMenu)editLaunchMenu.feedback=null;suspendCardOperationState();cancelEditReturnFocus();}resumeSilentRefresh();});
 document.addEventListener('focusin',()=>{
   if(libraryEditorSaveFeedback&&!editorSaveFeedbackCurrent())libraryEditorSaveFeedback=null;
   if(librarySteamCardCommitFeedback&&!steamCardCommitInputCurrent(librarySteamCardCommitFeedback))librarySteamCardCommitFeedback=null;
+  if(manualScanFeedback&&activeWorkspaceModal())manualScanFeedback=null;
   if(editLaunchMenu?.busy&&editLaunchMenu.feedback&&activeWorkspaceModal()!==$('#edit-launch-modal'))editLaunchMenu.feedback=null;
 });
 window.addEventListener('blur',()=>{
+  manualScanFeedback=null;
   libraryPlaybackFeedback=null;
   libraryEditorSaveFeedback=null;
   libraryScanRootRemovalFeedback=null;
@@ -5281,6 +5307,7 @@ window.addEventListener('blur',()=>{
   refreshAfterScrapeTimer=0;
 });
 window.addEventListener('pagehide',()=>{
+  manualScanFeedback=null;
   libraryPlaybackFeedback=null;
   libraryEditorSaveFeedback=null;
   libraryScanRootRemovalFeedback=null;
@@ -6278,7 +6305,7 @@ function librarySidebarCurrentGame(){
 function librarySidebarPage(page='library',restore=true){
  const state=librarySidebarState();if(!state)return;
  const previous=state.page;state.page=page;
- if(previous!==page)libraryScanRootRemovalFeedback=null;
+ if(previous!==page){libraryScanRootRemovalFeedback=null;manualScanFeedback=null;}
  const management=$('#library-management-page'),main=$('#library-main-page');
  main.classList.toggle('hidden',page!=='library');management.classList.toggle('hidden',page==='library');
  for(const [id,kind] of [['directory-settings-panel','sources'],['manual-game-panel','manual']])$('#'+id).classList.toggle('hidden',page!==kind);

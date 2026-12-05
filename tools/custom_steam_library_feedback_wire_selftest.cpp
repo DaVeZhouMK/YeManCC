@@ -51,7 +51,7 @@ void execute(std::wstring script) {
     check(SUCCEEDED(result),"script failed or missed capability event");
 }
 void post(uint64_t sequence,bool committed,Action action=Action::Playback) {
-    const std::wstring command=action==Action::SteamCardCommit?L"librarySteamCardCommitFeedback":action==Action::ScanRootRemoval?L"libraryScanRootRemovalFeedback":action==Action::LaunchFile?L"libraryLaunchFileFeedback":
+    const std::wstring command=action==Action::ManualScan?L"libraryManualScanFeedback":action==Action::SteamCardCommit?L"librarySteamCardCommitFeedback":action==Action::ScanRootRemoval?L"libraryScanRootRemovalFeedback":action==Action::LaunchFile?L"libraryLaunchFileFeedback":
         action==Action::EditorSave?L"libraryEditorSaveFeedback":L"libraryPlaybackFeedback";
     execute(L"window.fixtureReady === true && (chrome.webview.postMessage({id:0,command:'"+command+L"',arguments:{sequence:"+
         std::to_wstring(sequence)+L",committed:"+(committed?L"true":L"false")+L"}}),true)");
@@ -288,7 +288,19 @@ int child(const fs::path& root,DWORD parent) {
     begin(20,Action::SteamCardCommit);finish(20,Action::SteamCardCommit); // policy retired in the parent
     begin(21,Action::SteamCardCommit);g_libraryPlaybackFeedbackTicket.started-=receiptLifetime(Action::SteamCardCommit)+1;
     finish(21,Action::SteamCardCommit);
+    begin(22,Action::ManualScan);post(22,true,Action::ScanRootRemoval);
+    finish(22,Action::ManualScan);post(22,true,Action::ManualScan);
+    begin(23,Action::ManualScan);finish(23,Action::ManualScan); // suspend serial changed
+    begin(24,Action::ManualScan);finish(24,Action::ManualScan); // sound policy changed
+    begin(25,Action::ManualScan);load();post(25,true,Action::ManualScan);
+    check(!hostDataRootReadiness().ready&&!startLibraryPipeline(true),"unready root started manual scan");
     checkEditorWrites(root);
+    check(hostDataRootReadiness().ready,"expected isolated root to be ready");
+    g_libraryPipelineRunning=true; // do not start a real worker in this fixture
+    const auto scan=executeWorkspaceCommand("scan",json::object());
+    check(g_libraryPipelineRunning&&scan.at("dataRoot")==toUtf8(g_dataRoot.wstring())&&
+        scan.at("scanRequest")==json{{"mode","manual-scan"},{"started",false}},"busy pipeline admitted a second scan");
+    g_libraryPipelineRunning=false;
     checkLaunchFileWrites(root);
     checkScanRootWrites(root);
     checkSteamAddReceipt(root);
@@ -305,17 +317,20 @@ Pending editorGrants(Action::EditorSave);
 Pending launchGrants(Action::LaunchFile);
 Pending scanRootGrants(Action::ScanRootRemoval);
 Pending steamCardGrants(Action::SteamCardCommit);
+Pending manualScanGrants(Action::ManualScan);
 std::vector<uint64_t> reached,accepted;
 std::vector<uint64_t> editorReached,editorAccepted;
 std::vector<uint64_t> launchReached,launchAccepted;
 std::vector<uint64_t> scanRootReached,scanRootAccepted;
 std::vector<uint64_t> steamCardReached,steamCardAccepted;
+std::vector<uint64_t> manualScanReached,manualScanAccepted;
 DWORD childPid{};
 uint64_t starts{};
 uint64_t editorStarts{};
 uint64_t launchStarts{}, managementResults{}, selectionResults{};
 uint64_t scanRootStarts{};
 uint64_t steamCardStarts{};
+uint64_t manualScanStarts{};
 std::uintptr_t preReentryEpoch{};
 bool parentRetiredReenteredReceipt{};
 Scope parentScope{};
@@ -337,6 +352,20 @@ LRESULT CALLBACK receive(HWND window,UINT msg,WPARAM w,LPARAM l) {
     const bool editor=data->dwData==editorSaveBeginTag||data->dwData==editorSaveResultTag;
     const bool launch=data->dwData==launchFileBeginTag||data->dwData==launchFileResultTag;
     const bool scanRoot=data->dwData==scanRootRemovalBeginTag||data->dwData==scanRootRemovalResultTag;
+    if(data->dwData==manualScanBeginTag&&data->cbData==sizeof(Request)){
+        Request request{};std::memcpy(&request,data->lpData,sizeof(request));
+        if(request.id||request.reserved||request.action!=Action::ManualScan)return FALSE;
+        parentScope.child=reinterpret_cast<uintptr_t>(source);parentScope.pid=pid;
+        const auto grant=manualScanGrants.issue(request.action,parentScope,GetTickCount64());
+        if(++manualScanStarts==2)++parentScope.power.suspendSerial;
+        if(manualScanStarts==3)++parentScope.policy;
+        return static_cast<LRESULT>(grant.id);
+    }
+    if(data->dwData==manualScanResultTag&&data->cbData==sizeof(Receipt)&&reinterpret_cast<uintptr_t>(source)==parentScope.child){
+        Receipt receipt{};std::memcpy(&receipt,data->lpData,sizeof(receipt));manualScanReached.push_back(receipt.id);
+        if(manualScanGrants.take(receipt,parentScope,GetTickCount64()).cue!=L"DefaultOk")return FALSE;
+        manualScanAccepted.push_back(receipt.id);return TRUE;
+    }
     if(data->dwData==steamCardCommitBeginTag&&data->cbData==sizeof(Request)){
         Request request{};std::memcpy(&request,data->lpData,sizeof(request));
         if(request.id||request.reserved||request.action!=Action::SteamCardCommit)return FALSE;
@@ -426,7 +455,8 @@ int parent(const fs::path& root) {
         {"editorStarts",editorStarts},{"editorReached",editorReached},{"editorAccepted",editorAccepted},
         {"launchStarts",launchStarts},{"launchReached",launchReached},{"launchAccepted",launchAccepted},{"managementResults",managementResults},{"selectionResults",selectionResults},
         {"scanRootStarts",scanRootStarts},{"scanRootReached",scanRootReached},{"scanRootAccepted",scanRootAccepted},
-        {"steamCardStarts",steamCardStarts},{"steamCardReached",steamCardReached},{"steamCardAccepted",steamCardAccepted}}.dump()<<'\n';
+        {"steamCardStarts",steamCardStarts},{"steamCardReached",steamCardReached},{"steamCardAccepted",steamCardAccepted},
+        {"manualScanStarts",manualScanStarts},{"manualScanReached",manualScanReached},{"manualScanAccepted",manualScanAccepted}}.dump()<<'\n';
     check(exit==0,"child failed; see child-failure.txt");
     check(parentRetiredReenteredReceipt,"parent missed same-HWND focus epoch change");
     check(starts==6&&reached==std::vector<uint64_t>{1,3,4,6}&&accepted==std::vector<uint64_t>{1,6},"unexpected wire receipt sequence");
@@ -438,6 +468,8 @@ int parent(const fs::path& root) {
         "selection cue absent, duplicated, or accepted on the wrong route");
     check(scanRootStarts==3&&scanRootReached==std::vector<uint64_t>{1,2}&&scanRootAccepted==std::vector<uint64_t>{1},"invalid scan-root feedback sequence");
     check(steamCardStarts==4&&steamCardReached==std::vector<uint64_t>{1,2,3}&&steamCardAccepted==std::vector<uint64_t>{1},"invalid Steam card feedback sequence");
+    check(manualScanStarts==4&&manualScanReached==std::vector<uint64_t>{1,2,3}&&manualScanAccepted==std::vector<uint64_t>{1}&&
+        localCue(Action::ManualScan).empty(),"invalid manual scan feedback sequence");
     DestroyWindow(window);
     until([&]{JOBOBJECT_BASIC_ACCOUNTING_INFORMATION stats{};return QueryInformationJobObject(job.value,JobObjectBasicAccountingInformation,&stats,sizeof(stats),nullptr)&&!stats.ActiveProcesses;},"fixture left a WebView process",10000);
     std::cout<<"PLAYBACK_FEEDBACK_NATIVE_WIRE_OK\n";

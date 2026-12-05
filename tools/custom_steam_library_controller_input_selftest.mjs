@@ -22,8 +22,9 @@ const scanRootCases=[720,800].map(height=>'scan-root-removal-feedback-'+height);
 const steamCardFeedbackCases=[720,800].map(height=>'single-card-steam-feedback-'+height);
 const cardSelectionCases=[720,800].map(height=>'card-selection-feedback-'+height);
 const densityCases=[720,800].map(height=>'cover-density-feedback-'+height);
+const manualScanCases=[720,800].map(height=>'manual-library-scan-feedback-'+height);
 const sidebarCaseNames=[[1280,720],[1280,800],[1920,1080]].map(([w,h])=>'single-card-action-row-and-controller-navigation-'+w+'x'+h).concat([...fs.readFileSync(fileURLToPath(import.meta.url),'utf8').matchAll(/await test\('([^']+)'\s*,/g)].map(match=>match[1]).filter(name=>!name.endsWith('-')));
-sidebarCaseNames.push(...editorSaveCases,...interactionCases,...scanRootCases,...steamCardFeedbackCases,...cardSelectionCases,...densityCases);
+sidebarCaseNames.push(...editorSaveCases,...interactionCases,...scanRootCases,...steamCardFeedbackCases,...cardSelectionCases,...densityCases,...manualScanCases);
 if(selectedSidebarCases)assert(Array.isArray(selectedSidebarCases)&&selectedSidebarCases.length>0&&new Set(selectedSidebarCases).size===selectedSidebarCases.length&&selectedSidebarCases.every(name=>sidebarCaseNames.includes(name)),'Unknown/empty/duplicate controller sidebar selection');
 const ui = process.env.YEMAN_LIBRARY_UI_DIRECTORY ? path.resolve(process.env.YEMAN_LIBRARY_UI_DIRECTORY) : path.join(repo, 'CustomSteamLibrary/workspace-ui');
 assert(ui === path.join(repo, 'CustomSteamLibrary/workspace-ui') || ui.startsWith(build + path.sep), 'UI override must be an isolated Build package');
@@ -53,6 +54,7 @@ const mock = `
       window.fixtureCalls.push(structuredClone(request));
       if(request.id===0)return;
       let result = structuredClone(window.fixtureSnapshot);
+      if(request.command==='scan'&&window.fixtureManualScanReply)Object.assign(result,structuredClone(window.fixtureManualScanReply));
       if(request.command==='removeRoot'&&!window.fixtureFailures.removeRoot) {
         const {path}=request.arguments, config=window.fixtureSnapshot.config;
         const roots=config.roots.filter(root=>root!==path), changed=roots.length!==config.roots.length;
@@ -82,6 +84,7 @@ const mock = `
       }
       if(request.command==='updateLaunchFile'&&window.fixtureHoldLaunchUpdate){window.fixtureReleaseLaunchUpdate=complete;return;}
       if(['removeRoot','rescanChangedRoots'].includes(request.command)&&window.fixtureHoldScanRoot===request.command){window.fixtureReleaseScanRoot=complete;return;}
+      if(request.command==='scan'&&window.fixtureHoldManualScan){window.fixtureReleaseManualScan=complete;return;}
       if(request.command==='plan'&&window.fixtureHoldPlan){(window.fixturePlanReleases||=[]).push(complete);return;}
       if(request.command==='commit'&&window.fixtureHoldCommit){(window.fixtureCommitReleases||=[]).push(complete);return;}
       if(request.command==='refreshSteamArtwork'&&window.fixtureHoldArtworkRepair){window.fixtureReleaseArtworkRepair=complete;return;}
@@ -1293,6 +1296,67 @@ try {
           await evaluate('checkDensityTouch()');
         }
         await evaluate('delete window.densityTouchPoint;delete window.checkDensityTouch');
+      });
+    }
+    await command('Emulation.setTouchEmulationEnabled',{enabled:false});
+    await command('Emulation.setFocusEmulationEnabled',{enabled:false});
+  }
+  if(!selectedSidebarCases||manualScanCases.some(name=>selectedSidebarCases.includes(name))){
+    await command('Emulation.setFocusEmulationEnabled',{enabled:true});
+    await command('Emulation.setTouchEmulationEnabled',{enabled:true,maxTouchPoints:1});
+    for(const [index,height] of [720,800].entries()){
+      const name=manualScanCases[index];
+      if(selectedSidebarCases&&!selectedSidebarCases.includes(name))continue;
+      await command('Emulation.setDeviceMetricsOverride',{width:1280,height,deviceScaleFactor:1,mobile:false});
+      await test(name,`
+        if(editorOpen())closeEdit();
+        steamAddNotices.length=0;if(activeWorkspaceModal()===$('#steam-add-notice-modal'))closeSteamAddNotice();
+        const dataRoot='G:/Fixture/ScanFeedback';fixtureSnapshot.dataRoot=dataRoot;
+        applyLibrarySnapshot(structuredClone(fixtureSnapshot));librarySidebarPage('sources');await frames();
+        fixtureEmit({kind:'event',event:'library-interaction-feedback'});
+        const scan=$('#scan-library-button'),pick=$('#pick-root-button');
+        const action=key=>{lastDirectionalActionAt=0;const e=new CustomEvent('workspace-action',{detail:key});e.ymccFeedback=0;window.dispatchEvent(e);return e.ymccFeedback;};
+        const messages=()=>fixtureCalls.filter(call=>call.command==='libraryManualScanFeedback').map(call=>call.arguments);
+        const requests=()=>fixtureCalls.filter(call=>call.command==='scan');
+        const valid={scanRequest:{mode:'manual-scan',started:true}};
+        const stage=(reply=valid)=>{fixtureCalls.length=0;window.fixtureManualScanReply=reply;window.fixtureHoldManualScan=true;window.fixtureReleaseManualScan=null;fixtureFailures={};};
+        const receipt=(begin,end)=>{
+          const rows=messages();check(rows.length===begin+end&&rows.filter(row=>row.committed).length===end,'Wrong scan cue sequence: '+JSON.stringify(rows));
+          if(end)check(rows[0].sequence===rows[1].sequence,'A different input owned the scan confirmation');
+        };
+        const rect=pick.getBoundingClientRect(),other=scan.getBoundingClientRect();
+        const beside=Math.min(rect.bottom,other.bottom)>Math.max(rect.top,other.top);
+        check(action(beside?'navigate-left':'navigate-up')===1&&document.activeElement===scan,'Direction did not reach scan with one navigation result');
+        const release=async()=>{await waitFor(()=>window.fixtureReleaseManualScan);fixtureReleaseManualScan();await waitFor(()=>!scanLibraryRequestInFlight);};
+        stage();check(action('accept')===0&&requests().length===1&&scan.disabled,'A did not submit exactly one scan without an early cue');
+        const before=messages();check(!before.some(row=>row.committed),'Scan emitted completion before a reply');
+        scan.click();check(requests().length===1,'Busy scan submitted again');await release();receipt(1,1);
+        for(const reply of [{scanRequest:{mode:'manual-scan',started:false}},{},{...valid,readOnly:true},
+            {...valid,dataRoot:undefined},{...valid,dataRoot:'G:/Fixture/WrongRoot'},{scanRequest:{mode:'startup',started:true}}]){
+          stage(reply);focusWorkspaceElement(scan);check(action('accept')===0&&requests().length===1,'Scan control did not submit');await release();receipt(1,0);
+          applyLibrarySnapshot(structuredClone(fixtureSnapshot));librarySidebarPage('sources');await frames();
+        }
+        for(const retire of [()=>{librarySidebarPage();librarySidebarPage('sources');},()=>{window.dispatchEvent(new Event('blur'));}]){
+          stage();focusWorkspaceElement(scan);action('accept');retire();await release();receipt(1,0);
+        }
+        stage();focusWorkspaceElement(scan);const cover=askConfirm('Fixture cover','No scan through a dialog');await frames();
+        focusWorkspaceElement(scan);scan.click();check(action('accept')===0&&requests().length===0,'Obscured scan escaped the dialog');
+        closeConfirm(false);check(await cover===false,'Scan resolved its unrelated dialog');await frames();
+        stage();focusWorkspaceElement(scan);action('accept');
+        const interrupted=askConfirm('Fixture cover','Do not revive the pending scan confirmation');await frames();
+        closeConfirm(false);check(await interrupted===false,'Cover was not dismissed');await release();receipt(1,0);
+        stage();focusWorkspaceElement(scan);
+        window.dispatchEvent(new CustomEvent('workspace-action',{detail:'accept'}));
+        check(requests().length===1,'A without feedback authority lost the scan action');await release();receipt(0,0);
+        stage();scan.click();await release();receipt(0,0);
+        stage();window.manualScanTouchPoint=()=>{const r=scan.getBoundingClientRect();return {x:r.x+r.width/2,y:r.y+r.height/2};};
+        window.finishManualScanTouch=async()=>{check(requests().length===1,'Touch did not submit exactly once');await release();receipt(1,1);};
+      `,async()=>{
+        const point=await evaluate('manualScanTouchPoint()');
+        await command('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[point]});
+        await command('Input.dispatchTouchEvent',{type:'touchEnd',touchPoints:[]});
+        await evaluate('finishManualScanTouch()');
+        await evaluate('delete window.manualScanTouchPoint;delete window.finishManualScanTouch;delete window.fixtureManualScanReply;delete window.fixtureHoldManualScan;delete window.fixtureReleaseManualScan');
       });
     }
     await command('Emulation.setTouchEmulationEnabled',{enabled:false});

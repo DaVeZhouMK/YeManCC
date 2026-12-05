@@ -5052,7 +5052,7 @@ static void recordAutomaticIdentityResult(
 }
 
 // Forward declarations for the non-blocking open-library pipeline.
-static void startLibraryPipeline(bool allowFirstRunDefaults = false);
+static bool startLibraryPipeline(bool allowFirstRunDefaults = false);
 static bool startScrapeQueue(bool forceManual = false, bool continueAfterBusy = false);
 static bool startManualIdentifyTask(const json& arguments);
 static json startIdentitySearchTask(const json& arguments);
@@ -5690,8 +5690,10 @@ static json executeWorkspaceCommand(
         // Manual scan is also a first-run entry point.  New users often press
         // this button before opening the library once; without the flag the
         // worker had no --root and returned "No library roots...".
-        startLibraryPipeline(true);
-        return workspaceSnapshot(false);
+        const bool started = startLibraryPipeline(true);
+        auto snapshot=workspaceSnapshot(false);
+        snapshot["scanRequest"]={{"mode","manual-scan"},{"started",started}};
+        return snapshot;
     }
     if (command == "plan") {
         if (!arguments.empty()) setSteamTarget(arguments);
@@ -9881,10 +9883,10 @@ static json startIdentitySearchTask(const json& arguments) {
     }
     return {{"jobId", job->jobId}, {"generation", job->generation}};
 }
-static void startLibraryPipeline(bool allowFirstRunDefaults) {
-    if(!hostDataRootReadiness().ready)return;
+static bool startLibraryPipeline(bool allowFirstRunDefaults) {
+    if(!hostDataRootReadiness().ready)return false;
     bool expected = false;
-    if (!g_libraryPipelineRunning.compare_exchange_strong(expected, true)) return;
+    if (!g_libraryPipelineRunning.compare_exchange_strong(expected, true)) return false;
     const bool firstRunDiscovery = allowFirstRunDefaults && firstRunDefaultScanPending();
     BackgroundJob job;
     try {
@@ -9971,6 +9973,7 @@ static void startLibraryPipeline(bool allowFirstRunDefaults) {
         g_libraryPipelineRunning = false;
         throw;
     }
+    return true;
 }
 
 class SteamPreflightDeliveryCheck final : public Microsoft::WRL::RuntimeClass<
@@ -10484,8 +10487,8 @@ static void handleLibrarySaveFeedback(const json& arguments,uint64_t binding,ymc
     const auto now=GetTickCount64();
     const bool editorSave=action==Action::EditorSave,launchFile=action==Action::LaunchFile;
     const bool scanRootRemoval=action==Action::ScanRootRemoval;
-    const bool steamCardCommit=action==Action::SteamCardCommit;
-    const auto capabilityName=(launchFile||scanRootRemoval||steamCardCommit)?interactionCapability:editorSave?editorSaveCapability:playbackCapability;
+    const bool steamCardCommit=action==Action::SteamCardCommit,manualScan=action==Action::ManualScan;
+    const auto capabilityName=(launchFile||scanRootRemoval||steamCardCommit||manualScan)?interactionCapability:editorSave?editorSaveCapability:playbackCapability;
     const bool current=libraryFeedbackDocumentCurrent(window,binding);
     if(!arguments["committed"].get<bool>()){
         g_libraryPlaybackFeedbackTicket={};
@@ -10493,7 +10496,7 @@ static void handleLibrarySaveFeedback(const json& arguments,uint64_t binding,ymc
         const auto parent=librarySaveFeedbackParent(capabilityName);
         if(!parent)return;
         Request request{0,action};
-        COPYDATASTRUCT data{steamCardCommit?steamCardCommitBeginTag:scanRootRemoval?scanRootRemovalBeginTag:launchFile?launchFileBeginTag:editorSave?editorSaveBeginTag:playbackBeginTag,sizeof(request),&request};
+        COPYDATASTRUCT data{manualScan?manualScanBeginTag:steamCardCommit?steamCardCommitBeginTag:scanRootRemoval?scanRootRemovalBeginTag:launchFile?launchFileBeginTag:editorSave?editorSaveBeginTag:playbackBeginTag,sizeof(request),&request};
         DWORD_PTR ticket=0;
         if(SendMessageTimeoutW(parent,WM_COPYDATA,reinterpret_cast<WPARAM>(window),reinterpret_cast<LPARAM>(&data),
             SMTO_ABORTIFHUNG|SMTO_BLOCK,25,&ticket)&&ticket)
@@ -10506,7 +10509,7 @@ static void handleLibrarySaveFeedback(const json& arguments,uint64_t binding,ymc
     DWORD pid=0;GetWindowThreadProcessId(saved.parent,&pid);
     if(!pid||pid!=g_launchOptions.parentPid||!GetPropW(saved.parent,capabilityName))return;
     Receipt receipt{saved.ticket,Result::Confirm};
-    COPYDATASTRUCT data{steamCardCommit?steamCardCommitResultTag:scanRootRemoval?scanRootRemovalResultTag:launchFile?launchFileResultTag:editorSave?editorSaveResultTag:playbackResultTag,sizeof(receipt),&receipt};
+    COPYDATASTRUCT data{manualScan?manualScanResultTag:steamCardCommit?steamCardCommitResultTag:scanRootRemoval?scanRootRemovalResultTag:launchFile?launchFileResultTag:editorSave?editorSaveResultTag:playbackResultTag,sizeof(receipt),&receipt};
     DWORD_PTR ignored=0;
     (void)SendMessageTimeoutW(saved.parent,WM_COPYDATA,reinterpret_cast<WPARAM>(window),reinterpret_cast<LPARAM>(&data),
         SMTO_ABORTIFHUNG|SMTO_BLOCK,25,&ignored);
@@ -11303,6 +11306,10 @@ static bool bindWorkspaceWebView(ICoreWebView2Controller* controller) {
                     }
                     if(!browserId&&command=="librarySelectionFeedback"){
                         handleLibraryLocalFeedback(binding,ymcc::libraryfeedback::Action::CardSelection);
+                        return S_OK;
+                    }
+                    if(!browserId&&command=="libraryManualScanFeedback"){
+                        handleLibrarySaveFeedback(arguments,binding,ymcc::libraryfeedback::Action::ManualScan);
                         return S_OK;
                     }
                     if(!browserId&&(command=="libraryPlaybackFeedback"||command=="libraryEditorSaveFeedback"||command=="libraryLaunchFileFeedback"||command=="libraryScanRootRemovalFeedback"||command=="librarySteamCardCommitFeedback")){
