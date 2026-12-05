@@ -192,7 +192,7 @@ static void testLateGamePublicationWithoutFocusEvent(bool builtIn,bool leaveBefo
     }
     need(until(hasJob),"existing bounded retry is made available");
     base=observed;finish();
-    need(until([&]{return observed>base;}),"final negative identity read leaves the provider running");
+    need(until([&]{return observed>base;}),"early negative identity read leaves the provider running");
     const auto originalFocus=g_desktopMouseFocusEpoch.load();
     std::shared_ptr<const GameObservation> publication;
     {
@@ -210,7 +210,7 @@ static void testLateGamePublicationWithoutFocusEvent(bool builtIn,bool leaveBefo
         need(g_mousePolicy.wakes==wakes+1&&g_desktopMouseFocusEpoch.load()==originalFocus,
             "the confirmed game publication wakes Auto without another foreground event");
     }
-    need(until(hasJob)&&on&&!stops,"the provider remains active while the late game receives its fresh identity read");
+    need(until(hasJob)&&on&&!stops,"a newly qualified game uses the final read without waiting for its deadline");
     finish();
     if(leaveBeforeStop){
         need(until([&]{return stopEntered.load()&&hasJob();}),"a confirmed game stop loses focus at the provider action check");
@@ -377,6 +377,23 @@ static void test(){
     };
     const auto observe=[] {return desktopMouseObserveIdentity(g_desktopMouseFocusEpoch,g_desktopMouseBoundary,
         g_desktopMouseBackendSelected,g_mousePolicy.current());};
+    for(const bool desktopOnly:{false,true}){
+        reset();g_desktopMouseBackendSelected=desktopOnly;
+        const auto originalFocus=g_desktopMouseFocusEpoch.load();
+        observe();g_mouseFocusReads.finishRead()();
+        tick+=ForegroundIdentityRetryMs;observe();g_mouseFocusReads.finishRead()();
+        const auto waiting=observe();
+        need(waiting.foregroundPending&&waiting.foregroundRetryAt==100+ForegroundTransientGraceMs&&!g_mouseFocusReads.read&&reads==3,
+            "Auto offers a final asynchronous read after transient early failures on the same Explorer window");
+        tick=waiting.foregroundRetryAt;readable=true;
+        need(observe().foregroundPending&&g_mouseFocusReads.read&&reads==3,
+            "recovery does not read synchronously or need a new focus event");
+        g_mouseFocusReads.finishRead()();
+        const auto resolved=mouseModeObserveForeground();
+        need(resolved.explorer&&decide(Mode::Auto,resolved).on&&reads==4&&
+            g_desktopMouseFocusEpoch.load()==originalFocus&&!g_mouseFocusReads.read,
+            "either Auto backend can resume on the original Explorer window");
+    }
     for(Mode mode:{Mode::Auto,Mode::On})for(bool desktopOnly:{false,true})for(bool recovered:{false,true}){
         reset();
         g_desktopMouseBackendSelected=desktopOnly;g_mousePolicy.selected=mode;
@@ -390,13 +407,21 @@ static void test(){
         need(waiting.foregroundPending&&waiting.foregroundRetryAt==retry&&!g_mouseFocusReads.read,
             "both enabled modes publish the same early deadline without another immediate retry");
         tick=retry;readable=recovered;
-        need(observe().foregroundPending&&g_mouseFocusReads.read&&reads==initialReads,"same foreground can request its single delayed retry");
+        need(observe().foregroundPending&&g_mouseFocusReads.read&&reads==initialReads,"same foreground can request its early delayed retry");
         g_mouseFocusReads.finishRead()();
+        const bool finalRetry=mode==Mode::Auto&&!recovered;
+        if(finalRetry){
+            tick=100+ForegroundTransientGraceMs-1;
+            need(observe().foregroundRetryAt==tick+1&&!g_mouseFocusReads.read,"the final read waits without polling");
+            ++tick;
+            need(observe().foregroundPending&&g_mouseFocusReads.read,"the existing worker deadline admits one final read");
+            g_mouseFocusReads.finishRead()();
+        }
         tick=5000;
         const auto result=observe();
         need(result.identityKnown==recovered&&result.foregroundPending!=recovered&&!result.foregroundRetryAt&&
-            reads==initialReads+1&&!g_mouseFocusReads.read,
-            "delayed retry either recovers the same focus or exhausts its budget");
+            reads==initialReads+1+finalRetry&&!g_mouseFocusReads.read,
+            "success or exhaustion stops scheduling reads for the same window");
     }
 
     for(bool desktopOnly:{false,true})for(bool platform:{false,true}){
@@ -427,8 +452,9 @@ static void test(){
         if(obsolete&&!recovered)continue;
         reset();g_desktopMouseBackendSelected=desktopOnly;observe();g_mouseFocusReads.finishRead()();
         tick+=ForegroundIdentityRetryMs;observe();g_mouseFocusReads.finishRead()();
+        tick=100+ForegroundTransientGraceMs;observe();g_mouseFocusReads.finishRead()();
         tick=5000;
-        need(observe().foregroundPending&&!g_mouseFocusReads.read&&reads==3,"same focus exhausts its original identity reads");
+        need(observe().foregroundPending&&!g_mouseFocusReads.read&&reads==4,"same focus exhausts its scheduled identity reads");
         GameObservation game{{13,500,L"C:\\Games\\title.exe"},7,tick,NativeGameDiscoveryState::Complete};
         const auto publish=[&]{g_gameValveObservation.store(std::make_shared<const GameObservation>(game));};
         publish();observe();
@@ -437,7 +463,7 @@ static void test(){
         need(!g_mouseFocusReads.read,"an incomplete selection cannot requeue the foreground identity read");
         game.discoveryState=NativeGameDiscoveryState::Complete;publish();readable=recovered;
         const auto pending=observe();
-        need(pending.foregroundPending&&!pending.identityKnown&&!pending.game&&g_mouseFocusReads.read&&reads==3,
+        need(pending.foregroundPending&&!pending.identityKnown&&!pending.game&&g_mouseFocusReads.read&&reads==4,
             "a newly qualified game with the same foreground PID requeues one asynchronous read without a game verdict");
         if(obsolete){
             const auto prior=g_desktopMouseFocusIdentity.load();
@@ -445,12 +471,12 @@ static void test(){
             foreground=&windowB;foregroundPid=13;++g_desktopMouseFocusEpoch;
             need(observe().foregroundPending&&g_mouseFocusReads.read,"replacement focus does not wait synchronously for the game hint read");
             g_mouseFocusReads.finishRead()();
-            need(reads==3&&g_desktopMouseFocusIdentity.load()==prior&&g_mousePolicy.wakes==wakes+1,
+            need(reads==4&&g_desktopMouseFocusIdentity.load()==prior&&g_mousePolicy.wakes==wakes+1,
                 "obsolete game hint cannot publish a foreground identity and wakes the replacement");
             need(observe().foregroundPending&&g_mouseFocusReads.read,"replacement focus can schedule its own read");
             g_mouseFocusReads.finishRead()();
             const auto replacement=observe();
-            need(replacement.identityKnown&&replacement.pid==13&&!replacement.game&&reads==4&&!g_mouseFocusReads.read,
+            need(replacement.identityKnown&&replacement.pid==13&&!replacement.game&&reads==5&&!g_mouseFocusReads.read,
                 "replacement identity is not classified as the old game");
             continue;
         }
@@ -458,7 +484,7 @@ static void test(){
         ++game.qualificationObservedAt;publish();tick=8000;
         const auto result=observe();
         need(result.identityKnown==recovered&&result.foregroundPending!=recovered&&!result.game&&
-            !result.foregroundRetryAt&&!g_mouseFocusReads.read&&reads==4,
+            !result.foregroundRetryAt&&!g_mouseFocusReads.read&&reads==5,
             "the extra read does not confer game identity or retry on a heartbeat");
     }
 
