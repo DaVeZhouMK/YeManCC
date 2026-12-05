@@ -86,6 +86,30 @@ try {
     assert.equal(await active(picture), true);
     cases.push({ height, path: 'monitor template and picture navigation; stale stamp and owned dropdown' });
 
+    await picture.focus();
+    assert.deepEqual(await input('confirm'), cue('DefaultOk'));
+    const currentPicture = list.locator('[role="option"][aria-selected="true"]');
+    const nextPicture = list.getByRole('option', { name: '当前游戏 LOGO', exact: true });
+    const otherPicture = list.getByRole('option', { name: 'Tifa Lockhart', exact: true });
+    assert.equal(await active(currentPicture), true);
+    assert.equal(await currentPicture.innerText(), 'Tasha Seversky');
+    await otherPicture.hover();
+    assert.equal(await active(currentPicture), true, 'Hover only changes the visual highlight');
+    assert.deepEqual(await input('nav-down'), cue('BasicNav'));
+    assert.equal(await active(nextPicture), true, 'Direction follows focused option, not pointer hover');
+    assert.deepEqual(await input('nav-up'), cue('BasicNav'));
+    assert.equal(await active(currentPicture), true);
+    await otherPicture.hover();
+    await list.press('Enter');
+    assert.equal(await list.count(), 1, 'Enter with no focused option cannot act on pointer hover');
+    await currentPicture.press('Enter');
+    await list.waitFor({ state: 'hidden' });
+    assert.equal(await active(picture), true);
+    assert.deepEqual(await page.evaluate(() => window.__sectionFeedback.sounds.slice()), cue('BasicNav'), 'Enter on the current choice adds no success cue');
+    assert.equal(await writes(), priorWrites, 'Enter must not submit the hovered choice');
+    await page.mouse.move(2, 2);
+    cases.push({ height, path: 'mixed pointer, controller and keyboard input uses actual dropdown focus' });
+
     const originalSize = modal.locator('[data-preview-fit="original"]');
     assert.equal(await originalSize.getAttribute('aria-pressed'), 'false');
     await picture.focus();
@@ -172,6 +196,21 @@ try {
     assert.equal(await writes(), priorWrites, 'Navigation and dropdown back must not write preferences');
     assert.deepEqual(await page.evaluate(() => window.__previewErrors), []);
     cases.push({ height, path: 'new cover during dropdown focus rejects the underlying navigation cue' });
+
+    await picture.focus();assert.deepEqual(await input('confirm'), cue('DefaultOk'));
+    await list.waitFor();
+    await addCover(null);await cover.focus();
+    await page.evaluate(() => { window.__sectionFeedback.sounds.length = 0; });
+    // Native focused input already routes to the cover. A keyboard return
+    // can still be delivered to a trigger that temporarily retains DOM focus.
+    await picture.press('Escape');
+    assert.deepEqual(await page.evaluate(() => window.__sectionFeedback.sounds.slice()), [], 'Covered trigger cannot send a menu close cue');
+    assert.equal(await list.count(), 1, 'Escape does not act on the covered dropdown');
+    await cover.focus();await uncover();
+    assert.deepEqual(await input('back'), cue('DefaultOk'));
+    await list.waitFor({ state: 'hidden' });assert.equal(await active(picture), true);
+    assert.equal(await writes(), priorWrites);
+    cases.push({ height, path: 'a covered dropdown trigger cannot close or sound through a newer modal' });
 
     const fields = modal.locator('[data-settings-section="fields"]');
     const preset = modal.getByRole('slider', { name: '数据预设', exact: true });

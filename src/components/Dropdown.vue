@@ -186,16 +186,19 @@ function closeMenu() {
   open.value = false;
 }
 function closeMenuFromInput(power: FeedbackPower) {
-  if (open.value && menuEl.value && sameKeyFeedbackScope(power, feedbackOpenPower)) {
+  if (!ownsMenu(menuEl.value)) return false;
+  if (sameKeyFeedbackScope(power, feedbackOpenPower)) {
     sendKeyFeedback('DefaultOk', triggerEl.value, power);
   }
   closeMenu();
+  return true;
 }
 
 function restoreTriggerFocus() {
   const trigger = triggerEl.value;
-  if (!trigger) return;
-  focusGamepadElement(trigger, { scroll: 'preserve' });
+  if (availableTrigger(trigger) && gamepadTargetInCurrentLayer(trigger)) {
+    focusGamepadElement(trigger, { scroll: 'preserve' });
+  }
 }
 
 // 计算弹层 fixed 定位（对齐 trigger；空间不足则向上翻转）
@@ -284,13 +287,22 @@ function select(i: number, power: FeedbackPower, menu: HTMLElement | null | unde
   emit('change', o.value);
 }
 
+function focusedOptionIndex(menu: HTMLElement): number | undefined {
+  const active = (menu.getRootNode() as Document | ShadowRoot).activeElement;
+  if (active instanceof HTMLElement && active.parentElement === menu && active.dataset.ddIndex !== undefined) {
+    return Number(active.dataset.ddIndex);
+  }
+}
+
 function move(dir: 1 | -1, gamepad = false) {
   const menu = menuEl.value;
-  if (!open.value || props.disabled || !menu || menu.inert) return;
+  if (!ownsMenu(menu)) return;
   const n = props.options.length;
   if (n === 0) return; // 选项为空：不导航，避免除零/越界（2026-08-05 修复）
   // 选项列表在打开期间可能被父组件改短：先钳到合法范围再取模，避免指向陈旧下标
-  let i = highlight.value < 0 ? (dir === 1 ? n - 1 : 0) : Math.min(n - 1, highlight.value);
+  // Pointer hover can change the highlight while the controller still owns focus.
+  const anchor = focusedOptionIndex(menu) ?? highlight.value;
+  let i = anchor < 0 ? (dir === 1 ? n - 1 : 0) : Math.min(n - 1, anchor);
   for (let k = 0; k < n; k++) {
     i = (i + dir + n) % n;
     if (!props.options[i].disabled) break;
@@ -299,9 +311,10 @@ function move(dir: 1 | -1, gamepad = false) {
   highlight.value = i;
   const el = menu.querySelectorAll<HTMLElement>('.dd-option')[i];
   if (el) {
-    const before = document.activeElement;
+    const root = menu.getRootNode() as Document | ShadowRoot;
+    const before = root.activeElement;
     focusGamepadElement(el);
-    if (gamepad && before !== el && document.activeElement === el) {
+    if (gamepad && before !== el && root.activeElement === el) {
       const power = captureKeyFeedbackGamepadPower();
       if (power && ownsMenu(menu) && isControlAvailable(el)) sendKeyFeedback('BasicNav', triggerEl.value, power);
     }
@@ -311,8 +324,8 @@ function move(dir: 1 | -1, gamepad = false) {
 function onTriggerKey(e: KeyboardEvent) {
   if (props.disabled) return;
   if (e.key === 'Escape' && open.value) {
+    if (!closeMenuFromInput(captureKeyFeedbackActivationPower(e))) return;
     e.preventDefault();
-    closeMenuFromInput(captureKeyFeedbackActivationPower(e));
     restoreTriggerFocus();
     return;
   }
@@ -329,8 +342,7 @@ function onMenuKey(e: KeyboardEvent) {
   if (!ownsMenu(menu)) return;
   if (e.key === 'Escape') {
     e.preventDefault();
-    closeMenuFromInput(captureKeyFeedbackActivationPower(e));
-    restoreTriggerFocus();
+    if (closeMenuFromInput(captureKeyFeedbackActivationPower(e))) restoreTriggerFocus();
   } else if (e.key === 'ArrowDown') {
     e.preventDefault();
     move(1);
@@ -339,15 +351,15 @@ function onMenuKey(e: KeyboardEvent) {
     move(-1);
   } else if (e.key === 'Enter' || e.key === ' ') {
     e.preventDefault();
-    select(highlight.value, captureKeyFeedbackActivationPower(e), menu);
+    const index = focusedOptionIndex(menu);
+    if (index !== undefined) select(index, captureKeyFeedbackActivationPower(e), menu);
   }
 }
 
 // ── 手柄 B 键：菜单打开时拦截返回，关闭菜单并把焦点交还触发器 ──
 function onGpBack(e: Event) {
-  if (e.target === triggerEl.value && open.value && !props.disabled && !e.defaultPrevented) {
+  if (e.target === triggerEl.value && !e.defaultPrevented && closeMenuFromInput(captureKeyFeedbackGamepadPower())) {
     e.preventDefault();
-    closeMenuFromInput(captureKeyFeedbackGamepadPower());
     restoreTriggerFocus();
   }
 }
@@ -464,6 +476,7 @@ function onGpNav(e: Event) {
             class="dd-option"
             :class="{ 'dd-opt-selected': o.value === modelValue, 'dd-opt-disabled': o.disabled }"
             :data-hl="i === highlight"
+            :data-dd-index="i"
             role="option"
             :aria-selected="o.value === modelValue"
             :disabled="o.disabled"
