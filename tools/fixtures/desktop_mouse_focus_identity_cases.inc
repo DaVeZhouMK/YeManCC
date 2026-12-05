@@ -55,7 +55,7 @@ struct ForegroundObserver {
 static void test(){
     const auto reset=[] {
         g_desktopMouseFocusEpoch=1;g_desktopMouseBoundary=1;g_desktopMouseFocusIdentity.store({});
-        g_mousePolicy={};foreground=&windowA;tick=100;reads=0;readable=false;
+        g_mousePolicy={};g_desktopMouseBackendSelected=true;foreground=&windowA;tick=100;reads=0;readable=false;
     };
     const auto observe=[] {return desktopMouseObserveIdentity(g_desktopMouseFocusEpoch,g_desktopMouseBoundary,
         g_desktopMouseBackendSelected,g_mousePolicy.current());};
@@ -73,6 +73,23 @@ static void test(){
         const auto result=observe();
         need(result.identityKnown==recovered&&result.foregroundPending!=recovered&&reads==3&&!g_mouseFocusReads.read,
             "delayed retry either recovers the same focus or exhausts its budget");
+    }
+
+    for(bool recovered:{false,true}){
+        reset();g_desktopMouseBackendSelected=false;
+        need(observe().foregroundPending&&g_mouseFocusReads.read,"JoyXoff identity starts on the asynchronous slot");
+        g_mouseFocusReads.finishRead()();
+        const auto retry=100+static_cast<ULONGLONG>(JoyForegroundRetryMs);
+        const auto waiting=observe();
+        need(waiting.foregroundPending&&waiting.foregroundRetryAt==retry&&!g_mouseFocusReads.read,
+            "JoyXoff exposes exactly one early deadline after a completed negative read");
+        tick=retry;readable=recovered;
+        need(observe().foregroundPending&&g_mouseFocusReads.read,"JoyXoff posts the retry at its deadline");
+        g_mouseFocusReads.finishRead()();
+        tick=5000;
+        const auto result=observe();
+        need(result.identityKnown==recovered&&result.foregroundPending!=recovered&&!result.foregroundRetryAt&&
+            reads==3&&!g_mouseFocusReads.read,"the early retry cannot create another retry");
     }
 
     reset();

@@ -15,6 +15,7 @@ using Json=nlohmann::json;
 enum class Mode { Off, Auto, On };
 enum class ModeChange { Direct, Cycle, Toggle };
 inline constexpr int ForegroundTransientGraceMs=250;
+inline constexpr int JoyForegroundRetryMs=80;
 inline constexpr int ExclusiveInputStopping=-2;
 inline constexpr int ExclusiveInputYielding=-3;
 constexpr bool exclusiveProviderStopping(int state) noexcept {
@@ -82,6 +83,7 @@ struct Context {
  bool desktopDeckKnown=true;
  bool foregroundPending=false;
  std::uint64_t desktopProofWaitUntil=0; // retain an already running Auto provider only
+ std::uint64_t foregroundRetryAt=0; // one asynchronous retry of this identity stamp
  std::uint64_t desktopFocusEpoch=0;
  int exclusiveInput=0; // 0 outside scope, 1 awaiting, 2 admitted; negative means output must stop
  std::uint64_t exclusiveSource=0;
@@ -284,7 +286,18 @@ class Runtime {
      const auto backend=confirmedState.value("backend",std::string{});
      const bool handoff=!backend.empty()&&((backend=="ymcc")!=context.desktopOnly);
      focusExpired=now>=focusDue;
-     if(!handoff&&!focusExpired)continue;
+     if(!handoff&&!focusExpired){
+      // Pull the policy wait forward for the already budgeted retry; a slow
+      // read or a new foreground must not extend the original grace.
+      if(context.foregroundRetryAt&&deps.desktopProofClock){
+       const auto tick=deps.desktopProofClock();
+       if(tick<context.foregroundRetryAt){
+        const auto delay=std::min<std::uint64_t>(context.foregroundRetryAt-tick,ForegroundTransientGraceMs);
+        nextPeriodic=std::min(nextPeriodic,now+std::chrono::milliseconds(delay));
+       }
+      }
+      continue;
+     }
     }else {focusDue=std::chrono::steady_clock::time_point::max();focusExpired=false;}
    // Legacy providers retain their existing activation grace. YMCC can use it
    // only after retiring output, to avoid clearing the pointer continuation.

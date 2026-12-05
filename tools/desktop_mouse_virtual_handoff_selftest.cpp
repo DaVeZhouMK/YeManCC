@@ -572,6 +572,49 @@ static void testConfirmedGameDuringFocusChurn(bool joy,bool sharedGame){
     need(until([&]{return worker.state().value("on",false);})&&starts==2,
         "ordinary desktop resumes after confirmed game release");
 }
+static void testJoyForegroundRetryWakesBeforeRelease(bool recovered){
+    using namespace std::chrono;
+    const auto clock=[] {return static_cast<std::uint64_t>(duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count());};
+    Context desktop;desktop.window=1;desktop.pid=2;desktop.created=3;desktop.identityKnown=desktop.desktop=true;
+    desktop.foregroundImage="explorer.exe";
+    Runtime worker;
+    std::atomic<bool> switchWindow{false};
+    std::atomic<std::uint64_t> retryAt{0},attemptedAt{0};
+    std::atomic<unsigned> starts{0},stops{0};
+    Deps deps;
+    deps.desktopProofClock=clock;
+    deps.observe=[&]{
+        if(!switchWindow)return desktop;
+        auto next=desktop;next.window=2;
+        const auto now=clock();
+        if(!retryAt)retryAt=now+JoyForegroundRetryMs;
+        if(now>=retryAt){
+            if(!attemptedAt)attemptedAt=now;
+            if(recovered)return next;
+        }else next.foregroundRetryAt=retryAt;
+        next.identityKnown=next.desktop=false;next.foregroundPending=true;
+        return next;
+    };
+    deps.apply=[&](bool on,const auto& valid){
+        const bool ok=valid();
+        if(ok){if(on)++starts;else ++stops;}
+        return Json{{"ok",ok},{"on",on&&ok},{"stateKnown",true},{"controlAllowed",true},{"backend","joyxoff"}};
+    };
+    deps.retainConfirmedState=[](const Json&){return true;};
+    worker.start(std::move(deps),Mode::Auto);
+    need(until([&]{return worker.state().value("on",false);})&&starts==1,"confirmed JoyXoff before the transient foreground failure");
+    switchWindow=true;worker.foregroundChanged();
+    need(until([&]{return attemptedAt!=0;})&&attemptedAt>=retryAt&&
+        attemptedAt<retryAt+ForegroundTransientGraceMs-JoyForegroundRetryMs,"a negative foreground read wakes policy for the retry even without another foreground event");
+    if(recovered){
+        need(until([&]{return worker.state().value("foregroundWindow",std::string{})=="2";})&&starts==1&&!stops,
+            "a successful early retry keeps the same JoyXoff instance running");
+    }else{
+        need(until([&]{return stops==1;})&&starts==1&&clock()>=retryAt+ForegroundTransientGraceMs-JoyForegroundRetryMs,
+            "a failed early retry keeps the original bounded release deadline");
+    }
+    worker.stop();
+}
 static void testExpiredAutoDuringFocusChurn(bool joy,bool renewAtStop){
     using namespace std::chrono;
     Context desktop;desktop.desktopOnly=!joy;desktop.exclusiveDesktop=true;desktop.exclusiveInput=2;
@@ -1136,6 +1179,7 @@ int main(){try{
     testCompatibleDesktopAdmission();
     testConfirmedGameDuringFocusChurn(false,false);
     for(bool tracked:{false,true})testConfirmedGameDuringFocusChurn(true,tracked);
+    for(bool recovered:{false,true})testJoyForegroundRetryWakesBeforeRelease(recovered);
     for(bool renew:{false,true})testExpiredAutoDuringFocusChurn(true,renew);
     testExplicitOffDuringFocusChurn(false);testExplicitOffDuringFocusChurn(true);
     testAutoForeground(false);testAutoForeground(true);testAutoForeground(true,false);
