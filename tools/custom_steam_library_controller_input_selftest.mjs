@@ -1118,7 +1118,11 @@ try {
         await command('Input.dispatchTouchEvent',{type:'touchEnd',touchPoints:[]});
         await evaluate(`awaitSteamCard(${JSON.stringify(key)}).then(()=>expectSteamCardCues(1,1))`);
       });
-      await evaluate(`delete fixtureSnapshot.steamAddCompletion;delete fixtureSnapshot.steamPlanSource;delete fixtureSnapshot.steamAccountWriteWarning;true`);
+      await evaluate(`
+        delete fixtureSnapshot.steamAddCompletion;delete fixtureSnapshot.steamPlanSource;delete fixtureSnapshot.steamAccountWriteWarning;
+        steamAddNotices.length=0;
+        if(!$('#steam-add-notice-modal').classList.contains('hidden'))closeSteamAddNotice();
+      `);
     }
     await command('Emulation.setTouchEmulationEnabled',{enabled:false});
     await command('Emulation.setFocusEmulationEnabled',{enabled:false});
@@ -1195,9 +1199,13 @@ try {
         fixtureEmit({kind:'event',event:'library-interaction-feedback'});fixtureCalls.length=0;
       };
       window.openScanRootConfirm=()=>{
-        const button=$('#root-list button');
-        check(document.activeElement===$('#pick-root-button'),'Wrong source-page entry focus: '+document.activeElement.id);
-        check(scanRootAction('navigate-up')===1&&document.activeElement===$('#scan-library-button'),'Direction did not reach scan button first');
+        const button=$('#root-list button'),pick=$('#pick-root-button'),scan=$('#scan-library-button');
+        check(document.activeElement===pick,'Wrong source-page entry focus: '+document.activeElement.id);
+        const pickRect=pick.getBoundingClientRect(),scanRect=scan.getBoundingClientRect();
+        const sameRow=Math.min(pickRect.bottom,scanRect.bottom)-Math.max(pickRect.top,scanRect.top)>0;
+        const towardScan=sameRow?(scanRect.left<pickRect.left?'navigate-left':'navigate-right'):'navigate-up';
+        const result=scanRootAction(towardScan);
+        check(result===1&&document.activeElement===scan,'Direction '+towardScan+' did not reach scan: '+document.activeElement.id+' result='+result);
         check(scanRootAction('navigate-up')===1&&document.activeElement===button,'Direction did not reach remove button: '+document.activeElement.outerHTML);
         check(scanRootAction('accept')===3&&activeWorkspaceModal()?.id==='confirm-modal','A did not open the removal modal once');
         check(document.activeElement===$('#confirm-close'),'Dialog did not default to its close control');
