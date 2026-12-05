@@ -63,6 +63,78 @@ function Read-ProviderWindow($Rows,$Phase,[long]$OffsetLow,[long]$OffsetHigh,[bo
     }
 }
 
+function Get-LogUtcMs($Time,[int]$Bias){
+    if($Time -is [datetime]){$local=$Time}
+    else {
+        $local=[datetime]::MinValue
+        if(![datetime]::TryParseExact([string]$Time,'yyyy-MM-ddTHH:mm:ss.fff',
+            [Globalization.CultureInfo]::InvariantCulture,[Globalization.DateTimeStyles]::None,[ref]$local)){return}
+    }
+    ([DateTimeOffset]::new([datetime]::SpecifyKind($local,[DateTimeKind]::Unspecified),[timespan]::FromMinutes(-$Bias))).ToUnixTimeMilliseconds()
+}
+
+function Read-LeaseReturn($Path,$Native,$Auto,$Game,$Candidate,[int]$Bias,[long]$OffsetLow,[long]$OffsetHigh){
+    $leases=[Collections.Generic.List[object]]::new()
+    $zip=[IO.Compression.ZipFile]::OpenRead((Get-Item -LiteralPath $Path).FullName)
+    try {
+        $entries=@($zip.Entries | Where-Object FullName -CMatch '^native-lifecycle\.log(\.1)?$')
+        if(!$entries.Count -or @($entries | Group-Object FullName | Where-Object Count -GT 1).Count){return @{state='LOG_UNQUALIFIED'}}
+        foreach($entry in $entries){
+            if($entry.Length -gt 16MB){return @{state='LOG_UNQUALIFIED'}}
+            $reader=[IO.StreamReader]::new($entry.Open())
+            try {
+                while($null -ne ($line=$reader.ReadLine())){
+                    if($line -cnotmatch '"event"\s*:\s*"native-foreground-isolation"' -or
+                        $line -cnotmatch '"phase"\s*:\s*"(config-cycle-accepted|config-returned)"'){continue}
+                    try {$row=ConvertFrom-Json -InputObject $line -ErrorAction Stop} catch {return @{state='LOG_UNQUALIFIED'}}
+                    if($row.event -cne 'native-foreground-isolation' -or $row.pid -ne $Native.pid -or
+                        [string]$row.writerProcessCreation100ns -cne [string]$Native.writerProcessCreation100ns -or
+                        $row.family -cne 'gpd' -or $row.desktopMouse -isnot [bool] -or !$row.desktopMouse -or
+                        $row.desktopMouseBackend -cne 'ymcc'){continue}
+                    $ms=Get-LogUtcMs $row.time $Bias
+                    if($null -eq $ms){return @{state='LOG_UNQUALIFIED'}}
+                    $low=$ms-$OffsetHigh-32
+                    $high=$ms-$OffsetLow+32
+                    if($low -ge $Auto.modeAcknowledgedTick -and $high -lt $Game.endTick){
+                        $leases.Add(@{row=$row;low=$low;high=$high})
+                    } elseif($high -ge $Auto.modeAcknowledgedTick -and $low -lt $Game.endTick){
+                        return @{state='LEASE_TIME_AMBIGUOUS'}
+                    }
+                }
+            } finally {$reader.Dispose()}
+        }
+    } finally {$zip.Dispose()}
+    $on=@($leases | Where-Object {$_.row.phase -ceq 'config-cycle-accepted'})
+    $off=@($leases | Where-Object {$_.row.phase -ceq 'config-returned'})
+    if($on.Count -ne 1 -or $off.Count -ne 1){return @{state='NO_UNIQUE_LEASE_PAIR'}}
+    if($on[0].high -ge $Auto.endTick -or $off[0].low -lt $Game.modeAcknowledgedTick -or $off[0].high -ge $Candidate.lastChangedTick){
+        return @{state='LEASE_OR_RAW_ORDER_UNQUALIFIED'}
+    }
+    $a=$on[0].row; $b=$off[0].row
+    if(!(Is-Unsigned $a.edge) -or !$a.edge -or $a.edge -ne $b.edge -or
+        !(Is-Unsigned $a.producerPowerGeneration) -or $a.producerPowerGeneration -ne $b.producerPowerGeneration -or
+        $a.powerGeneration -ne $a.producerPowerGeneration -or $b.powerGeneration -ne $b.producerPowerGeneration -or
+        !$a.sourceRoot -or !$b.sourceRoot -or ![string]::Equals($a.sourceRoot,$b.sourceRoot,[StringComparison]::OrdinalIgnoreCase)){
+        return @{state='LEASE_IDENTITY_UNQUALIFIED'}
+    }
+    foreach($row in @($a,$b)){
+        if(@($row.ownedPaths | Where-Object {[string]::Equals($_,$Candidate.instanceId,[StringComparison]::OrdinalIgnoreCase)}).Count -ne 1){
+            return @{state='COLLECTION_NOT_IN_LEASE'}
+        }
+    }
+    $hidden=$a.hiddenConfigurationEvidence; $returned=$b.returnConfigurationEvidence
+    if($a.cycleAccepted -isnot [bool] -or !$a.cycleAccepted -or $b.configurationReturned -isnot [bool] -or !$b.configurationReturned -or
+        $hidden.schema -ne 1 -or $hidden.snapshotRead -isnot [bool] -or !$hidden.snapshotRead -or
+        $hidden.selectedConfiguration -cne 'hidden-from-unlisted-readers' -or
+        $returned.schema -ne 1 -or $returned.snapshotRead -isnot [bool] -or !$returned.snapshotRead -or
+        $returned.selectedPathsComplete -isnot [bool] -or !$returned.selectedPathsComplete -or
+        $returned.selectedConfiguration -cne 'no-filter-for-selected-paths' -or $returned.ownedEntriesCurrentlyAbsent -cne 'yes'){
+        return @{state='LEASE_CONFIGURATION_UNQUALIFIED'}
+    }
+    @{state='MATCHED_LEASE_RETURN_AND_LATER_RAW_REPORT';edge=$a.edge;powerGeneration=$a.producerPowerGeneration;
+        returnLatestPossibleTick=$off[0].high;lastChangedReportTick=$Candidate.lastChangedTick}
+}
+
 $offline=Join-Path $PackageDirectory 'Offline'
 $crossing=Join-Path $offline 'Crossing'
 $package=Read-JsonFile (Join-Path $PackageDirectory 'PACKAGE-READBACK.json')
@@ -139,7 +211,7 @@ Require ($session.schema -in @(1,2,3) -and $session.nativeBuildId -ceq $package.
     $session.nativeProcess.exeSha256 -eq $hash -and
     (($exitScenario -and $session.backend -ceq 'ymcc') -or (!$exitScenario -and (Same-Process $session.nativeProcess $session.nativeProcessAfter)))) 'session-package-or-process-mismatch'
 $capture=Join-Path $SessionDirectory $session.capture
-$observation=& (Join-Path $crossing 'Read-Win5MouseCrossing.ps1') -CaptureDirectory $capture | ConvertFrom-Json
+$observation=& (Join-Path $crossing 'Read-Win5MouseCrossing.ps1') -CaptureDirectory $capture -IncludeInstanceForLeaseJoin | ConvertFrom-Json
 Require ($observation.status -ceq 'CAPTURE_PARSED' -and $observation.backend -ceq $session.backend -and
     $observation.expectedNativeBuild -ceq $package.nativeBuildId) "crossing-capture-mismatch: $($observation.reason)"
 foreach($anchor in @($session.before,$session.after)){
@@ -156,7 +228,8 @@ Require ($session.before.high -le $before.startTick -and $session.after.low -ge 
 if($exitScenario){
     Require (!$LogZip -and $observation.nativeExit.pid -eq $session.nativeProcess.pid) 'exit-session-process-or-arguments-mismatch'
     [ordered]@{status='SAME_PROCESS_EXIT_CAPTURE';commit=$package.commit;pid=$session.nativeProcess.pid;nativeExit=$observation.nativeExit;
-        xinput=$observation.xinput;rawInput=$observation.rawInput;phases=$observation.phases;operatorObservation=$observation.operatorObservation;
+        xinput=$observation.xinput;rawInput=$observation.rawInput;rawCollections=$observation.rawCollections;
+        phases=$observation.phases;operatorObservation=$observation.operatorObservation;
         physicalIdentity='NOT_BOUND';externalSuppression='NOT_DETERMINED';physicalReturn='NOT_DETERMINED';
         scope='External samples after observed process exit. Provider state, physical identity and return latency are not verified.'} | ConvertTo-Json -Depth 10
     return
@@ -177,19 +250,15 @@ $offsetHigh=[Math]::Max(($session.before.utcMs-$session.before.low),($session.af
 $report=@{state='CLOCK_UNQUALIFIED';rows=@();knownOn=0;exclusiveClaimed=0;knownOff=0}
 $gameReport=@{state='CLOCK_UNQUALIFIED';rows=@();confirmedGameYield=0}
 $returnReport=@{state='CLOCK_UNQUALIFIED';rows=@();knownOn=0;exclusiveClaimed=0;knownOff=0}
+$leaseReturn=@{state='CLOCK_UNQUALIFIED'}
 if($offsetHigh-$offsetLow -le 100 -and $null -ne $native.timeZoneBiasMinutes -and
     [string]$native.timeZoneBiasMinutes -match '^-?[0-9]{1,4}$'){
     $bias=[int]$native.timeZoneBiasMinutes
     Require ([Math]::Abs($bias) -le 840) 'invalid-log-time-zone-bias'
     $rows=@(foreach($row in $native.mouseContexts){
         if($row.backend -cne $session.backend -or $row.mode -cne 'auto'){continue}
-        if($row.time -is [datetime]){$local=$row.time}
-        else {
-            $local=[datetime]::MinValue
-            if(![datetime]::TryParseExact([string]$row.time,'yyyy-MM-ddTHH:mm:ss.fff',
-                [Globalization.CultureInfo]::InvariantCulture,[Globalization.DateTimeStyles]::None,[ref]$local)){continue}
-        }
-        $ms=([DateTimeOffset]::new([datetime]::SpecifyKind($local,[DateTimeKind]::Unspecified),[timespan]::FromMinutes(-$bias))).ToUnixTimeMilliseconds()
+        $ms=Get-LogUtcMs $row.time $bias
+        if($null -eq $ms){continue}
         @{utcMs=$ms;row=$row}
     })
     $report=Read-ProviderWindow $rows $auto $offsetLow $offsetHigh $gameScenario
@@ -200,16 +269,21 @@ if($offsetHigh-$offsetLow -le 100 -and $null -ne $native.timeZoneBiasMinutes -an
     if($gameScenario){
         $gameReport=Read-ProviderWindow $rows $observation.phases.'game-foreground' $offsetLow $offsetHigh $true
         $returnReport=Read-ProviderWindow $rows $observation.phases.'desktop-return' $offsetLow $offsetHigh $true
+        $leaseReturn=if($session.backend -cne 'ymcc'){@{state='NOT_APPLICABLE'}}
+            elseif(!$observation.leaseJoinCandidate){@{state='NO_MATCHED_RAW_COLLECTION'}}
+            else{Read-LeaseReturn $LogZip $native $auto $observation.phases.'game-foreground' $observation.leaseJoinCandidate $bias $offsetLow $offsetHigh}
     }
 }
 $result=[ordered]@{status='SAME_PROCESS_CAPTURE_AND_LOG';commit=$package.commit;pid=$native.pid;provider=$report;
-    xinput=$observation.xinput;rawInput=$observation.rawInput;operatorObservation=$observation.operatorObservation;
+    xinput=$observation.xinput;rawInput=$observation.rawInput;rawCollections=$observation.rawCollections;
+    operatorObservation=$observation.operatorObservation;physicalIdentity='NOT_BOUND';
     externalSuppression='NOT_DETERMINED';scope='Same process, on-disk EXE identity and window-level observations; not continuous provider state, gesture attribution or hardware isolation proof.'}
 if($gameScenario){
     $result.scenario='game'
     $result.phases=$observation.phases
     $result.gameForeground=@{provider=$gameReport;xinput=$observation.gameForeground.xinput;rawInput=$observation.gameForeground.rawInput}
     $result.desktopReturn=@{provider=$returnReport;xinput=$observation.desktopReturn.xinput;rawInput=$observation.desktopReturn.rawInput}
+    $result.leaseReturn=$leaseReturn
     $result.physicalReturn='NOT_DETERMINED'
 }
 $result | ConvertTo-Json -Depth 10

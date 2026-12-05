@@ -1,5 +1,5 @@
 [CmdletBinding()]
-param([Parameter(Mandatory)][string]$CaptureDirectory)
+param([Parameter(Mandatory)][string]$CaptureDirectory,[switch]$IncludeInstanceForLeaseJoin)
 
 $ErrorActionPreference = 'Stop'
 
@@ -59,6 +59,28 @@ function Read-AutoWindow($Window,$Before,$After,[string]$Control) {
     @{xinput=$x;rawInput=$raw}
 }
 
+function Read-RawCollection($Phase, $Lifetimes) {
+    $counts = $Phase.rawInput.deviceCounts
+    if (!$counts.Count) { return @{state='NO_REPORTS'} }
+    if ($counts.Count -ne 1) { return @{state='MULTIPLE_REPORTING_LIFETIMES'} }
+    $id = @($counts.Keys)[0]
+    if (!$counts[$id].changes) { return @{state='NO_CHANGED_REPORTS';device=$id} }
+    $identity = $Lifetimes[$id].identity
+    if ($identity.status -cne 'resolved') { return @{state='IDENTITY_UNAVAILABLE';device=$id} }
+    @{state='ONE_WINDOWS_COLLECTION';device=$id}
+}
+
+function Compare-RawCollection($Reference, $Observed, $Lifetimes) {
+    if ($Reference.state -cne 'ONE_WINDOWS_COLLECTION' -or $Observed.state -cne 'ONE_WINDOWS_COLLECTION') { return 'UNKNOWN' }
+    $a = $Lifetimes[$Reference.device].identity
+    $b = $Lifetimes[$Observed.device].identity
+    $cmp = [StringComparison]::OrdinalIgnoreCase
+    if ([string]::Equals($a.interfacePath,$b.interfacePath,$cmp) -and [string]::Equals($a.instanceId,$b.instanceId,$cmp)) {
+        return 'SAME_WINDOWS_COLLECTION_OBSERVED'
+    }
+    'DIFFERENT_WINDOWS_COLLECTION_OBSERVED'
+}
+
 try {
     $m = @(Read-CaptureRows 'xinput.jsonl')
     $r = @(Read-CaptureRows 'raw-input.jsonl')
@@ -77,7 +99,7 @@ try {
         (Is-Integer $xStart.pid 1 0xffffffffL) -and $xStart.pid -eq $p.readerPids.xinput -and
         (Is-Integer $xStart.tick $p.launchTick $maxTick) -and $xEnd.event -ceq 'end' -and
         (Is-Integer $xEnd.elapsedMs ($xStart.seconds * 1000) 360000)) 'invalid-xinput-lifetime'
-    Require ($rawStart.event -ceq 'start' -and $rawStart.schema -eq 1 -and
+    Require ($rawStart.event -ceq 'start' -and (Is-Integer $rawStart.schema 1 2) -and
         $rawStart.scope -ceq 'generic_desktop_joystick_gamepad' -and $rawStart.durationMs -eq ($xStart.seconds * 1000) -and
         $registered.event -ceq 'registered' -and (Is-Integer $registered.pid 1 0xffffffffL) -and
         $registered.pid -eq $p.readerPids.rawInput -and $registered.pid -ne $xStart.pid -and
@@ -154,11 +176,42 @@ try {
     }
     $ms = $registered.ms
     $total = @{ messages = 0L; reports = 0L; comparisons = 0L; changes = 0L }
+    $identitySchema = $rawStart.schema -eq 2
+    $lifetimes = @{}
+    $summaryStarted = $false
+    $rawEvents = @('input','arrival','removal','device_summary')
+    if ($identitySchema) { $rawEvents += 'identity' }
     for ($i = 2; $i -lt $r.Count - 1; ++$i) {
         $row = $r[$i]
-        Require ($row.event -cin @('input','arrival','removal','device_summary') -and
+        Require ($row.event -cin $rawEvents -and
             (Is-Integer $row.ms $ms $rawEnd.ms) -and (Is-Integer $row.device 1 1000000)) 'invalid-raw-row'
         $ms = $row.ms
+        if ($identitySchema) {
+            $id = [string]$row.device
+            if ($row.event -ceq 'device_summary') {
+                $summaryStarted = $true
+                Require ($lifetimes.ContainsKey($id) -and !$lifetimes[$id].summarized -and $ms -eq $rawEnd.ms) 'invalid-raw-device-summary'
+                $lifetimes[$id].summarized = $true
+                continue
+            }
+            Require (!$summaryStarted -and $ms -lt $rawStart.durationMs) 'raw-event-outside-lifetime'
+            if ($row.event -ceq 'identity') {
+                Require (!$lifetimes.ContainsKey($id) -and $row.device -eq ($lifetimes.Count + 1) -and
+                    $row.status -cin @('resolved','unavailable')) 'invalid-raw-identity-row'
+                if ($row.status -ceq 'resolved') {
+                    Require ($row.interfacePath -is [string] -and $row.interfacePath.Length -ge 5 -and $row.interfacePath.Length -le 1023 -and
+                        $row.interfacePath.StartsWith('\\?\',[StringComparison]::Ordinal) -and $row.interfacePath -cnotmatch '[\x00-\x1f]' -and
+                        $row.instanceId -is [string] -and $row.instanceId.Length -le 199 -and
+                        $row.instanceId -cmatch '^[^\\\x00-\x1f]+\\[^\\\x00-\x1f]+\\[^\\\x00-\x1f]+$') 'invalid-raw-identity-value'
+                } else {
+                    Require (!$row.PSObject.Properties['interfacePath'] -and !$row.PSObject.Properties['instanceId']) 'unexpected-raw-identity-value'
+                }
+                $lifetimes[$id] = @{identity=$row;retired=$false;summarized=$false}
+                continue
+            }
+            Require ($lifetimes.ContainsKey($id) -and !$lifetimes[$id].retired) 'raw-event-without-live-lifetime'
+            if ($row.event -ceq 'removal') { $lifetimes[$id].retired = $true }
+        }
         if ($row.event -cne 'input') { continue }
         Require ((Is-Integer $row.reports 1 65536) -and (Is-Integer $row.comparisons 0 $row.reports) -and
             (Is-Integer $row.changes 0 $row.comparisons)) 'invalid-raw-counts'
@@ -174,10 +227,23 @@ try {
             if (!$counts.deviceCounts.Contains($id)) { $counts.deviceCounts[$id] = [ordered]@{ reports = 0L; changes = 0L } }
             $counts.deviceCounts[$id].reports += $row.reports
             $counts.deviceCounts[$id].changes += $row.changes
+            if ($identitySchema -and $row.changes) { $counts.deviceCounts[$id].lastChangedTick = $tick }
         }
     }
     foreach ($key in $total.Keys) {
         Require ((Is-Integer $rawEnd.$key 0 ([long]::MaxValue)) -and $total[$key] -eq $rawEnd.$key) 'raw-summary-mismatch'
+    }
+    $rawCollections = [ordered]@{state='NOT_RECORDED'}
+    if ($identitySchema) {
+        Require ((Is-Integer $rawEnd.devices 0 1000000) -and $rawEnd.devices -eq $lifetimes.Count -and
+            @($lifetimes.Values | Where-Object { !$_.summarized }).Count -eq 0) 'missing-raw-lifetime-summary'
+        $collections = [ordered]@{}
+        foreach ($name in $output.Keys) { $collections[$name] = Read-RawCollection $output[$name] $lifetimes }
+        foreach ($name in $output.Keys) {
+            if ($name -ceq 'before-off') { continue }
+            $collections[$name].comparedToBeforeOff = Compare-RawCollection $collections['before-off'] $collections[$name] $lifetimes
+        }
+        $rawCollections = [ordered]@{state='WINDOWS_COLLECTIONS_ONLY';phases=$collections}
     }
 
     $before = $output['before-off']; $auto = $output['desktop-auto']; $after = $output[$finalPhase]
@@ -187,13 +253,14 @@ try {
         status = 'CAPTURE_PARSED'; backend = $p.backend; expectedNativeBuild = $p.expectedNativeBuild
         xinput = $observedAuto.xinput; rawInput = $observedAuto.rawInput; phases = $output
         operatorObservation = $p.operatorObservation
+        rawCollections = $rawCollections
         physicalIdentity = 'NOT_BOUND'; runningNativeBuild = 'NOT_VERIFIED'; productIsolation = 'NOT_DETERMINED'
         scope = 'Reader observations only. Compare operator gestures, YMCC log identity, and Start11 separately.'
     }
     if ($exitScenario) {
         $result.scenario = 'exit'
         $result.nativeExit = $p.nativeExit
-        $result.scope = 'Input samples before and after observed exit. Slot numbers and Raw Input lifetimes do not establish physical identity.'
+        $result.scope = 'Input samples before and after observed exit. A matching Windows collection is not a physical device or XInput slot binding.'
     }
     if ($gameScenario) {
         $result.scenario = 'game'
@@ -203,7 +270,14 @@ try {
             rawInput = if ($game.rawInput.changes) { 'CHANGED_GAME_HID_REPORTS' } else { 'NO_CHANGED_GAME_HID_REPORTS' }
         }
         $result.desktopReturn = Read-AutoWindow $output['desktop-return'] $before $after $control
-        $result.scope = 'Operator-marked game and desktop windows. Compare with same-process YMCC logs; these samples do not establish physical identity, focus continuity or isolation.'
+        if ($IncludeInstanceForLeaseJoin -and $identitySchema -and
+            $collections['game-foreground'].comparedToBeforeOff -ceq 'SAME_WINDOWS_COLLECTION_OBSERVED') {
+            $id = $collections['game-foreground'].device
+            $result.leaseJoinCandidate = @{
+                instanceId=$lifetimes[$id].identity.instanceId;lastChangedTick=$game.rawInput.deviceCounts[$id].lastChangedTick
+            }
+        }
+        $result.scope = 'Operator-marked game and desktop windows. Windows collection readback does not bind a physical pad to the YMCC lease, prove focus continuity, or establish isolation.'
     }
     $result | ConvertTo-Json -Depth 9
 } catch {

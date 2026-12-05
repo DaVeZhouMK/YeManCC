@@ -43,6 +43,26 @@ function Write-Log([string]$Path,$Case){
             $return.time=$utcBase.AddHours(8).AddMilliseconds(22200).ToString('yyyy-MM-ddTHH:mm:ss.fff')
             $return
         }
+        if($Case.lease){
+            $on=@{event='native-foreground-isolation';pid=800;writerProcessCreation100ns=$birth;family='gpd';desktopMouse=$true;
+                desktopMouseBackend='ymcc';edge=45;producerPowerGeneration=12;powerGeneration=12;sourceRoot='USB\VID_1\ROOT';
+                ownedPaths=@('HID\A\1','USB\VID_1\ROOT');phase='config-cycle-accepted';cycleAccepted=$true;
+                time=$utcBase.AddHours(8).AddMilliseconds(13000).ToString('yyyy-MM-ddTHH:mm:ss.fff');
+                hiddenConfigurationEvidence=@{schema=1;snapshotRead=$true;selectedConfiguration='hidden-from-unlisted-readers'}}
+            $on
+            $off=$on.Clone();$off.phase='config-returned';$off.configurationReturned=$true
+            $off.time=$utcBase.AddHours(8).AddMilliseconds($Case.leaseTick ?? 18900).ToString('yyyy-MM-ddTHH:mm:ss.fff')
+            $off.returnConfigurationEvidence=@{schema=1;snapshotRead=$true;selectedPathsComplete=$true;
+                selectedConfiguration='no-filter-for-selected-paths';ownedEntriesCurrentlyAbsent='yes'}
+            if($Case.wrongPath){$off.ownedPaths=@('HID\A\11','USB\VID_1\ROOT')}
+            if($Case.wrongRoot){$off.sourceRoot='USB\VID_1\DIFFERENT'}
+            if($Case.wrongPower){$off.producerPowerGeneration=13;$off.powerGeneration=13}
+            if($Case.wrongEdge){$off.edge=46}
+            if($Case.wrongWriter){$off.writerProcessCreation100ns='134408771825053997'}
+            if($Case.noReadback){$off.returnConfigurationEvidence.snapshotRead=$false}
+            $off
+            if($Case.ambiguous){$on2=$on.Clone();$on2.edge=50;$on2}
+        }
     )
     $op=@{schema=1;writerPid=800;writerProcessCreation100ns=($Case.logBirth ?? $birth);startedTickMs=[string]($Case.exportTick ?? 40000)} |
         ConvertTo-Json -Compress
@@ -69,11 +89,26 @@ $cases=@(
     @{name='game-ymcc-pause';game=$true;crossing='game-yield';expected='EXCLUSIVE_ON_ROW_IN_AUTO_WINDOW';gameReason='ymcc_foreground_paused';yieldCount=0;returnCount=1},
     @{name='game-misaligned';game=$true;crossing='game-yield';expected='EXCLUSIVE_ON_ROW_IN_AUTO_WINDOW';gameTick=21405;yieldCount=0;returnCount=1},
     @{name='game-unqualified-clock';game=$true;crossing='game-yield';expected='CLOCK_UNQUALIFIED';clockStep=650;yieldCount=0;returnCount=0},
-    @{name='game-wrong-scenario';game=$true;reject='session-crossing-scenario-mismatch'}
+    @{name='game-wrong-scenario';game=$true;reject='session-crossing-scenario-mismatch'},
+    @{name='lease-matches';lease=$true;leaseState='MATCHED_LEASE_RETURN_AND_LATER_RAW_REPORT'},
+    @{name='lease-wrong-path';lease=$true;wrongPath=$true;leaseState='COLLECTION_NOT_IN_LEASE'},
+    @{name='lease-wrong-root';lease=$true;wrongRoot=$true;leaseState='LEASE_IDENTITY_UNQUALIFIED'},
+    @{name='lease-wrong-power';lease=$true;wrongPower=$true;leaseState='LEASE_IDENTITY_UNQUALIFIED'},
+    @{name='lease-wrong-edge';lease=$true;wrongEdge=$true;leaseState='LEASE_IDENTITY_UNQUALIFIED'},
+    @{name='lease-wrong-writer';lease=$true;wrongWriter=$true;leaseState='NO_UNIQUE_LEASE_PAIR'},
+    @{name='lease-ambiguous';lease=$true;ambiguous=$true;leaseState='NO_UNIQUE_LEASE_PAIR'},
+    @{name='lease-no-readback';lease=$true;noReadback=$true;leaseState='LEASE_CONFIGURATION_UNQUALIFIED'},
+    @{name='lease-after-raw';lease=$true;leaseTick=19700;leaseState='LEASE_OR_RAW_ORDER_UNQUALIFIED'},
+    @{name='lease-at-edge';lease=$true;leaseTick=21405;leaseState='LEASE_TIME_AMBIGUOUS'},
+    @{name='lease-different-collection';lease=$true;crossing='identity-different-path';leaseState='NO_MATCHED_RAW_COLLECTION'}
 )
 $base=[DateTimeOffset]::new(2026,12,5,10,0,0,[TimeSpan]::Zero).ToUnixTimeMilliseconds()
 $capture='ymcc-cross-ymcc-'+('a'*32)
 foreach($case in $cases){
+    if($case.lease){
+        $case.game=$true;$case.crossing=$case.crossing ?? 'identity-same';$case.yieldCount=1;$case.returnCount=1
+        $case.expected='EXCLUSIVE_ON_ROW_IN_AUTO_WINDOW'
+    }
     $dir=Join-Path $OutputDirectory $case.name
     $null=New-Item -ItemType Directory -Path $dir
     Copy-Item -LiteralPath (Join-Path $crossings ($case.crossing ?? 'quiet')) -Destination (Join-Path $dir $capture) -Recurse
@@ -104,6 +139,8 @@ foreach($case in $cases){
         $result.desktopReturn.rawInput -cne 'NO_GAME_HID_REPORTS_IN_AUTO_WITH_OFF_CONTROLS' -or $result.physicalReturn -cne 'NOT_DETERMINED')){
         throw "Unexpected game readback $($case.name): $actual"
     }
+    if($case.lease -and ($result.leaseReturn.state -cne $case.leaseState -or $result.physicalIdentity -cne 'NOT_BOUND' -or
+        ($actual -join "`n") -cmatch 'instanceId|leaseJoinCandidate')){throw "Unexpected lease readback $($case.name): $actual"}
 }
 $wrongExe=& $shell -NoProfile -File $subject -Backend ymcc -NativeProcessId $PID -PackageDirectory $package 2>&1
 if(!$LASTEXITCODE -or ($wrongExe -join "`n") -notmatch 'Different YeManCC.exe'){throw "Wrong-EXE capture gate was not enforced: $wrongExe"}

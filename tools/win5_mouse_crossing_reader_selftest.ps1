@@ -27,6 +27,14 @@ $cases = @(
     @{ name = 'game-return-leak'; game = $true; returnX = 'ACTIVE_RECORD_IN_AUTO'; returnRaw = 'CHANGED_GAME_HID_REPORTS_IN_AUTO' }
     @{ name = 'game-missing-return'; game = $true; rejects = $true }
     @{ name = 'game-overlap'; game = $true; rejects = $true }
+    @{ name = 'identity-same'; game = $true; identity = $true; collection = 'SAME_WINDOWS_COLLECTION_OBSERVED' }
+    @{ name = 'identity-different-path'; game = $true; identity = $true; collection = 'DIFFERENT_WINDOWS_COLLECTION_OBSERVED' }
+    @{ name = 'identity-different-instance'; game = $true; identity = $true; collection = 'DIFFERENT_WINDOWS_COLLECTION_OBSERVED' }
+    @{ name = 'identity-unavailable'; game = $true; identity = $true; collection = 'UNKNOWN'; collectionState = 'IDENTITY_UNAVAILABLE' }
+    @{ name = 'identity-multiple'; game = $true; identity = $true; collection = 'UNKNOWN'; collectionState = 'MULTIPLE_REPORTING_LIFETIMES' }
+    @{ name = 'identity-missing'; game = $true; identity = $true; rejects = $true }
+    @{ name = 'identity-duplicate'; game = $true; identity = $true; rejects = $true }
+    @{ name = 'identity-after-removal'; game = $true; identity = $true; rejects = $true }
 )
 
 function Sample([int]$Slot, [int]$Ms, [int]$Result, [int]$Button = 0, [int]$Stick = 0) {
@@ -121,15 +129,38 @@ foreach ($case in $cases) {
             Raw 26000 4 1
         } elseif ($name -ne 'no-return') { Raw 21700 2 1 }
     )
+    if ($case.identity) {
+        $inputs = @(Raw 3100 1 1; Raw 18600 2 1; if ($name -eq 'identity-multiple') { Raw 18610 3 0 }; Raw 26000 $(if ($name -eq 'identity-multiple') { 4 } else { 3 }) 1)
+    }
     $changes = ($inputs | ForEach-Object { $_.changes } | Measure-Object -Sum).Sum
     if ($name -eq 'summary-mismatch') { ++$changes }
     $rawRows = @(
-        @{ event = 'start'; schema = 1; ms = 0; durationMs = 30000; scope = 'generic_desktop_joystick_gamepad' }
+        @{ event = 'start'; schema = (1 + [int][bool]$case.identity); ms = 0; durationMs = 30000; scope = 'generic_desktop_joystick_gamepad' }
         @{ event = 'registered'; pid = 43; tick = 1005; ms = 1 }
-        $inputs
+        if (!$case.identity) { $inputs }
+        else {
+            foreach ($inputRow in $inputs) {
+                $id = $inputRow.device
+                $identity = @{ event='identity'; ms=$inputRow.ms; device=$id; status='resolved'; interfacePath='\\?\HID#A'; instanceId='HID\A\1' }
+                if ($id -eq 2) {
+                    $identity.interfacePath = '\\?\hid#a'; $identity.instanceId = 'hid\a\1'
+                    if ($name -eq 'identity-different-path') { $identity.interfacePath = '\\?\HID#B' }
+                    if ($name -eq 'identity-different-instance') { $identity.instanceId = 'HID\A\2' }
+                    if ($name -eq 'identity-unavailable') {
+                        $identity.status = 'unavailable'; $identity.Remove('interfacePath'); $identity.Remove('instanceId')
+                    }
+                    if ($name -eq 'identity-after-removal') { $inputRow.device = 1 }
+                }
+                if ($id -ne 2 -or $name -ne 'identity-missing') { $identity }
+                if ($id -eq 2 -and $name -eq 'identity-duplicate') { $identity }
+                $inputRow
+                @{event='removal'; ms=$inputRow.ms + 10; device=$id}
+            }
+            foreach ($id in 1..$inputs.Count) { @{event='device_summary';ms=30010;device=$id} }
+        }
         if ($name -eq 'raw-api-error') { @{ event = 'error'; ms = 29900; stage = 'GetRawInputData'; win32 = 5 } }
         @{ event = 'end'; ms = 30010; complete = $true; messages = $inputs.Count; reports = 2 * $inputs.Count;
-            comparisons = $inputs.Count; changes = [int]$changes }
+            comparisons = $inputs.Count; changes = [int]$changes; devices=$inputs.Count }
     )
     Write-Rows $rawRows (Join-Path $dir 'raw-input.jsonl')
     $out = & $shell -NoProfile -File $reader -CaptureDirectory $dir
@@ -148,8 +179,14 @@ foreach ($case in $cases) {
         throw "Wrong game crossing classification: $name ($out)"
     }
     if ($name -eq 'quiet' -and ($v.phases.'before-off'.rawInput.deviceCounts.'1'.changes -ne 1 -or
-        $v.phases.'after-off'.rawInput.deviceCounts.'2'.changes -ne 1 -or $v.physicalIdentity -ne 'NOT_BOUND')) {
+        $v.phases.'after-off'.rawInput.deviceCounts.'2'.changes -ne 1 -or $v.physicalIdentity -ne 'NOT_BOUND' -or
+        $v.rawCollections.state -cne 'NOT_RECORDED')) {
         throw 'Opaque device lifetime observations were not preserved separately'
     }
+    if ($case.identity -and !$case.rejects -and ($v.rawCollections.state -cne 'WINDOWS_COLLECTIONS_ONLY' -or
+        $v.rawCollections.phases.'game-foreground'.comparedToBeforeOff -cne $case.collection -or
+        ($case.collectionState -and $v.rawCollections.phases.'game-foreground'.state -cne $case.collectionState) -or
+        $v.rawCollections.phases.'after-off'.comparedToBeforeOff -cne 'SAME_WINDOWS_COLLECTION_OBSERVED' -or
+        $v.leaseJoinCandidate -or ($out -join "`n") -cmatch 'interfacePath|instanceId')) { throw "Wrong collection readback: $name ($out)" }
 }
 "WIN5_MOUSE_CROSSING_READER_SELFTEST PASS ($($cases.Count)/$($cases.Count))"
