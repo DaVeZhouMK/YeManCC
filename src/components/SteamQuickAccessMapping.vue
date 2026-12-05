@@ -1,9 +1,10 @@
 <script setup lang="ts">
 import { computed, defineAsyncComponent, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref } from 'vue';
 import { on } from '@/bridge/ipc';
-import { captureKeyFeedbackAction, captureKeyFeedbackPopupActivation, type KeyFeedbackScope } from '@/bridge/keyFeedback';
+import { captureKeyFeedbackControlChange, captureKeyFeedbackPopupActivation, type KeyFeedbackScope } from '@/bridge/keyFeedback';
 import { getSettingsRecoveryState, onInputSettingsChanged, readSettingsSection, type InputSettingsSnapshot } from '@/bridge/settingsRepository';
 import { CONTROLLER_TRIGGER_OPTIONS, formatControllerShortcutInputs, readControllerShortcutRules } from '@/bridge/controllerShortcutRules';
+import { gamepadTargetInCurrentLayer, isControlAvailable } from '@/gamepad/controlScope';
 
 const ShortcutEditor = defineAsyncComponent(() => import('@/views/ControllerShortcutEditorView.vue').then(module => module.default));
 const props = defineProps<{ enabled: boolean }>();
@@ -14,7 +15,9 @@ const receipt = ref('');
 const editorOpen = ref(false);
 let editorOrigin: KeyFeedbackScope | null = null;
 function openEditor(event: MouseEvent) {
-  if (editorOpen.value) return;
+  const target = event.currentTarget;
+  if (!active || editorOpen.value || !(target instanceof HTMLElement) ||
+      !isControlAvailable(target) || !gamepadTargetInCurrentLayer(target)) return;
   editorOrigin = captureKeyFeedbackPopupActivation(event);
   editorOpen.value = true;
 }
@@ -41,8 +44,10 @@ function refreshMapping() {
 }
 function retryMapping(event: MouseEvent) {
   if (!active || reading.value || state.value !== 'failed' || editorOpen.value) return;
+  const confirm = captureKeyFeedbackControlChange(event);
+  if (!confirm) return;
   dirty = true;
-  void readMapping(captureKeyFeedbackAction(event));
+  void readMapping(() => confirm('DefaultOk'));
 }
 async function readMapping(confirm?: () => void) {
   if (!active || reading.value || !dirty) return;

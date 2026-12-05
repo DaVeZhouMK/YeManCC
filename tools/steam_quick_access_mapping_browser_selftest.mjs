@@ -115,8 +115,40 @@ try{
    retryVisible!==['refused','cache','defaults'].includes(scenario)||
    reads!==(['superseded','retired'].includes(scenario)?2:1)||
    JSON.stringify(settled)!==JSON.stringify(['A','touch','repeat'].includes(scenario)?sound('DefaultOk'):[]));
- const report={ok:!errors.length&&!errorsByRetry.length,passed:cases.length,cases,retryFeedback,errorsByRetry,pageErrors:errors,realSteamActions:0,realSettingsWrites:0,sourceSha256:createHash('sha256').update(fs.readFileSync('src/components/SteamQuickAccessMapping.vue')).digest('hex'),editorBoundary:'existing editor substituted; mapping component, rule normalization, Vue lifecycle and gamepad engine executed'};
+ const coveredActivations=[];
+ for(const height of [720,800])for(const cover of ['modal','dropdown']){
+   const probe=await browser.newPage({viewport:{width:1280,height},hasTouch:true});
+   probe.on('pageerror',e=>errors.push(e.message));
+   await probe.goto('http://127.0.0.1:'+server.address().port);
+   await probe.waitForFunction(stamp=>JSON.stringify(window.fixture.scope())===JSON.stringify(stamp),power);
+   const retry=probe.getByRole('button',{name:'重试',exact:true});
+   const editor=probe.getByRole('button',{name:'设置映射',exact:true});
+   await probe.evaluate(()=>{window.fixture.fail=true;window.dispatchEvent(new Event('global:refresh'));});
+   await retry.waitFor();
+   const coverId='mapping-test-cover';
+   const addCover=()=>probe.evaluate(({id,cover})=>{
+     const layer=document.createElement('div');layer.id=id;
+     if(cover==='modal'){
+       layer.dataset.gpModal='';layer.textContent='cover';
+     }else{
+       layer.innerHTML='<button data-gp-dropdown aria-expanded="true" aria-haspopup="listbox" aria-controls="mapping-test-options">menu</button><div id="mapping-test-options" data-gp-dropdown-menu role="listbox"><button role="option">choice</button></div>';
+     }
+     document.body.append(layer);
+   },{id:coverId,cover});
+   const removeCover=()=>probe.evaluate(id=>document.getElementById(id).remove(),coverId);
+   const startReads=await probe.evaluate(()=>window.fixture.reads);
+   await retry.focus();await addCover();await probe.keyboard.press('Enter');await removeCover();
+   await editor.focus();await addCover();await probe.keyboard.press('Space');
+   // Wait for a mistakenly opened async editor to mount before checking the outcome.
+   await probe.evaluate(async()=>{await new Promise(requestAnimationFrame);await new Promise(requestAnimationFrame);});
+   coveredActivations.push({height,cover,reads:await probe.evaluate(start=>window.fixture.reads-start,startReads),
+     editorOpen:await probe.getByRole('dialog',{name:'快捷规则编辑器'}).count(),sounds:await probe.evaluate(()=>window.fixture.sounds)});
+   await probe.close();
+ }
+ const errorsByCoveredActivation=coveredActivations.filter(({reads,editorOpen,sounds})=>reads||editorOpen||sounds.length);
+ const report={ok:!errors.length&&!errorsByRetry.length&&!errorsByCoveredActivation.length,passed:cases.length,cases,retryFeedback,errorsByRetry,coveredActivations,errorsByCoveredActivation,pageErrors:errors,realSteamActions:0,realSettingsWrites:0,sourceSha256:createHash('sha256').update(fs.readFileSync('src/components/SteamQuickAccessMapping.vue')).digest('hex'),editorBoundary:'existing editor substituted; mapping component, rule normalization, Vue lifecycle and gamepad engine executed'};
  fs.writeFileSync(path.join(out,'result.json'),JSON.stringify(report,null,2));
  assert.deepEqual(errors,[]);assert.deepEqual(errorsByRetry,[],'only the original completed explicit retry may play once');
- console.log('STEAM_QAM_MAPPING_OK passed='+cases.length+' RETRY_FEEDBACK='+retryFeedback.length);
+ assert.deepEqual(errorsByCoveredActivation,[],'covered keyboard focus cannot read or open a mapping editor');
+ console.log('STEAM_QAM_MAPPING_OK passed='+cases.length+' RETRY_FEEDBACK='+retryFeedback.length+' COVERED='+coveredActivations.length);
 }finally{await browser?.close();await new Promise(r=>server.close(r))}
