@@ -76,6 +76,7 @@ const mocks={
 };
 mocks['@/router']=`export const ROUTES=[{path:'/steam',title:'Steam 大屏'}];`;
 mocks['@/bridge/yeman']+='export const getShortcutRecordingState=async()=>({enabled:false});';
+mocks['@/bridge/yeman']+='export const syncSummonShortcutRules=async()=>{throw Error("unexpected shortcut sync in appearance fixture")};';
 mocks['@/bridge/performanceSchedule']=`export const loadPerformanceSchedule=async()=>({});`;
 const entry=`import {createApp,ref}from 'vue';import Page from './src/views/SteamView.vue';import {testMoveFocus,testFocusables,testNativeAction}from '@/gamepad/engine';import{focusGamepadElement}from './src/gamepad/focus.ts';import {steamAppearance,validAppearanceSnapshot}from './src/bridge/steamAppearance.ts';import {steamAppearanceDraft}from './src/bridge/steamAppearanceDraft.ts';import {bindKeyFeedbackDocument,readKeyFeedback,withKeyFeedbackInputPower,captureKeyFeedbackPower}from '@/bridge/keyFeedback';
 window.__fixture={calls:[],applyRequests:[],refreshes:0,hiddenCalls:0,busyReads:0,revision:1,presets:[],defaults:${JSON.stringify(configs)},configs:${JSON.stringify(configs)},snapshot:{packAvailable:true,packPrepared:true,controlProtocol:2,packRepairRequired:false,backendReloadRequired:false,canRestore:true,foreignActiveCount:0,revision:'1'.padStart(64,'0'),linked:true,backendReady:true,backendProcessCount:2,steamRunning:true,configuredMatchesBackend:true,note:'',themes:${JSON.stringify(themeNames.map(name=>({name,installed:true,configured:true,backendEnabled:true,parameterCount:Object.keys(configs[name]).length-1,error:''})))}}};
@@ -111,7 +112,49 @@ const css=fs.readFileSync('src/styles/tokens.css','utf8')+'\n'+fs.readFileSync('
 const html='<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>YMCC · Steam 外观预览</title><style>'+css+'\nbody{margin:0;background:var(--bg-solid);color:var(--text);font-family:system-ui}#app{max-width:720px;box-sizing:border-box;margin:auto;padding:20px}.preview-header{max-width:680px;margin:20px auto 0;color:var(--text-dim);font-size:12px;padding:0 20px}button{font-family:inherit}</style><div class="preview-header">YMCC / Steam 大屏 · 可交互预览（不会修改实际 Steam）</div><main id="app"></main><script src="fixture.js"></script></html>';
 fs.writeFileSync(path.join(out,'index.html'),html);fs.writeFileSync(path.join(out,'fixture.js'),built.outputFiles[0].text);
 const server=createServer((request,response)=>{response.setHeader('Content-Type',request.url?.endsWith('fixture.js')?'text/javascript':'text/html; charset=utf-8');response.end(request.url?.endsWith('fixture.js')?built.outputFiles[0].text:html)});await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
-let browser,activePage;const cases=[],screenshots=[],pageErrors=[];
+let browser,activePage;const cases=[],screenshots=[],pageErrors=[],cardLayerResults=[];
+async function appearanceCardLayerFeedback(page,height){
+ await page.goto('http://127.0.0.1:'+server.address().port+'/?keyFeedback=1');
+ await page.waitForFunction(()=>window.__appearanceFeedback.scope()?.[0]===3&&document.querySelector('.appearance-status-dot.ready'));
+ await page.evaluate(async()=>{
+  Object.assign(window.__fixture.snapshot,{refreshScopeProtocol:1,applyScopeProtocol:1,presetScopeProtocol:1,steamPid:42,steamBirth:'100',packOwned:true});
+  await window.__draft.read();
+ });
+ const apply=page.getByRole('button',{name:'重新应用',exact:true}),edit=page.getByRole('button',{name:'编辑外观'});
+ const editor=page.getByRole('dialog',{name:'定制你的大屏界面'});
+ const cover=()=>page.evaluate(()=>{
+  const modal=document.createElement('div');modal.id='appearance-test-cover';modal.dataset.gpModal='';
+  modal.style.cssText='position:fixed;inset:0;z-index:99999';modal.textContent='cover';document.body.append(modal);
+ });
+ const reveal=()=>page.locator('#appearance-test-cover').evaluate(el=>el.remove());
+ const count=()=>page.evaluate(()=>window.__fixture.calls.filter(row=>row.action==='ScopedRefresh').length);
+ const ready=()=>page.waitForFunction(()=>!window.__draft.getViewState().saving&&!window.__draft.getViewState().locked);
+ const clear=()=>page.evaluate(()=>{window.__appearanceFeedback.sounds.length=0;});
+ const cues=()=>page.evaluate(()=>window.__appearanceFeedback.sounds.map(sound=>sound.cue));
+
+ const start=await count();
+ await apply.focus();await cover();await page.keyboard.press('Enter');await ready();
+ const coveredDispatches=(await count())-start,coveredCues=await cues();
+ await reveal();await clear();
+ await edit.focus();await cover();await page.keyboard.press('Space');
+ const coveredEditorOpened=await editor.count();
+ await reveal();
+ if(coveredEditorOpened){await editor.getByRole('button',{name:/^返回/}).click();await editor.waitFor({state:'detached'});}
+
+ await apply.focus();
+ await page.evaluate(()=>{window.__fixture.holdScopedRefresh=true;window.__appearanceFeedback.input('confirm');});
+ await page.waitForFunction(()=>typeof window.__fixture.releaseScopedRefresh==='function');
+ const pendingCues=await cues();
+ await cover();
+ await page.evaluate(()=>{window.__fixture.holdScopedRefresh=false;window.__fixture.releaseScopedRefresh();});
+ await ready();
+ const coveredReceiptCues=await cues();
+ await reveal();await clear();
+ const postCoverStart=await count();
+ await apply.tap();await ready();
+ cardLayerResults.push({height,coveredDispatches,coveredCues,coveredEditorOpened,pendingCues,coveredReceiptCues,
+  visibleDispatches:(await count())-postCoverStart,visibleCues:await cues()});
+}
 async function appearanceFeedback(page){
  await page.goto('http://127.0.0.1:'+server.address().port+'/?keyFeedback=1');
  await page.waitForFunction(()=>window.__appearanceFeedback.scope()?.[0]===3&&document.querySelector('.appearance-status-dot.ready'));
@@ -340,8 +383,13 @@ try{
   feedbackPage.on('pageerror',error=>pageErrors.push(error.message));
   await appearanceFeedback(feedbackPage);
   cases.push('1280x'+height+': admitted controller dispatch owns direction, A, B and Y; only current applied receipts sound');
+  await appearanceCardLayerFeedback(feedbackPage,height);
   await feedbackPage.close();
  }
+ const errorsByCardLayer=cardLayerResults.filter(row=>row.coveredDispatches||row.coveredEditorOpened||row.coveredCues.length||
+  row.pendingCues.length||row.coveredReceiptCues.length||row.visibleDispatches!==1||row.visibleCues.join()!=='DefaultOk');
+ fs.writeFileSync(path.join(out,'appearance-card-layer-result.json'),JSON.stringify({ok:!errorsByCardLayer.length,cardLayerResults,errorsByCardLayer,sourceHashes},null,2));
+ assert.deepEqual(errorsByCardLayer,[],'Steam appearance card actions and cues must belong to the current layer');
  assert.deepEqual(pageErrors,[]);
  const sourceChanges=Object.keys(sourceHashes).filter(file=>sourceHash(file)!==sourceHashes[file]);assert.deepEqual(sourceChanges,[]);
  fs.writeFileSync(path.join(out,'browser-result.json'),JSON.stringify({ok:true,scope:'Actual SteamView, Vue components, typed service, global preference helper and production spatial navigation; memory native/transaction adapter; no physical controller or live-Steam claim',cases,screenshots,pageErrors,sourceHashes,sourceChanges},null,2));console.log('PASS: '+cases.length+' browser/service/controller checks');console.log(screenshots.join('\n'));

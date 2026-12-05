@@ -9,7 +9,8 @@ import type { SteamUiState } from '@/bridge/steamUi';
 import { getUiVisibilityState, isUiPowerReady, isUiVisible, onUiVisibilityChange } from '@/bridge/uiLifecycle';
 import { onSharedPowerLifecycle } from '@/bridge/powerLifecycleState';
 import { focusGamepadElement } from '@/gamepad/focus';
-import { captureKeyFeedbackPopupActivation, sendKeyFeedback, type KeyFeedbackScope } from '@/bridge/keyFeedback';
+import { gamepadTargetInCurrentLayer, isControlAvailable } from '@/gamepad/controlScope';
+import { captureKeyFeedbackControlChange, captureKeyFeedbackPopupActivation, type KeyFeedbackScope } from '@/bridge/keyFeedback';
 const props = defineProps<{ steamState: SteamUiState | null; steamStateStale: boolean; sectionVisible: boolean }>();
 // The draft owner publishes a stable confirmed snapshot and separate pending choices.
 const draft = shallowRef(steamAppearanceDraft.getViewState());
@@ -202,14 +203,26 @@ async function read(automatic = false) {
 function setOne(name: AppearanceThemeName, value: boolean) { steamAppearanceDraft.set({ [name]: value }); }
 function setAll(value: boolean) { steamAppearanceDraft.set(Object.fromEntries(STEAM_APPEARANCE_THEMES.map(row => [row.name, value]))); }
 function refresh(accepted?: () => void) { void steamAppearanceDraft.flush(true, accepted); }
+function cardActionCurrent() { return alive && active && readVisible() && !editorOpen.value; }
 function refreshFromCard(event: MouseEvent) {
-  const power = captureKeyFeedbackPopupActivation(event), target = event.currentTarget as HTMLElement;
-  refresh(power ? () => {
-    if (alive && active && readVisible() && !editorOpen.value && target.getClientRects().length && getComputedStyle(target).visibility === 'visible') sendKeyFeedback('DefaultOk', target, power);
-  } : undefined);
+  if (!cardActionCurrent() || busy.value) return;
+  const accepted = captureKeyFeedbackControlChange(event);
+  if (!accepted) return;
+  const epoch = observationEpoch;
+  refresh(() => {
+    if (epoch === observationEpoch && cardActionCurrent()) accepted('DefaultOk');
+  });
 }
 async function reset(mode: 'preset' | 'previous', accepted?: () => void) { if (await steamAppearanceDraft.reset(mode)) accepted?.(); }
-async function openEditor(event: MouseEvent) { editorOrigin.value = captureKeyFeedbackPopupActivation(event); returnFocus = event.currentTarget as HTMLElement; editorOpen.value = true; if (!snapshot.value) await read(); }
+async function openEditor(event: MouseEvent) {
+  const target = event.currentTarget;
+  if (!cardActionCurrent() || !(target instanceof HTMLElement) ||
+      !isControlAvailable(target) || !gamepadTargetInCurrentLayer(target)) return;
+  editorOrigin.value = captureKeyFeedbackPopupActivation(event);
+  returnFocus = target;
+  editorOpen.value = true;
+  if (!snapshot.value) await read();
+}
 async function closeEditor() {
   editorOpen.value = false; editorOrigin.value = null; await nextTick();
   const target = returnFocus?.isConnected ? returnFocus : editButton.value;
