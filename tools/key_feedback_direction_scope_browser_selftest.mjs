@@ -28,7 +28,7 @@ const server = createServer((req, res) => {
 });
 const cases = [], errors = [];
 const sourceHashes = fingerprints(['src/gamepad/engine.ts', 'src/gamepad/controlScope.ts', 'src/bridge/keyFeedback.ts',
-  'src/components/SettingsSections.vue', 'src/components/MonitorOutputSettings.vue',
+  'src/components/SettingsSections.vue', 'src/components/MonitorOutputSettings.vue', 'src/components/MonitorEditorWindow.vue', 'src/views/MonitorOutputView.vue',
   'src/components/Dropdown.vue', `${template}/build.mjs`, `${template}/entry.ts`, 'tools/key_feedback_direction_scope_browser_selftest.mjs']);
 let browser;
 try {
@@ -327,6 +327,54 @@ try {
     assert.equal(await active(appearance), true);
     assert.equal(await writes(), priorWrites, 'Returning to a section never writes preferences');
     cases.push({ height, path: 'B returns to the section once, ignoring hidden modals but never sounding under a new cover' });
+
+    const monitorEntry = page.locator('[data-monitor-edit]');
+    const returnButton = modal.getByRole('button', { name: '返回', exact: true });
+    const sounds = () => page.evaluate(() => window.__sectionFeedback.sounds.slice());
+    async function coverAt(selector) {
+      await page.evaluate(selector => {
+        const observer = new MutationObserver(() => {
+          if (!document.querySelector(selector)) return;
+          observer.disconnect();
+          const layer = document.createElement('div');
+          layer.id = 'direction-cover';
+          layer.dataset.gpModal = 'direction-cover';
+          layer.style.cssText = 'position:fixed;inset:0;z-index:99999';
+          const button = document.createElement('button');
+          button.textContent = 'Cover'; layer.append(button); document.body.append(layer);
+          button.focus();
+        });
+        observer.observe(document.body, { subtree: true, childList: true, attributes: true, attributeFilter: ['aria-busy'] });
+      }, selector);
+    }
+    await page.evaluate(() => window.__sectionFeedback.setSound(true));
+    await returnButton.focus();
+    await input('back');await modal.waitFor({ state: 'hidden' });
+    await monitorEntry.waitFor();
+    await monitorEntry.focus();
+    await coverAt('[data-gp-modal="monitor-editor"]');
+    await input('confirm');await cover.waitFor();await modal.waitFor();
+    assert.deepEqual(await sounds(), [], 'A modal covered before presentation cannot play its opening cue');
+    assert.equal(await active(cover), true, 'A covered editor cannot steal the cover\'s initial focus');
+    await input('back');assert.equal(await modal.count(), 1, 'B must not dismiss through the cover');
+    assert.deepEqual(await sounds(), []);
+    await uncover();
+    assert.deepEqual(await input('nav-down'), cue('BasicNav'), 'After uncovering, a real direction can enter the editor');
+    await returnButton.focus();
+    await input('back');await modal.waitFor({ state: 'hidden' });
+    assert.deepEqual(await sounds(), cue('HideModal'), 'A real close after regaining ownership still sounds once');
+    cases.push({ height, path: 'cover at actual monitor editor mount suppresses opening cue and focus, not later explicit close' });
+
+    await monitorEntry.focus();assert.deepEqual(await input('confirm'), cue('ShowModal'));
+    await returnButton.focus();
+    await coverAt('[data-monitor-editor-viewport][aria-busy="true"]');
+    await input('back');await modal.waitFor({ state: 'hidden' });await cover.waitFor();
+    await monitorEntry.waitFor();
+    assert.deepEqual(await sounds(), [], 'A cover arriving during close cannot play the old layer\'s closing cue');
+    assert.equal(await active(cover), true, 'The original editor entry cannot reclaim focus from a newer layer');
+    await uncover();
+    assert.equal(await writes(), priorWrites, 'Popup focus and dismissal do not write a new setting');
+    cases.push({ height, path: 'cover during actual monitor editor close prevents feedback and underlay refocus' });
     await page.close();
   }
   assert.deepEqual(errors, []);

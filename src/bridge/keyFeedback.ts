@@ -272,6 +272,9 @@ export function feedbackOnSwitch(event: MouseEvent, expected: boolean, read: () 
 // No observer, timer, or teardown event can manufacture a cue.
 export function createPopupKeyFeedback(kind: 'modal' | 'menu' = 'modal') {
   let presented: { panel: HTMLElement; power: KeyFeedbackScope } | null = null;
+  function ownsLayer(panel: HTMLElement): boolean {
+    return topGamepadModal(panel.getRootNode() as Document | ShadowRoot) === panel;
+  }
   function visible(panel: HTMLElement): boolean {
     if (!soundAllowed || document.visibilityState === 'hidden' || !panel.isConnected ||
         panel.closest('[inert], [aria-hidden="true"], [data-key-feedback-silent]')) return false;
@@ -282,13 +285,15 @@ export function createPopupKeyFeedback(kind: 'modal' | 'menu' = 'modal') {
     show(panel: HTMLElement | null, power = captureKeyFeedbackPower()) {
       if (!panel || !power || !sameKeyFeedbackScope(power, feedbackPower()) || presented?.panel === panel || !visible(panel)) return;
       presented = { panel, power };
-      sendKeyFeedback(kind === 'modal' ? 'ShowModal' : 'OpenSideMenu', panel, power);
+      // A covered opening never replays. A later explicit dismissal can still own its own cue.
+      if (ownsLayer(panel)) sendKeyFeedback(kind === 'modal' ? 'ShowModal' : 'OpenSideMenu', panel, power);
     },
     close(userDismissed: boolean, power?: KeyFeedbackScope | null) {
       const entry = presented;
       presented = null;
       if (userDismissed && entry &&
-          sameKeyFeedbackScope(entry.power, power === undefined ? captureKeyFeedbackPower() : power) && visible(entry.panel)) {
+          sameKeyFeedbackScope(entry.power, power === undefined ? captureKeyFeedbackPower() : power) &&
+          visible(entry.panel) && ownsLayer(entry.panel)) {
         sendKeyFeedback(kind === 'modal' ? 'HideModal' : 'CloseSideMenu', entry.panel, entry.power);
       }
     },

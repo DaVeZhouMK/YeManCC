@@ -3,6 +3,7 @@ import { nextTick, onBeforeMount, onBeforeUnmount, onMounted, ref } from 'vue';
 import MonitorOutputSettings from './MonitorOutputSettings.vue';
 import { windowApi } from '@/bridge/api';
 import { isNativeRuntime } from '@/bridge/ipc';
+import { topGamepadModal } from '@/gamepad/controlScope';
 import { focusGamepadElement } from '@/gamepad/focus';
 import { captureKeyFeedbackActivationPower, captureKeyFeedbackGamepadPower, createPopupKeyFeedback, type KeyFeedbackScope } from '@/bridge/keyFeedback';
 const props=defineProps<{feedbackOrigin:KeyFeedbackScope|null}>();
@@ -23,9 +24,9 @@ async function close(power:KeyFeedbackScope|null){
   await editor.value?.flushEdits();await releaseWidth();
   if(alive){feedback.close(ownsBack(),power);emit('close');}
  }
- catch{closeError.value='监控修改未完成，请检查页面提示后重试。';closing.value=false;await nextTick();if(alive)focusGamepadElement(modal.value?.querySelector<HTMLElement>('.monitor-editor-close')??null);}
+ catch{closeError.value='监控修改未完成，请检查页面提示后重试。';closing.value=false;await nextTick();if(alive&&ownsBack())focusGamepadElement(modal.value?.querySelector<HTMLElement>('.monitor-editor-close')??null);}
 }
-function ownsBack(){const layers=[...document.querySelectorAll<HTMLElement>('[data-gp-modal]')].filter(el=>el.getBoundingClientRect().height>0);return layers[layers.length-1]===modal.value&&!modal.value?.querySelector('.dd-open,[aria-expanded="true"][aria-haspopup="listbox"]');}
+function ownsBack(){const panel=modal.value;return !!panel&&topGamepadModal(document)===panel&&!panel.querySelector('.dd-open,[aria-expanded="true"][aria-haspopup="listbox"]');}
 function back(event:Event){
  if(event.defaultPrevented||!ownsBack())return;
  event.preventDefault();
@@ -42,7 +43,7 @@ onMounted(async()=>{
  window.addEventListener('ipc:gamepad-back',back);window.addEventListener('keydown',keydown);void widen();await nextTick();
  if(!alive)return;
  feedback.show(modal.value,props.feedbackOrigin);
- focusGamepadElement(modal.value?.querySelector<HTMLElement>('.monitor-editor-close')??null);
+ if(ownsBack())focusGamepadElement(modal.value?.querySelector<HTMLElement>('.monitor-editor-close')??null);
 });
 onBeforeUnmount(()=>{alive=false;feedback.close(false);window.removeEventListener('ipc:gamepad-back',returnControlBack);window.removeEventListener('ipc:gamepad-back',back);window.removeEventListener('keydown',keydown);void releaseWidth();});
 </script>
