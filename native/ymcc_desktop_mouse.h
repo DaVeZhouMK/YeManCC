@@ -34,8 +34,9 @@ inline Profile defaults(int preset=0) {
     Profile p;
     p.preset=preset;
     if(preset==1){
+        // Desktop mappings for shared controls in Valve's desktop_neptune.vdf.
         p.left=Arrows;p.right=Pointer;
-        p.buttons={Enter,Space,PageUp,PageDown,Ctrl,Alt,RightClick,LeftClick,Tab,Esc,Keyboard,Shift,Up,Down,Left,Right};
+        p.buttons={Enter,Esc,Keyboard,Space,Ctrl,Alt,RightClick,LeftClick,Tab,Esc,None,LeftClick,Up,Down,Left,Right};
     }else{
         p.buttons={LeftClick,Backspace,RightClick,Enter,WheelUp,WheelDown,MiddleClick,MiddleClick,Layer,Enter,Keyboard,Win,Up,Down,Left,Right};
     }

@@ -212,6 +212,8 @@ try{
     const presetControl=page.getByRole('button',{name:'鼠标配置',exact:true});
     const colors=el=>{const s=getComputedStyle(el);return {background:s.backgroundColor,text:s.color};};
     await page.waitForFunction(()=>document.querySelector('[data-desktop-mouse-profile] > button:enabled'));
+    assert.equal(await page.locator('.mouse-policy-modes + [role="status"]').count(),0,
+      'ordinary mode has no redundant controller status row');
     const power=[3,2,10];
     await page.waitForFunction(stamp=>JSON.stringify(window.feedbackScope())===JSON.stringify(stamp),power);
     const defaultColors=await trigger.evaluate(colors);
@@ -317,16 +319,16 @@ try{
     assert.deepEqual(await pad('nav-up'),sound('BasicNav'));
     assert.deepEqual(await pad('confirm'),[],'Selecting a preset does not confirm while the write is pending');
     await held();assert.equal(await presetControl.innerText(),'自定义 1');
-    await release();await page.waitForFunction(()=>document.querySelector('[aria-label="鼠标配置"]:enabled')?.textContent.trim()==='Steam Xbox 桌面');
+    await release();await page.waitForFunction(()=>document.querySelector('[aria-label="鼠标配置"]:enabled')?.textContent.trim()==='Steam Deck');
     assert.deepEqual(await sounds(),sound('DefaultOk'));
     await page.waitForFunction(()=>window.writes.length===2&&window.writes[1].right===1);
-    await presetControl.tap();await page.getByRole('option',{name:'Steam Xbox 桌面'}).tap();
+    await presetControl.tap();await page.getByRole('option',{name:'Steam Deck',exact:true}).tap();
     await page.getByRole('listbox').waitFor({state:'detached'});
     assert.equal(await page.evaluate(()=>window.writes.length),2,'Confirming the existing preset is not a write');
     await reply('denied');await presetControl.tap();await clear();
     await page.getByRole('option',{name:'JoyXoff 风格'}).tap();await held();await release();
     await page.getByRole('alert').filter({hasText:'Fixture rejected profile save'}).waitFor();
-    assert.equal(await presetControl.innerText(),'Steam Xbox 桌面');assert.deepEqual(await sounds(),[]);
+    assert.equal(await presetControl.innerText(),'Steam Deck');assert.deepEqual(await sounds(),[]);
     await trigger.focus();await pad('confirm');await modal.waitFor();assert(await modal.getByRole('button',{name:'次键层'}).isDisabled());
     await modal.getByRole('button',{name:'主键层'}).focus();await pad('nav-right');
     assert(!(await modal.getByRole('button',{name:'次键层'}).evaluate(el=>el===document.activeElement)));
@@ -426,12 +428,14 @@ try{
     await page.waitForFunction(()=>typeof window.releaseModeRead==='function');
     assert.ok(await on.isDisabled());
     await page.evaluate(()=>{window.setPersona('elite');window.releaseModeRead();});
-    await page.getByRole('status').filter({hasText:'虚拟手柄占用输入 · 已暂停'}).waitFor();
+    await page.waitForFunction(count=>window.availabilityReads===count,first+2);
+    await page.getByRole('status').filter({hasText:'由 Steam 管理'}).waitFor({state:'detached'});
     assert.equal(await reads(),first+2);
     assert.ok(await on.isDisabled());
     await page.evaluate(()=>window.setPersona('dualsense-edge'));
     await page.waitForFunction(count=>window.availabilityReads===count,first+3);
-    await page.getByRole('status').filter({hasText:'虚拟手柄占用输入 · 已暂停'}).waitFor();
+    assert.ok(await on.isDisabled());
+    assert.equal(await page.locator('.mouse-policy-modes + [role="status"]').count(),0);
     await page.evaluate(()=>window.setVisible(false));
     await on.waitFor({state:'detached'});
     await page.evaluate(()=>window.setPersona('disabled'));
@@ -575,10 +579,10 @@ try{
       assert.ok(rect.x>=before.x&&rect.x+rect.width<=before.x+before.width,'Toolbar controls must fit without clipping');
     }
     await page.getByRole('img',{name:'Xbox 手柄示意图'}).evaluate(el=>el.decode());
-    await pick(template,'Steam Xbox 桌面');await pick(repeat,'关闭');await cancel();
+    await pick(template,'Steam Deck');await pick(repeat,'关闭');await cancel();
     assert.equal(await active.innerText(),'JoyXoff 风格');assert.equal(await page.evaluate(()=>window.writes.length),0);
     await open();await pick(repeat,'慢');await pick(binding,'空格');await save();assert.equal(await active.innerText(),'自定义 1');
-    await open();await pick(template,'Steam Xbox 桌面');await pick(repeat,'快');await pick(target,'自定义 2');
+    await open();await pick(template,'Steam Deck');await pick(repeat,'快');await pick(target,'自定义 2');
     const size=`${width}x${height}`;
     const png=await page.screenshot({path:path.join(out,`mouse-editor-custom-${size}.png`)});screenshotHashes[`custom-${size}`]=hash(png);
     await pick(binding,'Page Down');await save();assert.equal(await active.innerText(),'自定义 2');

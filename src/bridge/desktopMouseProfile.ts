@@ -39,9 +39,9 @@ export async function writeDesktopMouseProfile(profile: DesktopMouseProfile, bas
 }
 
 export const mouseActions = ['不绑定','鼠标左键','鼠标右键','鼠标中键','滚轮向上','滚轮向下','Enter','Backspace','空格','Page Up','Page Down',
-  '方向键 ↑','方向键 ↓','方向键 ←','方向键 →','Ctrl','Alt','Shift','Tab','Esc','Windows 键','屏幕键盘','按住切换次键层'].map((label,value)=>({label,value}));
+  '方向键 ↑','方向键 ↓','方向键 ←','方向键 →','Ctrl','Alt','Shift','Tab','Esc','Windows 键','触摸键盘','按住切换次键层'].map((label,value)=>({label,value}));
 export const mouseSticks = ['不使用','鼠标移动','鼠标滚轮','方向键'].map((label,value)=>({label,value}));
-export const mousePresetNames = ['JoyXoff 风格','Steam Xbox 桌面','自定义 1','自定义 2'];
+export const mousePresetNames = ['JoyXoff 风格','Steam Deck','自定义 1','自定义 2'];
 export const mouseArrowRepeat = ['关闭','慢','标准','快'].map((label,value)=>({label,value}));
 export const mouseButtons = [
   ['A','shared_button_a'],['B','shared_button_b'],['X','shared_button_x'],['Y','shared_button_y'],

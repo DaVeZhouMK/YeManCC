@@ -18,7 +18,8 @@ int main(int argc,char** argv){
     auto verify=[&](bool value,const char* what){++checks;if(!value){std::cerr<<what<<'\n';std::exit(1);}};
     auto joy=defaults();const auto steam=defaults(1);
     verify(joy.buttons[A]==LeftClick&&joy.left==Pointer&&joy.right==Scroll&&joy.buttons[View]==Layer,"JoyXoff preset");
-    verify(steam.buttons[RT]==LeftClick&&steam.buttons[LT]==RightClick&&steam.buttons[A]==Enter&&steam.right==Pointer,"Steam Xbox preset");
+    verify(steam.buttons==std::array<int,ButtonCount>{Enter,Esc,Keyboard,Space,Ctrl,Alt,RightClick,LeftClick,Tab,Esc,None,LeftClick,Up,Down,Left,Right}&&
+        steam.alternate==steam.buttons&&steam.left==Arrows&&steam.right==Pointer,"Steam Deck desktop preset shared controls");
     Profile decoded;
     verify(decode(encode(steam),decoded)&&encode(steam)==encode(decoded),"profile round trip");
     for(int preset=0;preset<=3;++preset)for(int rate=0;rate<=3;++rate){

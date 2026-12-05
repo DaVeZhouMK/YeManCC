@@ -6,7 +6,7 @@ import {isNativeRuntime} from '@/bridge/ipc';
 import {getSharedPowerLifecycle,onSharedPowerLifecycle,sharedPowerOperationKey,type SharedPowerLifecycleSnapshot} from '@/bridge/powerLifecycleState';
 import {getMouseModeState,setMouseModePolicy,type MouseModeState} from '@/bridge/gameproc';
 import {mouseModeState,acceptMouseModeState} from '@/bridge/mouseModeState';
-import {mouseModeText,type MouseModePresentation,type MousePolicyMode} from '@/bridge/mouseModePresentation';
+import type {MouseModePresentation,MousePolicyMode} from '@/bridge/mouseModePresentation';
 import {getMouseAutoRules,setMouseAutoRuleList,type MouseAutoRules,type MouseRuleKind} from '@/bridge/mouseAutoRules';
 import {focusGamepadElement} from '@/gamepad/focus';
 import {isControlAvailable,openGamepadDropdown,topGamepadModal} from '@/gamepad/controlScope';
@@ -41,7 +41,6 @@ function acceptSavedMode(state:MouseModeState|null){
 }
 const desktopReady=computed(()=>!props.steamDeckActive&&visibleMode.value?.provider==='ymcc'&&hasMouseModeReadback(visibleMode.value));
 const blocked=computed(()=>!desktopReady.value||props.disabled||visibleMode.value?.controlAllowed!==true||busy.value);
-const presentation=computed(()=>mouseModeText(visibleMode.value));
 async function refresh(){
   const owner=scopeAbort;
   const revision=readRevision;
@@ -243,7 +242,7 @@ onBeforeUnmount(()=>{alive=false;stopPower?.();scopeAbort?.abort();window.remove
     <div class="mouse-policy-modes" role="group" aria-label="鼠标模式" data-gp-group="mouse-policy">
       <button v-for="mode in modes" :key="mode.value" type="button" :data-mouse-policy="mode.value" :aria-pressed="desktopReady&&visibleMode?.mode===mode.value" :disabled="blocked" data-key-feedback-own-cue @click="selectMode(mode.value,$event)">{{mode.label}}</button>
     </div>
-    <p class="mouse-settings-hint" role="status">{{steamDeckActive?'由 Steam 管理，挡位不可切换':presentation.title+' · '+presentation.detail}}</p>
+    <p v-if="steamDeckActive" class="mouse-settings-hint" role="status">由 Steam 管理，挡位不可切换</p>
     <slot name="backend" :busy="busy" :desktopReady="desktopReady"/>
     <template v-if="visibleMode?.backend==='joyxoff'||visibleMode?.backend==='ymcc'">
     <section v-for="list in lists" :key="list.kind" class="mouse-rule-list" :data-mouse-rule-list="list.kind">

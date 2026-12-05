@@ -70175,15 +70175,21 @@ static std::shared_ptr<const NativeDesktopMouseCandidate> nativeDesktopMouseCand
         now-tick<=ymcc::kVirtualOutputSourceWindowMaxAgeMs?candidate:nullptr;
 }
 
-static bool nativeDesktopMouseColdFocusCurrent(const NativeDesktopMouseRequest& request) noexcept {
+static bool nativeDesktopMouseColdFocusCurrent(const NativeDesktopMouseRequest& request,bool verifyLiveWindow=false) noexcept {
     if(request.mode!=1)return true;
     // Do not remove the physical pad while a cold Auto start is still learning
     // who owns the foreground. Committed leases skip this gate on window churn.
     const auto identity=g_desktopMouseFocusIdentity.load(std::memory_order_acquire);
-    return identity&&identity->epoch==request.focus&&identity->desktopOnly&&
+    const bool current=identity&&identity->epoch==request.focus&&identity->desktopOnly&&
         identity->mode==ymcc::mousePolicy::Mode::Auto&&identity->window&&identity->pid&&
         identity->context.identityKnown&&!identity->context.ymcc&&
         identity->boundary==g_desktopMouseBoundary.load(std::memory_order_acquire)&&
+        request.focus==g_desktopMouseFocusEpoch.load(std::memory_order_acquire);
+    if(!current||!verifyLiveWindow)return current;
+    // WinEvent delivery can lag the actual switch. Read only at the first
+    // visibility write, never from request matching or the running feed.
+    DWORD pid=0;
+    return GetForegroundWindow()==identity->window&&GetWindowThreadProcessId(identity->window,&pid)&&pid==identity->pid&&
         request.focus==g_desktopMouseFocusEpoch.load(std::memory_order_acquire);
 }
 
@@ -70203,7 +70209,7 @@ static bool nativeDesktopMouseRequestMatches(const NativeDesktopMouseRequest& re
 static bool nativeDesktopMouseCommitVisibility(const NativeDesktopMouseRequest& request) noexcept {
     // Recheck the resolved focus after the durable reservation. Once this
     // gate passes, only the normal provider and lease lifecycle can yield.
-    if(!nativeDesktopMouseColdFocusCurrent(request))return false;
+    if(!nativeDesktopMouseColdFocusCurrent(request,true))return false;
     request.visibilityStarted.store(true,std::memory_order_release);
     return true;
 }
@@ -70340,37 +70346,17 @@ static ymcc::input::identityRefresh::Update desktopMouseObserveXboxIdentity(DWOR
     return result;
 }
 
-static bool desktopMouseQueueScreenKeyboard() {
+static bool desktopMouseQueueTouchKeyboard() {
     return gamepadSerialSubmitCurrentPower([power=g_desktopMousePower]{
         if(!sharedPowerLifecycleCurrent(power))return;
-        wchar_t systemDirectory[MAX_PATH]{};
-        const UINT length=GetSystemDirectoryW(systemDirectory,MAX_PATH);
-        if(!length||length>=MAX_PATH){
-            const DWORD error=length?ERROR_INSUFFICIENT_BUFFER:GetLastError();
-            appendNativeLifecycleLog("desktop-mouse-osk-launch-failed",{{"win32Error",error}});
-            return;
-        }
-        auto exe=std::wstring(systemDirectory,length);
-        if(exe.back()!=L'\\')exe+=L'\\';
-        exe+=L"osk.exe";
-        SHELLEXECUTEINFOW launch{};
-        launch.cbSize=sizeof(launch);
-        launch.fMask=SEE_MASK_FLAG_NO_UI|SEE_MASK_NOASYNC;
-        launch.lpVerb=L"open";
-        launch.lpFile=exe.c_str();
-        launch.nShow=SW_SHOWNORMAL;
-        if(!sharedPowerLifecycleCurrent(power))return;
-        if(!ShellExecuteExW(&launch)){
-            const DWORD error=GetLastError();
-            appendNativeLifecycleLog("desktop-mouse-osk-launch-failed",{{"win32Error",error}});
-        }
+        if(!openTouchKeyboard())appendNativeLifecycleLog("desktop-mouse-touch-keyboard-launch-failed",{{"launcher","TabTip"}});
     });
 }
 
 static int desktopMouseSend(const ymcc::desktopMouse::Event& e) {
     using namespace ymcc::desktopMouse;
     if(e.kind==Event::Move)return 0; // Movement uses its checked screen point.
-    if(e.kind==Event::OpenKeyboard)return desktopMouseQueueScreenKeyboard()?1:0;
+    if(e.kind==Event::OpenKeyboard)return desktopMouseQueueTouchKeyboard()?1:0;
     INPUT input[2]{};
     UINT count=1;
     if(e.kind==Event::Wheel||e.action<=MiddleClick){

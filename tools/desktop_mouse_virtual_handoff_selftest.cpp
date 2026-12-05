@@ -262,6 +262,15 @@ static unsigned queued=0;
 static void msiNativeForegroundQueue(){++queued;}
 using DWORD=unsigned long;
 using HWND=void*;
+static HWND liveColdFocus=nullptr;
+static DWORD liveColdFocusPid=0;
+static unsigned coldForegroundReads=0,coldWindowPidReads=0;
+[[maybe_unused]] static HWND GetForegroundWindow(){++coldForegroundReads;return liveColdFocus;}
+[[maybe_unused]] static DWORD GetWindowThreadProcessId(HWND window,DWORD* pid){
+    ++coldWindowPidReads;
+    if(window!=liveColdFocus||!liveColdFocusPid)return 0;
+    *pid=liveColdFocusPid;return 1;
+}
 #include "desktop_mouse_focus_identity_type.inc"
 static std::atomic<std::shared_ptr<const DesktopMouseFocusIdentity>> g_desktopMouseFocusIdentity;
 static std::atomic<std::uint64_t> g_desktopMouseBoundary{1};
@@ -450,14 +459,28 @@ static void testColdAutoFocus(){
             "late foreground change after reservation still prevents visibility mutation");
         request.focus=g_desktopMouseFocusEpoch.load();
         publishIdentity(true);
+        const auto beforeColdCheck=coldForegroundReads;
+        liveColdFocus=nullptr;
+        need(testNativeDesktopMouseRequestMatches(request)&&coldForegroundReads==beforeColdCheck,
+            "request matching does not query the window, including on the input path");
+        need(!nativeDesktopMouseCommitVisibility(request)&&!request.visibilityStarted,
+            "a window change before WinEvent arrives must not hide the controller");
+        liveColdFocus=&request;liveColdFocusPid=42;
+        need(!nativeDesktopMouseCommitVisibility(request)&&!request.visibilityStarted,
+            "the cached HWND with a different live PID cannot authorize isolation");
+        liveColdFocusPid=41;
         need(nativeDesktopMouseCommitVisibility(request)&&request.visibilityStarted,
             "current Auto focus commits the existing visibility path");
         ++g_desktopMouseFocusEpoch;
-        need(testNativeDesktopMouseRequestMatches(request),"an already committed lease does not yield to an unknown focus");
+        liveColdFocus=nullptr;liveColdFocusPid=0;
+        const auto afterCommit=coldForegroundReads,afterCommitPid=coldWindowPidReads;
+        need(testNativeDesktopMouseRequestMatches(request)&&coldForegroundReads==afterCommit&&coldWindowPidReads==afterCommitPid,
+            "an already committed lease neither queries nor yields to an unknown focus");
         ++g_desktopMouseSafety;
         need(!testNativeDesktopMouseRequestMatches(request),"a hard owner boundary still revokes the committed lease");
         request.visibilityStarted=false;request.mode=2;request.boundary=g_desktopMouseSafety.load();g_mousePolicyMode=2;
-        need(testNativeDesktopMouseRequestMatches(request)&&nativeDesktopMouseCommitVisibility(request),
+        need(testNativeDesktopMouseRequestMatches(request)&&nativeDesktopMouseCommitVisibility(request)&&
+            coldForegroundReads==afterCommit&&coldWindowPidReads==afterCommitPid,
             "manual On does not inherit the Auto cold focus gate");
     }
     g_desktopMouseFocusIdentity.store({});

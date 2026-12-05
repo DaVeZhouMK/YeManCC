@@ -15,6 +15,20 @@ static ULONGLONG gpdPreHostFixtureClock() noexcept {
 }
 #define GetTickCount64 gpdPreHostFixtureClock
 
+static HWND desktopMouseFixtureWindow=nullptr;
+static constexpr DWORD desktopMouseFixturePid=41;
+static HWND desktopMouseFixtureForeground() noexcept {
+    return desktopMouseFixtureWindow?desktopMouseFixtureWindow : ::GetForegroundWindow();
+}
+static DWORD desktopMouseFixtureWindowThread(HWND window,LPDWORD pid) noexcept {
+    if(!desktopMouseFixtureWindow)return ::GetWindowThreadProcessId(window,pid);
+    if(window!=desktopMouseFixtureWindow)return 0;
+    if(pid)*pid=desktopMouseFixturePid;
+    return 1;
+}
+#define GetForegroundWindow desktopMouseFixtureForeground
+#define GetWindowThreadProcessId desktopMouseFixtureWindowThread
+
 // A live, initially suspended child of THIS original regression executable is
 // the inert helper root. Its only user code is wmain's early return. Real
 // LaunchScope/Job/owner-file/retire execute; no device operation is simulated as
@@ -549,14 +563,30 @@ static unsigned desktopMouseLeaseChecks() {
         }
         auto identity=std::make_shared<DesktopMouseFocusIdentity>();
         identity->epoch=request->focus;identity->boundary=g_desktopMouseBoundary.load();
-        identity->window=reinterpret_cast<HWND>(std::uintptr_t{1});identity->pid=41;
+        desktopMouseFixtureWindow=reinterpret_cast<HWND>(std::uintptr_t{1});
+        identity->window=desktopMouseFixtureWindow;identity->pid=desktopMouseFixturePid;
         identity->desktopOnly=true;identity->mode=ymcc::mousePolicy::Mode::Auto;
         identity->context.identityKnown=true;
         g_desktopMouseFocusIdentity.store(std::move(identity));
+        if(end==End::ProviderReturn){
+            io.durableHide=[&](const auto&,const auto&,const auto&){
+                desktopMouseFixtureWindow=reinterpret_cast<HWND>(std::uintptr_t{2});
+                return true;
+            };
+            nativeDesktopMouseSetRequest(request);runOne();
+            need("foreground switched after reservation but before WinEvent; no hide or device refresh",
+                request->focus==g_desktopMouseFocusEpoch.load()&&
+                !lease.active&&!request->visibilityStarted&&!visibilityWrites&&
+                forward.empty()&&returned.empty()&&!(g_nativeDesktopMouseVisibilityEpoch.load()&1));
+            nativeDesktopMouseSetRequest({});
+            io.durableHide={};
+            desktopMouseFixtureWindow=reinterpret_cast<HWND>(std::uintptr_t{1});
+        }
         nativeDesktopMouseSetRequest(request);runOne();
         need("one lease hides initial HID and XUSB and waits for its original XUSB helper",
             lease.desktopMouse==request && lease.active && g_msiNativeForegroundCyclePending &&
             forward==std::vector<std::string>{original,root} && returned.empty() && hidden.size()==3);
+        desktopMouseFixtureWindow=nullptr;
 
         replacement=true;nativeDesktopMouseNoteTopologyChange();
         msiNativeForegroundMaintenance();runOne();
