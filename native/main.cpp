@@ -31813,6 +31813,7 @@ static void inputHostClearBoundPersona() {
 static ymcc::game_feedback::Inbox g_inputHostGameMotorInbox;
 static std::atomic<unsigned long long> g_inputHostGameMotorBindingGeneration{0};
 static json nativeGameFeedbackDiagnosticsSnapshot();
+static json nativeGameFeedbackExportSnapshot();
 static unsigned long long g_inputHostEpoch = 0;
 // GP-MSIG3E-3-R1（R5c）：epoch 的**原子镜像**。g_inputHostEpoch 是 plain（非原子），由生命周期
 // 线程写、BUS/pump 线程读；模式写意图需"跨线程读代际"来判过期，直接裸读构成数据竞争。镜像在
@@ -46089,12 +46090,21 @@ static ymcc::game_feedback::Sample inputHostGameMotorFromDom(const json& respons
     return ymcc::game_feedback::fromWords(words,seen,invalid);
 }
 static void inputHostConsumeGameMotorReplyLocked(const ymcc::game_feedback::Sample& sample,unsigned long long sequence) noexcept {
-    if(!sample.present)return;
+    using namespace ymcc::game_feedback;
+    if(!sample.present&&!g_inputHostGameMotorInbox.hasRepeatedRead())return;
     auto* frame=t_inputFrameSubmission;
     const bool admitted=frame&&frame->physicalSourceAdmitted&&!frame->rejected&&!frame->sourceNeutralized&&!frame->ticket.neutral;
-    g_inputHostGameMotorInbox.stage(sample,sequence);
-    if(g_inputHostGameMotorInbox.commit(sequence,g_inputHostEpoch,inputHostProtocolPowerGenerationLocked(),admitted)&&frame){
-        frame->gameMotorReply=sample;frame->gameMotorBinding=sample.generation;
+    const bool repeated=frame&&!frame->rejected&&frame->sourceNeutralized&&frame->ticket.neutral&&
+        frame->assemblyCause==ymcc::input::frameSubmission::AssemblyCause::ReadAlreadyConsumed;
+    const auto power=inputHostProtocolPowerGenerationLocked();
+    const auto admission=admitted?FrameMotorAdmission::Live:repeated?FrameMotorAdmission::RepeatedRead:FrameMotorAdmission::Closed;
+    const FrameMotorContext context{g_inputHostEpoch,power,frame?frame->ticket.intent:0,
+        frame?frame->feedbackSource:ymcc::touchhaptic::SourceToken{}};
+    const auto selected=g_inputHostGameMotorInbox.resolveRepeatedRead(sample,admission,context,GetTickCount64());
+    if(!selected.present)return;
+    g_inputHostGameMotorInbox.stage(selected,sequence);
+    if(g_inputHostGameMotorInbox.commit(sequence,g_inputHostEpoch,power,admitted)&&frame){
+        frame->gameMotorReply=selected;frame->gameMotorBinding=selected.generation;
     }
 }
 static void inputHostObserveGameMotorBindingLocked(const json& response,const InputHostGameMotorDomKeys& keys) {
@@ -47125,6 +47135,7 @@ static bool inputHostRequestPreparedLocked(const char* command, const json& payl
     const bool reqBuildCostOn = tickCostEnabled() && std::strcmp(command, "SUBMIT_FRAME") == 0;
     const auto reqBuildStarted = reqBuildCostOn ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     ymcc::inputChainCommand::Snapshot lifecycleCommandEvidence;
+    if(std::strcmp(command,"SUBMIT_NEUTRAL")==0)g_inputHostGameMotorInbox.clearRepeatedRead();
     const auto forgetTargetInput=[&]{
         inputHostSwitchVerificationForgetAcceptedLocked();
         g_inputHostGameMotorInbox.revoke();g_inputHostGameMotorBindingGeneration.store(0,std::memory_order_release);gamepadSerialRevokeGameFeedback();
@@ -85519,6 +85530,8 @@ static void reg_fs() {
         }();
         availability["inputCaptureLogFailureEvidence"]=ymcc::logging::CaptureLogFailureEvidence::describe(inputCaptureLogFailureSnapshot,GetCurrentProcessId());
         availability["inputCaptureQueueEvidence"]=inputCaptureQueueEvidenceForExport();
+        try {availability["virtualGameFeedback"]=nativeGameFeedbackExportSnapshot();}
+        catch(...){/* Optional readback must not affect ordinary export. */}
         try {availability["gamepadUiGateEvidence"]=gamepadUiGateEvidenceForExport();}
         catch(...){/* Optional observations never decide ordinary export success. */}
         try {addMsiBackkeySkippedDetailSnapshot(availability);}
@@ -98756,11 +98769,20 @@ static ymcc::touchhaptic::Receipt nativeWriteBoundGameFeedbackCommand(const ymcc
 static void nativeSubmitGameFeedbackFrame(const InputFrameSubmission& frame,bool accepted) {
     const bool update=frame.gameMotorReply.present;
     if(!update&&!g_gamepadSerialGameInterested.load(std::memory_order_acquire))return;
+    const bool repeated=!update&&accepted&&!frame.rejected&&frame.sourceNeutralized&&frame.ticket.neutral&&
+        frame.assemblyCause==ymcc::input::frameSubmission::AssemblyCause::ReadAlreadyConsumed;
     ymcc::game_feedback::SourceBoundCommand offer{frame.ticket,frame.sample,frame.feedbackSource,frame.gameMotorReply,true,frame.powerScope};
     if(!update)offer.motors.generation=g_inputHostGameMotorBindingGeneration.load(std::memory_order_acquire);
-    if(!accepted||!frame.physicalSourceAdmitted||frame.rejected||frame.sourceNeutralized||!nativeGameFeedbackFrameCurrent(offer))offer={};
+    if(!repeated&&(!accepted||!frame.physicalSourceAdmitted||frame.rejected||frame.sourceNeutralized||!nativeGameFeedbackFrameCurrent(offer)))offer={};
     std::lock_guard<std::mutex> lock(g_gamepadSerialMx);
     if(g_gamepadSerialStopping||g_exitRequested.load()){g_gamepadSerialGameFeedback.revoke();g_gamepadSerialCv.notify_one();return;}
+    if(repeated){
+        // This only matches an existing game-motor request. The submitted pad
+        // report stays neutral and no new motor command is admitted here.
+        offer.ticket.neutral=false;
+        if(nativeGameFeedbackFrameCurrent(offer)&&g_gamepadSerialGameFeedback.ignoreRepeatedRead(offer))return;
+        offer={};
+    }
     const bool wake=g_gamepadSerialGameFeedback.offer(offer,update);
     g_gamepadSerialGameInterested.store(g_gamepadSerialGameFeedback.interested(),std::memory_order_release);
     if(wake){
@@ -98814,7 +98836,7 @@ static json nativeGameFeedbackDiagnosticsSnapshot() {
         {"currentGameProviderId",provider?provider->capabilityId:std::string_view{}},
         {"desired",dispatch.desired},{"pendingWork",dispatch.dirty||dispatch.busy},
         {"waitingStop",dispatch.waitingStop},{"manualBlocked",dispatch.manualBlocked},{"yielding",dispatch.yielding},
-        {"offeredFrames",dispatch.offered},{"coalescedMotorUpdates",dispatch.coalesced},
+        {"offeredFrames",dispatch.offered},{"coalescedMotorUpdates",dispatch.coalesced},{"ignoredRepeatedReads",dispatch.ignoredRepeatedReads},
         {"appliedUpdates",dispatch.applied},{"expired",dispatch.expired},{"revoked",dispatch.revoked},
         {"writer",{{"calls",execution.writeCalls},{"attempted",execution.writeAttempts},{"apiAccepted",execution.writeAccepted},
             {"failed",execution.writeFailed},{"refused",execution.writeRefused},{"noOp",execution.writeNoop}}},
@@ -98829,6 +98851,33 @@ static json nativeGameFeedbackDiagnosticsSnapshot() {
     };
 }
 
+
+static json nativeGameFeedbackExportSnapshot() {
+    // Read the local inbox only; exporting must not send a Host command or touch a controller.
+    ymcc::game_feedback::Stats receipt;
+    std::string runId,hostInstanceId,profile;
+    std::uint64_t epoch=0,power=0,binding=0;
+    {
+        std::unique_lock<InputHostMutex> lock(g_inputHostMx,std::try_to_lock);
+        if(!lock.owns_lock())return {{"schemaVersion",1},{"captureKnown",false},{"reason","host-transaction-busy"}};
+        runId=g_inputHostRunId;hostInstanceId=g_inputHostHostInstanceId;
+        profile=inputHostBoundOrCurrentProfileIdentity();
+        epoch=inputHostEpochToken();power=currentPowerGeneration();
+        binding=g_inputHostGameMotorBindingGeneration.load(std::memory_order_acquire);
+        receipt=g_inputHostGameMotorInbox.snapshot();
+    }
+    auto dispatch=nativeGameFeedbackDiagnosticsSnapshot();
+    const bool sameBinding=dispatch.value("targetStampStable",false)&&epoch==dispatch.value("epochAtQuery",std::uint64_t{})&&
+        power==dispatch.value("powerAtQuery",std::uint64_t{})&&binding==dispatch.value("bindingAtQuery",std::uint64_t{});
+    return {{"schemaVersion",1},{"captureKnown",true},{"scope","native-memory-snapshot;no-host-request-or-device-io"},
+        {"observedTick",GetTickCount64()},{"runId",runId},{"hostInstanceId",hostInstanceId},
+        {"profileIdentity",profile},{"epoch",epoch},{"powerGeneration",power},{"bindingGeneration",binding},
+        {"sameBindingAcrossSnapshots",sameBinding},{"motorReceipt",{{"bound",receipt.bound},{"epoch",receipt.epoch},
+            {"powerGeneration",receipt.power},{"bindingGeneration",receipt.generation},{"received",receipt.received},
+            {"rejected",receipt.rejected},{"lastRevision",receipt.last.revision},{"lastSdkSequence",receipt.last.sdkSequence},
+            {"repeatedReadDeferred",receipt.repeatedReadDeferred},{"repeatedReadRecovered",receipt.repeatedReadRecovered}}},
+        {"motorDispatch",std::move(dispatch)}};
+}
 
 // AYA RGB recovery consumes the existing saved lighting and setLed handler.
 // No new hardware protocol, OEM mode switch, polling loop or writer thread.

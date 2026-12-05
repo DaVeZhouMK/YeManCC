@@ -26,6 +26,7 @@ internal sealed class MsiCostWindowDiagnostics : IDisposable
         Func<object?, bool, object?>? ReadApprovedSdk, bool AssetVerified)
     {
         internal object? SteamDeckPadSubmissions { get; init; }
+        internal object? GameMotorOutput { get; init; }
     }
 
     internal sealed record ThreadCpu(int Id, double TotalMs);
@@ -542,6 +543,7 @@ internal sealed class MsiCostWindowDiagnostics : IDisposable
             gen0 = runtime.Gen0, gen1 = runtime.Gen1, gen2 = runtime.Gen2,
             phase = window.Phase, usbipTransport = observation,
             steamDeckPadSubmissions = window.SteamDeckPadSubmissions,
+            gameMotorOutput = window.GameMotorOutput,
             logRetention = HostCostLog.Snapshot(),
             signalLogWriter = SnapshotSignalLogCounters(includeScope: false),
             msiCostWindowDeferred = new

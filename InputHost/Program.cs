@@ -3604,6 +3604,7 @@ internal static partial class Program
                         gen2 = GC.CollectionCount(2),
                         phase = _phase.ToString(),
                         steamDeckPadSubmissions = _tuple?.Persona == "steamdeck" ? ScreenPadSubmissionEvidence.Capture() : null,
+                        gameMotorOutput = _gameOutputObservation.CaptureMotorTrace(_controller),
                         usbipTransport = CaptureUsbipTransportSafely("cost-window", _costFlagEnabled)
                     });
                     HostCostLog.Append(CostStateDir, line);
@@ -3649,7 +3650,8 @@ internal static partial class Program
                     diagnostic.ControllerGeneration, controller, reader, _assetVerified)
                 {
                     SteamDeckPadSubmissions = _costFlagEnabled && _tuple?.Persona == "steamdeck"
-                        ? ScreenPadSubmissionEvidence.Capture() : null
+                        ? ScreenPadSubmissionEvidence.Capture() : null,
+                    GameMotorOutput = _costFlagEnabled ? _gameOutputObservation.CaptureMotorTrace(_controller) : null
                 });
             }
             catch { /* snapshot loss is diagnostic-only; never change frame success */ }
