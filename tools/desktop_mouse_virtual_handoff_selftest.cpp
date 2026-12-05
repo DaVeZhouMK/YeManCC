@@ -101,6 +101,7 @@ struct MsiNativeForegroundLease {
     bool desktopLateLeafSpent=false,nativeRootPortCycle=false,refreshSeriesActive=false,cycleAccepted=true,cycleForRestore=false;
     bool refreshPlanForRestore=false;
     std::uint64_t refreshPlanAttemptEdge=0,desktopLateRefreshNotice=0;
+    std::uint64_t desktopLateRefreshDue=0;
     std::uint64_t desktopRefreshProofDeadline=0;
     unsigned desktopRefreshProofRetries=0;
     ymcc::nativeForeground::Profile profile=ymcc::nativeForeground::Profile::Gpd;
@@ -150,7 +151,11 @@ static bool settleStackOnRead=false;
 static std::string restoreReason,newLeaf;
 static std::string secondLeaf;
 static bool alternateXusb=false;
-static bool nativeForegroundBuildLeafPlan(const std::string& root,std::vector<NativeForegroundRefreshTarget>& out,unsigned& xusbCount){
+static unsigned leafPlanReads=0,noticesDuringLeafPlan=0;
+static bool nativeForegroundBuildLeafPlan(const std::string& root,std::vector<NativeForegroundRefreshTarget>& out,unsigned& xusbCount,bool* incomplete=nullptr){
+    ++leafPlanReads;
+    if(incomplete)*incomplete=!topologyComplete;
+    if(noticesDuringLeafPlan){--noticesDuringLeafPlan;noteTopology(*g_msiNativeForegroundLease.desktopMouse);}
     if(!topologyComplete){
         if(settleTopologyDuringInventory){
             settleTopologyDuringInventory=false;topologyComplete=true;
@@ -1679,7 +1684,7 @@ static void testRefreshReadback(){
         g_nativeDesktopMouseRefreshed.store({});
         observedConfig={};snapshotOk=ownerCurrent=true;retireDuringSnapshot=removePathAfterRead=false;
         topologyComplete=true;restorePathAfterRead=settleTopologyDuringInventory=false;
-        lateNotices=0;
+        lateNotices=leafPlanReads=noticesDuringLeafPlan=0;
         reserveOk=markOk=hideOk=queueOk=true;movedRoot=retireDuringReserve=alternateXusb=g_sleepPowerDispatch.pending=false;
         secondLeaf.clear();lateActions.clear();refreshedTargets.clear();g_msiNativeForegroundCyclePending=false;
         restoreCalls=configReads=0;restoreReason.clear();newLeaf.clear();
@@ -1760,6 +1765,40 @@ static void testRefreshReadback(){
     need(nativeForegroundRefreshLocked(false)==2&&refreshedTargets.empty()&&!g_nativeDesktopMouseRefreshed.load()&&
         g_msiNativeForegroundLease.owned==std::vector<std::wstring>{L"HID-new"},
         "uncovered interface before queue drain rejects forward refresh and retains return ownership");
+    for(const int outcome:{0,1,2,3,4,5}){
+        request=reset(false);newLeaf="HID-new";
+        need(!nativeDesktopMouseCompleteRefreshLocked()&&!restoreCalls,"Win5 late helper was queued but not issued");
+        if(outcome==5){noteTopology(*request);noticesDuringLeafPlan=2;}
+        else{request->topologyDirty=true;topologyComplete=false;}
+        auto& lease=g_msiNativeForegroundLease;
+        const auto reads=leafPlanReads;
+        need(nativeForegroundRefreshLocked(false)==1&&g_desktopRefreshProofDue>testTick&&
+            lease.refreshSeriesActive&&lease.nextRefreshTarget==2&&refreshedTargets.empty()&&!g_nativeDesktopMouseRefreshed.load()&&leafPlanReads==reads+1,
+            "unproved Win5 late admission allows one scheduled topology recheck before giving up the lease");
+        const auto tick=testTick,dueTick=g_desktopRefreshProofDue.exchange(0);
+        need(nativeForegroundRefreshLocked(false)==1&&refreshedTargets.empty()&&leafPlanReads==reads+1,
+            "ordinary wakes cannot accelerate the lease deadline even without the shared hint");
+        g_desktopRefreshProofDue=dueTick;
+        if(outcome!=1)topologyComplete=true;
+        if(outcome==2)secondLeaf="HID-uncovered";
+        if(outcome==3)ownerCurrent=false;
+        if(outcome==4){
+            g_sleepPowerDispatch.pending=true;testTick=dueTick;
+            nativeDesktopMouseWakeRefreshProof();
+            need(g_desktopRefreshProofDue==dueTick&&
+                nativeForegroundRefreshLocked(false)==MsiNativeForegroundLease::kPowerDeferred&&
+                refreshedTargets.empty()&&leafPlanReads==reads+1,"suspend cannot wake or dispatch the delayed helper");
+            testTick=tick;
+            continue;
+        }
+        due();
+        if(outcome==0){
+            need(nativeForegroundRefreshLocked(false)==1&&refreshedTargets==std::vector<std::string>{"hide:hid:HID-new"}&&
+                g_msiNativeForegroundCyclePending&&!g_nativeDesktopMouseRefreshed.load()&&leafPlanReads==reads+2,
+                "only the proved late HID starts; original HID and XUSB are not replayed");
+        }else need(nativeForegroundRefreshLocked(false)==2&&refreshedTargets.empty()&&g_desktopRefreshProofDue==0,
+            "failed recheck or lost ownership cannot start the helper or ask for another retry");
+    }
     request=reset();newLeaf="HID-new";
     need(!nativeDesktopMouseCompleteRefreshLocked()&&!restoreCalls&&nativeForegroundRefreshLocked(false)==1,
         "failed-helper case starts the deferred HID refresh");

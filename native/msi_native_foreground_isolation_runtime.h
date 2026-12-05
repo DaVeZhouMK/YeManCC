@@ -106,6 +106,7 @@ struct MsiNativeForegroundLease {
     bool refreshSeriesActive=false;
     bool desktopLateLeafSpent=false;
     uint64_t desktopLateRefreshNotice=0;
+    ULONGLONG desktopLateRefreshDue=0;
     bool nativeRootPortCycle=false; // ROG: existing exact-root USB CyclePort helper
     uint64_t refreshPlanAttemptEdge=0;
     bool refreshPlanForRestore=false;
@@ -1411,7 +1412,8 @@ static int msiNativeForegroundPollCycleLocked() {
     return ok?0:2;
 }
 static bool nativeForegroundBuildLeafPlan(const std::string& root,
-        std::vector<NativeForegroundRefreshTarget>& targets,unsigned& xusbCount) {
+        std::vector<NativeForegroundRefreshTarget>& targets,unsigned& xusbCount,bool* incomplete=nullptr) {
+    if(incomplete)*incomplete=false;
     bool complete=false;std::vector<HidHideInterfaceRecord> inventory;
 #ifdef YMCC_MSI_FOREGROUND_ISOLATION_TEST
     if(g_msiNativeForegroundTestIo.inventory){
@@ -1421,7 +1423,7 @@ static bool nativeForegroundBuildLeafPlan(const std::string& root,
     }else
 #endif
     inventory=hidHideBuildSourceInterfaceInventory(root,{},&complete);
-    if(!complete)return false;
+    if(!complete){if(incomplete)*incomplete=true;return false;}
     HidHidePhysicalIdentity anchor;
     for(const auto& item:inventory)if(nativeForegroundGameInputAdmitted(ascii_lower(item.baseContainerDeviceInstanceId)==ascii_lower(root),
         hidHideIsVirtualIdentity(item.instanceId,item.baseContainerDeviceInstanceId),item.vendorId,item.productId,item.usagePage,item.usage)){
@@ -1432,7 +1434,7 @@ static bool nativeForegroundBuildLeafPlan(const std::string& root,
     }
     if(anchor.deviceInstanceId.empty())return false;
     const auto xusb=msiNativeForegroundXusbInventory(anchor);
-    if(!xusb.complete)return false;
+    if(!xusb.complete){if(incomplete)*incomplete=true;return false;}
     xusbCount=0;
     for(const auto& item:xusb.interfaces)if(nativeForegroundCurrentXusbTargetAdmitted(root,item)){
         auto source=anchor;source.deviceInstanceId=item.instanceId;
@@ -1453,21 +1455,37 @@ static bool nativeDesktopMousePlanContains(const MsiNativeForegroundLease& lease
 static bool nativeDesktopMouseExactXusbRoot(const std::string& root,const std::vector<std::string>& targets) noexcept {
     return !root.empty() && targets.size()==1 && _stricmp(root.c_str(),targets.front().c_str())==0;
 }
-static bool nativeDesktopMouseLateRefreshAdmitted(MsiNativeForegroundLease& lease,const NativeForegroundRefreshTarget& late) {
-    if(nativeDesktopMouseLateRefreshCurrent(lease))return true;
+static int nativeDesktopMouseLateRefreshAdmitted(MsiNativeForegroundLease& lease,const NativeForegroundRefreshTarget& late) {
+    if(!lease.desktopLateRefreshDue && nativeDesktopMouseLateRefreshCurrent(lease))return 0;
     // A notice during hide or queue wait invalidates the original inventory.
-    // Re-read once, and do not mutate a device based on another stale result.
     const auto& request=*lease.desktopMouse;
     request.topologyDirty.exchange(false,std::memory_order_acq_rel);
     const auto notice=request.topologyNotice.load(std::memory_order_acquire);
     std::vector<NativeForegroundRefreshTarget> current;
     unsigned xusbCount=0;
-    if(!nativeForegroundBuildLeafPlan(lease.root,current,xusbCount) || xusbCount!=1 ||
-       std::any_of(current.begin(),current.end(),[&](const auto& target){return !nativeDesktopMousePlanContains(lease,target);}) ||
-       std::none_of(current.begin(),current.end(),[&](const auto& target){return !target.xusb &&
-           _stricmp(late.source.deviceInstanceId.c_str(),target.source.deviceInstanceId.c_str())==0;}))return false;
-    lease.desktopLateRefreshNotice=notice;
-    return nativeDesktopMouseLateRefreshCurrent(lease) && msiNativeForegroundLeaseCurrent();
+    bool incomplete=false;
+    const bool planned=nativeForegroundBuildLeafPlan(lease.root,current,xusbCount,&incomplete);
+    if(g_sleepPowerDispatch.pendingSuspend())return MsiNativeForegroundLease::kPowerDeferred;
+    if(!msiNativeForegroundLeaseCurrent())return 2;
+    const bool matches=planned && xusbCount==1 &&
+       std::none_of(current.begin(),current.end(),[&](const auto& target){return !nativeDesktopMousePlanContains(lease,target);}) &&
+       std::any_of(current.begin(),current.end(),[&](const auto& target){return !target.xusb &&
+           _stricmp(late.source.deviceInstanceId.c_str(),target.source.deviceInstanceId.c_str())==0;});
+    const bool superseded=request.topologyDirty.load(std::memory_order_acquire) ||
+        request.topologyNotice.load(std::memory_order_acquire)!=notice;
+    if(matches && !superseded){lease.desktopLateRefreshNotice=notice;return 0;}
+    const char* failure=superseded?"desktop-late-refresh-topology-superseded":
+        incomplete?"desktop-late-refresh-topology-incomplete":"desktop-late-refresh-plan-mismatch";
+    if((superseded || incomplete) && !lease.desktopLateRefreshDue){
+        // The shared wake may consume its hint; retain the gate and the
+        // spent recheck on this lease without replaying completed helpers.
+        lease.desktopLateRefreshDue=GetTickCount64()+180;
+        g_desktopRefreshProofDue.store(lease.desktopLateRefreshDue,std::memory_order_release);
+        try{msiNativeForegroundReceipt("desktop-refresh-proof-pending",failure);}catch(...){}
+        return 1;
+    }
+    try{msiNativeForegroundReceipt("desktop-refresh-rejected",failure);}catch(...){}
+    return 2;
 }
 static int nativeForegroundRefreshLocked(bool restoring) {
     auto& lease=g_msiNativeForegroundLease;
@@ -1515,11 +1533,22 @@ static int nativeForegroundRefreshLocked(bool restoring) {
     while(lease.nextRefreshTarget<lease.refreshTargets.size()){
         if(restoring && (!hardwareWriteAllowed() || !g_inputReady || g_msiNativeForegroundPowerHold))
             return MsiNativeForegroundLease::kPowerDeferred;
-        if((!restoring && !msiNativeForegroundLeaseCurrent()) || nativeForegroundProfile()!=lease.profile ||
+        if(!restoring && !msiNativeForegroundLeaseCurrent()){lease.refreshSeriesActive=false;return 2;}
+        const bool lateDesktopLeaf=!restoring && lease.desktopLateLeafSpent && lease.nextRefreshTarget+1==lease.refreshTargets.size();
+        if(lateDesktopLeaf){
+            if(g_sleepPowerDispatch.pendingSuspend())return MsiNativeForegroundLease::kPowerDeferred;
+            if(auto due=lease.desktopLateRefreshDue){
+                if(GetTickCount64()<due)return 1;
+                (void)g_desktopRefreshProofDue.compare_exchange_strong(due,0,std::memory_order_acq_rel);
+            }
+        }
+        if(nativeForegroundProfile()!=lease.profile ||
             !ymcc::msi::samePhysicalLocation(lease.locations,msiForegroundIsolationLocations(lease.root))){lease.refreshSeriesActive=false;return 2;}
         const auto target=lease.refreshTargets[lease.nextRefreshTarget];
-        if(!restoring && lease.desktopLateLeafSpent && lease.nextRefreshTarget+1==lease.refreshTargets.size() &&
-           !nativeDesktopMouseLateRefreshAdmitted(lease,target)){lease.refreshSeriesActive=false;return 2;}
+        if(lateDesktopLeaf){
+            const int admission=nativeDesktopMouseLateRefreshAdmitted(lease,target);
+            if(admission!=0){if(admission==2)lease.refreshSeriesActive=false;return admission;}
+        }
         const int result=msiNativeForegroundCycleLocked(restoring,&target.source,target.xusb);
         if(result==MsiNativeForegroundLease::kPowerDeferred)return result;
         ++lease.nextRefreshTarget;
