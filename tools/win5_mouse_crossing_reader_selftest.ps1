@@ -22,6 +22,11 @@ $cases = @(
     @{ name = 'falsely-neutral'; rejects = $true },
     @{ name = 'xinput-api-error'; rejects = $true },
     @{ name = 'raw-api-error'; rejects = $true }
+    @{ name = 'game-yield'; game = $true; gameX = 'UNIQUE_GESTURE_SLOT'; gameRaw = 'CHANGED_GAME_HID_REPORTS'; returnX = 'NO_ACTIVE_STATE_IN_AUTO_WITH_OFF_CONTROLS'; returnRaw = 'NO_GAME_HID_REPORTS_IN_AUTO_WITH_OFF_CONTROLS' }
+    @{ name = 'game-no-yield'; game = $true; gameX = 'NO_UNIQUE_GESTURE_SLOT'; gameRaw = 'NO_CHANGED_GAME_HID_REPORTS' }
+    @{ name = 'game-return-leak'; game = $true; returnX = 'ACTIVE_RECORD_IN_AUTO'; returnRaw = 'CHANGED_GAME_HID_REPORTS_IN_AUTO' }
+    @{ name = 'game-missing-return'; game = $true; rejects = $true }
+    @{ name = 'game-overlap'; game = $true; rejects = $true }
 )
 
 function Sample([int]$Slot, [int]$Ms, [int]$Result, [int]$Button = 0, [int]$Stick = 0) {
@@ -56,6 +61,18 @@ foreach ($case in $cases) {
     }
     if ($name -eq 'wrong-pid') { $marker.readerPids.rawInput = 44 }
     if ($name -eq 'overlap') { $marker.phases[1].modeAcknowledgedTick = 7000 }
+    if ($case.game) {
+        $marker.scenario = 'game'
+        $marker.phases = @(
+            $marker.phases[0..1]
+            @{ name = 'game-foreground'; modeAcknowledgedTick = 18500; startTick = 19000; endTick = 21400 }
+            if ($name -ne 'game-missing-return') {
+                $ack = if ($name -eq 'game-overlap') { 21000 } else { 22000 }
+                @{ name = 'desktop-return'; modeAcknowledgedTick = $ack; startTick = 22500; endTick = 24900 }
+            }
+            @{ name = 'after-off'; modeAcknowledgedTick = 25500; startTick = 26300; endTick = 29000 }
+        )
+    }
     $marker | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $dir 'phases.json') -Encoding UTF8
     $xs = @(
         Sample 0 0 0
@@ -76,7 +93,11 @@ foreach ($case in $cases) {
         }
         if ($name -eq 'at-end-boundary') { Sample 0 17000 0 4096 22000 }
         if ($name -eq 'xinput-api-error') { Sample 0 15000 5 }
-        if ($name -ne 'no-return') { Sample 0 21700 0 16384 -22000 }
+        if ($case.game) {
+            if ($name -ne 'game-no-yield') { Sample 0 18500 0 4096 22000; Sample 0 21000 1167 }
+            if ($name -eq 'game-return-leak') { Sample 0 22500 0 4096 22000 }
+            Sample 0 26000 0 16384 -22000
+        } elseif ($name -ne 'no-return') { Sample 0 21700 0 16384 -22000 }
     )
     $sum = foreach ($i in 0..3) {
         $active = @($xs | Where-Object { $_.slot -eq $i -and $_.active }).Count
@@ -94,7 +115,11 @@ foreach ($case in $cases) {
         if ($name -eq 'raw-leak') { Raw 12500 1 1 }
         if ($name -eq 'raw-repeated') { Raw 12500 1 0 }
         if ($name -eq 'at-end-boundary') { Raw 16995 1 1 }
-        if ($name -ne 'no-return') { Raw 21700 2 1 }
+        if ($case.game) {
+            if ($name -ne 'game-no-yield') { Raw 18600 2 1 }
+            if ($name -eq 'game-return-leak') { Raw 22500 3 1 }
+            Raw 26000 4 1
+        } elseif ($name -ne 'no-return') { Raw 21700 2 1 }
     )
     $changes = ($inputs | ForEach-Object { $_.changes } | Measure-Object -Sum).Sum
     if ($name -eq 'summary-mismatch') { ++$changes }
@@ -116,6 +141,11 @@ foreach ($case in $cases) {
     } elseif ($code -ne 0 -or $v.status -ne 'CAPTURE_PARSED' -or $v.productIsolation -ne 'NOT_DETERMINED' -or
         ($case.x -and $v.xinput -cne $case.x) -or ($case.raw -and $v.rawInput -cne $case.raw)) {
         throw "Wrong classification: $name ($out)"
+    }
+    if ($case.game -and !$case.rejects -and ($v.scenario -cne 'game' -or $v.physicalIdentity -cne 'NOT_BOUND' -or
+        ($case.gameX -and $v.gameForeground.xinput -cne $case.gameX) -or ($case.gameRaw -and $v.gameForeground.rawInput -cne $case.gameRaw) -or
+        ($case.returnX -and $v.desktopReturn.xinput -cne $case.returnX) -or ($case.returnRaw -and $v.desktopReturn.rawInput -cne $case.returnRaw))) {
+        throw "Wrong game crossing classification: $name ($out)"
     }
     if ($name -eq 'quiet' -and ($v.phases.'before-off'.rawInput.deviceCounts.'1'.changes -ne 1 -or
         $v.phases.'after-off'.rawInput.deviceCounts.'2'.changes -ne 1 -or $v.physicalIdentity -ne 'NOT_BOUND')) {

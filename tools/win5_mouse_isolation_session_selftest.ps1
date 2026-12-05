@@ -32,6 +32,18 @@ function Write-Log([string]$Path,$Case){
         stateKnown=$true;on=!$Case.off;desktopIsolationTrialSupported=$true;desktopIsolationRequestInput=2;sequence=6}
     if($Case.off){$row.desktopIsolationRequestInput=0}
     if($Case.unclaimed){$row.desktopIsolationRequestInput=1}
+    $rows=@(
+        $row
+        if($Case.game){
+            $yield=$row.Clone();$yield.sequence=7;$yield.on=$false;$yield.desktopIsolationRequestInput=0
+            $yield.policyReason=$Case.gameReason ?? 'game_foreground'
+            $yield.time=$utcBase.AddHours(8).AddMilliseconds($Case.gameTick ?? 18800).ToString('yyyy-MM-ddTHH:mm:ss.fff')
+            $yield
+            $return=$row.Clone();$return.sequence=8
+            $return.time=$utcBase.AddHours(8).AddMilliseconds(22200).ToString('yyyy-MM-ddTHH:mm:ss.fff')
+            $return
+        }
+    )
     $op=@{schema=1;writerPid=800;writerProcessCreation100ns=($Case.logBirth ?? $birth);startedTickMs=[string]($Case.exportTick ?? 40000)} |
         ConvertTo-Json -Compress
     $zip=[IO.Compression.ZipFile]::Open($Path,[IO.Compression.ZipArchiveMode]::Create)
@@ -39,7 +51,7 @@ function Write-Log([string]$Path,$Case){
         Add-Text $zip 'YeManCC-export-manifest.txt' (@(
             ('nativeSha256='+($Case.logHash ?? $hash)), 'processId=800', 'timeZoneBiasMinutes=-480', "exportOperation=$op"
         ) -join "`n")
-        Add-Text $zip 'native-lifecycle.log' ($row | ConvertTo-Json -Compress)
+        Add-Text $zip 'native-lifecycle.log' (($rows | ForEach-Object {$_ | ConvertTo-Json -Compress}) -join "`n")
     } finally {$zip.Dispose()}
 }
 $cases=@(
@@ -52,7 +64,12 @@ $cases=@(
     @{name='unrelated-exe';logHash=('d'*64);reject='log-is-not-from-the-captured-process'},
     @{name='pid-reuse';logBirth='134408771825053997';reject='log-is-not-from-the-captured-process'},
     @{name='restarted-during-capture';captureBirth='134408771825053997';reject='session-package-or-process-mismatch'},
-    @{name='log-before-end';exportTick=26000;reject='log-export-precedes-capture-end'}
+    @{name='log-before-end';exportTick=26000;reject='log-export-precedes-capture-end'},
+    @{name='game-matched';game=$true;crossing='game-yield';expected='EXCLUSIVE_ON_ROW_IN_AUTO_WINDOW';yieldCount=1;returnCount=1},
+    @{name='game-ymcc-pause';game=$true;crossing='game-yield';expected='EXCLUSIVE_ON_ROW_IN_AUTO_WINDOW';gameReason='ymcc_foreground_paused';yieldCount=0;returnCount=1},
+    @{name='game-misaligned';game=$true;crossing='game-yield';expected='EXCLUSIVE_ON_ROW_IN_AUTO_WINDOW';gameTick=21405;yieldCount=0;returnCount=1},
+    @{name='game-unqualified-clock';game=$true;crossing='game-yield';expected='CLOCK_UNQUALIFIED';clockStep=650;yieldCount=0;returnCount=0},
+    @{name='game-wrong-scenario';game=$true;reject='session-crossing-scenario-mismatch'}
 )
 $base=[DateTimeOffset]::new(2026,12,5,10,0,0,[TimeSpan]::Zero).ToUnixTimeMilliseconds()
 $capture='ymcc-cross-ymcc-'+('a'*32)
@@ -63,7 +80,8 @@ foreach($case in $cases){
     $identity=@{pid=800;birth=$birth;exeSha256=$hash;path='C:\YMCCFixture\YeManCC.exe'}
     $identityAfter=$identity.Clone()
     if($case.captureBirth){$identityAfter.birth=$case.captureBirth}
-    @{schema=1;nativeBuildId=$build;commit=$commit;backend='ymcc';nativeProcess=$identity;nativeProcessAfter=$identityAfter;
+    $schema=if($case.game){3}else{1}
+    @{schema=$schema;nativeBuildId=$build;commit=$commit;backend='ymcc';nativeProcess=$identity;nativeProcessAfter=$identityAfter;
         before=@{low=898;high=900;utcMs=$base+900};after=@{low=32000;high=32002;utcMs=$base+32000+$case.clockStep};capture=$capture} |
         ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $dir 'session.json') -Encoding UTF8
     $zip=Join-Path $dir 'logs.zip'
@@ -80,6 +98,11 @@ foreach($case in $cases){
     if($result.status -ne 'SAME_PROCESS_CAPTURE_AND_LOG' -or $result.provider.state -ne $case.expected -or
         $result.externalSuppression -ne 'NOT_DETERMINED' -or ($case.raw -and $result.rawInput -ne $case.raw)){
         throw "Unexpected readback $($case.name): $actual"
+    }
+    if($case.game -and ($result.scenario -cne 'game' -or $result.gameForeground.provider.confirmedGameYield -ne $case.yieldCount -or
+        $result.desktopReturn.provider.exclusiveClaimed -ne $case.returnCount -or $result.gameForeground.xinput -cne 'UNIQUE_GESTURE_SLOT' -or
+        $result.desktopReturn.rawInput -cne 'NO_GAME_HID_REPORTS_IN_AUTO_WITH_OFF_CONTROLS' -or $result.physicalReturn -cne 'NOT_DETERMINED')){
+        throw "Unexpected game readback $($case.name): $actual"
     }
 }
 $wrongExe=& $shell -NoProfile -File $subject -Backend ymcc -NativeProcessId $PID -PackageDirectory $package 2>&1

@@ -46,6 +46,19 @@ function Read-XInputWindow($Phase, [object[]]$Samples) {
     }
 }
 
+function Read-AutoWindow($Window,$Before,$After,[string]$Control) {
+    $x = if ($Window.xinput.activeRecordSlots.Count) { 'ACTIVE_RECORD_IN_AUTO' }
+        elseif ($Window.xinput.carriedActiveSlots.Count) { 'ACTIVE_STATE_CARRIED_INTO_AUTO' }
+        elseif ($Before.xinput.gestureSlots.Count -ne 1 -or $After.xinput.gestureSlots.Count -ne 1 -or
+            $Before.xinput.activeRecordSlots.Count -ne 1 -or $After.xinput.activeRecordSlots.Count -ne 1) { "NO_UNIQUE_${Control}_GESTURE_CONTROLS" }
+        else { "NO_ACTIVE_STATE_IN_AUTO_WITH_${Control}_CONTROLS" }
+    $raw = if ($Window.rawInput.changes) { 'CHANGED_GAME_HID_REPORTS_IN_AUTO' }
+        elseif ($Window.rawInput.reports) { 'GAME_HID_REPORTS_WITHOUT_CHANGES_IN_AUTO' }
+        elseif (!$Before.rawInput.changes -or !$After.rawInput.changes) { "NO_CHANGED_${Control}_REPORT_CONTROLS" }
+        else { "NO_GAME_HID_REPORTS_IN_AUTO_WITH_${Control}_CONTROLS" }
+    @{xinput=$x;rawInput=$raw}
+}
+
 try {
     $m = @(Read-CaptureRows 'xinput.jsonl')
     $r = @(Read-CaptureRows 'raw-input.jsonl')
@@ -75,9 +88,12 @@ try {
     $coverageStart = [Math]::Max([long]$xStart.tick, [long]($registered.tick + $registered.ms))
     $coverageEnd = [Math]::Min([long]($xStart.tick + $xStart.seconds * 1000), [long]($registered.tick + $rawStart.durationMs))
     $exitScenario = $p.scenario -ceq 'exit'
-    Require (!$p.scenario -or ($exitScenario -and $p.backend -ceq 'ymcc')) 'invalid-crossing-scenario'
+    $gameScenario = $p.scenario -ceq 'game'
+    Require (!$p.scenario -or $gameScenario -or ($exitScenario -and $p.backend -ceq 'ymcc')) 'invalid-crossing-scenario'
     $finalPhase = if ($exitScenario) { 'after-exit' } else { 'after-off' }
-    $names = @('before-off','desktop-auto',$finalPhase)
+    $names = @('before-off','desktop-auto')
+    if ($gameScenario) { $names += @('game-foreground','desktop-return') }
+    $names += $finalPhase
     Require (@($p.phases).Count -eq $names.Count) 'missing-phase'
     $lastEnd = $p.launchTick
     for ($i = 0; $i -lt $names.Count; ++$i) {
@@ -131,7 +147,7 @@ try {
     $output = [ordered]@{}
     foreach ($phase in $p.phases) {
         $output[$phase.name] = [ordered]@{
-            startTick = $phase.startTick; endTick = $phase.endTick
+            modeAcknowledgedTick = $phase.modeAcknowledgedTick; startTick = $phase.startTick; endTick = $phase.endTick
             xinput = Read-XInputWindow $phase $samples
             rawInput = [ordered]@{ messages = 0L; reports = 0L; comparisons = 0L; changes = 0L; deviceCounts = [ordered]@{} }
         }
@@ -166,18 +182,10 @@ try {
 
     $before = $output['before-off']; $auto = $output['desktop-auto']; $after = $output[$finalPhase]
     $control = if ($exitScenario) { 'BEFORE_AND_AFTER_EXIT' } else { 'OFF' }
-    $xVerdict = if ($auto.xinput.activeRecordSlots.Count) { 'ACTIVE_RECORD_IN_AUTO' }
-        elseif ($auto.xinput.carriedActiveSlots.Count) { 'ACTIVE_STATE_CARRIED_INTO_AUTO' }
-        elseif ($before.xinput.gestureSlots.Count -ne 1 -or $after.xinput.gestureSlots.Count -ne 1 -or
-            $before.xinput.activeRecordSlots.Count -ne 1 -or $after.xinput.activeRecordSlots.Count -ne 1) { "NO_UNIQUE_${control}_GESTURE_CONTROLS" }
-        else { "NO_ACTIVE_STATE_IN_AUTO_WITH_${control}_CONTROLS" }
-    $rawVerdict = if ($auto.rawInput.changes) { 'CHANGED_GAME_HID_REPORTS_IN_AUTO' }
-        elseif ($auto.rawInput.reports) { 'GAME_HID_REPORTS_WITHOUT_CHANGES_IN_AUTO' }
-        elseif (!$before.rawInput.changes -or !$after.rawInput.changes) { "NO_CHANGED_${control}_REPORT_CONTROLS" }
-        else { "NO_GAME_HID_REPORTS_IN_AUTO_WITH_${control}_CONTROLS" }
+    $observedAuto = Read-AutoWindow $auto $before $after $control
     $result = [ordered]@{
         status = 'CAPTURE_PARSED'; backend = $p.backend; expectedNativeBuild = $p.expectedNativeBuild
-        xinput = $xVerdict; rawInput = $rawVerdict; phases = $output
+        xinput = $observedAuto.xinput; rawInput = $observedAuto.rawInput; phases = $output
         operatorObservation = $p.operatorObservation
         physicalIdentity = 'NOT_BOUND'; runningNativeBuild = 'NOT_VERIFIED'; productIsolation = 'NOT_DETERMINED'
         scope = 'Reader observations only. Compare operator gestures, YMCC log identity, and Start11 separately.'
@@ -186,6 +194,16 @@ try {
         $result.scenario = 'exit'
         $result.nativeExit = $p.nativeExit
         $result.scope = 'Input samples before and after observed exit. Slot numbers and Raw Input lifetimes do not establish physical identity.'
+    }
+    if ($gameScenario) {
+        $result.scenario = 'game'
+        $game = $output['game-foreground']
+        $result.gameForeground = [ordered]@{
+            xinput = if ($game.xinput.gestureSlots.Count -eq 1 -and $game.xinput.activeRecordSlots.Count -eq 1) { 'UNIQUE_GESTURE_SLOT' } else { 'NO_UNIQUE_GESTURE_SLOT' }
+            rawInput = if ($game.rawInput.changes) { 'CHANGED_GAME_HID_REPORTS' } else { 'NO_CHANGED_GAME_HID_REPORTS' }
+        }
+        $result.desktopReturn = Read-AutoWindow $output['desktop-return'] $before $after $control
+        $result.scope = 'Operator-marked game and desktop windows. Compare with same-process YMCC logs; these samples do not establish physical identity, focus continuity or isolation.'
     }
     $result | ConvertTo-Json -Depth 9
 } catch {

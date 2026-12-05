@@ -5,6 +5,7 @@ param(
     [Parameter(ParameterSetName='Capture')][ValidateRange(5,15)][int]$Seconds=8,
     [Parameter(ParameterSetName='Capture')][string]$OutputRoot=$env:TEMP,
     [Parameter(ParameterSetName='Capture')][Diagnostics.Process]$ExitProcess,
+    [Parameter(ParameterSetName='Capture')][switch]$GameCheck,
     [Parameter(Mandatory, ParameterSetName='Verify')][switch]$VerifyOnly
 )
 $ErrorActionPreference='Stop'
@@ -27,7 +28,12 @@ if($VerifyOnly){
     [ordered]@{status='CROSSING_PROBES_VERIFIED';commit=$receipt.commit;nativeBuildId=$receipt.nativeBuildId;probesLaunched=$false} | ConvertTo-Json
     return
 }
-if($Duration -lt 3*($Seconds+2)+9){throw 'Choose a longer duration for all three phases.'}
+if($ExitProcess -and $GameCheck){throw 'Exit and game capture are separate scenarios.'}
+$finalPhase=if($ExitProcess){'after-exit'}else{'after-off'}
+$phaseNames=@('before-off','desktop-auto')
+if($GameCheck){$phaseNames+=@('game-foreground','desktop-return')}
+$phaseNames+=$finalPhase
+if($Duration -lt $phaseNames.Count*($Seconds+2)+9){throw 'Choose a longer duration for all capture phases.'}
 if($ExitProcess -and ($Backend -cne 'ymcc' -or $Duration -lt 60 -or $ExitProcess.HasExited)){
     throw 'Exit capture requires a live YMCC process and a duration of at least 60 seconds.'
 }
@@ -52,17 +58,17 @@ $phases=[System.Collections.Generic.List[object]]::new()
 $run=[ordered]@{backend=$Backend;expectedNativeBuild=$receipt.nativeBuildId;clock='GetTickCount64';
     scope='Operator phase labels, not proof of isolation. Compare gestures and Windows behavior separately.';phases=$phases}
 if($ExitProcess){$run.scenario='exit'}
+if($GameCheck){$run.scenario='game'}
 
 Write-Host "Capture directory: $out"
 $null=Read-Host "Set $Backend to Off, close the panel and press Enter to start both readers"
 $x=$null;$r=$null
 try {
     $run.launchTick=[YmccCrossingClock]::GetTickCount64()
-    $x=Start-Process -FilePath $xinput -ArgumentList @('"'+$xfile+'"',"$Duration") -WindowStyle Hidden -PassThru
-    $r=Start-Process -FilePath $raw -ArgumentList @('"'+$rfile+'"',"$Duration") -WindowStyle Hidden -PassThru
+    $x=Start-Process -FilePath $xinput -ArgumentList @(('"'+$xfile+'"'),"$Duration") -WindowStyle Hidden -PassThru
+    $r=Start-Process -FilePath $raw -ArgumentList @(('"'+$rfile+'"'),"$Duration") -WindowStyle Hidden -PassThru
     $run.readerPids=@{xinput=$x.Id;rawInput=$r.Id}
-    $finalPhase=if($ExitProcess){'after-exit'}else{'after-off'}
-    foreach($phase in @('before-off','desktop-auto',$finalPhase)){
+    foreach($phase in $phaseNames){
         if($x.HasExited -or $r.HasExited){break}
         if($phase -eq 'after-exit'){
             $alive=[YmccCrossingClock]::GetTickCount64()
@@ -75,6 +81,10 @@ try {
             $terminal=[YmccCrossingClock]::GetTickCount64()
             if($ExitProcess.ExitCode -ne 0){throw 'YMCC did not exit normally.'}
             $run.nativeExit=@{pid=$ExitProcess.Id;lastObservedAliveTick=$alive;observedExitedTick=$terminal;exitCode=$ExitProcess.ExitCode}
+        } elseif($phase -eq 'game-foreground'){
+            $null=Read-Host 'Leave Auto on. Press Enter, then immediately focus the game that YMCC recognizes'
+        } elseif($phase -eq 'desktop-return'){
+            $null=Read-Host 'Leave Auto on and the game running. Press Enter, then immediately return to Explorer'
         } elseif($phase -ne 'before-off'){
             $mode=if($phase -eq 'desktop-auto'){'Auto'}else{'Off'}
             $null=Read-Host "Switch to $mode, close the YMCC panel, then press Enter"
@@ -82,7 +92,8 @@ try {
         $ack=[YmccCrossingClock]::GetTickCount64()
         if($x.HasExited -or $r.HasExited -or $ack+($Seconds+2)*1000 -ge $run.launchTick+$Duration*1000){break}
         $settle=if($phase -eq 'after-exit'){0}else{2}
-        Write-Host "[$phase] Focus desktop or Start11 now. Push the stick and tap A/X repeatedly for $($Seconds+$settle) seconds, then release."
+        $focus=if($phase -eq 'game-foreground'){'the game'}elseif($GameCheck){'Explorer'}else{'the desktop or Start11'}
+        Write-Host "[$phase] Focus $focus now. Push the stick and tap A/X repeatedly for $($Seconds+$settle) seconds, then release."
         if($settle){Start-Sleep -Seconds $settle}
         $start=[YmccCrossingClock]::GetTickCount64()
         Start-Sleep -Seconds $Seconds
@@ -90,7 +101,9 @@ try {
         $phases.Add([ordered]@{name=$phase;modeAcknowledgedTick=$ack;startTick=$start;endTick=$end})
         $run | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $markerPath -Encoding utf8
     }
-    $run.operatorObservation=Read-Host 'During Auto, did the stick move the pointer, and did Windows or Start11 also navigate? Note when, or type unknown'
+    $run.operatorObservation=if($GameCheck){
+        Read-Host 'Write what happened in desktop-auto, game-foreground and desktop-return, or type unknown'
+    }else{Read-Host 'During Auto, did the stick move the pointer, and did Windows or Start11 also navigate? Note when, or type unknown'}
     Write-Host 'Waiting for both bounded readers to write their final records.'
     if(!$x.WaitForExit(($Duration+5)*1000) -or !$r.WaitForExit(5000)){throw 'A reader did not finish in time.'}
     $run.readerExitCodes=@{xinput=$x.ExitCode;rawInput=$r.ExitCode}
@@ -102,11 +115,11 @@ try {
         $xr[-1].event -ceq 'end' -and $xr[-1].elapsedMs -ge $Duration*1000 -and
         $rr[0].event -ceq 'start' -and $registration.Count -eq 1 -and $registration[0].pid -eq $r.Id -and
         $registration[0].tick -ge $run.launchTick -and $rr[-1].event -ceq 'end' -and
-        $rr[-1].complete -eq $true -and $rr[-1].ms -ge $Duration*1000 -and $phases.Count -eq 3
+        $rr[-1].complete -eq $true -and $rr[-1].ms -ge $Duration*1000 -and $phases.Count -eq $phaseNames.Count
     if($covered){
         $coverageStart=[Math]::Max([uint64]$xr[0].tick,[uint64]($registration[0].tick+$registration[0].ms))
         $coverageEnd=[Math]::Min([uint64]($xr[0].tick+$Duration*1000),[uint64]($registration[0].tick+$Duration*1000))
-        $covered=$phases[0].startTick -ge $coverageStart -and $phases[2].endTick -le $coverageEnd
+        $covered=$phases[0].startTick -ge $coverageStart -and $phases[$phases.Count-1].endTick -le $coverageEnd
         $run.coverage=@{startTick=$coverageStart;endTick=$coverageEnd;xinputTick=$xr[0].tick;rawInputTick=$registration[0].tick}
     }
     $run.status=if($covered){'CROSSING_CAPTURED'}else{'INCOMPLETE'}

@@ -5,6 +5,7 @@ param(
     [Parameter(ParameterSetName='Capture')][int]$NativeProcessId,
     [Parameter(ParameterSetName='Capture')][string]$OutputRoot=$env:TEMP,
     [Parameter(ParameterSetName='Capture')][switch]$ExitCheck,
+    [Parameter(ParameterSetName='Capture')][switch]$GameCheck,
     [Parameter(Mandatory, ParameterSetName='Read')][string]$SessionDirectory,
     [Parameter(ParameterSetName='Read')][string]$LogZip,
     [string]$PackageDirectory=(Split-Path (Split-Path $PSScriptRoot))
@@ -48,6 +49,19 @@ function Get-ClockAnchor {
     $high=[Win5MouseSessionClock]::GetTickCount64()
     [pscustomobject]@{low=$low;high=$high;utcMs=$utc}
 }
+function Read-ProviderWindow($Rows,$Phase,[long]$OffsetLow,[long]$OffsetHigh,[bool]$IncludeTransition){
+    $start=if($IncludeTransition){$Phase.modeAcknowledgedTick}else{$Phase.startTick}
+    $matched=@(foreach($item in $Rows){
+        if($item.utcMs-$OffsetHigh -ge $start+32 -and $item.utcMs-$OffsetLow -lt $Phase.endTick-32){$item.row}
+    })
+    $on=@($matched | Where-Object {$_.stateKnown -eq $true -and $_.on -eq $true})
+    $off=@($matched | Where-Object {$_.stateKnown -eq $true -and $_.on -eq $false})
+    @{
+        state='CLOCK_QUALIFIED';rows=$matched;knownOn=$on.Count;knownOff=$off.Count;
+        exclusiveClaimed=@($on | Where-Object {$_.desktopIsolationTrialSupported -eq $true -and $_.desktopIsolationRequestInput -eq 2}).Count;
+        confirmedGameYield=@($off | Where-Object {$_.policyReason -ceq 'game_foreground'}).Count
+    }
+}
 
 $offline=Join-Path $PackageDirectory 'Offline'
 $crossing=Join-Path $offline 'Crossing'
@@ -73,6 +87,7 @@ public static class Win5MouseSessionClock {
             $NativeProcessId=$matches[0].Id
         } finally {foreach($match in $matches){$match.Dispose()}}
     }
+    Require (!($ExitCheck -and $GameCheck)) 'ExitCheck and GameCheck are separate scenarios.'
     Require (!$ExitCheck -or ($Backend -ceq 'ymcc' -and $Duration -ge 60)) 'ExitCheck requires YMCC and at least 60 seconds.'
     $process=Get-Process -Id $NativeProcessId -ErrorAction Stop
     try {
@@ -86,6 +101,7 @@ public static class Win5MouseSessionClock {
         $before=Get-ClockAnchor
         $captureArgs=@{Backend=$Backend;Duration=$Duration;OutputRoot=$folder}
         if($ExitCheck){$captureArgs.ExitProcess=$process}
+        if($GameCheck){$captureArgs.GameCheck=$true}
         & (Join-Path $crossing 'Measure-Win5MouseCrossing.ps1') @captureArgs
         $after=Get-ClockAnchor
         $captures=@(Get-ChildItem -LiteralPath $folder -Directory -Filter 'ymcc-cross-*')
@@ -99,6 +115,10 @@ public static class Win5MouseSessionClock {
                 $process.HasExited -and $process.ExitCode -eq 0) 'exit-not-confirmed-for-held-process'
             $session.schema=2
         } else {
+            if($GameCheck){
+                Require ($phases.scenario -ceq 'game') 'game-capture-scenario-mismatch'
+                $session.schema=3
+            }
             $end=Get-ProcessIdentity $process
             Require (Same-Process $start $end) 'native-process-or-exe-changed-during-capture'
             $session.nativeProcessAfter=$end
@@ -111,7 +131,8 @@ public static class Win5MouseSessionClock {
 
 $session=Read-JsonFile (Join-Path $SessionDirectory 'session.json')
 $exitScenario=$session.schema -eq 2
-Require ($session.schema -in @(1,2) -and $session.nativeBuildId -ceq $package.nativeBuildId -and $session.commit -ceq $package.commit -and
+$gameScenario=$session.schema -eq 3
+Require ($session.schema -in @(1,2,3) -and $session.nativeBuildId -ceq $package.nativeBuildId -and $session.commit -ceq $package.commit -and
     $session.capture -cmatch '^ymcc-cross-(ymcc|joyxoff)-[a-f0-9]{32}$' -and $session.backend -cin @('ymcc','joyxoff') -and
     (Is-Unsigned $session.nativeProcess.pid) -and $session.nativeProcess.pid -gt 0 -and
     [string]$session.nativeProcess.birth -cmatch '^[1-9][0-9]{0,18}$' -and !!$session.nativeProcess.path -and
@@ -129,7 +150,8 @@ $before=$observation.phases.'before-off'
 $auto=$observation.phases.'desktop-auto'
 $finalPhase=if($exitScenario){'after-exit'}else{'after-off'}
 $after=$observation.phases.$finalPhase
-Require (($observation.scenario -ceq 'exit') -eq $exitScenario) 'session-crossing-scenario-mismatch'
+Require (($observation.scenario -ceq 'exit') -eq $exitScenario -and
+    ($observation.scenario -ceq 'game') -eq $gameScenario) 'session-crossing-scenario-mismatch'
 Require ($session.before.high -le $before.startTick -and $session.after.low -ge $after.endTick) 'phases-outside-session-anchors'
 if($exitScenario){
     Require (!$LogZip -and $observation.nativeExit.pid -eq $session.nativeProcess.pid) 'exit-session-process-or-arguments-mismatch'
@@ -139,7 +161,7 @@ if($exitScenario){
         scope='External samples after observed process exit. Provider state, physical identity and return latency are not verified.'} | ConvertTo-Json -Depth 10
     return
 }
-Require (!!$LogZip) 'Off capture requires a same-process LogZip.'
+Require (!!$LogZip) 'Off and game captures require a same-process LogZip.'
 $native=& (Join-Path $offline 'Read-Win5MouseLog.ps1') -LogZip $LogZip | ConvertFrom-Json
 Require ($native.exportExeMatches -eq $true -and $native.expectedCommit -ceq $package.commit -and
     $native.pid -eq $session.nativeProcess.pid -and [string]$native.writerProcessCreation100ns -ceq [string]$session.nativeProcess.birth) 'log-is-not-from-the-captured-process'
@@ -153,6 +175,8 @@ Require ($op.schema -eq 1 -and $op.writerPid -eq $native.pid -and
 $offsetLow=[Math]::Min(($session.before.utcMs-$session.before.high),($session.after.utcMs-$session.after.high))
 $offsetHigh=[Math]::Max(($session.before.utcMs-$session.before.low),($session.after.utcMs-$session.after.low))
 $report=@{state='CLOCK_UNQUALIFIED';rows=@();knownOn=0;exclusiveClaimed=0;knownOff=0}
+$gameReport=@{state='CLOCK_UNQUALIFIED';rows=@();confirmedGameYield=0}
+$returnReport=@{state='CLOCK_UNQUALIFIED';rows=@();knownOn=0;exclusiveClaimed=0;knownOff=0}
 if($offsetHigh-$offsetLow -le 100 -and $null -ne $native.timeZoneBiasMinutes -and
     [string]$native.timeZoneBiasMinutes -match '^-?[0-9]{1,4}$'){
     $bias=[int]$native.timeZoneBiasMinutes
@@ -166,19 +190,26 @@ if($offsetHigh-$offsetLow -le 100 -and $null -ne $native.timeZoneBiasMinutes -an
                 [Globalization.CultureInfo]::InvariantCulture,[Globalization.DateTimeStyles]::None,[ref]$local)){continue}
         }
         $ms=([DateTimeOffset]::new([datetime]::SpecifyKind($local,[DateTimeKind]::Unspecified),[timespan]::FromMinutes(-$bias))).ToUnixTimeMilliseconds()
-        if($ms-$offsetHigh -ge $auto.startTick+32 -and $ms-$offsetLow -lt $auto.endTick-32){$row}
+        @{utcMs=$ms;row=$row}
     })
-    $report.rows=$rows
-    $report.knownOn=@($rows | Where-Object {$_.stateKnown -eq $true -and $_.on -eq $true}).Count
-    $report.knownOff=@($rows | Where-Object {$_.stateKnown -eq $true -and $_.on -eq $false}).Count
-    $report.exclusiveClaimed=@($rows | Where-Object {$_.stateKnown -eq $true -and $_.on -eq $true -and
-        $_.desktopIsolationTrialSupported -eq $true -and $_.desktopIsolationRequestInput -eq 2}).Count
+    $report=Read-ProviderWindow $rows $auto $offsetLow $offsetHigh $gameScenario
     $report.state=if($report.exclusiveClaimed){'EXCLUSIVE_ON_ROW_IN_AUTO_WINDOW'}
         elseif($report.knownOn){'ON_ROW_WITHOUT_EXCLUSIVE_CLAIM_IN_AUTO_WINDOW'}
         elseif($report.knownOff){'OFF_ROW_IN_AUTO_WINDOW'}
         else{'NO_KNOWN_PROVIDER_STATE_ROW_IN_AUTO_WINDOW'}
+    if($gameScenario){
+        $gameReport=Read-ProviderWindow $rows $observation.phases.'game-foreground' $offsetLow $offsetHigh $true
+        $returnReport=Read-ProviderWindow $rows $observation.phases.'desktop-return' $offsetLow $offsetHigh $true
+    }
 }
-[ordered]@{status='SAME_PROCESS_CAPTURE_AND_LOG';commit=$package.commit;pid=$native.pid;provider=$report;
+$result=[ordered]@{status='SAME_PROCESS_CAPTURE_AND_LOG';commit=$package.commit;pid=$native.pid;provider=$report;
     xinput=$observation.xinput;rawInput=$observation.rawInput;operatorObservation=$observation.operatorObservation;
-    externalSuppression='NOT_DETERMINED';scope='Same process, on-disk EXE identity and window-level observations; not continuous provider state, gesture attribution or hardware isolation proof.'} |
-    ConvertTo-Json -Depth 8
+    externalSuppression='NOT_DETERMINED';scope='Same process, on-disk EXE identity and window-level observations; not continuous provider state, gesture attribution or hardware isolation proof.'}
+if($gameScenario){
+    $result.scenario='game'
+    $result.phases=$observation.phases
+    $result.gameForeground=@{provider=$gameReport;xinput=$observation.gameForeground.xinput;rawInput=$observation.gameForeground.rawInput}
+    $result.desktopReturn=@{provider=$returnReport;xinput=$observation.desktopReturn.xinput;rawInput=$observation.desktopReturn.rawInput}
+    $result.physicalReturn='NOT_DETERMINED'
+}
+$result | ConvertTo-Json -Depth 10
