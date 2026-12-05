@@ -183,8 +183,17 @@ int main(){
     check(!move()&&!positions&&!wakes&&!g_desktopMousePendingFocusSince,"different GUI active window alone cannot open a foreground grace");
     reset(1,"CabinetWClass");focusChangesTo(8);g_mousePolicyMode=2;
     check(!move()&&!positions&&!wakes&&!g_desktopMousePendingFocusSince,"manual mode keeps its existing in-batch movement routing");
-    const auto unboundMove=[] {return desktopMouseDispatchUnbound({Event::Move,LeftClick,2,0,false},{});};
+    const auto unboundMove=[](bool positionOnly=false){return desktopMouseDispatchUnbound({Event::Move,LeftClick,2,0,positionOnly},{});};
     const auto rightClick=[] {return desktopMouseDispatchUnbound({Event::Down,RightClick,0,0,false},{});};
+    reset(1,"CabinetWClass");active=foreground=window(8);flags=CURSOR_SUPPRESSED;
+    check(unboundMove(true)&&positions==1&&!reads&&!guiReads&&!wakes,
+        "unbound click-frame motion moves without cursor wake or GUI probes before capture arrives");
+    check(rightClick()&&buttonOutputs==1,"right click still reaches Windows during the unbound move");
+    for(unsigned i=0;i<20;++i){now+=8;unboundMove(true);}
+    check(positions==21&&!reads&&!guiReads&&!wakes,"held click motion does not wake the cursor across foreground rebinding");
+    now+=8;
+    check(unboundMove()&&wakes==1&&firstWakes==1&&reads==1,
+        "the first eligible move after the click can still wake a suppressed cursor");
     reset(1,"CabinetWClass");foreground=window(8);active=window(5);capture=window(2);
     check(unboundMove()&&positions==1&&!wakes,"folder popup capture does not stop positioning");
     check(rightClick()&&buttonOutputs==1,"right click does not require a bound active window");

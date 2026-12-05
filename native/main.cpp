@@ -71348,7 +71348,7 @@ static int desktopMouseDispatchUnbound(const ymcc::desktopMouse::Event& e,const 
     const POINT target{std::clamp(start.x+e.x,clip.left,clip.right-1),std::clamp(start.y+e.y,clip.top,clip.bottom-1)};
     if(!MonitorFromPoint(target,MONITOR_DEFAULTTONULL))return 0;
     const auto cursorEpoch=g_desktopMouseCursorEpoch.load(std::memory_order_acquire);
-    const auto observation=desktopMouseCursorVisibility(true,true);
+    const auto observation=desktopMouseCursorVisibility(!e.positionOnly,true);
     if(observation&&observation->state!=DesktopCursor::Visible&&observation->wakeDue()){
         const bool first=observation->firstMove;
         // Even a blocked wake spends this attempt; do not query menu/capture
