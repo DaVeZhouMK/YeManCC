@@ -26,8 +26,11 @@ static std::mutex g_inputHostLifecycleWorkMx,g_mouseModeMx;
 static std::deque<InputHostLifecycleWork> g_inputHostLifecycleWorkQueue,g_inputHostMouseDeferred;
 static std::atomic<bool> ymccHeld{false},joyRunning{false},failUp{false},failStop{false};
 static std::atomic<unsigned> attempts{0},observedReturns{0};
-static bool desktopMouseDisarm(){if(failUp.load())return false;ymccHeld=false;return true;}
-static void nativeDesktopMouseReturn(){++observedReturns;}
+static std::atomic<bool> ymccEmitting{false},returnedWhileEmitting{false},keptFailureOnReturn{false};
+static bool desktopMouseDisarm(){ymccEmitting=false;if(failUp.load())return false;ymccHeld=false;return true;}
+static void nativeDesktopMouseReturn(bool keepFailure=false){
+    returnedWhileEmitting=ymccEmitting.load();keptFailureOnReturn=keepFailure;++observedReturns;
+}
 static bool retireLegacyGamebarMouse(){return true;}
 static const char* JOYXOFF_EXE="test leaf";
 namespace ymcc::processEfficiency {static void createProcess(){}}
@@ -248,6 +251,20 @@ static bool nativeDesktopMouseSameRoute(DWORD slot,unsigned identity,std::uint64
 
 static int checks=0;
 static void need(bool value,const char* label){if(!value)throw std::runtime_error(label);++checks;}
+static void testNativeStopReturnsWithPendingUp(){
+    for(bool keepFailure:{true,false})for(bool rejectedUp:{true,false}){
+        const auto before=observedReturns.load();
+        ymccEmitting=true;ymccHeld=true;failUp=rejectedUp;joyRunning=true;
+        const bool stopped=desktopMouseStopAndReturn(keepFailure);
+        need(observedReturns==before+1&&!returnedWhileEmitting,
+            "normal stop or exit returns the pad after closing output even when synthetic up fails");
+        need(!ymccEmitting&&stopped!=rejectedUp&&ymccHeld==rejectedUp,
+            "physical return cannot conceal outstanding synthetic release debt");
+        need(keptFailureOnReturn==keepFailure&&joyRunning,
+            "normal return preserves the failure fence and exit clears it without touching JoyXoff");
+        failUp=false;ymccHeld=false;joyRunning=false;
+    }
+}
 static void testColdAutoFocus(){
     for(const bool ymcc:{false,true}){
         g_desktopMouseBackendSelected=ymcc;g_mousePolicyMode=1;
@@ -1481,6 +1498,7 @@ static void testRelease(bool joy,bool steam){
 #include "fixtures/desktop_mouse_focus_identity_cases.inc"
 
 int main(){try{
+    testNativeStopReturnsWithPendingUp();
     mousePresentationFixture::test();
     focusIdentityFixture::test();
     testColdAutoFocus();

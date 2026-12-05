@@ -11,7 +11,7 @@ const isolation=fs.readFileSync(path.join(root,'native/msi_native_foreground_iso
 const sampler=fs.readFileSync(process.argv[3]??path.join(root,'native/main.cpp'),'utf8');
 const requestGuard=fs.readFileSync(process.argv[4]??path.join(root,'native/main.cpp'),'utf8');
 const consumer=['ascii_lower','inputHostLifecycleWorkIsCleanup','inputHostDeferForDesktopMouse',
-  'inputHostDesktopMouseStopped','mousePolicyRelease','focusLightFallbackMatches',
+  'inputHostDesktopMouseStopped','mousePolicyRelease','desktopMouseStopAndReturn','focusLightFallbackMatches',
   'desktopMouseGameProofRemaining','desktopMouseGameClear','nativeDesktopMouseClaimOutput',
   'nativeDesktopMouseColdFocusCurrent','nativeDesktopMouseCommitVisibility','desktopMouseRetainExclusiveFeed',
   'desktopMouseGameProofRenewed','nativeValveStoreObservation'].map(name=>extract(main,name).code)
@@ -36,6 +36,11 @@ assert.ok(exactRootRefresh>refresh.indexOf('if(lease.desktopMouse && !restoring)
 assert.equal(refreshDispatch.match(/!nativeDesktopMouseCompleteRefreshLocked\(\)/g)?.length,2);
 assert.match(refreshDispatch,/else if\(s.desktopRefreshProofDeadline\)\{\s*if\(nativeDesktopMouseCompleteRefreshLocked\(\)\)/);
 const apply=extract(main,'mouseModeApplyState').code;
+assert.match(apply,/const bool stopBuiltinOnly=!enabled&&backend=="ymcc"&&!g_desktopMouseOwnsJoyHandoff;/);
+const builtinStop=apply.indexOf('if(stopBuiltinOnly&&!desktopMouseStopAndReturn(true))');
+assert.ok(builtinStop>apply.indexOf('||!requestCurrent())')&&builtinStop<apply.indexOf('if(!retireLegacyGamebarMouse('));
+assert.match(extract(main,'nativeDesktopMouseReleaseForExit').code,
+  /mousePolicyJoinForExit\(\);[\s\S]*std::lock_guard lock\(g_mouseModeMx\);\s*released=desktopMouseStopAndReturn\(false\);/);
 assert.match(apply,/const bool exclusive=backend=="ymcc"&&nativeDesktopMouseSupported\(\);/);
 assert.match(apply,/const bool prepare=enabled&&exclusive&&exclusiveState!=2;/);
 assert.match(apply,/else if\(!\(exclusiveFeedUnchanged=desktopMouseRetainExclusiveFeed\(exclusiveClaim\)\)\)\{[\s\S]*?desktopMouseDisarm\(\)/);

@@ -71896,6 +71896,14 @@ static json mouseModeSetBackend(const std::string& requestedBackend,const std::f
     return mouseModeStateLocked();
 }
 
+static bool desktopMouseStopAndReturn(bool keepFailure) {
+    // Disarm closes the feed even when a synthetic button-up is still owed.
+    // That debt must not keep the physical pad hidden on focus yield or exit.
+    const bool released=desktopMouseDisarm();
+    nativeDesktopMouseReturn(keepFailure);
+    return released;
+}
+
 // All explicit sets, legacy toggles and physical shortcuts use this owner.
 // Process start/stop is idempotent; no VBS, BAT, taskkill or shell toggle.
 static json mouseModeApplyState(bool enabled,const std::function<bool()>& stillValid) {
@@ -71925,16 +71933,18 @@ static json mouseModeApplyState(bool enabled,const std::function<bool()>& stillV
             {"stateKnown",false},{"controlAllowed",true},{"desktopInputPending",true},
             {"reason","desktop_exclusive_input_pending"}};
     };
+    const bool stopBuiltinOnly=!enabled&&backend=="ymcc"&&!g_desktopMouseOwnsJoyHandoff;
+    if(stopBuiltinOnly&&!desktopMouseStopAndReturn(true))
+        return failure("ymcc_release_pending","YMCC 鼠标按键正在释放。");
     if(!retireLegacyGamebarMouse(stillValid)){
         if(!requestCurrent())return requestRetired();
         return failure("legacy_mouse_retirement_failed","旧鼠标映射未确认清除，未启动其他鼠标方案。");
     }
+    if(stopBuiltinOnly){
+        auto state=mouseModeStateLocked();state["reason"]="backend_stopped";return state;
+    }
     if(!enabled||backend!="ymcc"||prepare){
         if(!desktopMouseDisarm())return failure("ymcc_release_pending","YMCC 鼠标按键正在释放。");
-    }
-    if(!enabled&&backend=="ymcc"&&!g_desktopMouseOwnsJoyHandoff){
-        nativeDesktopMouseReturn(true);
-        auto state=mouseModeStateLocked();state["reason"]="backend_stopped";return state;
     }
     const auto joy = ymcc::mouseProcess::observe(JOYXOFF_EXE);
     if (!joy.known) return failure("joyxoff_query_failed", "无法确认 JoyXoff 的实际进程状态，未执行切换。");
@@ -72132,8 +72142,7 @@ static void nativeDesktopMouseReleaseForExit() {
     bool released;
     {
         std::lock_guard lock(g_mouseModeMx);
-        released=desktopMouseDisarm();
-        if(released)nativeDesktopMouseReturn();
+        released=desktopMouseStopAndReturn(false);
     }
     appendNativeLifecycleLog("desktop-mouse-exclusive-exit-release",{{"backend","ymcc"},{"ok",released}});
 }
