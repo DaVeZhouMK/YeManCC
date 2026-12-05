@@ -229,13 +229,23 @@ try {
             fixtureCalls.length=0;fixtureHoldSave=false;window.fixtureReleaseSave=null;
             const data=structuredClone(fixtureSnapshot),key=normalizedUiPath(fixtureGame.primaryExecutable);
             data.dataRoot='G:/Fixture/Data';data.manualOverrides={items:{[key]:{name:'Saved name',launchConfiguration:{mode:'direct',source:'',workingDirectory:'',command:''}}}};
+            if(['id','clear-id','name-and-id'].includes(kind))data.manualOverrides.items[key].steamId=620;
             applyLibrarySnapshot(data);openEdit(mergedGames()[0]);await frames();
             check(document.hasFocus()&&activeWorkspaceModal()?.id==='edit-modal','Editor is not the current foreground layer');
             const next=structuredClone(data),config={mode:'manual',source:'',workingDirectory:'',command:'game.exe'};
-            if(kind==='name'){$('#identity-name').value='New name';$('#identity-name').dispatchEvent(new Event('input',{bubbles:true}));next.manualOverrides.items[key].name=reply==='foreign'?'Different name':'New name';}
+            if(kind==='name'||kind==='name-and-id'){$('#identity-name').value='New name';$('#identity-name').dispatchEvent(new Event('input',{bubbles:true}));next.manualOverrides.items[key].name=reply==='foreign'?'Different name':'New name';}
+            if(kind==='id'||kind==='name-and-id'){
+              $('#identity-steam-id').value='400';$('#identity-steam-id').dispatchEvent(new Event('input',{bubbles:true}));
+              if(reply==='projected-id'){delete next.manualOverrides.items[key].steamId;next.steamPlan.items=[{...fixtureGame,appId:400}];}
+              else next.manualOverrides.items[key].steamId=reply==='foreign-id'?401:400;
+            }
+            if(kind==='clear-id'){
+              $('#identity-steam-id-clear').click();delete next.manualOverrides.items[key].steamId;
+              if(reply!=='no-tombstone')next.manualOverrides.items[key].idCleared=true;
+            }
             if(kind==='launch'){changeEditLaunch(config);next.manualOverrides.items[key].launchConfiguration=config;next.launchSave={saved:true,configuration:config};}
             if(kind==='bucket'){editDraft.bucket='non-game';next.config.manualBuckets={[keyFor(editDraft.game)]:{bucket:'non-game'}};}
-            if(kind!=='none'&&reply!=='missing')next.editorSaveFeedback={operations:1,changed:reply==='zero'?0:reply==='malformed'?'1':1};
+            if(kind!=='none'&&reply!=='missing')next.editorSaveFeedback={operations:kind==='name-and-id'?2:1,changed:reply==='zero'?0:reply==='malformed'?'1':1};
             if(reply==='wrong-root')next.dataRoot='G:/Fixture/Other';
             window.fixtureSaveReply=next;
             focusWorkspaceElement($('#edit-search-game'));
@@ -256,6 +266,18 @@ try {
           check(saveRequests()[0].arguments.operations[0].arguments.editorExpectedName==='Saved name','Name write did not carry its original baseline');
           await stageSave('launch');pressSave();await checkSave(true);
           check(saveRequests()[0].arguments.operations[0].arguments.editorExpectedLaunch.mode==='direct','Launch write did not carry its original baseline');
+          for(const kind of ['id','clear-id','name-and-id']){
+            await stageSave(kind);pressSave();await checkSave(true);
+            const operations=saveRequests()[0].arguments.operations,identity=operations.at(-1).arguments;
+            check(operations.length===(kind==='name-and-id'?2:1)&&identity.editorExpectedIdentity?.steamId==='620'&&
+              identity.editorExpectedIdentity?.idCleared===false&&(kind==='clear-id'||identity.manualName===''),
+              'Identity did not carry the old ID or still submitted a stale name');
+          }
+          for(const [kind,reply] of [['id','foreign-id'],['id','projected-id'],['clear-id','no-tombstone'],['name-and-id','foreign-id']]){
+            await stageSave(kind,reply);pressSave();await checkSave(false);
+          }
+          await stageSave('id');fixtureHoldSave=true;pressSave();$('#identity-steam-id').value='401';
+          $('#identity-steam-id').dispatchEvent(new Event('input',{bubbles:true}));fixtureReleaseSave();await checkSave(false);
           await stageSave('none');pressSave();await checkSave(false,false,0);
           for(const reply of ['foreign','zero','missing','malformed','wrong-root']){await stageSave('name',reply);pressSave();await checkSave(false);}
           await stageSave('bucket');pressSave();await checkSave(false,false);
@@ -264,7 +286,7 @@ try {
           await stageSave();fixtureHoldSave=true;pressSave();saveAction('back');fixtureReleaseSave();await checkSave(false);
           await stageSave();fixtureHoldSave=true;pressSave();$('#identity-name').value='Later draft';$('#identity-name').dispatchEvent(new Event('input',{bubbles:true}));fixtureReleaseSave();await checkSave(false);
           await stageSave();$('#edit-save-content').click();await checkSave(false,false);
-          await stageSave();
+          await stageSave('clear-id');
         })()`);
         const point=await evaluate(`(()=>{const r=$('#edit-save-content').getBoundingClientRect();return {x:r.x+r.width/2,y:r.y+r.height/2};})()`);
         await command('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[point]});
@@ -1812,6 +1834,7 @@ try {
       await command('Emulation.setDeviceMetricsOverride',{width:1280,height:Number(name.split('-').at(-1)),deviceScaleFactor:1,mobile:false});
       await test(name,`
         const select=$('#identity-name-candidates'),nameInput=$('#identity-name'),idInput=$('#identity-steam-id'),clear=$('#identity-steam-id-clear');
+        fixtureEmit({kind:'event',event:'library-interaction-feedback'});
         const game=structuredClone(fixtureGame),exe=normalizedUiPath(game.primaryExecutable),previousCandidates=snapshot.identityCandidates;
         game.primaryProductName='Portal';game.steam={appId:620,suggestedName:'Portal'};
         const act=key=>{lastDirectionalActionAt=0;const e=new CustomEvent('workspace-action',{detail:key});e.ymccFeedback=0;window.dispatchEvent(e);return e.ymccFeedback;};
@@ -1826,7 +1849,12 @@ try {
         const open=()=>{focusWorkspaceElement(trigger());check(act('accept')===5&&choice(),'Candidate menu was not opened');return choice();};
         const choose=()=>{open();check(act('navigate-down')===1&&document.activeElement===choice(),'Direction did not move to the candidate');return act('accept');};
         const noWrites=()=>check(!fixtureCalls.some(call=>/^(saveEditor|saveManualName|clearManualSteamId|identifyOne|commit)$/.test(call.command)),'A draft action committed settings');
-        const point=element=>{element.scrollIntoView({block:'nearest'});const r=element.getBoundingClientRect();return{x:r.x+r.width/2,y:r.y+r.height/2};};
+        const point=async element=>{
+          element.scrollIntoView({block:'nearest'});await frames();
+          const r=element.getBoundingClientRect(),x=r.x+r.width/2,y=r.y+r.height/2,hit=document.elementFromPoint(x,y);
+          check(hit&&element.contains(hit),'Touch target is covered by '+(hit?.id||hit?.className||'viewport edge'));
+          return {x,y};
+        };
         await stage(400);
         focusWorkspaceElement(nameInput);
         check(act('navigate-right')===1&&document.activeElement===trigger(),'Name candidate is not directionally reachable');
@@ -1858,7 +1886,7 @@ try {
         open().click();check(editDraft.game.override.steamId===400&&confirmations()===0,'Programmatic selection either failed or sounded');
         clear.click();check(draftSteamId()===''&&confirmations()===0,'Programmatic clear either failed or sounded');noWrites();
         window.stageInlineIdentityTouch=async()=>{await stage(400);return point(open());};
-        window.finishInlineNameTouch=()=>{check(editDraft.game.override.steamId===400&&confirmations()===1,'Touch candidate did not give exactly one feedback');noWrites();return point(clear);};
+        window.finishInlineNameTouch=()=>{check(editDraft.game.override.steamId===400&&confirmations()===1,'Touch candidate did not give exactly one feedback, ID='+draftSteamId()+', cues='+confirmations());noWrites();return point(clear);};
         window.finishInlineClearTouch=again=>{check(draftSteamId()===''&&editDraft.game.override.idCleared&&confirmations()===2,'Touch clear did not give exactly one feedback');noWrites();if(again)return point(clear);snapshot.identityCandidates=previousCandidates;};
       `,async()=>{
         for(const expression of ['stageInlineIdentityTouch()','finishInlineNameTouch()','finishInlineClearTouch(true)']){

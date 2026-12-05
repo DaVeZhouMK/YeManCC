@@ -97,6 +97,39 @@ void checkEditorWrites(const fs::path& root) {
     try{(void)save(json::array({title("Updated","Partial name"),launch(currentLaunch)}));}
     catch(const std::runtime_error&){partial=true;}
     check(partial&&readJson(file,json::object()).at("items").at(key).at("name")=="Partial name","partial failure claimed success or changed retained-write semantics");
+    const auto identity=[](const char* steamId,bool cleared=false){return json{{"steamId",steamId},{"igdbId",""},{"idCleared",cleared}};};
+    const auto clear=[&](const json& baseline){return json{{"command","clearManualSteamId"},
+        {"arguments",{{"executable",exe},{"editorExpectedIdentity",baseline}}}};};
+    const auto setId=[&](const json& baseline,const char* steamId){return json{{"command","identifyOne"},
+        {"arguments",{{"executable",exe},{"editorExpectedIdentity",baseline},{"steamId",steamId},{"manualName","stale title"}}}};};
+    auto legacy=key;std::replace(legacy.begin(),legacy.end(),'\\','/');
+    auto document=readJson(file,json::object());
+    auto original=document["items"][key];original["steamId"]=620;original["futureAnnotation"]="keep";
+    document["items"].erase(key);document["items"][legacy]=original;
+    writeJsonWithLocalBackup(file,document,false);
+    const auto originalBytes=readText(file,64*1024,true);
+    for(const auto& operation:{clear(identity("621")),setId(identity("621"),"400")}){
+        bool rejected=false;try{(void)save(json::array({operation}));}catch(const std::runtime_error& e){rejected=std::string_view(e.what()).find("游戏标识已变化")!=std::string_view::npos;}
+        check(rejected&&readText(file,64*1024,true)==originalBytes,"stale identity overwrote another writer");
+    }
+    check(!save(json::array({setId(identity("620"),"620")})).contains("editorSaveFeedback")&&readText(file,64*1024,true)==originalBytes,"same ID started another write");
+    const auto cleared=save(json::array({title("Partial name","Concurrent title"),clear(identity("620"))}));
+    check(cleared.at("editorSaveFeedback")==json{{"operations",2},{"changed",2}},"mixed name and clear did not prove both writes");
+    const auto tombstone=readJson(file,json::object()).at("items").at(key);
+    check(editorManualIdentityState(tombstone)==identity("",true)&&tombstone.at("futureAnnotation")=="keep"&&
+        tombstone.at("name")=="Concurrent title","clear lost a retained alias field or failed to persist the tombstone");
+    check(!save(json::array({clear(identity("",true))})).contains("editorSaveFeedback"),"repeated clear sounded");
+    wchar_t module[MAX_PATH]{};
+    const auto moduleLength=GetModuleFileNameW(nullptr,module,MAX_PATH);
+    check(moduleLength&&moduleLength<MAX_PATH,"cannot resolve isolated worker fixture");
+    const auto oldWorker=g_worker;g_worker=fs::path(module);
+    // The fixture has no worker entry for these arguments; no provider or Steam process runs.
+    const auto accepted=save(json::array({setId(identity("",true),"400")}));
+    joinHostBackgroundTasks();g_worker=oldWorker;
+    check(accepted.at("editorSaveFeedback")==json{{"operations",1},{"changed",1}},"durable ID selection lacked receipt");
+    const auto result=readJson(file,json::object()).at("items").at(key);
+    check(editorManualIdentityState(result)==identity("400")&&result.at("name")=="Concurrent title"&&
+        result.at("futureAnnotation")=="keep","ID-only save overwrote independent configuration");
     std::cout<<"EDITOR_SAVE_NATIVE_WRITES_OK\n";
 }
 void checkLaunchFileWrites(const fs::path& root) {
@@ -659,6 +692,13 @@ int wmain(int argc,wchar_t** argv) {
     const bool childMode=argc==4&&std::wstring_view(argv[1])==L"--wire-child";
     try {
         if(childMode)return child(fs::absolute(argv[2]),std::stoul(argv[3]));
+        if(argc==3&&std::wstring_view(argv[1])==L"--editor-writes"){
+            g_labRoot=fs::absolute(argv[2]);
+            check(fs::create_directory(g_labRoot),"editor write fixture requires a fresh root");
+            g_dataRoot=g_labRoot/L"data";fs::create_directories(g_dataRoot);
+            checkEditorWrites(g_labRoot);
+            return 0;
+        }
         if(argc==2)return parent(fs::absolute(argv[1]));
         return 2;
     } catch(const std::exception& error) {

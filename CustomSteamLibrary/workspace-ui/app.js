@@ -4356,6 +4356,13 @@ function sendLibraryEditorSaveFeedback(sequence,committed){
     return true;
   }catch{return false;}
 }
+function editorManualIdentity(override){
+  return {steamId:String(override?.steamId??''),igdbId:String(override?.igdbId??''),idCleared:override?.idCleared===true};
+}
+function editorSaveOperationVerifiable({command,arguments:args}){
+  return command==='saveManualName'||command==='saveLaunchConfiguration'||
+    Boolean(args.editorExpectedIdentity&&(command==='clearManualSteamId'||command==='identifyOne'&&args.steamId));
+}
 function confirmEditorSaveFeedback(intent,next,operations,refreshed){
   if(!intent||libraryEditorSaveFeedback!==intent)return;
   libraryEditorSaveFeedback=null;
@@ -4364,12 +4371,18 @@ function confirmEditorSaveFeedback(intent,next,operations,refreshed){
      !intent.dataRoot||normalizedUiPath(next?.dataRoot)!==intent.dataRoot||
      next?.readOnly===true||next?.dataValidationWarnings?.length||receipt?.operations!==operations.length||
      !Number.isSafeInteger(receipt.changed)||receipt.changed<1||receipt.changed>operations.length)return;
-  const matches=operations.every(({command,arguments:args})=>command==='saveManualName'
-    ? intent.draft.nameEdits===intent.nameEdits&&draftName()===intent.name&&(refreshed.override?.name||'')===args.name
-    : command==='saveLaunchConfiguration'&&next.launchSave?.saved===true&&next.launchSave.scriptSync!=='preserved'&&
+  const matches=operations.every(({command,arguments:args})=>{
+    if(command==='saveManualName')return intent.draft.nameEdits===intent.nameEdits&&draftName()===intent.name&&(refreshed.override?.name||'')===args.name;
+    if(command==='clearManualSteamId'||command==='identifyOne'){
+      if(isNativeSteamGame(refreshed)||refreshed.mediaOnly||intent.draft.steamIdEdits!==intent.steamIdEdits||draftSteamId()!==intent.steamId)return false;
+      const saved=editorManualIdentity(refreshed.override);
+      return !saved.igdbId&&(command==='clearManualSteamId'?saved.idCleared&&!saved.steamId:!saved.idCleared&&saved.steamId===args.steamId);
+    }
+    return command==='saveLaunchConfiguration'&&next.launchSave?.saved===true&&next.launchSave.scriptSync!=='preserved'&&
       intent.draft.launchEdits===intent.launchEdits&&
       Object.entries(args.configuration).every(([key,value])=>next.launchSave.configuration?.[key]===value&&
-        refreshed.override?.launchConfiguration?.[key]===value));
+        refreshed.override?.launchConfiguration?.[key]===value);
+  });
   if(matches)sendLibraryEditorSaveFeedback(intent.sequence,true);
 }
 async function persistEditDraft(onArtworkSaved,withFeedback=false) {
@@ -4396,9 +4409,11 @@ async function persistEditDraft(onArtworkSaved,withFeedback=false) {
   else if(!name&&originalName)add('saveManualName',{executable:game.primaryExecutable,name:'',clearName:true,...nameBaseline});
   const originalId=String(formalSteamAppId(original)||''),id=game.override?.idCleared?'':String(game.override?.steamId||'');
   const igdbId=game.override?.idCleared?Number(game.override?.igdbId||0):0;
+  const identityBaseline=primaryChanged?{}:{editorExpectedIdentity:editorManualIdentity(original.override)};
   if(game.primaryExecutable&&game.override?.idCleared&&(primaryChanged||originalId||original.override?.idCleared!==true))
-    add('clearManualSteamId',{executable:game.primaryExecutable});
-  if(id&&(primaryChanged||id!==originalId||saved.steamIdEdits>0&&id!==String(original.override?.steamId||'')))add('identifyOne',{executable:game.primaryExecutable,manualName:name,steamId:id});
+    add('clearManualSteamId',{executable:game.primaryExecutable,...identityBaseline});
+  if(id&&(primaryChanged||id!==originalId||saved.steamIdEdits>0&&id!==String(original.override?.steamId||'')))
+    add('identifyOne',{executable:game.primaryExecutable,manualName:primaryChanged?name:'',steamId:id,...identityBaseline});
   else if(igdbId&&(primaryChanged||igdbId!==Number(original.override?.igdbId||0)))add('identifyOne',{executable:game.primaryExecutable,manualName:name,igdbId:String(igdbId)});
   const manualArtwork=artworkOverride(game),artworkChanges={...saved.artworkChanged};
   if(primaryChanged)for(const type of ['cover','long','wallpaper']){
@@ -4436,9 +4451,10 @@ async function persistEditDraft(onArtworkSaved,withFeedback=false) {
   const task={phase:'running',label:'正在保存，可返回后继续处理',draft:submitted,dataRoot};
   let feedback;
   if(withFeedback&&libraryEditorSaveFeedbackAvailable&&editorSaveFeedbackCurrent()&&dataRoot&&
-     operations.every(({command})=>command==='saveManualName'||command==='saveLaunchConfiguration')){
+     operations.every(editorSaveOperationVerifiable)){
     const intent={sequence:++libraryEditorSaveFeedbackSequence,draft:submitted,epoch:editPresentationEpoch,dataRoot,
-      name:submittedFields.name,nameEdits:saved.nameEdits,launchEdits:saved.launchEdits};
+      name:submittedFields.name,nameEdits:saved.nameEdits,launchEdits:saved.launchEdits,
+      steamId:submittedFields.steamId,steamIdEdits:saved.steamIdEdits};
     if(sendLibraryEditorSaveFeedback(intent.sequence,false))feedback=libraryEditorSaveFeedback=intent;
   }
   editorSaveTasks.set(key,task);editSaveInFlight=true;refreshCardOperationState();

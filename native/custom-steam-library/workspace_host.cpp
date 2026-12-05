@@ -5211,6 +5211,19 @@ static void validateManualIdentityIds(const json& arguments) {
     if(!igdbId.empty()&&!valid(igdbId,9223372036854775807ULL))throw std::runtime_error("IGDB ID 必须是 1 到 9223372036854775807 的整数");
 }
 
+static json editorManualIdentityState(const json& item) {
+    const auto id = [&](const char* key) {
+        const auto value = item.find(key);
+        if (value == item.end() || value->is_null()) return std::string{};
+        return value->is_string() ? value->get<std::string>() : value->dump();
+    };
+    return {{"steamId", id("steamId")}, {"igdbId", id("igdbId")}, {"idCleared", jsonBoolOr(item, "idCleared", false)}};
+}
+
+static void requireEditorManualIdentity(const json& expected, const json& current) {
+    if (expected != current) throw std::runtime_error("游戏标识已变化，请重新打开编辑后再保存");
+}
+
 namespace workspaceLaunch = custom_steam_library::launch_file;
 
 static workspaceLaunch::Configuration workspaceLaunchOwner(const json& arguments, json* inventory = nullptr) {
@@ -5667,6 +5680,10 @@ static json executeWorkspaceCommand(
             auto receipt=executeWorkspaceCommand(action,args,action=="saveLaunchConfiguration"?backgroundJob:nullptr);
             if(action=="saveManualName"&&args.contains("editorExpectedName")&&jsonBoolOr(receipt,"saved",false)){
                 if(!jsonBoolOr(receipt,"unchanged",false))++confirmedEditorChanges;
+            }else if((action=="clearManualSteamId"||(action=="identifyOne"&&!jsonStringOr(args,"steamId").empty()))&&
+                     args.contains("editorExpectedIdentity")&&jsonBoolOr(receipt,"saved",false)&&
+                     receipt.contains("editorIdentityChanged")&&receipt["editorIdentityChanged"].is_boolean()){
+                if(receipt["editorIdentityChanged"].get<bool>())++confirmedEditorChanges;
             }else if(action=="saveLaunchConfiguration"&&args.contains("editorExpectedLaunch")&&jsonBoolOr(receipt,"saved",false)&&
                      jsonStringOr(receipt,"scriptSync")!="preserved"){
                 if(jsonBoolOr(receipt,"editorConfigChanged",false))++confirmedEditorChanges;
@@ -6017,6 +6034,8 @@ static json executeWorkspaceCommand(
         const auto manualName = jsonStringOr(arguments, "manualName");
         const auto steamId = jsonStringOr(arguments, "steamId");
         const auto igdbId = jsonStringOr(arguments, "igdbId");
+        const auto expectedIdentity = arguments.find("editorExpectedIdentity");
+        const bool guarded = expectedIdentity != arguments.end();
         if (executableText.empty()) throw std::runtime_error("请选择需要识别的主 EXE");
         validateManualIdentityIds(arguments);
         if (manualName.empty() && steamId.empty() && igdbId.empty()) {
@@ -6055,9 +6074,23 @@ static json executeWorkspaceCommand(
             overrides["schemaVersion"] = 1;
             if (!overrides.contains("items") || !overrides["items"].is_object()) overrides["items"] = json::object();
             const auto key = toUtf8(normalizedPathKey(executable));
+            auto workerArguments = arguments;
+            if (guarded) {
+                if (steamId.empty()) throw std::runtime_error("编辑标识保存需要 Steam AppID");
+                const auto prior = manualArtworkOverrideForExecutable(overrides, executableText);
+                const auto current = editorManualIdentityState(prior);
+                requireEditorManualIdentity(*expectedIdentity, current);
+                if (current == json{{"steamId", std::to_string(std::stoll(steamId))}, {"igdbId", ""}, {"idCleared", false}}) {
+                    configTransaction.release();
+                    return jsonBoolOr(arguments,"deferSnapshot",false)?json{{"saved",true},{"editorIdentityChanged",false}}:workspaceSnapshot(false);
+                }
+                // Migrate an alias without dropping its independent name or artwork fields.
+                overrides["items"][key] = prior;
+                workerArguments["manualName"] = jsonStringOr(prior, "name");
+            }
             auto& item = overrides["items"][key];
             if (!item.is_object()) item = json::object();
-            if (!manualName.empty()) { item["name"] = manualName; item["source"] = "candidate-selection"; }
+            if (!guarded && !manualName.empty()) { item["name"] = manualName; item["source"] = "candidate-selection"; }
             if (nativeSteam) {
                 item["identityStatus"] = "native-steam";
                 item["retryable"] = false;
@@ -6083,11 +6116,11 @@ static json executeWorkspaceCommand(
             writeJsonWithLocalBackup(overridesPath, overrides);
 
             configTransaction.release();
-            if (!startManualIdentifyTask(arguments)) {
+            if (!startManualIdentifyTask(workerArguments)) {
                 throw std::runtime_error("无法启动后台识别任务；名称和 AppID 已保留，可稍后重试");
             }
         }
-        return jsonBoolOr(arguments,"deferSnapshot",false)?json{{"saved",true}}:workspaceSnapshot(false);
+        return jsonBoolOr(arguments,"deferSnapshot",false)?json{{"saved",true},{"editorIdentityChanged",guarded}}:workspaceSnapshot(false);
     }
     if(command=="addRoot"||command=="removeRoot")return changeWorkspaceScanRoot(arguments,command=="addRoot");
     if(command=="rescanChangedRoots") {
@@ -6278,12 +6311,13 @@ static json executeWorkspaceCommand(
         if (!overrides.is_object()) overrides = json::object();
         overrides["schemaVersion"] = 1;
         if (!overrides.contains("items") || !overrides["items"].is_object()) overrides["items"] = json::object();
-        if(const auto expected=arguments.find("editorExpectedName");expected!=arguments.end()){
-            const auto current=jsonStringOr(manualArtworkOverrideForExecutable(overrides,executableText),"name");
-            if(!expected->is_string()||expected->get_ref<const std::string&>()!=current)
-                throw std::runtime_error("游戏名称已变化，请重新打开编辑后再保存");
-        }
         const auto key = toUtf8(normalizedPathKey(executable));
+        if(const auto expected=arguments.find("editorExpectedName");expected!=arguments.end()){
+            const auto current=manualArtworkOverrideForExecutable(overrides,executableText);
+            if(!expected->is_string()||expected->get_ref<const std::string&>()!=jsonStringOr(current,"name"))
+                throw std::runtime_error("游戏名称已变化，请重新打开编辑后再保存");
+            overrides["items"][key] = current;
+        }
         auto& item = overrides["items"][key];
         if (!item.is_object()) item = json::object();
         if(clearName ? !item.contains("name") : jsonStringOr(item,"name")==name){
@@ -6312,6 +6346,18 @@ static json executeWorkspaceCommand(
         overrides["schemaVersion"] = 1;
         if (!overrides.contains("items") || !overrides["items"].is_object()) overrides["items"] = json::object();
         const auto key = toUtf8(normalizedPathKey(executable));
+        const auto expected = arguments.find("editorExpectedIdentity");
+        const bool guarded = expected != arguments.end();
+        if (guarded) {
+            const auto prior = manualArtworkOverrideForExecutable(overrides, executableText);
+            const auto current = editorManualIdentityState(prior);
+            requireEditorManualIdentity(*expected, current);
+            if (current == json{{"steamId", ""}, {"igdbId", ""}, {"idCleared", true}}) {
+                configTransaction.release();
+                return jsonBoolOr(arguments,"deferSnapshot",false)?json{{"saved",true},{"editorIdentityChanged",false}}:workspaceSnapshot(false);
+            }
+            overrides["items"][key] = prior;
+        }
         auto it = overrides["items"].find(key);
         if (it == overrides["items"].end()) {
             overrides["items"][key] = json::object();
@@ -6338,7 +6384,7 @@ static json executeWorkspaceCommand(
         // The tombstone is durable before retiring the older enrichment.
         // A failed save keeps the previously accepted task authoritative.
         cancelBackgroundJobs(g_manualIdentifyJobs, backgroundExecutableKey(executableText));
-        return jsonBoolOr(arguments,"deferSnapshot",false)?json{{"saved",true}}:workspaceSnapshot(false);
+        return jsonBoolOr(arguments,"deferSnapshot",false)?json{{"saved",true},{"editorIdentityChanged",guarded}}:workspaceSnapshot(false);
     }
     if (command == "setBucket") {
         const auto directory = toWide(jsonStringOr(arguments, "gameDirectory"));
