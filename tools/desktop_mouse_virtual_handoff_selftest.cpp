@@ -106,6 +106,7 @@ struct MsiNativeForegroundLease {
     unsigned desktopRefreshProofRetries=0;
     std::uint64_t desktopRefreshProofNotice=0;
     bool desktopRefreshProofNoticeSpent=false;
+    std::uint64_t desktopReturnPlanRetryDue=0;
     ymcc::nativeForeground::Profile profile=ymcc::nativeForeground::Profile::Gpd;
     bool coldReturnCycle=false,postHideCycle=false,active=false,restorePending=false,configurationReturned=false;
     bool cloakChanged=false,diagnosticSelectedPathsComplete=false,cycleIssued=false,virtualContinuationEnded=false,refreshFailed=false;
@@ -369,6 +370,54 @@ static void testQueuedPhysicalReturnWithPendingUp(){
     configReads=initialReads;desktopProofWakes=initialWakes;g_msiNativeForegroundEdge=initialEdge;
     g_nativeDesktopMouseRequest={};g_msiNativeForegroundLease={};g_msiNativeForegroundCyclePending=false;
     observedConfig={};lateActions.clear();
+}
+static void testDesktopReturnPlanSettle(){
+    const auto setup=[] {
+        auto claim=std::make_shared<NativeDesktopMouseRequest>();
+        claim->input=-1;claim->visibilityStarted=true;
+        auto& lease=g_msiNativeForegroundLease;lease={};lease.active=true;lease.desktopMouse=std::move(claim);
+        lease.owned={L"HID",L"XUSB"};
+        testTick=900;g_desktopRefreshProofDue=0;g_nativeDesktopMouseRefreshed={};
+        observedConfig={};observedConfig.hidden={L"HID",L"XUSB",L"FOREIGN"};
+        topologyComplete=false;leafPlanReads=configReads=0;
+        g_msiNativeForegroundCyclePending=false;g_msiNativeForegroundWorkPowerDeferred=false;
+        g_sleepPowerDispatch.pending=false;lateActions.clear();refreshedTargets.clear();
+    };
+    for(int outcome:{0,1,2,3}){
+        setup();
+        const auto settlements=configurationSettlements;
+        need(!applyPhysicalReturn("return with transient topology") && g_desktopRefreshProofDue>testTick &&
+            g_msiNativeForegroundLease.configurationReturned && !g_msiNativeForegroundLease.refreshFailed &&
+            configurationSettlements==settlements+1 && observedConfig.hidden==std::vector<std::wstring>{L"FOREIGN"} &&
+            leafPlanReads==1 && refreshedTargets.empty(),"read-back return waits once when no refresh plan can be built");
+        const auto due=g_desktopRefreshProofDue.load();
+        need(!applyPhysicalReturn("incidental work") && leafPlanReads==1 && configReads==3 &&
+            g_desktopRefreshProofDue==due && refreshedTargets.empty(),"incidental work does not repeat inventory or HidHide writes");
+        if(outcome==2){
+            g_sleepPowerDispatch.pending=true;testTick=due;
+            nativeDesktopMouseWakeRefreshProof();
+            need(!applyPhysicalReturn("pending sleep") && g_desktopRefreshProofDue==due && leafPlanReads==1 &&
+                refreshedTargets.empty(),"sleep prevents the delayed hardware refresh");
+            continue;
+        }
+        topologyComplete=outcome!=1;
+        if(outcome!=3){testTick=due;nativeDesktopMouseWakeRefreshProof();}
+        need(!applyPhysicalReturn("return recheck",outcome==3) && !g_desktopRefreshProofDue && leafPlanReads==2 &&
+            configReads==3 && configurationSettlements==settlements+1 && !g_nativeDesktopMouseRefreshed.load(),
+            "one recheck never repeats visibility writes or admits mouse input; exit does not wait for it");
+        if(outcome==1){
+            need(!applyPhysicalReturn("repeated miss") && g_msiNativeForegroundLease.refreshFailed && leafPlanReads==2 &&
+                !g_desktopRefreshProofDue && refreshedTargets.empty(),"persistent inventory gap keeps return unresolved without another retry");
+        }else{
+            need(refreshedTargets==std::vector<std::string>{"return:xusb:XUSB"} && g_msiNativeForegroundCyclePending,
+                "proved inventory resumes the original refresh without reissuing a hide");
+        }
+    }
+    setup();
+    need(!applyPhysicalReturn("direct exit",true) && !g_desktopRefreshProofDue && leafPlanReads==1,
+        "direct exit never schedules another timer when inventory is incomplete");
+    g_msiNativeForegroundLease={};g_desktopRefreshProofDue=0;
+    g_msiNativeForegroundWorkPowerDeferred=false;topologyComplete=true;observedConfig={};lateActions.clear();
 }
 static json mouseModeSteamDeckState(bool){return {{"provider","steam"}};}
 static json settleEnable(const std::string& backend,const std::shared_ptr<const NativeDesktopMouseRequest>& exclusiveClaim,
@@ -2458,7 +2507,7 @@ int main(){try{
     testJoySourceCompetition();
     testMissingFirstExclusiveInput();
     testExactXusbRoot();
-    testRelease(false,false);testRelease(true,true);testRefreshReadback();testMissingSourceRetry();testLightChoice();
+    testRelease(false,false);testRelease(true,true);testRefreshReadback();testDesktopReturnPlanSettle();testMissingSourceRetry();testLightChoice();
     testClaimOutput();
     testLiveFilterReadback();
     testLiveDeviceStack();

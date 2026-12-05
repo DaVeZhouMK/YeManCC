@@ -79,7 +79,7 @@ const returnScope=extract(isolation,'msiNativeForegroundRestoreLocked').code;
 assert.match(returnScope,/if\(!msiNativeForegroundDurableReturn\(returned\)\)\{[^}]*return false;\s*\}\s*s\.configurationReturned=true;[\s\S]*?nativeDesktopMouseEndVisibilityLocked\(\*s\.desktopMouse\)/);
 const unissuedReturn=returnScope.indexOf('"desktop-visibility-not-issued"');
 assert.ok(unissuedReturn>returnScope.indexOf('msiNativeForegroundDurableReturn(') &&
-  unissuedReturn<returnScope.indexOf('nativeForegroundRefreshLocked(true)'));
+  unissuedReturn<returnScope.indexOf('nativeForegroundRefreshLocked(true,exitOwner)'));
 assert.ok(returnScope.includes('g_desktopRefreshProofDue.store(0,std::memory_order_release)'));
 assert.match(extract(main,'mouseModeApplyState').code,/next->focus=focus;[\s\S]*nativeDesktopMouseRequestMatches\(\*next\)[\s\S]*nativeDesktopMouseSetRequest\(std::move\(next\)\)/);
 assert.ok(extract(main,'focusLightRecheckOnUi').code.includes('msiNativeForegroundResumeAfterLightDecision()'));

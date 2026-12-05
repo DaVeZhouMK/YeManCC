@@ -119,6 +119,7 @@ struct MsiNativeForegroundLease {
     unsigned desktopRefreshProofRetries=0;
     uint64_t desktopRefreshProofNotice=0;
     bool desktopRefreshProofNoticeSpent=false;
+    ULONGLONG desktopReturnPlanRetryDue=0;
     bool virtualHandoffHeld=false;
     bool virtualContinuationEnded=false; // Start already rejected/ended or mandatory fault; not waiting work
     // Isolated selected-source HC cycle substep, owned by the original R3.
@@ -1490,7 +1491,7 @@ static int nativeDesktopMouseLateRefreshAdmitted(MsiNativeForegroundLease& lease
     try{msiNativeForegroundReceipt("desktop-refresh-rejected",failure);}catch(...){}
     return 2;
 }
-static int nativeForegroundRefreshLocked(bool restoring) {
+static int nativeForegroundRefreshLocked(bool restoring,bool exitOwner=false) {
     auto& lease=g_msiNativeForegroundLease;
     if(lease.nativeRootPortCycle){
         lease.refreshPlanAttemptEdge=g_msiNativeForegroundEdge.load(std::memory_order_acquire);
@@ -1500,6 +1501,12 @@ static int nativeForegroundRefreshLocked(bool restoring) {
     }
     if(lease.profile==ymcc::nativeForeground::Profile::Msi)return msiNativeForegroundCycleLocked(restoring);
     if(g_msiNativeForegroundCyclePending)return 1;
+    if(restoring && lease.desktopReturnPlanRetryDue){
+        if(g_sleepPowerDispatch.pendingSuspend())return MsiNativeForegroundLease::kPowerDeferred;
+        auto due=lease.desktopReturnPlanRetryDue;
+        if(!exitOwner && GetTickCount64()<due)return 1;
+        (void)g_desktopRefreshProofDue.compare_exchange_strong(due,0,std::memory_order_acq_rel);
+    }
     lease.refreshPlanAttemptEdge=g_msiNativeForegroundEdge.load(std::memory_order_acquire);
     lease.refreshPlanForRestore=restoring;
     // A pending leaf already advanced nextRefreshTarget at launch. After its
@@ -1514,7 +1521,20 @@ static int nativeForegroundRefreshLocked(bool restoring) {
     if(!lease.refreshSeriesActive || lease.cycleForRestore!=restoring){
         lease.refreshTargets.clear();lease.nextRefreshTarget=0;lease.refreshSeriesActive=false;
         unsigned xusbCount=0;
-        if(!nativeForegroundBuildLeafPlan(lease.root,lease.refreshTargets,xusbCount))return 2;
+        bool incomplete=false;
+        if(!nativeForegroundBuildLeafPlan(lease.root,lease.refreshTargets,xusbCount,&incomplete)){
+            if(restoring && lease.desktopMouse && lease.configurationReturned && !lease.desktopReturnPlanRetryDue &&
+                (incomplete || lease.refreshTargets.empty()) && !exitOwner && !inputHostExitFenceRaised() &&
+                !g_exitRequested.load(std::memory_order_acquire) && !g_sleepPowerDispatch.pendingSuspend()){
+                // The configuration is already returned and no new helper was issued.
+                // Let a temporarily missing inventory settle on the existing worker.
+                lease.desktopReturnPlanRetryDue=GetTickCount64()+180;
+                g_desktopRefreshProofDue.store(lease.desktopReturnPlanRetryDue,std::memory_order_release);
+                try{msiNativeForegroundReceipt("desktop-return-plan-pending","return-device-inventory-unverified");}catch(...){}
+                return 1;
+            }
+            return 2;
+        }
         if(lease.desktopMouse && !restoring){
             // A same-root node can have changed since the hide was read back.
             // Do not refresh or admit a plan outside the exact hidden set.
@@ -1585,6 +1605,8 @@ static void msiNativeForegroundClearLeaseLocked() {
         }
         s.postHideCancelEvent=nullptr;
     }
+    if(auto due=s.desktopReturnPlanRetryDue)
+        (void)g_desktopRefreshProofDue.compare_exchange_strong(due,0,std::memory_order_acq_rel);
     g_postHideCycleOwned.store(false,std::memory_order_release);
     g_coldReturnCycleOwned.store(false,std::memory_order_release);
     g_msiNativeForegroundWorkPowerDeferred.store(false,std::memory_order_release);
@@ -2043,7 +2065,7 @@ static bool msiNativeForegroundRestoreLocked(const char* reason,bool exitOwner=f
     s.restorePending=true;
     if(s.desktopMouse){
         using namespace ymcc::mousePolicy;
-        g_desktopRefreshProofDue.store(0,std::memory_order_release);
+        if(!s.desktopReturnPlanRetryDue)g_desktopRefreshProofDue.store(0,std::memory_order_release);
         if(exitOwner || inputHostExitFenceRaised() || g_exitRequested.load(std::memory_order_acquire))
             s.deferredVirtualWork.clear();
         auto& input=s.desktopMouse->input;
@@ -2175,7 +2197,7 @@ static bool msiNativeForegroundRestoreLocked(const char* reason,bool exitOwner=f
         s.refreshFailed=true;return false; // no automatic retry on this consumed edge
     }
     const int cycle=hardwareWriteAllowed() && g_inputReady.load(std::memory_order_acquire)?
-        nativeForegroundRefreshLocked(true):MsiNativeForegroundLease::kPowerDeferred;
+        nativeForegroundRefreshLocked(true,exitOwner):MsiNativeForegroundLease::kPowerDeferred;
     if(cycle==MsiNativeForegroundLease::kPowerDeferred){
         if(!g_msiNativeForegroundWorkPowerDeferred.exchange(true,std::memory_order_acq_rel))
             msiNativeForegroundReceipt("restore-wait","public-power-refresh-not-admitted");
