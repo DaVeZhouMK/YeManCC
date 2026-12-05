@@ -104,6 +104,8 @@ struct MsiNativeForegroundLease {
     std::uint64_t desktopLateRefreshDue=0;
     std::uint64_t desktopRefreshProofDeadline=0;
     unsigned desktopRefreshProofRetries=0;
+    std::uint64_t desktopRefreshProofNotice=0;
+    bool desktopRefreshProofNoticeSpent=false;
     ymcc::nativeForeground::Profile profile=ymcc::nativeForeground::Profile::Gpd;
     bool coldReturnCycle=false,postHideCycle=false,active=false,restorePending=false,configurationReturned=false;
     bool cloakChanged=false,diagnosticSelectedPathsComplete=false,cycleIssued=false,virtualContinuationEnded=false,refreshFailed=false;
@@ -1816,6 +1818,47 @@ static void testRefreshReadback(){
             "unstable or incomplete proof waits without output, return, or a second refresh");
     };
     const auto due=[] {testTick=g_desktopRefreshProofDue.load();nativeDesktopMouseWakeRefreshProof();};
+    request=reset(false);topologyComplete=false;deferred(1);
+    const auto originalDue=g_desktopRefreshProofDue.load();
+    deferred(1); // plain lifecycle work before the deadline must not read again
+    noteTopology(*request);g_sleepPowerDispatch.pending=true;deferred(1);
+    g_sleepPowerDispatch.pending=false;deferred(2);
+    noteTopology(*request);deferred(2);
+    need(g_desktopRefreshProofDue==originalDue && g_msiNativeForegroundLease.desktopRefreshProofRetries==1 && lateActions.empty(),
+        "an inconclusive early read spends no timed retry and does not spin on later events");
+    topologyComplete=true;due();
+    need(nativeDesktopMouseCompleteRefreshLocked() && configReads==3 && g_nativeDesktopMouseRefreshed.load()==request,
+        "the original retry deadline still completes proof after an inconclusive notice");
+
+    request=reset(false);topologyComplete=false;deferred(1);
+    topologyComplete=true;newLeaf="HID-new";noteTopology(*request);
+    need(!nativeDesktopMouseCompleteRefreshLocked() && configReads==2 && !restoreCalls && !g_desktopRefreshProofDue &&
+        !g_nativeDesktopMouseRefreshed.load() && request->input==0 && refreshedTargets.empty() &&
+        lateActions==std::vector<std::string>{"reserve:XUSB:HID-new","mark:HID-new","hide:HID-new","queue:msi-native-foreground"},
+        "a current topology event starts the exact late HID refresh before the timer without offering input");
+
+    request=reset(false);topologyComplete=false;deferred(1);
+    topologyComplete=true;newLeaf="HID-new";noteTopology(*request);noticesDuringLeafPlan=1;
+    deferred(2);need(lateActions.empty(),"a notice during the early inventory cannot authorize a hide");
+    due();need(!nativeDesktopMouseCompleteRefreshLocked() && !restoreCalls && configReads==3 &&
+        g_msiNativeForegroundLease.refreshSeriesActive,"only the timed proof can now queue the late HID refresh");
+
+    request=reset(false);topologyComplete=false;deferred(1);
+    topologyComplete=true;newLeaf="HID-new";noteTopology(*request);movedRoot=true;
+    deferred(2);need(lateActions.empty(),"an early mismatched root cannot write or cancel the original retry");
+    due();reject("desktop-refresh-new-game-interface",3);
+
+    request=reset(false);topologyComplete=false;deferred(1);
+    topologyComplete=true;newLeaf="HID-new";noteTopology(*request);hideOk=false;
+    reject("desktop-refresh-new-game-interface",2);
+    need(!g_desktopRefreshProofDue && lateActions==std::vector<std::string>{"reserve:XUSB:HID-new","mark:HID-new","hide:HID-new"},
+        "an early attempted write failure returns the reserved lease instead of waiting");
+
+    request=reset(false);topologyComplete=false;deferred(1);
+    topologyComplete=true;noteTopology(*request);
+    need(nativeDesktopMouseCompleteRefreshLocked() && configReads==2 && !restoreCalls && !g_desktopRefreshProofDue &&
+        g_nativeDesktopMouseRefreshed.load()==request && request->input==0 && request->topologyChecked==1,
+        "a complete same-root proof can finish early but still requires a fresh canonical sample");
     for(const bool joy:{false,true}){
         request=reset(joy);newLeaf="HID-new";
         need(!nativeDesktopMouseCompleteRefreshLocked()&&!restoreCalls&&!g_nativeDesktopMouseRefreshed.load(),

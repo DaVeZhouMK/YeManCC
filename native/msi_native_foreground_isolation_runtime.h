@@ -117,6 +117,8 @@ struct MsiNativeForegroundLease {
     unsigned desktopReturnRetryAttempts=0;
     ULONGLONG desktopRefreshProofDeadline=0;
     unsigned desktopRefreshProofRetries=0;
+    uint64_t desktopRefreshProofNotice=0;
+    bool desktopRefreshProofNoticeSpent=false;
     bool virtualHandoffHeld=false;
     bool virtualContinuationEnded=false; // Start already rejected/ended or mandatory fault; not waiting work
     // Isolated selected-source HC cycle substep, owned by the original R3.
@@ -2567,8 +2569,15 @@ static bool nativeDesktopMouseCompleteRefreshLocked() {
     const auto request=lease.desktopMouse;
     if(!request)return true;
     const auto due=g_desktopRefreshProofDue.load(std::memory_order_relaxed);
-    if(due && GetTickCount64()<due)return false;
-    g_desktopRefreshProofDue.store(0,std::memory_order_release);
+    const bool noticeDriven=due && GetTickCount64()<due;
+    if(noticeDriven){
+        // A device notification is only a hint. Spend at most one early read
+        // per lease on the existing worker; leave the timed retry armed.
+        if(!lease.desktopRefreshProofDeadline || lease.desktopRefreshProofNoticeSpent ||
+           request->topologyNotice.load(std::memory_order_acquire)==lease.desktopRefreshProofNotice ||
+           g_sleepPowerDispatch.pendingSuspend())return false;
+        lease.desktopRefreshProofNoticeSpent=true;
+    }else g_desktopRefreshProofDue.store(0,std::memory_order_release);
     const auto expired=[&]{return lease.desktopRefreshProofDeadline && GetTickCount64()>=lease.desktopRefreshProofDeadline;};
     const auto current=[&]{return request->input.load(std::memory_order_acquire)==0 &&
         nativeDesktopMouseRequestCurrent(*request) && nativeDesktopMouseRequestMatches(*request) &&
@@ -2581,6 +2590,9 @@ static bool nativeDesktopMouseCompleteRefreshLocked() {
     };
     bool retryTopology=false;
     uint64_t notice=0;
+    HidHideVisibilitySnapshot verified;
+    std::optional<NativeForegroundRefreshTarget> late;
+    std::optional<std::string> leaf;
     const unsigned passes=lease.desktopRefreshProofRetries?1:2;
     for(unsigned pass=0;pass<passes;++pass){
         if(!current()){retireOwner();break;}
@@ -2589,11 +2601,9 @@ static bool nativeDesktopMouseCompleteRefreshLocked() {
         // snapshot could erase the sole wake for a concurrent filter change.
         request->topologyDirty.exchange(false,std::memory_order_acq_rel);
         notice=request->topologyNotice.load(std::memory_order_acquire);
-        HidHideVisibilitySnapshot verified;
         failure=nativeDesktopMouseVisibilityFailureLocked(*request,true,&verified);
-        std::optional<NativeForegroundRefreshTarget> late;
         std::vector<NativeForegroundRefreshTarget> targets;
-        auto leaf=failure?std::nullopt:nativeDesktopMouseNewLeafLocked(targets,&late);
+        leaf=failure?std::nullopt:nativeDesktopMouseNewLeafLocked(targets,&late);
         retryTopology=!failure && !leaf;
         if(retryTopology)failure="desktop-refresh-topology-unverified";
         if(leaf && leaf->empty())failure=nativeDesktopMouseFilterStackFailure(targets);
@@ -2606,17 +2616,23 @@ static bool nativeDesktopMouseCompleteRefreshLocked() {
             break;
         }
         if(expired()){failure="desktop-refresh-topology-timeout";retryTopology=false;break;}
-        if(leaf && !leaf->empty()){
-            lease.gameSourceCandidate=std::move(*leaf);
-            try{if(late && nativeDesktopMouseQueueLateLeafLocked(*request,*late,verified,notice)){
-                lease.desktopRefreshProofDeadline=0;lease.desktopRefreshProofRetries=0;
-                return false;
-            }}
-            catch(...){} // The ordinary return still owns any reserved or issued path.
-            failure="desktop-refresh-new-game-interface";
-        }
         break;
     }
+    if(noticeDriven && failure)return false;
+    if(!failure && leaf && !leaf->empty()){
+        if(noticeDriven && (!late || lease.desktopLateLeafSpent))return false;
+        lease.gameSourceCandidate=std::move(*leaf);
+        try{if(late && nativeDesktopMouseQueueLateLeafLocked(*request,*late,verified,notice)){
+            if(noticeDriven)g_desktopRefreshProofDue.store(0,std::memory_order_release);
+            lease.desktopRefreshProofDeadline=0;lease.desktopRefreshProofRetries=0;
+            return false;
+        }}
+        catch(...){} // The ordinary return still owns any reserved or issued path.
+        // Before any late-leaf write, a superseded hint still gets the original retry.
+        if(noticeDriven && !lease.desktopLateLeafSpent)return false;
+        failure="desktop-refresh-new-game-interface";
+    }
+    if(noticeDriven)g_desktopRefreshProofDue.store(0,std::memory_order_release);
     if((!failure || retryTopology) && !current()){
         retireOwner();retryTopology=false;
     }
@@ -2626,6 +2642,7 @@ static bool nativeDesktopMouseCompleteRefreshLocked() {
         const auto now=GetTickCount64();
         if(!lease.desktopRefreshProofDeadline)lease.desktopRefreshProofDeadline=now+1500;
         ++lease.desktopRefreshProofRetries;
+        lease.desktopRefreshProofNotice=request->topologyNotice.load(std::memory_order_acquire);
         g_desktopRefreshProofDue.store(std::min(lease.desktopRefreshProofDeadline,now+180),std::memory_order_release);
         if(lease.desktopRefreshProofRetries==1){
             try{msiNativeForegroundReceipt("desktop-refresh-proof-pending",failure);}catch(...){}
