@@ -5088,6 +5088,27 @@ static std::vector<std::wstring> libraryScanWorkerArguments(bool allowFirstRunDe
     return arguments;
 }
 
+static json readManualGameChange(const ProcessResult& worker,const fs::path& directory,const fs::path& executable) {
+    requireSuccess(worker);
+    constexpr std::string_view prefix="LIBRARY_GAME_CHANGE_JSON: ";
+    const auto start=worker.output.find(prefix);
+    const auto invalid=[] { throw std::runtime_error("无法确认游戏配置写入，请刷新后核对。"); };
+    if(start==std::string::npos||(start&&worker.output[start-1]!='\n')||worker.output.find(prefix,start+prefix.size())!=std::string::npos)invalid();
+    const auto payload=start+prefix.size();
+    const auto end=worker.output.find('\n',payload);
+    if(end==std::string::npos||end-payload>32768)invalid();
+    const auto receipt=json::parse(worker.output.begin()+payload,worker.output.begin()+end,nullptr,false);
+    const auto pathMatches=[&](const char* key,const fs::path& expected){
+        const auto value=fs::path(toWide(jsonStringOr(receipt,key)));
+        if(expected.empty())return receipt.contains(key)&&receipt[key].is_string()&&value.empty();
+        return value.is_absolute()&&normalizedPathKey(value)==normalizedPathKey(expected);
+    };
+    if(!receipt.is_object()||jsonIntegerOr(receipt,"schemaVersion",0)!=1||jsonStringOr(receipt,"operation")!="add"||
+       !receipt.contains("changed")||!receipt["changed"].is_boolean()||!pathMatches("dataRoot",g_dataRoot)||
+       !pathMatches("gameDirectory",directory)||!pathMatches("executable",executable))invalid();
+    return receipt;
+}
+
 static json changeWorkspaceScanRoot(const json& arguments, bool adding) {
     namespace policy=custom_steam_library::config;
     const auto text=jsonStringOr(arguments,"path");
@@ -6049,6 +6070,10 @@ static json executeWorkspaceCommand(
         requireSuccess(runWorker({L"--scan-library"}));
         return workspaceSnapshot(true);
     }
+    if(command=="rescanManualGame") {
+        requireSuccess(runWorker(libraryScanWorkerArguments(true)));
+        return workspaceSnapshot(true);
+    }
     if (command == "addGame") {
         const auto requested = fs::path(toWide(jsonStringOr(arguments, "path")));
         if (requested.empty()) throw std::runtime_error("游戏目录或 EXE 路径不能为空");
@@ -6069,10 +6094,10 @@ static json executeWorkspaceCommand(
         const auto canonicalDirectory = fs::weakly_canonical(directory, canonicalError);
         const auto directoryToAdd = canonicalError ? fs::absolute(directory) : canonicalDirectory;
         std::vector<std::wstring> addArguments{L"--add-library-game", L"--game-dir", directoryToAdd.wstring()};
-        if (selectedExecutable) addArguments.insert(addArguments.end(), {L"--exe", fs::absolute(requested).wstring()});
-        requireSuccess(runWorker(addArguments));
-        requireSuccess(runWorker(libraryScanWorkerArguments(true)));
-        return workspaceSnapshot(true);
+        const auto executableToAdd=selectedExecutable?fs::absolute(requested):fs::path{};
+        if (selectedExecutable) addArguments.insert(addArguments.end(), {L"--exe", executableToAdd.wstring()});
+        const auto manualGameChange=readManualGameChange(runWorker(addArguments),directoryToAdd,executableToAdd);
+        return {{"dataRoot",toUtf8(g_dataRoot.wstring())},{"manualGameChange",manualGameChange},{"path",jsonStringOr(arguments,"path")}};
     }
     if (command == "removeGame") {
         const auto directory = toWide(jsonStringOr(arguments, "gameDirectory"));
@@ -10457,10 +10482,82 @@ struct LibrarySaveFeedbackTicket {
     ymcc::libraryfeedback::Action action{};
 };
 static LibrarySaveFeedbackTicket g_libraryPlaybackFeedbackTicket;
+struct LibraryPathWriteTicket {
+    uint64_t pickReply{}, writeReply{}, ticket{}, binding{}, document{}, focus{}, armedAt{};
+    HWND parent{};
+    bool directory{}, committed{};
+    std::string path;
+};
+static LibraryPathWriteTicket g_libraryPathWriteTicket;
 
 static bool libraryFeedbackDocumentCurrent(HWND window,uint64_t binding) {
     return libraryFeedbackCurrent(window)&&g_libraryFeedbackDocument&&g_libraryFeedbackDocument==g_webviewExpectedNavigationId.load()&&
         g_webviewMainDocumentReady.load()&&binding==g_webviewBindingEpoch.load();
+}
+
+static DWORD_PTR sendLibraryPathWriteFeedback(HWND parent,ULONG_PTR tag,void* payload,DWORD size) {
+    COPYDATASTRUCT data{tag,size,payload};
+    DWORD_PTR result=0;
+    if(SendMessageTimeoutW(parent,WM_COPYDATA,reinterpret_cast<WPARAM>(g_window.load()),reinterpret_cast<LPARAM>(&data),
+        SMTO_ABORTIFHUNG|SMTO_BLOCK,25,&result))return result;
+    return 0;
+}
+static void beginLibraryPathWritePicker(uint64_t id,uint64_t binding,bool directory,bool enabled) {
+    using namespace ymcc::libraryfeedback;
+    g_libraryPathWriteTicket={};
+    if(!enabled||!id||!libraryFeedbackDocumentCurrent(g_window.load(),binding))return;
+    const auto parent=librarySaveFeedbackParent(interactionCapability);
+    if(!parent)return;
+    Request request{0,Action::PathWrite};
+    const auto ticket=sendLibraryPathWriteFeedback(parent,pathWriteBeginTag,&request,sizeof(request));
+    if(ticket)g_libraryPathWriteTicket={id,0,ticket,binding,g_libraryFeedbackDocument,0,0,parent,directory,false,{}};
+}
+static void armLibraryPathWrite(uint64_t id,uint64_t binding,bool directory,const json& arguments) {
+    using namespace ymcc::libraryfeedback;
+    auto& pending=g_libraryPathWriteTicket;
+    if(!id||!pending.ticket||pending.writeReply||pending.directory!=directory||pending.path.empty()||
+       jsonStringOr(arguments,"pickerFeedbackToken")!=std::to_string(pending.pickReply)||jsonStringOr(arguments,"path")!=pending.path)return;
+    const auto window=g_window.load();
+    const auto focus=g_libraryFeedbackFocusEpoch;
+    const auto now=GetTickCount64();
+    Request request{pending.ticket,Action::PathWrite};
+    if(pending.document!=g_libraryFeedbackDocument||pending.binding!=binding||!libraryFeedbackDocumentCurrent(window,binding)||
+       librarySaveFeedbackParent(interactionCapability)!=pending.parent||!sendLibraryPathWriteFeedback(pending.parent,pathWriteArmTag,&request,sizeof(request))){
+        pending={};return;
+    }
+    pending.writeReply=id;
+    pending.focus=focus;
+    pending.armedAt=now;
+}
+static void annotateLibraryPathWriteReply(json& message) {
+    auto& pending=g_libraryPathWriteTicket;
+    if(!pending.ticket)return;
+    const auto id=message.value("id",uint64_t{0});
+    if(id!=pending.pickReply&&id!=pending.writeReply)return;
+    const auto result=message.find("result");
+    if(!message.value("ok",false)||result==message.end()||pending.document!=g_libraryFeedbackDocument){pending={};return;}
+    if(id==pending.pickReply){
+        if(!pending.path.empty()||!result->contains("cancelled")||(*result)["cancelled"]!=false||
+           (pending.path=jsonStringOr(*result,"path")).empty()){pending={};return;}
+        (*result)["pickerFeedbackToken"]=std::to_string(id);
+        return;
+    }
+    const auto receipt=result->find(pending.directory?"scanRootChange":"manualGameChange");
+    if(receipt==result->end()||jsonStringOr(*receipt,"operation")!="add"||!jsonBoolOr(*receipt,"changed",false)){pending={};return;}
+    const auto path=pending.directory?jsonStringOr(*receipt,"path"):jsonStringOr(*result,"path");
+    if(path!=pending.path||pending.focus!=g_libraryFeedbackFocusEpoch){pending={};return;}
+    pending.committed=true;
+}
+static void confirmLibraryPathWrite(uint64_t binding,const json& arguments) {
+    using namespace ymcc::libraryfeedback;
+    const auto& pending=g_libraryPathWriteTicket;
+    if(!pending.committed||jsonStringOr(arguments,"pickerFeedbackToken")!=std::to_string(pending.pickReply))return;
+    const auto saved=std::exchange(g_libraryPathWriteTicket,{});
+    if(binding!=saved.binding||saved.document!=g_libraryFeedbackDocument||saved.focus!=g_libraryFeedbackFocusEpoch||
+       GetTickCount64()-saved.armedAt>receiptLifetime(Action::PathWrite)||!libraryFeedbackDocumentCurrent(g_window.load(),binding)||
+       librarySaveFeedbackParent(interactionCapability)!=saved.parent)return;
+    Receipt receipt{saved.ticket,Result::Confirm};
+    (void)sendLibraryPathWriteFeedback(saved.parent,pathWriteResultTag,&receipt,sizeof(receipt));
 }
 
 static void handleLibraryLocalFeedback(uint64_t binding,ymcc::libraryfeedback::Action action) {
@@ -11228,6 +11325,7 @@ static void handleWorkspaceNavigationCompleted(
     g_webviewMainDocumentReady = true;
     g_libraryFeedbackDocument = navigationId;
     g_libraryPlaybackFeedbackTicket = {};
+    g_libraryPathWriteTicket = {};
     if(librarySaveFeedbackParent(ymcc::libraryfeedback::playbackCapability))postWebMessageNoThrow({{"kind","event"},{"event","library-playback-feedback"}});
     if(librarySaveFeedbackParent(ymcc::libraryfeedback::editorSaveCapability))postWebMessageNoThrow({{"kind","event"},{"event","library-editor-save-feedback"}});
     if(librarySaveFeedbackParent(ymcc::libraryfeedback::interactionCapability))postWebMessageNoThrow({{"kind","event"},{"event","library-interaction-feedback"}});
@@ -11312,6 +11410,10 @@ static bool bindWorkspaceWebView(ICoreWebView2Controller* controller) {
                         handleLibrarySaveFeedback(arguments,binding,ymcc::libraryfeedback::Action::ManualScan);
                         return S_OK;
                     }
+                    if(!browserId&&command=="libraryPathWriteFeedback"){
+                        confirmLibraryPathWrite(binding,arguments);
+                        return S_OK;
+                    }
                     if(!browserId&&(command=="libraryPlaybackFeedback"||command=="libraryEditorSaveFeedback"||command=="libraryLaunchFileFeedback"||command=="libraryScanRootRemovalFeedback"||command=="librarySteamCardCommitFeedback")){
                         using ymcc::libraryfeedback::Action;
                         handleLibrarySaveFeedback(arguments,binding,command=="librarySteamCardCommitFeedback"?Action::SteamCardCommit:command=="libraryScanRootRemovalFeedback"?Action::ScanRootRemoval:command=="libraryLaunchFileFeedback"?Action::LaunchFile:
@@ -11319,6 +11421,9 @@ static bool bindWorkspaceWebView(ICoreWebView2Controller* controller) {
                         return S_OK;
                     }
                     id=registerWorkspaceReply(browserId);
+                    if(command=="pickDirectory"||command=="pickExecutable")
+                        beginLibraryPathWritePicker(id,binding,command=="pickDirectory",jsonBoolOr(arguments,"keyFeedback",false));
+                    if(command=="addRoot"||command=="addGame")armLibraryPathWrite(id,binding,command=="addRoot",arguments);
                     beginCommand(id, command, arguments);
                 } catch (const std::exception& error) {
                     if(id)postWebMessageNoThrow({{"kind","response"},{"id",id},{"ok",false},{"error",error.what()}});
@@ -11629,6 +11734,7 @@ static LRESULT CALLBACK windowProcedure(HWND window, UINT message, WPARAM wParam
                                 result->message["steamPreflightDelivery"] = toUtf8(token);
                             }
                         }
+                        annotateLibraryPathWriteReply(result->message);
                         postWebMessageNoThrow(result->message);
                     }
                 }

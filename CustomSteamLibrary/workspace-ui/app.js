@@ -719,6 +719,7 @@ async function cancelActiveTask() {
   if (identitySearchInFlight) return cancelIdentitySearch();
   if (cancelInFlight || busy.classList.contains('hidden')) return;
   libraryScanRootRemovalFeedback = null;
+  retireLibraryPathPicker();
   const owner = busyOwner;
   cancelInFlight = true;
   setBusy(true, '正在取消当前任务', '正在终止隔离 worker，不会删除游戏文件或真实 Steam 数据。', owner);
@@ -2612,6 +2613,10 @@ function handleLibraryGamepadKey(event) {
       void startManualLibraryScan(active, event.acceptFeedback && workspaceFeedbackTarget(active));
       return true;
     }
+    if (event.workspaceAction && active?.matches('#pick-root-button,#pick-game-button')) {
+      void startLibraryPathPicker(active, event.acceptFeedback && workspaceFeedbackTarget(active));
+      return true;
+    }
     if (event.acceptFeedback && active?.matches('.game-card.selection-enabled,#library-dock-select,#page-select-all,#page-invert-selection,button[data-library-density]')) {
       event.selectionTarget = active;
       const prior = workspaceSelectionAction;
@@ -4419,6 +4424,7 @@ async function runBusy(command, title, detail, args = {}, success = '', onSnapsh
   const combinedSteamRemoval = command==='removeGame'&&args.removeSteamShortcut===true;
   const scanRootOperation=command==='addRoot'?'add':command==='removeRoot'?'remove':null;
   let scanRootCommitted=false;
+  let manualGameCommitted=false;
   const current = () => busyOwner === owner && steamActionContextCurrent(context);
   const matches = result => typeof result?.dataRoot !== 'string' || normalizedUiPath(result.dataRoot) === context.dataRoot;
   const present = action => { try { action(); } catch (error) { silentRenderPending = true; reportUiError('busy-command-presentation', error, { command }); } };
@@ -4449,6 +4455,26 @@ async function runBusy(command, title, detail, args = {}, success = '', onSnapsh
       if(current()&&(!matches(result)||result?.readOnly===true))throw new Error('扫描结果不属于当前游戏库。');
       if(current())++silentSteamReconcileRevision;
       onSnapshot=null;
+    }
+    if(command==='addGame'){
+      if(!current())return false;
+      const receipt=result?.manualGameChange;
+      if(typeof result?.dataRoot!=='string'||!result.dataRoot||!admitWorkspaceActionReply(context,result)||
+         normalizedUiPath(receipt?.dataRoot)!==context.dataRoot||normalizedUiPath(result.path)!==normalizedUiPath(args.path)||
+         receipt?.schemaVersion!==1||receipt.operation!=='add'||typeof receipt.changed!=='boolean'||
+         typeof receipt.gameDirectory!=='string'||!receipt.gameDirectory||typeof receipt.executable!=='string'||
+         normalizedUiPath(receipt.executable)!==normalizedUiPath(args.path))
+        throw new Error('无法确认当前游戏库的手动添加结果，请刷新核对。');
+      if(!receipt.changed){showNotice('此游戏及主程序已保存。',false,libraryNotice);return true;}
+      manualGameCommitted=true;
+      ++silentSteamReconcileRevision;
+      if(onSnapshot)present(()=>onSnapshot(result));
+      onSnapshot=null;
+      if(cancelInFlight)throw new Error('TASK_CANCELLED');
+      setBusy(true,'正在更新游戏库',detail,owner);
+      result=await invoke('rescanManualGame');
+      if(current()&&(typeof result?.dataRoot!=='string'||!matches(result)||result?.readOnly===true))throw new Error('扫描结果不属于当前游戏库。');
+      if(current())++silentSteamReconcileRevision;
     }
     if (command === 'commit' && current() && matches(result)) present(() => {
       presentSteamAdd(result, args.selectedGameDirectories || [], context.dataRoot);
@@ -4504,8 +4530,8 @@ async function runBusy(command, title, detail, args = {}, success = '', onSnapsh
   } catch (error) {
     if (!current()) return false;
     const text = error?.message || String(error), cancelled = text.includes('TASK_CANCELLED') || text.includes('ERROR_CANCELLED');
-    if(scanRootCommitted){
-      const written=scanRootOperation==='add'?'扫描目录已保存':'扫描目录已移除';
+    if(scanRootCommitted||manualGameCommitted){
+      const written=manualGameCommitted?'游戏配置已保存':scanRootOperation==='add'?'扫描目录已保存':'扫描目录已移除';
       present(()=>showNotice(`${written}；${cancelled?'重扫已取消':'重扫未完成'}，可手动扫描更新列表。${cancelled?'':'\n'+text}`,true,libraryNotice));
       return false;
     }
@@ -4619,7 +4645,12 @@ $('#manual-game-settings-toggle').addEventListener('click', event => { if(librar
 function retireLibraryPathPicker() {
   if (libraryPathPickerOwner) libraryPathPickerOwner.retired = true;
 }
-async function pickAndAddLibraryPath(target, page, command, addCommand, busyTitle, successMessage) {
+function startLibraryPathPicker(target, feedback) {
+  return target.id==='pick-root-button'
+    ? pickAndAddLibraryPath(target,'sources','pickDirectory','addRoot','正在添加扫描目录','扫描目录已保存。',feedback)
+    : pickAndAddLibraryPath(target,'manual','pickExecutable','addGame','正在手动加入游戏','游戏已加入，自动规则不会覆盖。',feedback);
+}
+async function pickAndAddLibraryPath(target, page, command, addCommand, busyTitle, successMessage, feedback) {
   const available = () => librarySidebarState()?.page === page && !document.hidden && snapshot.readOnly !== true &&
     workspaceInputTarget(target) && !activeWorkspaceModal() && !workspaceDropdownCurrent(openWorkspaceDropdownState);
   if (libraryPathPickerOwner || !available()) return;
@@ -4627,10 +4658,20 @@ async function pickAndAddLibraryPath(target, page, command, addCommand, busyTitl
   libraryPathPickerOwner = owner;
   const current = () => libraryPathPickerOwner === owner && !owner.retired && steamActionContextCurrent(owner.context) && available();
   try {
-    const result = await invoke(command);
+    const keyFeedback=Boolean(feedback&&owner.context.dataRoot&&libraryInteractionFeedbackAvailable&&libraryRenderAllowed());
+    const result = await invoke(command,keyFeedback?{keyFeedback:true}:{});
     if (!current() || result?.cancelled !== false || typeof result.path !== 'string' || !result.path.trim()) return;
     owner.picking = false;
-    return await runBusy(addCommand, busyTitle, result.path, { path: result.path }, successMessage);
+    const pickerFeedbackToken=keyFeedback&&typeof result.pickerFeedbackToken==='string'&&/^[1-9][0-9]{0,19}$/.test(result.pickerFeedbackToken)
+      ? result.pickerFeedbackToken : null;
+    const args=pickerFeedbackToken?{path:result.path,pickerFeedbackToken}:{path:result.path};
+    return await runBusy(addCommand,busyTitle,result.path,args,successMessage,reply=>{
+      if(!pickerFeedbackToken||libraryPathPickerOwner!==owner||owner.retired||cancelInFlight||!libraryRenderAllowed()||
+         activeWorkspaceModal()!==busy||!steamActionContextCurrent(owner.context)||librarySidebarState()?.page!==page||
+         normalizedUiPath(reply.dataRoot)!==owner.context.dataRoot)return;
+      if((addCommand==='addRoot'?reply.scanRootChange:reply.manualGameChange)?.changed===true)
+        libraryInteractionMessage('libraryPathWriteFeedback',{pickerFeedbackToken});
+    });
   } catch (error) { if (current()) showError(error, libraryNotice); }
   finally { if (libraryPathPickerOwner === owner) libraryPathPickerOwner = null; }
 }
@@ -4676,8 +4717,8 @@ async function startManualLibraryScan(target, withFeedback) {
   }
 }
 scanLibraryButton.addEventListener('click', event => startManualLibraryScan(scanLibraryButton,workspaceTouchFeedback(event,scanLibraryButton)));
-$('#pick-root-button').addEventListener('click', event => pickAndAddLibraryPath(event.currentTarget, 'sources', 'pickDirectory', 'addRoot', '正在添加扫描目录', '扫描目录已保存。'));
-$('#pick-game-button').addEventListener('click', event => pickAndAddLibraryPath(event.currentTarget, 'manual', 'pickExecutable', 'addGame', '正在手动加入游戏', '游戏已加入，自动规则不会覆盖。'));
+for(const target of [$('#pick-root-button'),$('#pick-game-button')])
+  target.addEventListener('click',event=>startLibraryPathPicker(target,workspaceTouchFeedback(event,target)));
 const steamAddNotices = [];
 let steamAddNoticeReturnFocus = null;
 function showSteamAddNotice(message, error = false, dataRoot = normalizedUiPath(snapshot.dataRoot), title = error ? '加入 Steam 未完成' : '加入 Steam') {
@@ -5300,10 +5341,14 @@ document.addEventListener('focusin',()=>{
   if(libraryEditorSaveFeedback&&!editorSaveFeedbackCurrent())libraryEditorSaveFeedback=null;
   if(librarySteamCardCommitFeedback&&!steamCardCommitInputCurrent(librarySteamCardCommitFeedback))librarySteamCardCommitFeedback=null;
   if(manualScanFeedback&&activeWorkspaceModal())manualScanFeedback=null;
-  if(libraryPathPickerOwner?.picking&&!libraryPathPickerOwner.retired&&activeWorkspaceModal())retireLibraryPathPicker();
+  if(libraryPathPickerOwner&&!libraryPathPickerOwner.retired){
+    const modal=activeWorkspaceModal();
+    if(modal&&(libraryPathPickerOwner.picking||modal!==busy))retireLibraryPathPicker();
+  }
   if(editLaunchMenu?.busy&&editLaunchMenu.feedback&&activeWorkspaceModal()!==$('#edit-launch-modal'))editLaunchMenu.feedback=null;
 });
 window.addEventListener('blur',()=>{
+  if(libraryPathPickerOwner&&!libraryPathPickerOwner.picking)retireLibraryPathPicker();
   manualScanFeedback=null;
   libraryPlaybackFeedback=null;
   libraryEditorSaveFeedback=null;

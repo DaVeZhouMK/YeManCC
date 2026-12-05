@@ -19,11 +19,12 @@ inline constexpr std::uint32_t localActionTag=0x594D4656;
 inline constexpr std::uint32_t scanRootRemovalBeginTag=0x594D4657, scanRootRemovalResultTag=0x594D4658;
 inline constexpr std::uint32_t steamCardCommitBeginTag=0x594D4659, steamCardCommitResultTag=0x594D465A;
 inline constexpr std::uint32_t manualScanBeginTag=0x594D465B, manualScanResultTag=0x594D465C;
+inline constexpr std::uint32_t pathWriteBeginTag=0x594D465D, pathWriteArmTag=0x594D465E, pathWriteResultTag=0x594D465F;
 inline constexpr std::uint64_t lifetimeMs=450;
 inline constexpr std::uint64_t playbackLifetimeMs=5000;
-enum class Action : std::uint32_t { None, Left, Right, Up, Down, Accept, Back, Previous, Next, Edit, Playback, EditorSave, LaunchFile, ManagementPage, ScanRootRemoval, SteamCardCommit, CardSelection, ManualScan };
+enum class Action : std::uint32_t { None, Left, Right, Up, Down, Accept, Back, Previous, Next, Edit, Playback, EditorSave, LaunchFile, ManagementPage, ScanRootRemoval, SteamCardCommit, CardSelection, ManualScan, PathWrite };
 inline constexpr std::uint64_t receiptLifetime(Action deferred) noexcept {
-    return deferred==Action::None?lifetimeMs:deferred==Action::SteamCardCommit?30000:playbackLifetimeMs;
+    return deferred==Action::None?lifetimeMs:(deferred==Action::SteamCardCommit||deferred==Action::PathWrite)?30000:playbackLifetimeMs;
 }
 enum class Result : std::uint32_t { Silent, Move, Section, Open, Close, Confirm };
 struct Request { std::uint64_t id{}; Action action{}; std::uint32_t reserved{}; };
@@ -40,7 +41,7 @@ inline constexpr Action action(std::wstring_view text) noexcept {
     return Action::None;
 }
 inline constexpr std::wstring_view cue(Action a,Result result) noexcept {
-    if(a==Action::Playback||a==Action::EditorSave||a==Action::LaunchFile||a==Action::ScanRootRemoval||a==Action::SteamCardCommit||a==Action::ManualScan)return result==Result::Confirm?L"DefaultOk":L"";
+    if(a==Action::Playback||a==Action::EditorSave||a==Action::LaunchFile||a==Action::ScanRootRemoval||a==Action::SteamCardCommit||a==Action::ManualScan||a==Action::PathWrite)return result==Result::Confirm?L"DefaultOk":L"";
     if(a==Action::ManagementPage)return result==Result::Section?L"InnerTabs":L"";
     if(a==Action::CardSelection)return result==Result::Confirm?L"DefaultOk":L"";
     if(a>=Action::Left&&a<=Action::Down)return result==Result::Move?L"BasicNav":L"";
@@ -76,7 +77,7 @@ struct Accepted { std::wstring_view cue; sleeppower::SharedPowerV1 power; };
 
 // Bounded receipt window; expiration is checked only on input/result, never by a timer.
 class Pending {
-    struct Slot { Request request; Scope scope; std::uint64_t issued{}; };
+    struct Slot { Request request; Scope scope; std::uint64_t issued{}; bool armed{}; };
     std::mutex lock_;
     std::array<Slot,8> slots_{};
     std::uint64_t last_{};
@@ -89,13 +90,27 @@ public:
         std::lock_guard guard(lock_);
         if(++last_==0)++last_;
         const Request request{last_,value};
-        slots_[last_%slots_.size()]={request,scope,now};
+        slots_[last_%slots_.size()]={request,scope,now,value!=Action::PathWrite};
         return request;
     }
     void discard(std::uint64_t id) {
         std::lock_guard guard(lock_);
         auto& slot=slots_[id%slots_.size()];
         if(slot.request.id==id)slot.request={};
+    }
+    bool armOwnedPicker(const Request& request,const Scope& live,std::uint64_t now) {
+        if(deferred_!=Action::PathWrite||request.action!=deferred_||!request.id||request.reserved||!live.focusEpoch)return false;
+        std::lock_guard guard(lock_);
+        auto& slot=slots_[request.id%slots_.size()];
+        if(slot.request.id!=request.id||slot.scope.child!=live.child||slot.scope.pid!=live.pid||slot.armed)return false;
+        // The owned dialog changes foreground focus, but cannot renew power or policy.
+        if(now<slot.issued||slot.scope.policy!=live.policy||!sleeppower::samePowerRevocation(slot.scope.power,live.power)){
+            slot.request={};return false;
+        }
+        slot.scope.focusEpoch=live.focusEpoch;
+        slot.issued=now;
+        slot.armed=true;
+        return true;
     }
     Accepted take(const Receipt& receipt,const Scope& live,std::uint64_t now) {
         if(!receipt.id||receipt.reserved)return {};
@@ -104,7 +119,7 @@ public:
         if(slot.request.id!=receipt.id||slot.scope.child!=live.child||slot.scope.pid!=live.pid)return {};
         const auto request=slot.request;
         slot.request={};
-        if(now<slot.issued||now-slot.issued>receiptLifetime(deferred_)||slot.scope.policy!=live.policy||slot.scope.focusEpoch!=live.focusEpoch||
+        if(!slot.armed||now<slot.issued||now-slot.issued>receiptLifetime(deferred_)||slot.scope.policy!=live.policy||slot.scope.focusEpoch!=live.focusEpoch||
             !sleeppower::samePowerRevocation(slot.scope.power,live.power))return {};
         const auto selected=cue(request.action,receipt.result);
         return selected.empty()?Accepted{}:Accepted{selected,slot.scope.power};

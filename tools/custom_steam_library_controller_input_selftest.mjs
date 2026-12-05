@@ -55,7 +55,15 @@ const mock = `
       window.fixtureCalls.push(structuredClone(request));
       if(request.id===0)return;
       let result = structuredClone(window.fixtureSnapshot);
-      if(['pickDirectory','pickExecutable'].includes(request.command)&&window.fixturePickerReply)result=structuredClone(window.fixturePickerReply);
+      if(['pickDirectory','pickExecutable'].includes(request.command)&&window.fixturePickerReply){
+        result=structuredClone(window.fixturePickerReply);
+        if(request.arguments.keyFeedback&&result.cancelled===false&&!window.fixtureMutePicker)result.pickerFeedbackToken=String(request.id);
+      }
+      if(request.command==='addGame'){
+        const {path}=request.arguments,dataRoot=window.fixtureSnapshot.dataRoot;
+        result={dataRoot,path,manualGameChange:{schemaVersion:1,operation:'add',dataRoot,gameDirectory:path.slice(0,path.lastIndexOf('/')),executable:path,changed:true}};
+        if(window.fixtureManualGameChange)Object.assign(result.manualGameChange,window.fixtureManualGameChange);
+      }
       if(request.command==='scan'&&window.fixtureManualScanReply)Object.assign(result,structuredClone(window.fixtureManualScanReply));
       if(['addRoot','removeRoot'].includes(request.command)&&!window.fixtureFailures[request.command]) {
         const {path}=request.arguments, config=window.fixtureSnapshot.config;
@@ -89,6 +97,7 @@ const mock = `
       if(['removeRoot','rescanChangedRoots'].includes(request.command)&&window.fixtureHoldScanRoot===request.command){window.fixtureReleaseScanRoot=complete;return;}
       if(request.command==='scan'&&window.fixtureHoldManualScan){window.fixtureReleaseManualScan=complete;return;}
       if(['pickDirectory','pickExecutable'].includes(request.command)&&window.fixtureHoldPicker){window.fixtureReleasePicker=complete;return;}
+      if(['addRoot','addGame'].includes(request.command)&&window.fixtureHoldPickerWrite){window.fixtureReleasePickerWrite=complete;return;}
       if(request.command==='plan'&&window.fixtureHoldPlan){(window.fixturePlanReleases||=[]).push(complete);return;}
       if(request.command==='commit'&&window.fixtureHoldCommit){(window.fixtureCommitReleases||=[]).push(complete);return;}
       if(request.command==='refreshSteamArtwork'&&window.fixtureHoldArtworkRepair){window.fixtureReleaseArtworkRepair=complete;return;}
@@ -1368,6 +1377,7 @@ try {
   }
   if(!selectedSidebarCases||libraryPickerCases.some(name=>selectedSidebarCases.includes(name))){
     await command('Emulation.setFocusEmulationEnabled',{enabled:true});
+    await command('Emulation.setTouchEmulationEnabled',{enabled:true,maxTouchPoints:1});
     for(const name of libraryPickerCases){
       if(selectedSidebarCases&&!selectedSidebarCases.includes(name))continue;
       const height=Number(name.split('-').at(-1)), sources=name.includes('-sources-');
@@ -1384,7 +1394,10 @@ try {
           const stage=async(reply={cancelled:false,path})=>{
             fixtureSnapshot.dataRoot='G:/Fixture/Picker';fixtureSnapshot.config.roots=['G:/Fixture/Games'];
             applyLibrarySnapshot(structuredClone(fixtureSnapshot));librarySidebarPage(page);await frames();
+            fixtureEmit({kind:'event',event:'library-interaction-feedback'});
             fixtureCalls.length=0;fixtureFailures={};window.fixturePickerReply=reply;window.fixtureHoldPicker=true;window.fixtureReleasePicker=null;
+            window.fixtureHoldPickerWrite=false;window.fixtureReleasePickerWrite=null;window.fixtureMutePicker=false;
+            window.fixtureManualGameChange=null;window.fixtureScanRootReply=null;
           };
           const open=()=>{
             check(document.activeElement===button,'Wrong picker entry focus');
@@ -1407,11 +1420,40 @@ try {
           window.dispatchEvent(new Event('blur'));window.dispatchEvent(new Event('focus'));
           await release();check(count(save)===1,'An owned picker focus round trip lost a valid selection');
           check(fixtureCalls.find(call=>call.command===save).arguments.path===path,'A different path was submitted');
-          if(page==='sources')check(count('rescanChangedRoots')===1,'Accepted directory did not start its original rescan');
+          const cue='libraryPathWriteFeedback',scan=page==='sources'?'rescanChangedRoots':'rescanManualGame';
+          check(count(scan)===1&&count(cue)===1&&fixtureCalls.findIndex(call=>call.command===cue)<fixtureCalls.findIndex(call=>call.command===scan),'Exactly one write confirmation must precede refresh');
+          await stage();if(page==='sources')fixtureSnapshot.config.roots.push(path);else window.fixtureManualGameChange={changed:false};
+          open();await release();check(count(save)===1&&!count(cue)&&!count(scan),'Duplicate write emitted a cue or scan');
+          await stage();open();fixtureFailures[save]='fixture write denied';await release();check(!count(cue)&&!count(scan),'Failed write emitted a cue or scan');
+          await stage();open();if(page==='sources')window.fixtureScanRootReply={dataRoot:'G:/Fixture/Wrong'};
+          else window.fixtureManualGameChange={dataRoot:'G:/Fixture/Wrong'};
+          await release();check(!count(cue)&&!count(scan),'Foreign write receipt emitted a cue or scan');
+          if(page==='manual'){
+            await stage();window.fixtureManualGameChange={executable:'G:/Fixture/Games/Chosen/Other.exe'};
+            open();await release();check(count(save)===1&&!count(cue)&&!count(scan),'Another executable confirmed the selected game');
+          }
+          await stage();window.fixtureHoldPickerWrite=true;open();fixtureReleasePicker();
+          await waitFor(()=>fixtureReleasePickerWrite);await cancelActiveTask();fixtureReleasePickerWrite();
+          await waitFor(()=>!libraryPathPickerOwner);check(count(save)===1&&!count(cue)&&!count(scan),'Cancelled in-flight write confirmed or started a refresh');
+          await stage();window.fixtureHoldPickerWrite=true;open();fixtureReleasePicker();
+          await waitFor(()=>fixtureReleasePickerWrite);window.dispatchEvent(new Event('blur'));fixtureReleasePickerWrite();
+          await waitFor(()=>!libraryPathPickerOwner);check(count(save)===1&&count(scan)===1&&!count(cue),'Focus loss revived a write confirmation or cancelled the business');
+          await stage();window.fixtureMutePicker=true;open();await release();check(count(save)===1&&!count(cue),'Denied audio grant changed the write or produced sound');
+          await stage();button.click();await release();check(count(save)===1&&!count(cue),'Program click borrowed sound authority');
+          await stage();open();fixtureFailures[scan]='fixture scan failed';await release();
+          check(count(cue)===1&&toastNotice.textContent.includes('重扫未完成'),'Scan failure hid a durable write or replayed confirmation');
+          await stage();window.libraryPickerTouchPoint=()=>{const r=button.getBoundingClientRect();return{x:r.x+r.width/2,y:r.y+r.height/2};};
+          window.finishLibraryPickerTouch=async()=>{check(count(pick)===1,'Trusted touch did not open the picker');await release();check(count(cue)===1,'Trusted touch did not confirm the write once');};
         }
-        delete window.fixturePickerReply;delete window.fixtureHoldPicker;delete window.fixtureReleasePicker;
-      `);
+      `,async()=>{
+        const point=await evaluate('libraryPickerTouchPoint()');
+        await command('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[point]});
+        await command('Input.dispatchTouchEvent',{type:'touchEnd',touchPoints:[]});
+        await evaluate('finishLibraryPickerTouch()');
+        await evaluate('delete window.fixturePickerReply;delete window.fixtureHoldPicker;delete window.fixtureReleasePicker;delete window.fixtureHoldPickerWrite;delete window.fixtureReleasePickerWrite;delete window.fixtureMutePicker;delete window.fixtureManualGameChange;delete window.libraryPickerTouchPoint;delete window.finishLibraryPickerTouch;');
+      });
     }
+    await command('Emulation.setTouchEmulationEnabled',{enabled:false});
     await command('Emulation.setFocusEmulationEnabled',{enabled:false});
   }
   if(!selectedSidebarCases||scanRootCases.some(name=>selectedSidebarCases.includes(name))){

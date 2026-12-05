@@ -63145,6 +63145,7 @@ static ymcc::libraryfeedback::Pending g_libraryEditorSaveFeedback(ymcc::libraryf
 static ymcc::libraryfeedback::Pending g_libraryLaunchFileFeedback(ymcc::libraryfeedback::Action::LaunchFile);
 static ymcc::libraryfeedback::Pending g_libraryScanRootRemovalFeedback(ymcc::libraryfeedback::Action::ScanRootRemoval);
 static ymcc::libraryfeedback::Pending g_libraryManualScanFeedback(ymcc::libraryfeedback::Action::ManualScan);
+static ymcc::libraryfeedback::Pending g_libraryPathWriteFeedback(ymcc::libraryfeedback::Action::PathWrite);
 static ymcc::libraryfeedback::Pending g_librarySteamCardCommitFeedback(ymcc::libraryfeedback::Action::SteamCardCommit);
 static std::atomic<std::uint64_t> g_libraryFeedbackPolicy{1};
 
@@ -110492,6 +110493,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
                   data->dwData==ymcc::libraryfeedback::launchFileResultTag||data->dwData==ymcc::libraryfeedback::localActionTag||
                   data->dwData==ymcc::libraryfeedback::scanRootRemovalBeginTag||data->dwData==ymcc::libraryfeedback::scanRootRemovalResultTag||
                   data->dwData==ymcc::libraryfeedback::manualScanBeginTag||data->dwData==ymcc::libraryfeedback::manualScanResultTag||
+                  data->dwData==ymcc::libraryfeedback::pathWriteBeginTag||data->dwData==ymcc::libraryfeedback::pathWriteArmTag||data->dwData==ymcc::libraryfeedback::pathWriteResultTag||
                   data->dwData==ymcc::libraryfeedback::steamCardCommitBeginTag||data->dwData==ymcc::libraryfeedback::steamCardCommitResultTag)){
             using namespace ymcc::libraryfeedback;
             const HWND child=reinterpret_cast<HWND>(w);
@@ -110500,10 +110502,12 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             const bool scanRootRemoval=data->dwData==scanRootRemovalBeginTag||data->dwData==scanRootRemovalResultTag;
             const bool steamCardCommit=data->dwData==steamCardCommitBeginTag||data->dwData==steamCardCommitResultTag;
             const bool manualScan=data->dwData==manualScanBeginTag||data->dwData==manualScanResultTag;
+            const bool pathWrite=data->dwData==pathWriteBeginTag||data->dwData==pathWriteResultTag;
+            const bool pathWriteArm=data->dwData==pathWriteArmTag;
             const bool begin=data->dwData==playbackBeginTag||data->dwData==editorSaveBeginTag||data->dwData==launchFileBeginTag||data->dwData==scanRootRemovalBeginTag||data->dwData==steamCardCommitBeginTag||data->dwData==manualScanBeginTag;
             const bool local=data->dwData==localActionTag;
             if(h!=g_hwnd||!child||g_exitRequested.load(std::memory_order_acquire)||
-                data->cbData!=(begin||local?sizeof(Request):sizeof(Receipt))||!data->lpData||
+                data->cbData!=(begin||local||pathWriteArm||data->dwData==pathWriteBeginTag?sizeof(Request):sizeof(Receipt))||!data->lpData||
                 !g_keyFeedbackSoundEnabled.load(std::memory_order_acquire)||GetForegroundWindow()!=child||
                 !IsWindowVisible(child)||IsIconic(child)||!GetPropW(child,ymcc::libraryfeedback::capability)||
                 customSteamLibraryWindowProperty(child,kCustomSteamLibraryInputOwnerProperty)!=kCustomSteamLibraryParentInputOwnerMarker||
@@ -110518,6 +110522,14 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
                 keyFeedbackOwner().request(accepted.cue,accepted.power,{scope.child,pid,ymcc::keyfeedback::foregroundWindowEpochCurrent,scope.focusEpoch});
                 return TRUE;
             };
+            if(pathWriteArm||data->dwData==pathWriteBeginTag){
+                Request request{};
+                std::memcpy(&request,data->lpData,sizeof(request));
+                if(request.reserved||request.action!=Action::PathWrite||!customSteamLibraryProcessMatches(child))return FALSE;
+                if(pathWriteArm)return g_libraryPathWriteFeedback.armOwnedPicker(request,scope,GetTickCount64());
+                if(request.id)return FALSE;
+                return static_cast<LRESULT>(g_libraryPathWriteFeedback.issue(request.action,scope,GetTickCount64()).id);
+            }
             if(local){
                 Request request;
                 std::memcpy(&request,data->lpData,sizeof(request));
@@ -110535,6 +110547,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             }
             Receipt receipt;
             std::memcpy(&receipt,data->lpData,sizeof(receipt));
+            if(pathWrite)return enqueue(g_libraryPathWriteFeedback.take(receipt,scope,GetTickCount64()));
             auto& tracker=manualScan?g_libraryManualScanFeedback:steamCardCommit?g_librarySteamCardCommitFeedback:scanRootRemoval?g_libraryScanRootRemovalFeedback:launchFile?g_libraryLaunchFileFeedback:editorSave?g_libraryEditorSaveFeedback:data->dwData==playbackResultTag?g_libraryPlaybackFeedback:g_libraryKeyFeedback;
             return enqueue(tracker.take(receipt,scope,GetTickCount64()));
         }

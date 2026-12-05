@@ -293,9 +293,63 @@ int child(const fs::path& root,DWORD parent) {
     begin(23,Action::ManualScan);finish(23,Action::ManualScan); // suspend serial changed
     begin(24,Action::ManualScan);finish(24,Action::ManualScan); // sound policy changed
     begin(25,Action::ManualScan);load();post(25,true,Action::ManualScan);
+    const auto pathBinding=g_webviewBindingEpoch.load();
+    const auto pickedPath=toUtf8((root/L"Selected").wstring());
+    const auto writeArguments=[&](uint64_t id){return json{{"path",pickedPath},{"pickerFeedbackToken",std::to_string(id)}};};
+    const auto pathPick=[&](uint64_t id,bool directory){
+        beginLibraryPathWritePicker(id,pathBinding,directory,true);
+        check(g_libraryPathWriteTicket.ticket!=0,"path picker grant missing");
+        windowProcedure(window,WM_ACTIVATE,WA_INACTIVE,0);fixtureForeground=nullptr;
+        windowProcedure(window,WM_ACTIVATE,WA_ACTIVE,0);fixtureForeground=window;
+        json reply={{"id",id},{"ok",true},{"result",{{"cancelled",false},{"path",pickedPath}}}};
+        annotateLibraryPathWriteReply(reply);
+        check(reply["result"]["pickerFeedbackToken"]==std::to_string(id),"Owned picker result did not carry its native token");
+    };
+    const auto pathWritten=[&](uint64_t id,bool directory,bool changed){
+        json reply={{"id",id+100},{"ok",true},{"result",{{"path",pickedPath},
+            {directory?"scanRootChange":"manualGameChange",{{"operation","add"},{"path",pickedPath},{"changed",changed}}}}}};
+        annotateLibraryPathWriteReply(reply);
+        confirmLibraryPathWrite(pathBinding,writeArguments(id));
+        confirmLibraryPathWrite(pathBinding,writeArguments(id));
+    };
+    pathPick(81,true);
+    armLibraryPathWrite(181,pathBinding,false,writeArguments(81));
+    armLibraryPathWrite(181,pathBinding,true,writeArguments(80));
+    auto wrongPath=writeArguments(81);wrongPath["path"]="different";
+    armLibraryPathWrite(181,pathBinding,true,wrongPath);
+    check(!g_libraryPathWriteTicket.writeReply,"Wrong family, token, or path armed a picker");
+    armLibraryPathWrite(181,pathBinding,true,writeArguments(81));
+    confirmLibraryPathWrite(pathBinding,writeArguments(81)); // no result yet
+    pathWritten(81,true,true);
+    pathPick(82,false);armLibraryPathWrite(182,pathBinding,false,writeArguments(82));
+    check(!g_libraryPathWriteTicket.ticket,"Sleep during picker was allowed to arm");
+    pathPick(83,false);armLibraryPathWrite(183,pathBinding,false,writeArguments(83));
+    check(!g_libraryPathWriteTicket.ticket,"Sound policy change during picker was allowed to arm");
+    pathPick(84,false);armLibraryPathWrite(184,pathBinding,false,writeArguments(84));pathWritten(84,false,true);
+    pathPick(85,true);armLibraryPathWrite(185,pathBinding,true,writeArguments(85));pathWritten(85,true,false);
+    pathPick(86,false);armLibraryPathWrite(186,pathBinding,false,writeArguments(86));pathWritten(86,false,true); // power changes after arm
+    pathPick(87,true);armLibraryPathWrite(187,pathBinding,true,writeArguments(87));
+    windowProcedure(window,WM_ACTIVATE,WA_INACTIVE,0);windowProcedure(window,WM_ACTIVATE,WA_ACTIVE,0);
+    pathWritten(87,true,true);
     check(!hostDataRootReadiness().ready&&!startLibraryPipeline(true),"unready root started manual scan");
     checkEditorWrites(root);
     check(hostDataRootReadiness().ready,"expected isolated root to be ready");
+    {
+        const auto directory=root/L"CaseGame", executable=directory/L"Game.exe";
+        const json receipt={{"schemaVersion",1},{"operation","add"},{"dataRoot",toUtf8(g_dataRoot.wstring())},
+            {"gameDirectory",toUtf8(directory.wstring())},{"executable",toUtf8(executable.wstring())},{"changed",true}};
+        ProcessResult worker{};worker.exitCode=0;
+        const auto encode=[](const json& value){return "LIBRARY_GAME_CHANGE_JSON: "+value.dump()+"\r\n";};
+        worker.output=encode(receipt);
+        check(readManualGameChange(worker,directory,executable)==receipt,"Expected Worker receipt not admitted");
+        json different=receipt;different["executable"]=toUtf8((directory/L"Other.exe").wstring());
+        auto malformed=receipt;malformed["changed"]="true";
+        for(const auto& text:{encode(different),encode(malformed),encode(receipt)+encode(receipt),std::string("LIBRARY_GAME_DIRECTORY_SAVED: old marker\n")}){
+            worker.output=text;
+            bool rejected=false;try{readManualGameChange(worker,directory,executable);}catch(const std::runtime_error&){rejected=true;}
+            check(rejected,"Mismatched or weak Worker receipt admitted");
+        }
+    }
     g_libraryPipelineRunning=true; // do not start a real worker in this fixture
     const auto scan=executeWorkspaceCommand("scan",json::object());
     check(g_libraryPipelineRunning&&scan.at("dataRoot")==toUtf8(g_dataRoot.wstring())&&
@@ -318,6 +372,7 @@ Pending launchGrants(Action::LaunchFile);
 Pending scanRootGrants(Action::ScanRootRemoval);
 Pending steamCardGrants(Action::SteamCardCommit);
 Pending manualScanGrants(Action::ManualScan);
+Pending pathWriteGrants(Action::PathWrite);
 std::vector<uint64_t> reached,accepted;
 std::vector<uint64_t> editorReached,editorAccepted;
 std::vector<uint64_t> launchReached,launchAccepted;
@@ -331,6 +386,8 @@ uint64_t launchStarts{}, managementResults{}, selectionResults{};
 uint64_t scanRootStarts{};
 uint64_t steamCardStarts{};
 uint64_t manualScanStarts{};
+uint64_t pathWriteStarts{};
+std::vector<uint64_t> pathWriteArmed,pathWriteReached,pathWriteAccepted;
 std::uintptr_t preReentryEpoch{};
 bool parentRetiredReenteredReceipt{};
 Scope parentScope{};
@@ -343,6 +400,27 @@ LRESULT CALLBACK receive(HWND window,UINT msg,WPARAM w,LPARAM l) {
     if(pid!=childPid||!data||!data->lpData)return FALSE;
     parentScope.focusEpoch=ymcc::keyfeedback::windowEpoch(source);
     if(!parentScope.focusEpoch)return FALSE;
+    if((data->dwData==pathWriteBeginTag||data->dwData==pathWriteArmTag)&&data->cbData==sizeof(Request)){
+        Request request{};std::memcpy(&request,data->lpData,sizeof(request));
+        if(request.reserved||request.action!=Action::PathWrite)return FALSE;
+        parentScope.child=reinterpret_cast<uintptr_t>(source);parentScope.pid=pid;
+        if(data->dwData==pathWriteArmTag){
+            if(!pathWriteGrants.armOwnedPicker(request,parentScope,GetTickCount64()))return FALSE;
+            pathWriteArmed.push_back(request.id);
+            if(request.id==6)++parentScope.power.suspendSerial;
+            return TRUE;
+        }
+        if(request.id)return FALSE;
+        const auto grant=pathWriteGrants.issue(request.action,parentScope,GetTickCount64());
+        if(++pathWriteStarts==2)++parentScope.power.suspendSerial;
+        if(pathWriteStarts==3)++parentScope.policy;
+        return static_cast<LRESULT>(grant.id);
+    }
+    if(data->dwData==pathWriteResultTag&&data->cbData==sizeof(Receipt)&&reinterpret_cast<uintptr_t>(source)==parentScope.child){
+        Receipt receipt{};std::memcpy(&receipt,data->lpData,sizeof(receipt));pathWriteReached.push_back(receipt.id);
+        if(pathWriteGrants.take(receipt,parentScope,GetTickCount64()).cue!=L"DefaultOk")return FALSE;
+        pathWriteAccepted.push_back(receipt.id);return TRUE;
+    }
     if(data->dwData==testReenteredTag&&data->cbData==sizeof(Receipt)){
         Receipt receipt{};std::memcpy(&receipt,data->lpData,sizeof(receipt));
         parentRetiredReenteredReceipt=preReentryEpoch&&parentScope.focusEpoch!=preReentryEpoch&&
@@ -456,7 +534,8 @@ int parent(const fs::path& root) {
         {"launchStarts",launchStarts},{"launchReached",launchReached},{"launchAccepted",launchAccepted},{"managementResults",managementResults},{"selectionResults",selectionResults},
         {"scanRootStarts",scanRootStarts},{"scanRootReached",scanRootReached},{"scanRootAccepted",scanRootAccepted},
         {"steamCardStarts",steamCardStarts},{"steamCardReached",steamCardReached},{"steamCardAccepted",steamCardAccepted},
-        {"manualScanStarts",manualScanStarts},{"manualScanReached",manualScanReached},{"manualScanAccepted",manualScanAccepted}}.dump()<<'\n';
+        {"manualScanStarts",manualScanStarts},{"manualScanReached",manualScanReached},{"manualScanAccepted",manualScanAccepted},
+        {"pathWriteStarts",pathWriteStarts},{"pathWriteArmed",pathWriteArmed},{"pathWriteReached",pathWriteReached},{"pathWriteAccepted",pathWriteAccepted}}.dump()<<'\n';
     check(exit==0,"child failed; see child-failure.txt");
     check(parentRetiredReenteredReceipt,"parent missed same-HWND focus epoch change");
     check(starts==6&&reached==std::vector<uint64_t>{1,3,4,6}&&accepted==std::vector<uint64_t>{1,6},"unexpected wire receipt sequence");
@@ -470,6 +549,8 @@ int parent(const fs::path& root) {
     check(steamCardStarts==4&&steamCardReached==std::vector<uint64_t>{1,2,3}&&steamCardAccepted==std::vector<uint64_t>{1},"invalid Steam card feedback sequence");
     check(manualScanStarts==4&&manualScanReached==std::vector<uint64_t>{1,2,3}&&manualScanAccepted==std::vector<uint64_t>{1}&&
         localCue(Action::ManualScan).empty(),"invalid manual scan feedback sequence");
+    check(pathWriteStarts==7&&pathWriteArmed==std::vector<uint64_t>{1,4,5,6,7}&&pathWriteReached==std::vector<uint64_t>{1,4,6}&&
+        pathWriteAccepted==std::vector<uint64_t>{1,4}&&localCue(Action::PathWrite).empty(),"Invalid path write feedback sequence");
     DestroyWindow(window);
     until([&]{JOBOBJECT_BASIC_ACCOUNTING_INFORMATION stats{};return QueryInformationJobObject(job.value,JobObjectBasicAccountingInformation,&stats,sizeof(stats),nullptr)&&!stats.ActiveProcesses;},"fixture left a WebView process",10000);
     std::cout<<"PLAYBACK_FEEDBACK_NATIVE_WIRE_OK\n";
