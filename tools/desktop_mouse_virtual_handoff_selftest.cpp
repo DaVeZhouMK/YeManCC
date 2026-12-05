@@ -637,6 +637,93 @@ static bool until(auto test){
     while(std::chrono::steady_clock::now()<deadline){if(test())return true;std::this_thread::sleep_for(std::chrono::milliseconds(2));}
     return false;
 }
+static void testUnselectedLeaseReturn(){
+    using R=NativeDesktopMouseRequest;
+    const auto initialQueued=queued,initialReads=configReads,initialWakes=desktopProofWakes;
+    const auto initialEdge=g_msiNativeForegroundEdge.load();
+    afterNativeReturn=queuePhysicalReturn;
+    for(const bool claimed:{true,false}){
+        auto request=std::make_shared<R>();request->input=claimed?R::kOutputClaimed:0;
+        request->visibilityStarted=claimed;
+        g_nativeDesktopMouseRequest=request;g_nativeDesktopMouseRefreshed=claimed?request:nullptr;
+        auto& lease=g_msiNativeForegroundLease;lease={};lease.active=claimed;lease.desktopMouse=claimed?request:nullptr;
+        lease.owned={L"HID",L"XUSB"};observedConfig.hidden=claimed?
+            std::vector<std::wstring>{L"HID",L"XUSB",L"FOREIGN"}:std::vector<std::wstring>{L"FOREIGN"};
+        g_msiNativeForegroundCyclePending=claimed;lateActions.clear();refreshedTargets.clear();
+        failUp=ymccEmitting=ymccHeld=claimed;
+        g_desktopMouseBackendSelected=true;
+        const auto before=observedReturns.load(),beforeQueue=queued;
+        std::atomic<bool> observed{false},switchedRead{false},returnedBeforeRead{false};
+        Runtime worker;
+        Deps deps;
+        deps.desktopSample=[] {desktopMouseRetireUnselectedLease();};
+        deps.observe=[&]{
+            Context c;c.window=1;c.pid=2;c.foregroundPending=c.powerReady=true;
+            if(!g_desktopMouseBackendSelected.load()){
+                returnedBeforeRead=!g_nativeDesktopMouseRequest.load()&&!ymccEmitting;
+                switchedRead=true;
+            }
+            observed=true;
+            return c;
+        };
+        worker.start(std::move(deps),Mode::Auto);
+        const bool sawInitial=until([&]{return observed.load();});
+        need(sawInitial&&g_nativeDesktopMouseRequest.load()==request,"selected YMCC keeps its request");
+        {
+            // A sample can wake before the settings operation has released the provider lock.
+            std::lock_guard lock(g_mouseModeMx);
+            g_desktopMouseBackendSelected=false;
+            worker.desktopSampleReady();
+        }
+        // The same post-selection policy wake used by the real backend switch.
+        worker.wake();
+        const bool sawSwitch=until([&]{return switchedRead.load();});
+        worker.stop();
+        need(sawSwitch&&returnedBeforeRead,"pending JoyXoff foreground does not hold the previous YMCC isolation request");
+        need(queued==beforeQueue+1&&observedReturns==before+1&&!returnedWhileEmitting&&request->input==-1,
+            "switch queues the exact old request once and only after closing emulation");
+        need(ymccHeld==claimed,"switch does not report that the pending synthetic Up succeeded");
+        need(!desktopMouseRetireUnselectedLease()&&queued==beforeQueue+1,"another policy wake does not duplicate the return");
+        if(claimed){
+            need(!applyPhysicalReturn("provider switch")&&lease.configurationReturned&&
+                observedConfig.hidden==std::vector<std::wstring>{L"FOREIGN"}&&
+                lateActions==std::vector<std::string>({"unhide:HID","unhide:XUSB"}),
+                "existing isolation owner returns both owned interfaces without touching unrelated visibility");
+        }
+    }
+    enum class Owner { Steam, Virtual, LegacyReader, Successor, Reselected };
+    for(const auto owner:{Owner::Steam,Owner::Virtual,Owner::LegacyReader,Owner::Successor,Owner::Reselected}){
+        auto request=std::make_shared<R>();request->input=R::kOutputClaimed;
+        if(owner==Owner::LegacyReader)request->reader=L"legacy";
+        const auto successor=std::make_shared<R>();
+        g_nativeDesktopMouseRequest=request;
+        steamDeckBlocked=owner==Owner::Steam;
+        if(owner==Owner::Virtual)g_desktopMouseTakeover.setOwned(true);
+        if(owner==Owner::Successor)afterDisarm=+[]{g_nativeDesktopMouseRequest=std::make_shared<R>();};
+        if(owner==Owner::Reselected)afterDisarm=+[]{g_desktopMouseBackendSelected=true;};
+        const auto before=observedReturns.load();
+        const bool disarmed=desktopMouseRetireUnselectedLease();
+        const auto current=g_nativeDesktopMouseRequest.load();
+        need(disarmed==(owner==Owner::Successor||owner==Owner::Reselected)&&observedReturns==before&&
+            request->input==R::kOutputClaimed&&current&&(current!=request)==(owner==Owner::Successor),
+            "unselected cleanup cannot return a different request or steal another owner's cleanup");
+        afterDisarm=nullptr;steamDeckBlocked=false;g_desktopMouseTakeover.setOwned(false);g_desktopMouseBackendSelected=false;
+    }
+    auto request=std::make_shared<R>();g_nativeDesktopMouseRequest=request;
+    {
+        std::lock_guard lock(g_mouseModeMx);
+        bool skipped=false;
+        std::thread sample([&]{skipped=!desktopMouseRetireUnselectedLease();});
+        sample.join();
+        need(skipped&&g_nativeDesktopMouseRequest.load()==request,"sample does not wait on the provider operation lock");
+        const auto retired=desktopMouseRetireUnselectedLeaseLocked();
+        need(retired.value_or(false)&&!g_nativeDesktopMouseRequest.load(),"apply's locked fallback retires the claim after a busy sample");
+    }
+    afterNativeReturn=nullptr;queued=initialQueued;ymccHeld=failUp=false;
+    configReads=initialReads;desktopProofWakes=initialWakes;g_msiNativeForegroundEdge=initialEdge;
+    g_nativeDesktopMouseRequest={};g_nativeDesktopMouseRefreshed={};g_msiNativeForegroundLease={};g_msiNativeForegroundCyclePending=false;
+    observedConfig={};lateActions.clear();
+}
 namespace mousePresentationFixture {
 using HWND=int;
 static std::atomic<bool> visible{false},g_desktopMouseBackendSelected{false};
@@ -1792,6 +1879,7 @@ int main(){try{
     testJoyUnknownReadbackDuringPendingFocus(false);testJoyUnknownReadbackDuringPendingFocus(true);
     testNativeStopReturnsWithPendingUp();
     testQueuedPhysicalReturnWithPendingUp();
+    testUnselectedLeaseReturn();
     testStaleEnableReturnsWithPendingUp();
     for(bool up:{true,false})for(bool joy:{false,true})testPostApplyFocusReturn(up,joy);
     testFallbackReturnBoundaries();

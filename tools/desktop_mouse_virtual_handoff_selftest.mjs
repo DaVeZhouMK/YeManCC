@@ -12,6 +12,7 @@ const sampler=fs.readFileSync(process.argv[3]??path.join(root,'native/main.cpp')
 const requestGuard=fs.readFileSync(process.argv[4]??path.join(root,'native/main.cpp'),'utf8');
 const consumer=['ascii_lower','inputHostLifecycleWorkIsCleanup','inputHostDeferForDesktopMouse',
   'inputHostDesktopMouseStopped','mousePolicyRelease','desktopMouseStopAndReturn','focusLightFallbackMatches',
+  'desktopMouseRetireUnselectedLeaseLocked','desktopMouseRetireUnselectedLease',
   'desktopMouseGameProofRemaining','desktopMouseGameClear','nativeDesktopMouseClaimOutput',
   'nativeDesktopMouseColdFocusCurrent','nativeDesktopMouseCommitVisibility','desktopMouseRetainExclusiveFeed',
   'desktopMouseGameProofRenewed','nativeValveStoreObservation'].map(name=>extract(main,name).code)
@@ -99,7 +100,10 @@ assert.match(observe,/const bool async=enabled&&/);
 assert.match(observe,/!automatic&&async&&context\.identityKnown&&!context\.ymcc&&desktopMouseFocusCurrent\(context\)/);
 assert.match(observe,/std::find\(platforms\.begin\(\),platforms\.end\(\),executable\)!=platforms\.end\(\)/);
 assert.doesNotMatch(extract(main,'desktopMouseAuthorityCurrent').code,/GameProof|desktopInventory|identityKnown/);
-assert.match(extract(main,'desktopMousePump').code,/desktopMouseDispatchUnbound\(e,frame\)/);
+const mousePump=extract(main,'desktopMousePump').code;
+assert.match(mousePump,/if\(desktopMouseRetireUnselectedLease\(\)\)return;\s*if\(!g_desktopMouseFeeding\.load/);
+assert.match(mousePump,/desktopMouseDispatchUnbound\(e,frame\)/);
+assert.match(apply,/backend=="joyxoff"\?desktopMouseRetireUnselectedLeaseLocked\(\):std::nullopt;\s*if\(!\(retired\?\*retired:desktopMouseDisarm\(\)\)\)/);
 const dispatch=extract(main,'inputHostRunQueuedLifecycleWork').code;
 assert.ok(dispatch.indexOf('inputHostDeferForDesktopMouse(reason,queuedReason)')>0);
 assert.ok(dispatch.indexOf('inputHostDeferForDesktopMouse(reason,queuedReason)')<dispatch.indexOf('inputHostStart()'));

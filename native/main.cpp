@@ -71400,8 +71400,29 @@ static std::chrono::steady_clock::time_point desktopMouseDeadline() {
     return Clock::now()+std::chrono::milliseconds(desktopMouseSilenceRemainingMs());
 }
 
+// Provider switches may have no current foreground verdict or provider receipt.
+// Return only the old YMCC request, even if a synthetic Up is still owed.
+static std::optional<bool> desktopMouseRetireUnselectedLeaseLocked() {
+    if(g_desktopMouseBackendSelected.load(std::memory_order_acquire)||g_desktopMouseTakeover.view().owned())return {};
+    const auto request=g_nativeDesktopMouseRequest.load(std::memory_order_acquire);
+    if(!request||!request->reader.empty()||mouseModeSteamDeckBlocked())return {};
+    const bool released=desktopMouseDisarm();
+    if(!g_desktopMouseBackendSelected.load(std::memory_order_acquire)&&
+       !g_desktopMouseTakeover.view().owned()&&!mouseModeSteamDeckBlocked()&&
+       g_nativeDesktopMouseRequest.load(std::memory_order_acquire)==request)nativeDesktopMouseReturn();
+    return released;
+}
+
+static bool desktopMouseRetireUnselectedLease() {
+    if(g_desktopMouseBackendSelected.load(std::memory_order_acquire)||
+       !g_nativeDesktopMouseRequest.load(std::memory_order_acquire))return false;
+    std::unique_lock lock(g_mouseModeMx,std::try_to_lock);
+    return lock.owns_lock()&&desktopMouseRetireUnselectedLeaseLocked().has_value();
+}
+
 static void desktopMousePump() {
     using namespace ymcc::desktopMouse;
+    if(desktopMouseRetireUnselectedLease())return;
     if(!g_desktopMouseFeeding.load(std::memory_order_acquire)){
         if(g_desktopMouseReleaseOwed)desktopMouseDisarm();
         return;
@@ -71944,7 +71965,9 @@ static json mouseModeApplyState(bool enabled,const std::function<bool()>& stillV
         auto state=mouseModeStateLocked();state["reason"]="backend_stopped";return state;
     }
     if(!enabled||backend!="ymcc"||prepare){
-        if(!desktopMouseDisarm())return failure("ymcc_release_pending","YMCC 鼠标按键正在释放。");
+        // The selection can change after the pump and before this apply.
+        const auto retired=backend=="joyxoff"?desktopMouseRetireUnselectedLeaseLocked():std::nullopt;
+        if(!(retired?*retired:desktopMouseDisarm()))return failure("ymcc_release_pending","YMCC 鼠标按键正在释放。");
     }
     const auto joy = ymcc::mouseProcess::observe(JOYXOFF_EXE);
     if (!joy.known) return failure("joyxoff_query_failed", "无法确认 JoyXoff 的实际进程状态，未执行切换。");
