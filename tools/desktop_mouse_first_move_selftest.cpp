@@ -42,6 +42,7 @@ static bool desktopMouseCurrent(){return gameClear&&foregroundMatches;}
 static bool desktopMouseSourceCurrent(const Frame&){return sourceCurrent;}
 static bool desktopMouseFocusCurrent(const Context&){return foregroundMatches;}
 static bool desktopMouseAuthorityCurrent(){return gameClear;}
+static bool desktopMouseYmccForeground(){return foreground==window(9);}
 static int desktopMouseSend(const Event&){++buttonOutputs;return 1;}
 
 static BOOL cursorInfo(CURSORINFO* out){++reads;out->flags=flags;out->hCursor=shape?reinterpret_cast<HCURSOR>(1):nullptr;return cursorKnown;}

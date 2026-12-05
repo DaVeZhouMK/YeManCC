@@ -141,9 +141,13 @@ inline Decision decide(Mode m,const Context& c){
  if(c.exclusiveInput<0)return {false,"unknown","desktop_exclusive_input_lost"};
  if(c.desktopScoped()&&!c.desktopDeckKnown)return {false,"unknown","desktop_input_owner_unconfirmed"};
  if(confirmedForegroundPlatform(c))return {false,"game-library","game_library_foreground"};
+ if(c.desktopOnly&&c.identityKnown&&c.customRulesKnown&&c.customRule<0)
+  return {false,"blacklist","mouse_blacklist_foreground"};
  if(m==Mode::On)return {true,"manual","manual_on"};
  if(c.desktopOnly){
   if(c.game&&c.identityKnown&&!c.explorer)return {false,"game","game_foreground"};
+  if(c.identityKnown&&c.customRulesKnown&&c.customRule>0)
+   return {true,"desktop","mouse_whitelist_foreground"};
   return {true,"desktop","desktop_foreground"};
  }
  // JoyXoff Auto keeps its existing application rules. A game rule may not

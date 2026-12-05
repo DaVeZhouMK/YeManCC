@@ -1042,6 +1042,7 @@ static std::atomic<std::uint64_t> g_desktopMouseFeedSession{0};
 static void desktopMouseBoundary() noexcept;
 static void desktopMouseVirtualOwnerChanged();
 static void desktopMouseSummonBoundary() noexcept;
+static void desktopMousePresentationChanged() noexcept;
 static void desktopMousePhysicalFrame(const XINPUT_GAMEPAD&,ymcc::desktopMouse::Source,bool,ULONGLONG,std::uint64_t) noexcept;
 static void desktopMouseRetireExcludedXbox(DWORD,ULONGLONG,std::uint64_t) noexcept;
 static ymcc::input::identityRefresh::Update desktopMouseObserveXboxIdentity(DWORD,
@@ -70657,10 +70658,16 @@ static bool desktopMouseFocusCurrent(const ymcc::mousePolicy::Context& c) {
         desktopMouseForegroundCurrent(c);
 }
 
+static bool desktopMouseYmccPresentation() noexcept {
+    // The no-activate YMCC overlay deliberately leaves its caller in the foreground.
+    const auto presentation=g_gameOverlay.snapshot();
+    return presentation&&presentation->originalUiInput&&IsWindowVisible(presentation->carrier);
+}
+
 static bool desktopMouseYmccForeground() noexcept {
     DWORD pid=0;
     const auto window=GetForegroundWindow();
-    return window&&GetWindowThreadProcessId(window,&pid)&&pid==GetCurrentProcessId();
+    return (window&&GetWindowThreadProcessId(window,&pid)&&pid==GetCurrentProcessId())||desktopMouseYmccPresentation();
 }
 
 static bool desktopMouseAuthorityCurrent() {
@@ -70684,10 +70691,7 @@ static bool desktopMouseCurrent() {
 static bool desktopMouseCanBridgeFocus(ULONGLONG now) {
     if(!g_desktopMousePendingFocusSince||now<*g_desktopMousePendingFocusSince||
        now-*g_desktopMousePendingFocusSince>=ymcc::mousePolicy::ForegroundTransientGraceMs)return false;
-    const auto foreground=GetForegroundWindow();
-    DWORD pid=0;
-    if(foreground&&GetWindowThreadProcessId(foreground,&pid)&&pid==GetCurrentProcessId())return false;
-    return desktopMouseAuthorityCurrent();
+    return !desktopMouseYmccForeground()&&desktopMouseAuthorityCurrent();
 }
 
 // Runs only on the policy worker, including readbacks during provider apply.
@@ -71956,6 +71960,10 @@ static void mousePolicyWakeConfirmedGame(){
     if(g_mousePolicyMode.load(std::memory_order_relaxed)==1)g_mousePolicy.desktopProviderAvailable();
 }
 static void mousePolicyGameContextChanged(){g_mousePolicy.desktopProviderAvailable();steamControllerCursorSignal();}
+static void desktopMousePresentationChanged() noexcept {
+    if(g_desktopMouseBackendSelected.load(std::memory_order_acquire)&&g_mousePolicyMode.load(std::memory_order_acquire)!=0)
+        g_mousePolicy.desktopProviderAvailable();
+}
 static void CALLBACK desktopMouseCursorEvent(HWINEVENTHOOK hook,DWORD,HWND,LONG object,LONG child,DWORD,DWORD) {
     if(object==OBJID_CURSOR&&child==CHILDID_SELF&&hook==g_mouseCursorHook&&
        g_desktopMouseCursorEvents.load(std::memory_order_relaxed)&&g_desktopMouseFeeding.load(std::memory_order_relaxed)&&
@@ -72850,7 +72858,8 @@ static ymcc::mousePolicy::Context mouseModeObserveForeground() {
     const auto deck=desktopOnly&&enabled&&powerReady?
         g_desktopMouseDeckProof.state(GetTickCount64(),desktopMouseDeckPower(desktopPower),&deckToken):DeckState::Unknown;
     if(desktopOnly&&enabled&&!physicalDeck&&powerReady)desktopMouseRefreshDeckProof(desktopPower);
-    const bool summon=enabled&&GetTickCount64()<g_desktopMouseSummonUntil.load(std::memory_order_acquire);
+    const bool summon=enabled&&(GetTickCount64()<g_desktopMouseSummonUntil.load(std::memory_order_acquire)||
+        (desktopOnly&&desktopMouseYmccPresentation()));
     const bool steam=desktopOnly&&enabled?deck==DeckState::Owned:mouseModeSteamDeckBlocked();
     const int exclusiveInput=exclusiveDesktop?nativeDesktopMouseState():0;
     if(exclusiveProviderStopping(exclusiveInput)){
@@ -72894,18 +72903,20 @@ static ymcc::mousePolicy::Context mouseModeObserveForeground() {
     }
     if(!automatic&&async&&context.identityKnown&&!context.ymcc&&desktopMouseFocusCurrent(context)&&
        epochAtStart==g_desktopMouseBoundary.load(std::memory_order_acquire)&&g_mousePolicy.current()==mode){
-        // On ignores games and user lists, but still yields to the exact platform list.
-        const auto executable=ymcc::gameApplications::base(U2W(context.foregroundImage));
+        // Manual On skips game classification, not explicit YMCC exclusions.
+        const auto image=U2W(context.foregroundImage);
+        const auto executable=ymcc::gameApplications::base(image);
         const auto& platforms=ymcc::gameApplications::gameLibraries();
         context.gameLibrary=std::find(platforms.begin(),platforms.end(),executable)!=platforms.end();
         if(context.gameLibrary)context.applicationCategory="game-library";
+        if(desktopOnly)context=applyAutoOverrides(std::move(context),image,g_mouseAutoRules.load(std::memory_order_acquire)->overrides);
     }
     if(!automatic||context.steam||context.ymcc||!context.identityKnown||g_mousePolicy.current()==Mode::Off){
         if(desktopOnly)desktopMouseObserveFocusVerdict(context);
         return context;
     }
     const auto image=lower(U2W(context.foregroundImage));
-    if(!desktopOnly)context=applyAutoOverrides(context,image,g_mouseAutoRules.load(std::memory_order_acquire)->overrides);
+    context=applyAutoOverrides(std::move(context),image,g_mouseAutoRules.load(std::memory_order_acquire)->overrides);
     GameContextRules rules;
     rules.observation=target?nativeGameDiscoveryStateName(target->discoveryState):"unavailable";
     if(target&&target->generation&&(!desktopOnly||(target->qualificationObservedAt&&
@@ -72951,6 +72962,7 @@ static ymcc::mousePolicy::Context mouseModeObserveForeground() {
         context.desktopInventory!=ymcc::gameInventory::invalidation.load(std::memory_order_acquire)))){
         auto unknown=std::move(context);
         unknown.window=0;unknown.pid=0;unknown.created=0;unknown.identityKnown=false;
+        unknown.customRule=0;
         unknown.foregroundImage.clear();unknown.foregroundClass.clear();
         // Retry an observation that lost only its foreground identity. A hard
         // boundary still disarms in the pump before any further output.

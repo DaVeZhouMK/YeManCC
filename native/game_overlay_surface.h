@@ -179,6 +179,7 @@ static bool gameOverlaySurfaceShow(const FocusTargetSnapshot& target,ymcc::gameo
                     keyFeedbackPresentation(false,closePower,closeAdmitted && sharedPowerLifecycleCurrent(closePower));
             }
             // Publish semantic ownership without an ordinary main-window focus/show.
+            if(returnBinding->originalUiInput&&!active)desktopMousePresentationChanged();
             const auto session=g_gameOverlay.snapshot();
             ipc_emit("window.overlayPresentation",{{"active",active},{"session",active&&session?std::to_string(session->session):std::string()},{"candidate",true},{"reason",reason}});
             ipc_emit(active?"window.shown":"window.hidden",json::object());
@@ -189,6 +190,7 @@ static bool gameOverlaySurfaceShow(const FocusTargetSnapshot& target,ymcc::gameo
         []{return gameOverlaySurfacePeerOccluded();}
     });
     if(begun && !observation && IsWindowVisible(display)) {
+        if(returnBinding->originalUiInput)desktopMousePresentationChanged();
         g_keyFeedbackPresentedOverlay=display;
         keyFeedbackPresentation(true,returnBinding->sharedPower);
     }

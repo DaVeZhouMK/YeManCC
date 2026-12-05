@@ -245,10 +245,10 @@ onBeforeUnmount(()=>{alive=false;stopPower?.();scopeAbort?.abort();window.remove
     </div>
     <p class="mouse-settings-hint" role="status">{{steamDeckActive?'由 Steam 管理，挡位不可切换':presentation.title+' · '+presentation.detail}}</p>
     <slot name="backend" :busy="busy" :desktopReady="desktopReady"/>
-    <template v-if="visibleMode?.backend==='joyxoff'">
+    <template v-if="visibleMode?.backend==='joyxoff'||visibleMode?.backend==='ymcc'">
     <section v-for="list in lists" :key="list.kind" class="mouse-rule-list" :data-mouse-rule-list="list.kind">
       <div class="mouse-rule-heading"><h4>{{list.label}} <small>{{rules[list.kind].length}}</small></h4><button type="button" :data-mouse-add="list.kind" :disabled="blocked||!loaded" :aria-expanded="editor===list.kind" data-key-feedback-own-cue @click="toggleEditor(list.kind,$event)">{{editor===list.kind?'收起':'添加程序'}}</button></div>
-      <p class="mouse-settings-hint">JoyXoff · 自动</p>
+        <p class="mouse-settings-hint">{{visibleMode.backend==='ymcc'&&list.kind==='blacklist'?'自动 / 开启':'自动'}}</p>
       <ul v-if="rules[list.kind].length"><li v-for="file in rules[list.kind]" :key="file"><span>{{file}}</span><button type="button" :disabled="blocked" :aria-label="'移除 '+file" data-key-feedback-own-cue @click="remove(list.kind,file,$event)">移除</button></li></ul>
       <p v-else class="mouse-rule-empty">{{loaded?'未添加程序，沿用系统规则':'名单尚未读取'}}</p>
       <form v-if="editor===list.kind" class="mouse-rule-editor" @submit.prevent="add()" @keydown.esc.prevent="closeEditor()">

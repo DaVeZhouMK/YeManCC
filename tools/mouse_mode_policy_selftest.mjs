@@ -30,7 +30,7 @@ for(const variant of selected==='isolation-stop'?['Checked','Optimized']:variant
   const hook=extract(main,'mousePolicyForegroundEvent').code;
   assert.match(hook,/if\(request&&ymcc::mousePolicy::exclusiveProviderStopping\(request->input\.load\(std::memory_order_acquire\)\)\)\s*g_mousePolicy\.desktopProviderAvailable\(\);[^\n]*\n\s*else g_mousePolicy\.foregroundChanged\(\);/);
  }
- fs.writeFileSync(path.join(dir,'mouse_mode_application_consumer.inc'),['mousePolicyWakeConfirmedGame','mouseModeObserveForeground'].map(name=>extract(main,name).code).join('\n'));
+ fs.writeFileSync(path.join(dir,'mouse_mode_application_consumer.inc'),['desktopMouseYmccPresentation','desktopMouseYmccForeground','mousePolicyWakeConfirmedGame','mouseModeObserveForeground'].map(name=>extract(main,name).code).join('\n'));
  let policy=['mouseModeRequestExpired','mousePolicySavedModeValid','mousePolicySaveMode','mousePolicySet','mousePolicySetDirect','mousePolicyCycle'].map(name=>extract(main,name).code).join('\n');
  const mutatePolicy=(before,after)=>{assert.equal(policy.split(before).length,2,'Missing mode mutation: '+variant);policy=policy.replace(before,after);};
  if(variant==='ignore-mode-save-failure')mutatePolicy('if(committed||unchanged)return','if(!conflict)return');

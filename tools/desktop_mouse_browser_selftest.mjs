@@ -40,6 +40,7 @@ const result=await build({stdin:{resolveDir:root,loader:'ts',contents:`
   const presets=${JSON.stringify(presets)};let saved=structuredClone(presets[0]),sequence=0,inputSequence=0,mode='auto',backend='ymcc';
   const session='desktop-mouse-fixture';
   const persona=ref('disabled'),visible=ref(true);
+  let rules={blacklist:[],whitelist:[]};
   const state=()=>({ok:true,mode,backend,on:false,stateKnown:persona.value!=='steamdeck',controlAllowed:persona.value==='disabled',desktopVirtualBlocked:persona.value==='elite'||persona.value==='dualsense-edge',ymccAvailable:true,provider:persona.value==='steamdeck'?'steam':'ymcc',scene:'ymcc',sequence:++sequence});
   const MousePage={render:()=>h(KeepAlive,null,{default:()=>visible.value?h(Card,{mouseSettingsOnly:true,persona:persona.value,steamDeckActive:persona.value==='steamdeck'}):null})};
   window.setPersona=next=>{persona.value=next;};window.setVisible=next=>{visible.value=next;};
@@ -72,7 +73,15 @@ const result=await build({stdin:{resolveDir:root,loader:'ts',contents:`
       saved=profile;
     }
     if(name.startsWith('mouseMode.profile'))return {ok:true,profile:structuredClone(saved),presets};
-    if(name==='mouseMode.rules.get')return {ok:true,blacklist:[],whitelist:[]};
+    if(name==='mouseMode.rules.get')return {ok:true,...rules};
+    if(name==='mouseMode.rules.set'){
+      if(JSON.stringify(args.expected)!==JSON.stringify(rules))return {ok:false,...rules};
+      for(const kind of ['blacklist','whitelist'])if(args[kind]){
+        const other=kind==='blacklist'?'whitelist':'blacklist';
+        rules={...rules,[kind]:args[kind],[other]:rules[other].filter(name=>!args[kind].includes(name))};
+      }
+      return {ok:true,...rules};
+    }
     if(name==='mouseMode.setPolicy')mode=args.mode;
     if(name==='mouseMode.setBackend'){
       window.backendCalls.push(args.backend);
@@ -139,6 +148,21 @@ let browser;
 try{
   browser=await chromium.launch({headless:true,executablePath:process.env.YMCC_UI_BROWSER_EXE||'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'});
   const retryOnly=process.argv.includes('--retry-only'),rangesOnly=process.argv.includes('--ranges-only');
+  if(!rangesOnly){
+    const page=await browser.newPage({viewport:{width:1280,height:720}});
+    await page.goto('http://127.0.0.1:'+server.address().port);
+    const black=page.locator('[data-mouse-rule-list="blacklist"]'),white=page.locator('[data-mouse-rule-list="whitelist"]');
+    await black.getByText('自动 / 开启',{exact:true}).waitFor();
+    for(const list of [black,white]){
+      await list.getByRole('button',{name:'添加程序'}).click();
+      await list.locator('input').fill('Notepad.EXE');
+      await list.locator('input').press('Enter');
+      await list.getByText('notepad.exe',{exact:true}).waitFor();
+    }
+    assert.equal(await black.getByText('notepad.exe',{exact:true}).count(),0,'Saving to whitelist moves the shared entry out of blacklist');
+    await page.close();
+    console.log('YMCC_MOUSE_SHARED_RULES=PASS');
+  }
   if(!retryOnly&&!rangesOnly)for(const height of [720,800]){
     const page=await browser.newPage({viewport:{width:1280,height},hasTouch:true});
     const errors=[];page.on('pageerror',e=>errors.push(e.message));

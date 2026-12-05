@@ -9,10 +9,23 @@
 // Only OS identity and existing game/rule snapshots are memory leaves. The
 // production consumer below is extracted verbatim from main.cpp by the runner.
 using HWND=void*;
+using DWORD=unsigned long;
 static ymcc::mousePolicy::Context applicationForeground;
 static std::uintptr_t applicationWindow=0;
 static unsigned applicationForegroundReads=0;
 static HWND GetForegroundWindow(){return reinterpret_cast<HWND>(applicationWindow);}
+static DWORD GetCurrentProcessId(){return 3552;}
+static DWORD GetWindowThreadProcessId(HWND window,DWORD* pid){
+ if(window!=GetForegroundWindow())return 0;
+ *pid=applicationForeground.pid;return 1;
+}
+static HWND applicationVisibleOverlay=nullptr;
+static bool IsWindowVisible(HWND window){return window&&window==applicationVisibleOverlay;}
+struct ApplicationOverlayBinding {bool originalUiInput;HWND carrier;};
+static struct {
+ std::shared_ptr<const ApplicationOverlayBinding> binding;
+ auto snapshot()const{return binding;}
+} g_gameOverlay;
 static bool mouseModeSteamDeckBlocked(){return applicationForeground.steam;}
 namespace ymcc::mousePolicy {
  inline Context observeForeground(bool steam,bool inspectIdentity=true){if(steam||!inspectIdentity){Context c;c.steam=steam;return c;}++applicationForegroundReads;auto c=applicationForeground;c.steam=steam;return c;}
@@ -40,7 +53,6 @@ static bool applicationPowerReady=true,applicationPhysicalDeck=false;
 static std::uint64_t GetTickCount64(){return 0;}
 static std::string mouseModeSelectedBackend(){return "joyxoff";}
 static bool desktopMousePhysicalDeck(){return applicationPhysicalDeck;}
-static bool desktopMouseYmccForeground(){return applicationForeground.ymcc;}
 static bool desktopMouseFocusCurrent(const ymcc::mousePolicy::Context& c){
  return c.window&&c.window==applicationWindow&&c.pid==applicationForeground.pid;
 }
@@ -53,10 +65,12 @@ static int nativeDesktopMouseState(){const auto r=g_nativeDesktopMouseRequest.lo
 static bool nativeDesktopMouseRequestMatches(const NativeDesktopMouseRequest&){return false;}
 static auto nativeDesktopMouseCandidate(std::uint64_t){struct Candidate{bool singlePad;std::uint64_t ticket;};return std::shared_ptr<const Candidate>{};}
 static std::string inputHostConfiguredPersona(){return "disabled";}
-static struct {auto state(std::uint64_t,std::uint64_t,std::uint64_t*)const{return ymcc::desktopMouse::DeckState::Unknown;}} g_desktopMouseDeckProof;
+static struct {auto state(std::uint64_t,std::uint64_t,std::uint64_t*)const{return ymcc::desktopMouse::DeckState::Clear;}} g_desktopMouseDeckProof;
 static std::uint64_t desktopMouseDeckPower(const ymcc::sleeppower::SharedPowerV1& p){return p.generation;}
 static void desktopMouseRefreshDeckProof(const ymcc::sleeppower::SharedPowerV1&){}
-static auto desktopMouseObserveIdentity(std::uint64_t,std::uint64_t,bool,ymcc::mousePolicy::Mode){return ymcc::mousePolicy::observeForeground(false);}
+static auto desktopMouseObserveIdentity(std::uint64_t,std::uint64_t,bool,ymcc::mousePolicy::Mode){
+ auto c=ymcc::mousePolicy::observeForeground(false);c.ymcc=c.ymcc||c.pid==GetCurrentProcessId();return c;
+}
 static void desktopMouseObserveFocusVerdict(const ymcc::mousePolicy::Context&){}
 static std::uint64_t desktopMouseGameProofRemaining(const NativeGameValveSnapshot*,std::uint64_t,std::uint64_t,std::uint64_t,std::uint64_t,bool){return 0;}
 static void desktopMouseScheduleCursorHook(){}
@@ -344,6 +358,45 @@ static void applicationScopeCases(){
  };
  g_gameValveTarget={};g_gameValveTarget.rulesEpoch=g_gameRulesEpoch.load();
  auto browser=observe("c:\\apps\\chrome.exe");need(decide(Mode::Auto,browser).on,"ordinary-browser-with-no-game-enables");
+ {
+  const auto originalRules=g_mouseAutoRules.load();
+  g_mouseAutoRules.store(mouseAutoRulesParse(Json{{"blacklist",{"editor.exe"}},
+     {"whitelist",{"notepad.exe","title.exe","steam.exe","yemancc.exe"}}},4));
+  g_desktopMouseBackendSelected=true;
+  g_gameValveTarget.game={20,200,L"c:\\games\\title.exe"};g_gameValveTarget.qualificationObservedAt=1;
+  for(int mode:{1,2}){
+   g_mousePolicyMode=mode;
+   const auto selected=mode==1?Mode::Auto:Mode::On;
+   const auto black=observe("c:\\apps\\EDITOR.EXE");
+   need(black.customRule<0&&std::string_view(decide(selected,black).reason)=="mouse_blacklist_foreground","ymcc-applies-shared-blacklist-in-both-modes");
+   need(decide(selected,observe("c:\\apps\\editor-other.exe")).on,"ymcc-blacklist-is-exact-basename");
+   const auto white=observe("c:\\apps\\notepad.exe");
+   need(decide(selected,white).on&&(mode!=1||std::string_view(decide(selected,white).reason)=="mouse_whitelist_foreground"),"ymcc-auto-applies-shared-whitelist");
+   const auto game=observe("c:\\games\\title.exe",20,200);
+   need(decide(selected,game).on==(mode==2)&&(mode!=1||game.game),"ymcc-confirmed-foreground-game-still-pauses-auto");
+   need(!decide(selected,observe("c:\\Steam\\steam.exe")).on,"ymcc-platform-exclusion-precedes-whitelist");
+   auto own=observe("c:\\apps\\yemancc.exe",3552);own.customRule=1;
+   need(desktopMouseYmccForeground()&&!decide(selected,own).on,"ymcc-own-foreground-precedes-whitelist");
+   const auto carrier=reinterpret_cast<HWND>(901);
+   applicationVisibleOverlay=carrier;
+   g_gameOverlay.binding=std::make_shared<const ApplicationOverlayBinding>(false,carrier);
+   const auto explorer="c:\\Windows\\explorer.exe";
+   need(decide(selected,observe(explorer)).on&&!desktopMouseYmccForeground(),"ymcc-unrelated-surface-does-not-block-explorer");
+   g_gameOverlay.binding=std::make_shared<const ApplicationOverlayBinding>(true,carrier);
+   const auto reads=applicationForegroundReads;
+   need(std::string_view(decide(selected,mouseModeObserveForeground()).reason)=="ymcc_foreground_paused"&&
+        desktopMouseYmccForeground()&&applicationForegroundReads==reads,"ymcc-visible-overlay-pauses-with-explorer-still-foreground-without-identity-query");
+   applicationVisibleOverlay=nullptr;
+   need(decide(selected,mouseModeObserveForeground()).on&&!desktopMouseYmccForeground(),"ymcc-hidden-overlay-does-not-latch-explorer-off");
+   g_gameOverlay.binding.reset();
+  }
+  g_desktopMouseBackendSelected=false;
+  need(decide(Mode::On,observe("c:\\apps\\editor.exe")).on,"joyxoff-on-still-ignores-custom-rules");
+  g_mousePolicyMode=1;
+  need(!decide(Mode::Auto,observe("c:\\apps\\editor.exe")).on,"joyxoff-auto-still-uses-shared-blacklist");
+  g_mouseAutoRules.store(originalRules);
+  g_gameValveTarget.game={};g_gameValveTarget.qualificationObservedAt=0;
+ }
  const auto confirmedGameCases=[&]{
  for(int mode:{0,1,2}){
   g_mousePolicyMode=mode;const auto wakes=mouseRuleWakes;mousePolicyWakeConfirmedGame();
