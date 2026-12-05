@@ -32,6 +32,13 @@ $exe = Join-Path $root $required['YeManCC.exe']
 $power = Join-Path $root 'PowerControl'
 $result = [ordered]@{status='MATCHING_TEST_FILES';commit=$package.commit;exe=$exe;powerControl=$power;pid=$null}
 if ($Launch) {
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    try {
+        $principal = [Security.Principal.WindowsPrincipal]::new($identity)
+        if (!$principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+            throw 'Open PowerShell as Administrator and run this same command. Do not launch the EXE separately.'
+        }
+    } finally { $identity.Dispose() }
     $running = @(Get-Process -Name YeManCC -ErrorAction SilentlyContinue)
     try {
         if ($running.Count) { throw 'Exit the running YMCC process before using -Launch.' }
