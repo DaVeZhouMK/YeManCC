@@ -73076,6 +73076,10 @@ static ymcc::mousePolicy::Context desktopMouseObserveIdentity(std::uint64_t epoc
             if(!current())return;
             if(matches(retried))context=std::move(retried);
         }
+        if(desktopOnly&&context.identityKnown&&!context.ymcc){
+            context.pointerOnly=desktopMouseStartMenuSurface(U2W(context.foregroundImage),context.desktop);
+            context.desktop=context.desktop||context.pointerOnly;
+        }
         // An early failure can outlast the 80 ms read. Give Auto one last
         // read on the same window without re-arming on ordinary wakes.
         const auto delay=mode==Mode::Off||context.identityKnown||context.ymcc?0:
@@ -73218,8 +73222,7 @@ static ymcc::mousePolicy::Context mouseModeObserveForeground() {
         knownAutoRules?knownAutoRules->whitelist:rules.whitelist,
         knownAutoRules?knownAutoRules->configured:rules.configured);
     if(desktopScoped){
-        classified.pointerOnly=desktopMouseStartMenuSurface(image,classified.desktop);
-        classified.desktop=classified.desktop||classified.pointerOnly||(desktopOnly&&!classified.game)||
+        classified.desktop=classified.desktop||(desktopOnly&&!classified.game)||
             (classified.classificationKnown&&!classified.game&&!classified.emulator&&!classified.gameLibrary);
     }
     const auto gameProofCurrent=[&]{

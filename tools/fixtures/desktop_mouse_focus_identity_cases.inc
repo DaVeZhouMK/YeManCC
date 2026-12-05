@@ -1,6 +1,7 @@
 #include "desktop_mouse_deck_proof.h"
 #include "game_original_rules_lease.h"
 #include "mouse_mode_application_rules.h"
+#include "mouse_mode_foreground_rules.h"
 #include "sleep_power_state.h"
 
 // The production identity observer runs with a manually scheduled slot. No
@@ -77,6 +78,11 @@ struct ForegroundObserver {
         return context;
     }
 };
+static unsigned startMenuChecks=0;
+static bool desktopMouseStartMenuSurface(const std::wstring& image,bool windowsShell){
+    ++startMenuChecks;
+    return startMenuPointerSurface(image,windowsShell,L"c:\\program files",L"c:\\program files (x86)");
+}
 #include "desktop_mouse_focus_identity_consumer.inc"
 
 using ymcc::sleeppower::SharedPowerV1;
@@ -110,7 +116,6 @@ static std::optional<ULONGLONG> g_desktopMousePendingFocusSince;
 static bool desktopMouseDisarm(){g_desktopMouseFeeding=false;return ::desktopMouseDisarm();}
 #include "desktop_mouse_focus_verdict.inc"
 static bool desktopMouseGameClear(const GameObservation*,ULONGLONG,std::uint64_t,std::uint64_t,std::uint64_t){return false;}
-static bool desktopMouseStartMenuSurface(const std::wstring&,bool){return false;}
 static void desktopMouseRefreshGameProof(const Context&,const GameObservation*,bool,const SharedPowerV1&){}
 static const char* nativeGameDiscoveryStateName(NativeGameDiscoveryState state){
     return state==NativeGameDiscoveryState::Complete?"complete":"pending";
@@ -121,6 +126,33 @@ static auto lower(std::wstring image){
     return image;
 }
 #include "desktop_mouse_foreground_consumer.inc"
+
+static void testStartMenuPointerPolicy(){
+    for(const auto mode:{Mode::On,Mode::Auto})for(const bool builtIn:{true,false})for(int surface:{0,1,2,3,4}){
+        g_desktopMouseFocusIdentity.store({});g_gameValveObservation.store({});
+        ++g_desktopMouseFocusEpoch;g_desktopMouseBackendSelected=builtIn;g_mousePolicy={mode};
+        foreground=&windowA;foregroundPid=12;foregroundBirth=100;foregroundExplorer=surface==4;
+        foregroundImage=surface==0?"c:\\program files\\stardock\\start11\\start11_64.exe":
+            surface==1?"c:\\program files (x86)\\stardock\\start11\\start11.exe":
+            surface==2?"c:\\games\\stardock\\start11\\start11_64.exe":
+            surface==3?"c:\\games\\title.exe":
+                       "c:\\windows\\systemapps\\microsoft.windows.startmenuexperiencehost_cw5n1h2txyewy\\startmenuexperiencehost.exe";
+        readable=true;reads=0;startMenuChecks=0;
+        const auto pending=mouseModeObserveForeground();
+        need(pending.foregroundPending&&!pending.pointerOnly&&!reads&&!startMenuChecks&&g_mouseFocusReads.read,
+            "start-menu identity is read asynchronously");
+        g_mouseFocusReads.finishRead()();
+        const bool pointerOnly=builtIn&&(surface<=1||surface==4);
+        for(int wake=0;wake<3;++wake){
+            const auto c=mouseModeObserveForeground();
+            need(c.identityKnown&&c.pointerOnly==pointerOnly&&(!pointerOnly||c.desktop)&&decide(mode,c).on,
+                "both YMCC modes keep verified Start surfaces pointer-only without stopping the mouse");
+        }
+        need(reads==1&&startMenuChecks==(builtIn?1u:0u)&&!g_mouseFocusReads.read,
+            "the cached foreground identity does not rerun start-menu classification");
+    }
+    foregroundImage="C:\\Windows\\explorer.exe";foregroundExplorer=true;
+}
 
 using NativeGameValveSnapshot=GameObservation;
 static std::atomic<int> g_mousePolicyMode{1};
@@ -370,6 +402,7 @@ static void testGameQualificationChangesDuringClassification(){
 }
 
 static void test(){
+    testStartMenuPointerPolicy();
     const auto reset=[] {
         g_desktopMouseFocusEpoch=1;g_desktopMouseBoundary=1;g_desktopMouseFocusIdentity.store({});
         g_gameValveObservation.store({});g_mousePolicy={};g_desktopMouseBackendSelected=true;
