@@ -48,13 +48,27 @@ static Result set(const char*,bool on,void(*)()){
 static json mouseModeStateLocked(){return {{"ok",true},{"on",ymccHeld.load()||joyRunning.load()},
     {"stateKnown",!g_desktopMouseTakeover.view().pending()}, {"controlAllowed",!g_desktopMouseTakeover.view().owned()},
     {"backend","ymcc"},{"provider","ymcc"}};}
+struct SampledDesktopInput : std::atomic<int> {
+    using std::atomic<int>::atomic;
+    using std::atomic<int>::operator=;
+    using std::atomic<int>::compare_exchange_strong;
+    std::atomic<unsigned> firstProofAttempts{0};
+    bool retireBeforeProof=false;
+    bool compare_exchange_strong(int& expected,int desired,std::memory_order order) noexcept {
+        if(expected==0 && desired==1){
+            firstProofAttempts.fetch_add(1,std::memory_order_relaxed);
+            if(retireBeforeProof)store(-1,std::memory_order_release);
+        }
+        return std::atomic<int>::compare_exchange_strong(expected,desired,order);
+    }
+};
 struct NativeDesktopMouseRequest {
     static constexpr int kFresh=1,kOutputClaimed=2;
     std::wstring reader;
     std::uint64_t power=0,boundary=0,focus=0;
     int mode=0;
     mutable std::atomic<bool> visibilityStarted{false};
-    mutable std::atomic<int> input{0};
+    mutable SampledDesktopInput input{0};
     mutable std::atomic<bool> topologyDirty{false};
     mutable std::atomic<std::uint64_t> topologyNotice{0},topologyChecked{0};
     mutable std::atomic<std::uint64_t> refreshedAt{0};
@@ -712,6 +726,19 @@ static void testMissingFirstExclusiveInput(){
     request=reset();read(901);read(1151,1,1);
     need(request->input==R::kFresh&&!request->missingSince&&nativeDesktopMouseClaimOutput(),
         "an exact returning route wins even at the end of the grace");
+    const auto claimedWakes=desktopProofWakes;
+    for(unsigned i=0;i<128;++i)read(1152+i,1,1);
+    need(request->input==R::kOutputClaimed&&request->input.firstProofAttempts==1&&desktopProofWakes==claimedWakes,
+        "a healthy claimed route does not repeat the first-proof atomic write");
+
+    request=reset();read(901,1,1);read(902,1,1);
+    need(request->input==R::kFresh&&request->input.firstProofAttempts==1,
+        "a proved route awaiting consumer claim does not rewrite proof");
+    request=reset();request->input.retireBeforeProof=true;
+    const auto retiredWakes=desktopProofWakes;
+    read(901,1,1);
+    need(request->input==-1&&request->input.firstProofAttempts==1&&desktopProofWakes==retiredWakes,
+        "retirement between the observed wait and the first proof wins without a provider wake");
 
     request=reset();read(901);++g_xinputTopologyEpoch;read(1151);
     need(request->input==0,"an old topology sample cannot end startup");

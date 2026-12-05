@@ -61605,8 +61605,11 @@ static void nativeDesktopMouseObserveXinput(const InputHostFallbackXinputRead& s
     using Request=NativeDesktopMouseRequest;
     if(found){
         request->missingSince=0;
-        int previous=0;
-        if(request->input.compare_exchange_strong(previous,Request::kFresh,std::memory_order_acq_rel))nativeDesktopMouseInputChanged();
+        // Only a new request can await its first proof; keep the CAS against a concurrent return.
+        if(request->input.load(std::memory_order_relaxed)==0){
+            int previous=0;
+            if(request->input.compare_exchange_strong(previous,Request::kFresh,std::memory_order_acq_rel))nativeDesktopMouseInputChanged();
+        }
     }else{
         constexpr uint64_t sourceSettleMs=250;
         auto previous=request->input.load(std::memory_order_acquire);
