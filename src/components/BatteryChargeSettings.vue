@@ -5,6 +5,7 @@ import { getUiVisibilityState, onUiVisibilityChange } from '@/bridge/uiLifecycle
 import { getSharedPowerLifecycle, onSharedPowerLifecycle, type SharedPowerLifecycleSnapshot } from '@/bridge/powerLifecycleState';
 import { onPowerSourceNotification } from '@/bridge/powerSource';
 import { captureKeyFeedbackAction } from '@/bridge/keyFeedback';
+import { gamepadTargetInCurrentLayer, isControlAvailable } from '@/gamepad/controlScope';
 import InlineIcon from './InlineIcon.vue';
 import { batteryCharge, batteryChargeOptions, batteryChargeStatus, type BatteryChargeReadSource, type BatteryChargeState } from '@/bridge/batteryCharge';
 const state = ref<BatteryChargeState | null>(null);
@@ -47,9 +48,12 @@ function accept(next: BatteryChargeState) {
   else if (next.ok) mayRunSoftware.value = false;
   if (!dirty.value) selected.value = next.currentLimit ?? next.requestedLimit ?? '';
 }
+function sameChargeDevice(submitted: BatteryChargeState | null, next: BatteryChargeState) {
+  return !!submitted && next.model === submitted.model && next.family === submitted.family && next.kind === submitted.kind;
+}
 function confirmedApply(next: BatteryChargeState, submitted: BatteryChargeState | null, target: number, release: boolean) {
   if (!next.ok || !next.supported || next.preferenceSaved !== true || next.requestedLimit !== target) return false;
-  const sameDevice = submitted && next.model === submitted.model && next.family === submitted.family && next.kind === submitted.kind;
+  const sameDevice = sameChargeDevice(submitted, next);
   // BatteryHost checks the recovery owner even when the preceding transport read was unavailable.
   if (release) return (sameDevice || (!submitted?.ok && !submitted?.model)) &&
     next.kind === 'software-bypass-threshold' && !next.managed && next.verification === 'unmanaged';
@@ -111,7 +115,9 @@ async function refresh(source: Extract<BatteryChargeReadSource, `settings-${stri
   }
 }
 async function apply(event: MouseEvent) {
-  if (!canApply.value) return;
+  const trigger = event.currentTarget;
+  if (!active || !canApply.value || !(trigger instanceof HTMLElement) ||
+      !isControlAvailable(trigger) || !gamepadTargetInCurrentLayer(trigger)) return;
   const feedback = captureKeyFeedbackAction(event);
   const epoch = generation, target = Number(selected.value);
   const release = mayRunSoftware.value && target === 100;
@@ -127,9 +133,11 @@ async function apply(event: MouseEvent) {
       applyPreflightEpoch = epoch;
       const fresh = await batteryCharge.refresh();
       applyPreflightEpoch = undefined;
-      if (!active || generation !== epoch) return;
+      if (!active || generation !== epoch || !gamepadTargetInCurrentLayer(trigger)) return;
+      const sameDevice = sameChargeDevice(submitted, fresh);
+      if (!sameDevice) dirty.value = false;
       accept(fresh);
-      if (!fresh.ok || !fresh.supported || !fresh.choices.includes(target)) { error.value = '当前设置未确认'; return; }
+      if (!sameDevice || !fresh.ok || !fresh.supported || !fresh.choices.includes(target)) { error.value = '当前设置未确认'; return; }
       fence = fresh.fence;
     }
     const next = await (release ? batteryCharge.release() : batteryCharge.set(fence, target));

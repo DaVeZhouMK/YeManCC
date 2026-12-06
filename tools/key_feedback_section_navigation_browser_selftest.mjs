@@ -1151,6 +1151,14 @@ async function deviceActionFeedback(page,input,expected){
     m.style.cssText='position:fixed;inset:0;z-index:9999';document.body.append(m);
   });
   const uncover=()=>page.locator('#device-cover').evaluate(el=>el.remove());
+  const phase=()=>page.evaluate(async()=>{await new Promise(requestAnimationFrame);await new Promise(requestAnimationFrame);});
+  const rejectCovered=async(button,cmd)=>{
+    assert.equal(await button.isEnabled(),true);
+    const before=await calls(cmd);
+    await clear();await button.evaluate(el=>el.click());await phase();
+    assert.deepEqual(await calls(cmd),before,`A covered ${cmd} action must not dispatch`);
+    assert.deepEqual(await sounds(),[]);
+  };
 
   await tab.focus();assert.deepEqual(await input('confirm'),expected('InnerTabs'));
   await gpu.waitFor();await apply.isEnabled().then(enabled=>assert.equal(enabled,true));
@@ -1163,6 +1171,10 @@ async function deviceActionFeedback(page,input,expected){
   await move('nav-right',apply);
   const b=await batteryState();
   const chargeSaved={...b,managed:true,currentLimit:80,requestedLimit:80,preferenceSaved:true};
+  await cover();await rejectCovered(apply,'battery.charge.set');await rejectCovered(read,'gpu.dedicatedMemory.get');await uncover();
+  await chargeChoice.tap();await menu.waitFor();
+  await rejectCovered(apply,'battery.charge.set');await rejectCovered(read,'gpu.dedicatedMemory.get');
+  await input('back');await menu.waitFor({state:'detached'});await apply.focus();
   assert.deepEqual(await start(apply,'battery.charge.set','gamepad',false),{fence:b.fence,target:80});
   await finish(chargeSaved,'DefaultOk');
   await start(apply,'battery.charge.set','touch');await finish(chargeSaved,'DefaultOk'); // Same target can persist preference.
@@ -1173,6 +1185,24 @@ async function deviceActionFeedback(page,input,expected){
   await start(apply,'battery.charge.set','script');await finish(chargeSaved);
   await start(apply,'battery.charge.set');await finish({...chargeSaved,currentLimit:null,verification:'acknowledged'},'DefaultOk');
   await start(apply,'battery.charge.set');await cover();await finish(chargeSaved);await uncover();
+  for(const mode of ['covered','other-device','same-device']){
+    await changeBattery({...b,ok:false,supported:false,currentLimit:null,verification:'unconfirmed'});
+    await other.tap();await tab.tap();await choose(chargeChoice,'80%');
+    const before=await calls('battery.charge.set');
+    await start(apply,'battery.charge.refresh');
+    if(mode==='covered')await cover();
+    if(mode==='same-device')await page.evaluate(()=>{window.__deviceActions.hold='battery.charge.set';});
+    const fresh={...b,model:mode==='other-device'?'OtherDevice':b.model,fence:'f'.repeat(64)};
+    await finish(fresh);
+    if(mode==='same-device'){
+      await page.waitForFunction(()=>window.__deviceActions.release);
+      assert.deepEqual((await calls('battery.charge.set')).slice(before.length),[{fence:fresh.fence,target:80}]);
+      await finish({...chargeSaved,fence:fresh.fence},'DefaultOk');
+    }else{
+      assert.deepEqual(await calls('battery.charge.set'),before,`${mode} preflight cannot write`);
+      if(mode==='covered')await uncover();
+    }
+  }
   await changeBattery({...b,kind:'software-bypass-threshold',verification:'software-active',managed:true,requestedLimit:80,currentLimit:null,choices:[80,85,100]});
   await other.tap();await tab.tap();await chargeChoice.waitFor();
   await choose(chargeChoice,'85%');
@@ -1208,6 +1238,7 @@ async function deviceActionFeedback(page,input,expected){
   await choose(gpuChoice,'8 GiB');assert.deepEqual(await calls('gpu.dedicatedMemory.set'),[]);
   await move('nav-right',save);
   const gpuSaved={...g,selected:'mib:8192',pendingOption:'mib:8192',verification:'pending_restart',writeDiagnostics:{configurationReadback:true}};
+  await cover();await rejectCovered(save,'gpu.dedicatedMemory.set');await uncover();await save.focus();
   assert.deepEqual(await start(save,'gpu.dedicatedMemory.set','gamepad',false),{fence:g.fence,option:'mib:8192',confirmed:true});
   await finish(gpuSaved,'DefaultOk');
   assert.equal(await gpu.getByTestId('dedicated-current').textContent(),'2 GiB','Configuration save must not claim hardware adoption');

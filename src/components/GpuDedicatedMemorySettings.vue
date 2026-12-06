@@ -2,6 +2,7 @@
 import { computed, ref, onMounted, onActivated, onDeactivated, onBeforeUnmount } from 'vue';
 import Dropdown from './Dropdown.vue';
 import { captureKeyFeedbackAction } from '@/bridge/keyFeedback';
+import { gamepadTargetInCurrentLayer, isControlAvailable } from '@/gamepad/controlScope';
 import { gpuDedicatedMemory, parseDedicatedMemorySnapshot, formatDedicatedCapacity, dedicatedOptionLabel,
   dedicatedMemoryStatus, type DedicatedMemorySnapshot } from '@/bridge/gpuDedicatedMemory';
 const snapshot = ref<DedicatedMemorySnapshot | null>(null);
@@ -44,11 +45,19 @@ async function refresh(feedback?: () => void) {
     if (active && epoch === generation && pendingRead === ticket) accept(null);
   } finally { if (pendingRead === ticket) pendingRead = null; }
 }
-function readCurrent(event: MouseEvent) { error.value = ''; void refresh(captureKeyFeedbackAction(event)); }
+function ownsDeviceAction(event: MouseEvent) {
+  const trigger = event.currentTarget;
+  return trigger instanceof HTMLElement && isControlAvailable(trigger) && gamepadTargetInCurrentLayer(trigger);
+}
+function readCurrent(event: MouseEvent) {
+  if (!ownsDeviceAction(event)) return;
+  error.value = ''; void refresh(captureKeyFeedbackAction(event));
+}
 function select(raw: string | number) { draft.value = String(raw); error.value = ''; }
 async function save(event: MouseEvent) {
   const current = snapshot.value;
-  if (!active || !visible.value || !current || !dirty.value || busy.value || Date.now() - receivedAt < 0 || Date.now() - receivedAt > 30000) return;
+  if (!active || !visible.value || !current || !dirty.value || busy.value || Date.now() - receivedAt < 0 || Date.now() - receivedAt > 30000 ||
+      !ownsDeviceAction(event)) return;
   const feedback = captureKeyFeedbackAction(event);
   const option = draft.value;
   busy.value = true; error.value = '';
