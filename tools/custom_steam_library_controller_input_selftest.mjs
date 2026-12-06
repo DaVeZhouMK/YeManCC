@@ -124,6 +124,9 @@ const mock = `
         if(window.fixtureHoldSave){window.fixtureReleaseSave=complete;return;}
       }
       if(request.command==='updateLaunchFile'&&window.fixtureHoldLaunchUpdate){window.fixtureReleaseLaunchUpdate=complete;return;}
+      if(request.command==='pickLaunchFile'&&window.fixtureLaunchPickerReleases){
+        window.fixtureLaunchPickerReleases.push((reply,ok=true)=>fixtureEmit({kind:'response',id:request.id,ok,result:reply,error:'stale picker error'}));return;
+      }
       if(['removeRoot','rescanChangedRoots'].includes(request.command)&&window.fixtureHoldScanRoot===request.command){window.fixtureReleaseScanRoot=complete;return;}
       if(request.command==='scan'&&window.fixtureHoldManualScan){window.fixtureReleaseManualScan=complete;return;}
       if(request.command==='prepare'&&window.fixtureHoldManualRefresh){window.fixtureReleaseManualRefresh=complete;return;}
@@ -971,6 +974,35 @@ try {
     await command('Emulation.setTouchEmulationEnabled',{enabled:false});
     await command('Emulation.setFocusEmulationEnabled',{enabled:false});
   }
+  const launchPickerOwnership = `
+    if(editorOpen())closeEdit();
+    const game=structuredClone(fixtureGame),exe=game.primaryExecutable,other=exe.replace(/[^/\\\\]+$/,'Alternative.exe');
+    game.override={launchConfiguration:{mode:'auto',source:'',workingDirectory:'',command:''}};
+    game.candidates=[{path:exe},{path:other}];
+    const picked='G:/Fixture/Tool.exe',pick=$('#edit-launch-pick');
+    const source=()=>editorLaunchConfiguration(editDraft.game).source;
+    const choose=(id,value)=>{const select=$(id);select.value=value;select.dispatchEvent(new Event('change',{bubbles:true}));};
+    const stage=async()=>{if(editorOpen())closeEdit();openEdit(game);await frames();fixtureCalls.length=0;};
+    window.fixtureLaunchPickerReleases=[];
+    const begin=()=>{pick.click();check(fixtureLaunchPickerReleases.length===1,'Picker did not start');};
+    const complete=async(reply={path:picked},ok=true)=>{fixtureLaunchPickerReleases.shift()(reply,ok);await frames();};
+    await stage();begin();choose('#edit-primary-select',other);choose('#edit-primary-select',exe);
+    check(editDraft.primaryEdits===2,'EXE A-B-A control did not edit twice');await complete();
+    check(!source()&&!editDraft.launchEdits,'Late picker overwrote the same EXE after A-B-A');
+    await stage();begin();choose('#edit-launch-mode','direct');choose('#edit-launch-mode','auto');await complete();
+    check(!source()&&editDraft.launchEdits===2,'Late picker overwrote the newer launch revision');
+    await stage();begin();closeEdit();openEdit(game);await frames();await complete({},false);
+    check(!source()&&!$('#edit-launch-feedback').textContent,'Old error escaped into the reopened editor');
+    await stage();begin();const confirmation=askConfirm('Fixture cover','Old picker');await frames();await complete();
+    check(!source()&&!editDraft.launchEdits,'Covered editor accepted a late result');closeConfirm(false);await confirmation;
+    await stage();begin();const dataRoot=snapshot.dataRoot;snapshot={...snapshot,dataRoot:'G:/Fixture/NewRoot'};
+    await complete();check(!source(),'New root accepted another root’s result');snapshot={...snapshot,dataRoot};
+    await stage();begin();pick.click();check(fixtureLaunchPickerReleases.length===1,'Duplicate selection started another picker');
+    await complete({path:picked});check(source()===picked&&editDraft.launchEdits===1,'Current picker did not change the draft exactly once');
+    begin();await complete({path:picked});check(editDraft.launchEdits===1,'Same file marked the draft dirty again');
+    begin();await complete({cancelled:true});check(source()===picked&&editDraft.launchEdits===1,'Cancellation changed the draft');
+    check(!fixtureCalls.some(call=>call.id===0||['saveEditor','saveLaunchConfiguration'].includes(call.command)),'Picker fabricated feedback or performed a persistent write');
+    delete window.fixtureLaunchPickerReleases;closeEdit();await frames();`;
   const dropdownOwnership = `
     await resetEditor();
     const select=$('#edit-bucket-select'), state=workspaceDropdownForSelect(select);
@@ -1056,9 +1088,11 @@ try {
     check(feedback('accept')===4&&!editorOpen(),'The now-current target did not own its dismissal feedback');
     await frames();`;
   await command('Emulation.setDeviceMetricsOverride',{width:1280,height:720,deviceScaleFactor:1,mobile:false});
+  await test('launch-picker-draft-ownership-720',launchPickerOwnership);
   await test('workspace-dropdown-owns-input-and-draft-at-720p',dropdownOwnership);
   await test('workspace-covered-editor-rejects-accept-at-720p',coveredEditorOwnership);
   await command('Emulation.setDeviceMetricsOverride',{width:1280,height:800,deviceScaleFactor:1,mobile:false});
+  await test('launch-picker-draft-ownership-800',launchPickerOwnership);
   await test('workspace-dropdown-owns-input-and-draft-at-800p',dropdownOwnership);
   await test('workspace-covered-editor-rejects-accept-at-800p',coveredEditorOwnership);
   await command('Emulation.clearDeviceMetricsOverride');

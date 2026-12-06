@@ -3315,18 +3315,33 @@ $('#edit-launch-mode').addEventListener('change',event=>{
 });
 $('#edit-launch-command').addEventListener('input',event=>changeEditLaunch({command:event.target.value}));
 $('#edit-launch-reset').addEventListener('click',()=>{changeEditLaunch({source:'',workingDirectory:''});focusWorkspaceElement($('#edit-launch-pick'));});
-$('#edit-launch-pick').addEventListener('click',async()=>{
-  const epoch=editPresentationEpoch,game=selectedActionGame;
-  if(!canConfigureEditLaunch(game))return;
+let editLaunchPickerOwner=null;
+function editLaunchPickerCurrent(owner) {
+  if(!owner||owner!==editLaunchPickerOwner||editDraft!==owner.draft||selectedActionGame!==owner.draft.game||
+     editPresentationEpoch!==owner.epoch||!steamActionContextCurrent(owner.context)||
+     activeWorkspaceModal()!==$('#edit-modal')||workspaceDropdownCurrent(openWorkspaceDropdownState)||!workspaceInputTarget($('#edit-launch-pick'))||
+     owner.draft.primaryEdits!==owner.primaryEdits||owner.draft.launchEdits!==owner.launchEdits||
+     normalizedUiPath(selectedActionGame.primaryExecutable)!==owner.executable)return false;
+  const config=editorLaunchConfiguration(selectedActionGame);
+  return config.mode==='auto'&&Object.keys(config).every(field=>config[field]===owner.config[field]);
+}
+$('#edit-launch-pick').addEventListener('click',async event=>{
+  const draft=editDraft,game=selectedActionGame,config=editorLaunchConfiguration(game);
+  if(!draft||draft.game!==game||!canConfigureEditLaunch(game)||config.mode!=='auto'||
+     activeWorkspaceModal()!==$('#edit-modal')||workspaceDropdownCurrent(openWorkspaceDropdownState)||!workspaceInputTarget(event.currentTarget)||
+     editLaunchPickerCurrent(editLaunchPickerOwner))return;
+  const owner={draft,config,epoch:editPresentationEpoch,context:captureSteamActionContext(),executable:normalizedUiPath(game.primaryExecutable),
+    primaryEdits:draft.primaryEdits,launchEdits:draft.launchEdits};
+  editLaunchPickerOwner=owner;
   try{
     const chosen=await invoke('pickLaunchFile',editLaunchArgs(game));
-    if(epoch!==editPresentationEpoch||!selectedActionGame||keyFor(selectedActionGame)!==keyFor(game))return;
-    if(!chosen?.cancelled&&chosen?.path){
-      const wrapper=normalizedUiPath(game.gameDirectory)+'\\startgame.vbs';
-      if(normalizedUiPath(chosen.path)===wrapper){editLaunchFeedback('不能将生成的 StartGame.vbs 指向自身。');return;}
-      changeEditLaunch({source:chosen.path,workingDirectory:''});
-    }
-  }catch(error){if(epoch===editPresentationEpoch)editLaunchFeedback(error.message);}
+    if(!editLaunchPickerCurrent(owner)||chosen?.cancelled||typeof chosen?.path!=='string'||!chosen.path)return;
+    const path=normalizedUiPath(chosen.path),wrapper=normalizedUiPath(game.gameDirectory)+'\\startgame.vbs';
+    if(path===wrapper){editLaunchFeedback('不能将生成的 StartGame.vbs 指向自身。');return;}
+    if(path===normalizedUiPath(config.source)&&!config.workingDirectory)return;
+    changeEditLaunch({source:chosen.path,workingDirectory:''});
+  }catch(error){if(editLaunchPickerCurrent(owner))editLaunchFeedback(error.message);}
+  finally{if(editLaunchPickerOwner===owner)editLaunchPickerOwner=null;}
 });
 $('#edit-launch-open').addEventListener('click',openEditLaunchMenu);
 $('#edit-launch-main').addEventListener('click',event=>performEditLaunchFile(editLaunchMenu?.fileState==='present'?'editLaunchFile':'createLaunchFile',workspaceTouchFeedback(event,event.currentTarget)));
