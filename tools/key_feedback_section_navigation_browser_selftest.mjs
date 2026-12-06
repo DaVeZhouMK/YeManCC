@@ -6202,6 +6202,85 @@ async function launchMenuFeedback(page,input,expected){
     assert.equal(after.conflicts,pre.conflicts,'Retry does not replay the conflicted edit');
     assert.equal(after.generalWrites,pre.generalWrites,'No additional general settings write for a verified complete document');
   }
+
+  const power=await page.evaluate(()=>window.__sectionFeedback.scope());
+  const cues=cue=>expected(cue).map(r=>({...r,power}));
+  const act=action=>input(action,power);
+  const dialog=page.locator('[data-gp-modal][role="alertdialog"][aria-label="确认恢复默认应用"]');
+  const confirm=dialog.getByRole('button',{name:'确认恢复',exact:true});
+  const cancel=dialog.getByRole('button',{name:'取消',exact:true});
+  const add=page.getByRole('button',{name:'+ 添加应用',exact:true});
+  const phase=()=>page.evaluate(async()=>{await new Promise(requestAnimationFrame);await new Promise(requestAnimationFrame);});
+  await page.evaluate(()=>{window.__fixture.launchMenuFeedback.restore={writes:[]};});
+  const writes=()=>page.evaluate(()=>window.__fixture.launchMenuFeedback.restore.writes.slice());
+  const heldRestore=()=>page.waitForFunction(()=>window.__fixture.launchMenuFeedback.restore.release);
+  const replyRestore=mode=>page.evaluate(mode=>window.__fixture.launchMenuFeedback.restore.release(mode),mode);
+  await reachByDirection(page,act,cues,add,restore,['left']);
+  assert.deepEqual(await act('confirm'),cues('ShowModal'));
+  assert.ok(await active(cancel));
+  assert.deepEqual(await act('nav-right'),cues('BasicNav'));
+  assert.ok(await active(confirm));
+  await cover();await clear();
+  await confirm.evaluate(el=>el.click());
+  await phase();
+  assert.deepEqual(await writes(),[],'Covered restore confirmation must not reach the settings write');
+  assert.deepEqual(await act('back'),[]);
+  assert.equal(await dialog.count(),1,'B must not dismiss the covered dialog');
+  assert.deepEqual(await sounds(),[]);
+  await uncover();
+  const leave=await page.addStyleTag({content:'.fsr-pop-leave-active{transition-duration:30s!important}'});
+  const oldConfirm=await confirm.elementHandle();
+  assert.deepEqual(await act('back'),cues('HideModal'));
+  assert.ok(await active(restore));
+  assert.equal(await dialog.count(),0,'Retiring panel is immediately gone from the input layer');
+  assert.equal(await oldConfirm.evaluate(el=>el.isConnected&&!!el.closest('[inert]')),true);
+  assert.deepEqual(await act('confirm'),cues('ShowModal'));
+  await oldConfirm.evaluate(el=>el.click());await phase();
+  assert.deepEqual(await writes(),[],'A retired dialog must not confirm its replacement');
+  assert.ok(await active(cancel));
+  assert.deepEqual(await sounds(),cues('ShowModal'));
+  await leave.evaluate(el=>el.remove());
+  await clear();await cancel.tap();
+  await dialog.waitFor({state:'hidden'});assert.deepEqual(await sounds(),cues('HideModal'));
+
+  await cover();await clear();await restore.evaluate(el=>el.click());
+  assert.equal(await dialog.count(),0,'A covered opener must not raise another dialog');
+  assert.deepEqual(await sounds(),[]);await uncover();
+  for(const reply of ['mismatch','ok']){
+    await restore.focus();assert.deepEqual(await act('confirm'),cues('ShowModal'));
+    assert.deepEqual(await act('nav-right'),cues('BasicNav'));
+    assert.ok(await active(confirm));await clear();
+    if(reply==='ok'&&page.viewportSize().height===800)await confirm.tap();
+    else assert.deepEqual(await act('confirm'),[]);
+    await heldRestore();assert.deepEqual(await sounds(),[]);
+    assert.equal((await writes()).at(-1).length,5);
+    if(reply==='mismatch'){
+      await cover();await page.locator('#fixture-launch-menu-cover button').focus();
+    }
+    await replyRestore(reply);
+    if(reply==='mismatch'){
+      await dialog.getByRole('alert').filter({hasText:'配置写入回执未确认请求的更改'}).waitFor();
+      assert.deepEqual(await sounds(),[]);
+      assert.equal(await page.locator('.launch-card').count(),0);
+      assert.ok(await active(page.locator('#fixture-launch-menu-cover button')),'A failed older save does not steal focus');
+      assert.deepEqual(await act('back'),[]);
+      assert.equal(await dialog.count(),1);
+      await uncover();
+      assert.deepEqual(await act('back'),cues('HideModal'));
+      await dialog.waitFor({state:'hidden'});
+    }else{
+      await dialog.waitFor({state:'hidden'});
+      assert.equal(await page.locator('.launch-card').count(),5);
+      assert.deepEqual(await sounds(),cues('DefaultOk'));
+    }
+  }
+  assert.equal((await writes()).length,2);
+  await restore.focus();assert.deepEqual(await act('confirm'),cues('ShowModal'));
+  assert.deepEqual(await act('nav-right'),cues('BasicNav'));
+  assert.deepEqual(await act('confirm'),[]);
+  await dialog.waitFor({state:'hidden'});
+  assert.equal((await writes()).length,2,'Restoring the current default list is a no-op');
+  assert.deepEqual(await sounds(),[]);
 }
 async function displayTopologyFeedback(page,input,expected){
   await page.evaluate(()=>{window.__fixture.displayTopologyFeedback={calls:[]};});

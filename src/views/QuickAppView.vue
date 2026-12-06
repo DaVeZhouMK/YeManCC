@@ -5,7 +5,7 @@ import IntegratedPage from '@/components/IntegratedPage.vue';
 import { ref, computed, nextTick, onMounted, onUnmounted, onActivated, onDeactivated } from 'vue';
 import { OPTI_OFFLINE_GUIDE, optiAntiCheatWarning, optiMayOfferLaunch } from '@/bridge/optiImportPolicy';
 import { focusGamepadElement, getGamepadPopupPlacement } from '@/gamepad/focus';
-import { isControlAvailable, topGamepadModal } from '@/gamepad/controlScope';
+import { gamepadTargetInCurrentLayer, isControlAvailable, topGamepadModal } from '@/gamepad/controlScope';
 import { captureKeyFeedbackAction, captureKeyFeedbackActivationPower, captureKeyFeedbackGamepadPower, captureKeyFeedbackPopupActivation, captureKeyFeedbackPower, createPopupKeyFeedback, feedbackOnChange, sendKeyFeedback, type KeyFeedbackScope } from '@/bridge/keyFeedback';
 import {
   setLosslessScalingEnabled,
@@ -86,7 +86,7 @@ type FsrDialogKind = 'confirm' | 'message';
 type FsrDialogTone = 'info' | 'error' | 'success';
 interface FsrDialogOptions {
   feedbackOrigin?: KeyFeedbackScope | null;
-  accept?: (origin: KeyFeedbackScope | null) => Promise<boolean>;
+  accept?: (origin: KeyFeedbackScope | null, panel: HTMLElement) => Promise<boolean>;
   kind: FsrDialogKind;
   title: string;
   description: string;
@@ -203,7 +203,24 @@ const fsrDialogFeedback = createPopupKeyFeedback();
 let quickPageActive = true;
 let quickPageEpoch = 0;
 const fsrDialogSaving = ref(false);
+const fsrDialogGeneration = ref(0);
 let fsrDialogAccept: FsrDialogOptions['accept'];
+
+function ownsFsrDialog(target?: EventTarget | null): boolean {
+  const panel = fsrPanelEl.value;
+  return !!(quickPageActive && fsrDialogOpen.value && panel?.isConnected && panel === topGamepadModal(document) &&
+    (target === undefined || (target instanceof HTMLElement && panel.contains(target) && isControlAvailable(target) &&
+      (target === panel || gamepadTargetInCurrentLayer(target, panel)))));
+}
+
+function retireFsrPanel() {
+  const panel = fsrPanelEl.value;
+  if (panel) {
+    panel.inert = true;
+    panel.removeAttribute('data-gp-modal');
+  }
+  return panel;
+}
 
 function showOptiBackendPicker(): Promise<OptiAction | null> {
   if (!quickPageActive) return Promise.resolve(null);
@@ -235,7 +252,13 @@ function closeOptiBackendPicker(value: OptiAction | null, userDismissed = true) 
 
 function openFsrDialog(options: FsrDialogOptions): Promise<boolean> {
   if (!quickPageActive) return Promise.resolve(false);
-  if (fsrDialogResolve) fsrDialogResolve(false);
+  if (fsrDialogResolve) {
+    fsrDialogFeedback.close(false);
+    retireFsrPanel();
+    fsrDialogResolve(false);
+  }
+  const generation = ++fsrDialogGeneration.value;
+  fsrDialogSaving.value = false;
   fsrDialogKind.value = options.kind;
   fsrDialogInteractiveHelp.value = options.interactiveHelp === true;
   if (options.kind !== 'confirm' && !fsrDialogInteractiveHelp.value) fsrDialogFeedback.close(false);
@@ -253,7 +276,7 @@ function openFsrDialog(options: FsrDialogOptions): Promise<boolean> {
   return new Promise<boolean>((resolve) => {
     fsrDialogResolve = resolve;
     void nextTick(() => {
-      if (!quickPageActive || fsrDialogResolve !== resolve) return;
+      if (fsrDialogResolve !== resolve || generation !== fsrDialogGeneration.value || !ownsFsrDialog()) return;
       positionFsrDialog();
       const target = fsrDialogKind.value === 'confirm'
         ? (fsrDialogConfirmFirst.value ? fsrConfirmEl.value : fsrCancelEl.value)
@@ -267,33 +290,48 @@ function openFsrDialog(options: FsrDialogOptions): Promise<boolean> {
 
 function closeFsrDialog(result: boolean, userDismissed = true, origin?: KeyFeedbackScope | null) {
   if (!fsrDialogOpen.value && !fsrDialogResolve) return;
-  fsrDialogFeedback.close(userDismissed && quickPageActive, origin);
+  fsrDialogFeedback.close(userDismissed && ownsFsrDialog(), origin);
+  const generation = ++fsrDialogGeneration.value;
+  const panel = retireFsrPanel();
+  const trigger = fsrDialogTriggerEl.value;
   fsrDialogOpen.value = false;
   fsrDialogAccept = undefined;
   fsrDialogSaving.value = false;
   const resolve = fsrDialogResolve;
   fsrDialogResolve = null;
   resolve?.(result);
-  focusFsrTrigger(fsrDialogTriggerEl.value);
+  void nextTick(() => {
+    const focused = document.activeElement;
+    if (quickPageActive && generation === fsrDialogGeneration.value && trigger && isControlAvailable(trigger) &&
+        gamepadTargetInCurrentLayer(trigger) && (focused === document.body || focused === trigger || panel?.contains(focused))) {
+      focusGamepadElement(trigger);
+    }
+  });
 }
 
-function cancelFsrDialog(origin: KeyFeedbackScope | null) {
-  if (!fsrDialogSaving.value) closeFsrDialog(false, true, origin);
+function cancelFsrDialog(origin: KeyFeedbackScope | null, target?: EventTarget | null) {
+  if (!fsrDialogSaving.value && ownsFsrDialog(target)) closeFsrDialog(false, true, origin);
 }
 
 async function confirmFsrDialog(event: MouseEvent) {
-  if (fsrDialogSaving.value) return;
+  const panel = fsrPanelEl.value;
+  if (!panel || fsrDialogSaving.value || !ownsFsrDialog(event.currentTarget)) return;
   const origin = captureKeyFeedbackPopupActivation(event);
   const accept = fsrDialogAccept;
   if (!accept) { closeFsrDialog(true, true, origin); return; }
   const owner = fsrDialogResolve;
   fsrDialogSaving.value = true;
   try {
-    if (await accept(origin) && fsrDialogResolve === owner) closeFsrDialog(true, false, null);
+    if (await accept(origin, panel) && fsrDialogResolve === owner) closeFsrDialog(true, false, null);
   } finally {
     if (fsrDialogResolve === owner) {
       fsrDialogSaving.value = false;
-      void nextTick(() => focusGamepadElement(fsrCancelEl.value));
+      void nextTick(() => {
+        const focused = document.activeElement;
+        if (fsrDialogResolve === owner && ownsFsrDialog() && (focused === document.body || panel.contains(focused))) {
+          focusGamepadElement(fsrCancelEl.value);
+        }
+      });
     }
   }
 }
@@ -949,8 +987,9 @@ async function saveLaunchApps(next: LaunchApp[]): Promise<boolean | null> {
 }
 
 async function restoreDefaultLaunchApps(event: MouseEvent) {
-  if (launchBusy.value || !launchAppsReady.value || fsrDialogOpen.value || optiPickerOpen.value) return;
-  const trigger = event.currentTarget as HTMLElement;
+  const trigger = event.currentTarget;
+  if (!quickPageActive || launchBusy.value || !launchAppsReady.value || fsrDialogOpen.value || optiPickerOpen.value ||
+      !(trigger instanceof HTMLElement) || !isControlAvailable(trigger) || !gamepadTargetInCurrentLayer(trigger)) return;
   const epoch = quickPageEpoch;
   await openFsrDialog({
     kind: 'confirm',
@@ -962,7 +1001,7 @@ async function restoreDefaultLaunchApps(event: MouseEvent) {
     confirmFirst: false,
     trigger,
     feedbackOrigin: captureKeyFeedbackPopupActivation(event),
-    async accept(origin) {
+    async accept(origin, panel) {
       if (launchBusy.value || !launchAppsReady.value) return false;
       launchBusy.value = true;
       errMsg.value = '';
@@ -973,7 +1012,7 @@ async function restoreDefaultLaunchApps(event: MouseEvent) {
         if (saved === false) return false;
         if (saved) {
           statusMsg.value = '已恢复默认应用（5 个）';
-          confirmLaunchAction(epoch, origin, fsrPanelEl.value);
+          if (fsrPanelEl.value === panel && ownsFsrDialog()) confirmLaunchAction(epoch, origin, panel);
         }
         return true;
       } finally { launchBusy.value = false; }
@@ -1106,6 +1145,7 @@ function onGamepadBack(e: Event) {
     return;
   }
   if (fsrDialogOpen.value) {
+    if (!ownsFsrDialog()) return;
     cancelFsrDialog(captureKeyFeedbackGamepadPower());
     e.preventDefault();
     return;
@@ -1505,6 +1545,7 @@ onUnmounted(() => {
       <Transition name="fsr-pop">
         <div
           v-if="fsrDialogOpen"
+          :key="fsrDialogGeneration"
           ref="fsrPanelEl"
           class="reset-confirm fsr-confirm"
           :class="[{ above: fsrDialogAbove }, `tone-${fsrDialogTone}`]"
@@ -1514,7 +1555,7 @@ onUnmounted(() => {
           :aria-label="fsrDialogTitle"
           data-gp-modal
           @pointerdown.stop
-          @keydown.esc.prevent.stop="cancelFsrDialog(captureKeyFeedbackActivationPower($event))"
+          @keydown.esc.prevent.stop="cancelFsrDialog(captureKeyFeedbackActivationPower($event), $event.currentTarget)"
         >
           <div class="rc-title"><InlineIcon :name="fsrDialogIcon" />{{ fsrDialogTitle }}</div>
           <p class="rc-desc">{{ fsrDialogDescription }}</p>
@@ -1523,10 +1564,10 @@ onUnmounted(() => {
             <template v-if="fsrDialogKind === 'confirm'">
               <template v-if="fsrDialogConfirmFirst">
                 <button ref="fsrConfirmEl" type="button" data-gp-group="fsr-dialog" :class="{ danger: fsrDialogTone === 'error' }" :disabled="fsrDialogSaving || (fsrDialogAccept && !launchAppsReady)" @click="confirmFsrDialog">{{ fsrDialogConfirmLabel }}</button>
-                <button ref="fsrCancelEl" type="button" data-gp-group="fsr-dialog" :disabled="fsrDialogSaving" @click="cancelFsrDialog(captureKeyFeedbackPopupActivation($event))">{{ fsrDialogCancelLabel }}</button>
+                <button ref="fsrCancelEl" type="button" data-gp-group="fsr-dialog" :disabled="fsrDialogSaving" @click="cancelFsrDialog(captureKeyFeedbackPopupActivation($event), $event.currentTarget)">{{ fsrDialogCancelLabel }}</button>
               </template>
               <template v-else>
-                <button ref="fsrCancelEl" type="button" data-gp-group="fsr-dialog" :disabled="fsrDialogSaving" @click="cancelFsrDialog(captureKeyFeedbackPopupActivation($event))">{{ fsrDialogCancelLabel }}</button>
+                <button ref="fsrCancelEl" type="button" data-gp-group="fsr-dialog" :disabled="fsrDialogSaving" @click="cancelFsrDialog(captureKeyFeedbackPopupActivation($event), $event.currentTarget)">{{ fsrDialogCancelLabel }}</button>
                 <button ref="fsrConfirmEl" type="button" data-gp-group="fsr-dialog" :class="{ danger: fsrDialogTone === 'error' }" :disabled="fsrDialogSaving || (fsrDialogAccept && !launchAppsReady)" @click="confirmFsrDialog">{{ fsrDialogConfirmLabel }}</button>
               </template>
             </template>

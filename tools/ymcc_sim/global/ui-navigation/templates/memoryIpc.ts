@@ -1057,6 +1057,19 @@ export async function invoke(cmd:string,args:any={}){
  }
  if(cmd==='settings.quickApps.write'&&fixture().launchMenuFeedback){
   const feedback=fixture().launchMenuFeedback;
+  if(feedback.restore){
+   const restore=feedback.restore;
+   const next=JSON.parse(args.content).quickApps.apps;
+   restore.writes.push(next);
+   const reply=await new Promise<string>(resolve=>{restore.release=(value:string)=>{delete restore.release;resolve(value);};});
+   const disk=JSON.parse(files.get(args.path)!);
+   if(JSON.stringify(disk.quickApps.apps)!==JSON.stringify(args.baseline.quickApps.apps)){
+    return {ok:false,reason:'quick-app-list-conflict',content:JSON.stringify(disk)};
+   }
+   if(reply==='ok'){disk.quickApps.apps=next;files.set(args.path,JSON.stringify(disk));stamp++;}
+   else if(reply!=='mismatch')throw Error('Unscripted quick app restore reply');
+   return {ok:true,content:JSON.stringify(disk)};
+  }
   feedback.conflicts++;
   const retry=feedback.retry;
   if(retry){
