@@ -29,7 +29,7 @@ const server = createServer((req, res) => {
 const cases = [], errors = [];
 const sourceHashes = fingerprints(['src/gamepad/engine.ts', 'src/gamepad/controlScope.ts', 'src/bridge/keyFeedback.ts',
   'src/components/SettingsSections.vue', 'src/components/MonitorOutputSettings.vue', 'src/components/MonitorEditorWindow.vue', 'src/views/MonitorOutputView.vue',
-  'src/components/Dropdown.vue', `${template}/build.mjs`, `${template}/entry.ts`, 'tools/key_feedback_direction_scope_browser_selftest.mjs']);
+  'src/components/Dropdown.vue', 'src/components/Slider.vue', `${template}/build.mjs`, `${template}/entry.ts`, 'tools/key_feedback_direction_scope_browser_selftest.mjs']);
 let browser;
 try {
   await listenBootFixture(server);
@@ -332,6 +332,99 @@ try {
     assert.equal(await preset.inputValue(), original);
     assert.equal(await writes(), priorWrites, 'Rejection and cancellation do not save a preset');
     cases.push({ height, path: 'horizontal and trigger feedback recheck the step after synchronous input callbacks' });
+
+    // Insert a competing owned dropdown without moving DOM focus. This is the
+    // same aria-controls contract as Dropdown, with no distractor focus event.
+    const coverWithMenu = () => preset.evaluate(el => {
+      const trigger = document.createElement('button');
+      trigger.id = 'slider-menu-fixture-trigger';
+      trigger.dataset.gpDropdown = '';
+      trigger.setAttribute('aria-expanded', 'true');
+      trigger.setAttribute('aria-haspopup', 'listbox');
+      trigger.setAttribute('aria-controls', 'slider-menu-fixture-list');
+      trigger.textContent = 'Fixture menu';
+      el.closest('[data-gp-modal]').append(trigger);
+      const menu = document.createElement('div');
+      menu.id = 'slider-menu-fixture-list';
+      menu.setAttribute('role', 'listbox');
+      menu.dataset.gpDropdownMenu = '';
+      menu.style.cssText = 'position:fixed;top:0;right:0;width:120px;height:40px;z-index:99999';
+      document.body.append(menu);
+    });
+    const closeMenuCover = () => page.evaluate(() => {
+      document.getElementById('slider-menu-fixture-trigger').remove();
+      document.getElementById('slider-menu-fixture-list').remove();
+    });
+    const settlePreset = () => page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    const presetEvent = type => preset.evaluate((el, type) => {
+      window.__sectionFeedback.sounds.length = 0;
+      el.dispatchEvent(new Event(type, { bubbles: true }));
+    }, type);
+    await arm();
+    await coverWithMenu();
+    await presetEvent('change');
+    await settlePreset();
+    assert.equal(await writes(), priorWrites, 'A captured slider change must not save under an owned dropdown');
+    assert.equal(await preset.inputValue(), original, 'The covered preset draft is canceled');
+    assert.deepEqual(await page.evaluate(() => window.__sectionFeedback.sounds.slice()), []);
+    await closeMenuCover();
+    await presetEvent('change');
+    await settlePreset();
+    assert.equal(await writes(), priorWrites, 'Closing the cover cannot admit the canceled edit');
+    await arm();
+    assert.deepEqual(await input('back'), [], 'After closing the menu, a fresh edit can be canceled normally');
+    assert.equal(await preset.inputValue(), original);
+    assert.equal(await writes(), priorWrites);
+    cases.push({ height, path: 'a captured range change cannot commit or sound while another dropdown owns the same dialog' });
+
+    await arm();
+    await coverWithMenu();
+    await presetEvent('input');
+    await settlePreset();
+    assert.equal(await preset.inputValue(), original, 'Covered input must retire the old draft before a release');
+    await closeMenuCover();
+    await presetEvent('change');
+    await settlePreset();
+    assert.equal(await writes(), priorWrites);
+    assert.deepEqual(await page.evaluate(() => window.__sectionFeedback.sounds.slice()), []);
+    cases.push({ height, path: 'covered input cancels the draft before a late release and cannot restart it' });
+
+    await arm();
+    await addCover('input[aria-label="数据预设"]', 'gp:slider-edit-end');
+    await presetEvent('change');
+    await cover.waitFor();
+    await settlePreset();
+    assert.equal(await writes(), priorWrites, 'An edit-end callback can hand off ownership before commit');
+    assert.equal(await preset.inputValue(), original);
+    assert.deepEqual(await page.evaluate(() => window.__sectionFeedback.sounds.slice()), []);
+    await uncover();
+    cases.push({ height, path: 'synchronous handoff during edit-end cancels before commit' });
+
+    // Chromium's native range drag can still deliver trusted events to the
+    // original input even though it is no longer the active input layer.
+    await preset.scrollIntoViewIfNeeded();
+    const drag = await preset.boundingBox();
+    assert(drag);
+    await preset.evaluate(el => {
+      window.__presetNativeEvents = [];
+      for (const type of ['input', 'pointerup']) el.addEventListener(type, event => {
+        if (event.isTrusted) window.__presetNativeEvents.push(type);
+      });
+      window.__sectionFeedback.sounds.length = 0;
+    });
+    await page.mouse.move(drag.x + drag.width * .6, drag.y + drag.height / 2);
+    await page.mouse.down();
+    assert.notEqual(await preset.inputValue(), original, 'The pointer must first produce a real draft');
+    await coverWithMenu();
+    await page.mouse.move(drag.x + drag.width * .95, drag.y + drag.height / 2);
+    await page.mouse.up();
+    await settlePreset();
+    assert((await page.evaluate(() => window.__presetNativeEvents)).includes('pointerup'), 'The original range receives a trusted release');
+    assert.equal(await preset.inputValue(), original);
+    assert.equal(await writes(), priorWrites);
+    assert.deepEqual(await page.evaluate(() => window.__sectionFeedback.sounds.slice()), []);
+    await closeMenuCover();
+    cases.push({ height, path: 'trusted pointer release cannot save or sound after a dropdown takes over the range' });
 
     const appearance = modal.locator('[data-settings-section="appearance"]');
     const contrast = modal.getByRole('slider', { name: '文字对比度/饱和度', exact: true });
