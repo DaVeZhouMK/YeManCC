@@ -269,6 +269,34 @@ int wmain(int argc, wchar_t** argv) {
         f.drain();
         return f.played({})&&f.misses.size()==1;
     });
+    test("an older valid publication cannot displace a higher-priority current cue", [](auto& f) {
+        const auto delayed = f.power;
+        ++f.power.publicationRevision;
+        f.scopedCue(L"SliderUp");
+        f.admit([&] { f.owner.request(L"BasicNav", delayed, f.scope()); });
+        f.drain();
+        return f.played({18});
+    });
+    test("an older valid publication cannot discard an already queued window edge", [](auto& f) {
+        const auto delayed = f.power;
+        ++f.power.publicationRevision;
+        f.present(false, f.power);
+        f.admit([&] { f.owner.request(L"BasicNav", delayed, f.scope()); });
+        f.drain();
+        return f.played({14, 10});
+    });
+    test("an old sleep scope stays rejected and the first current cue keeps its edge", [](auto& f) {
+        const auto delayed = f.power;
+        // A revocation need not change generation if the sleep notifications coalesce.
+        ++f.power.suspendSerial;
+        ++f.power.observedNotificationSequence;
+        ++f.power.publicationRevision;
+        f.present(false, f.power);
+        f.admit([&] { f.owner.request(L"SliderUp", delayed, f.scope()); });
+        f.scopedCue(L"DefaultOk");
+        f.drain();
+        return f.played({14, 21});
+    });
     test("same window reentry retires work before dequeue and accepts new input", [](auto& f) {
         f.scopedCue(L"BasicNav"); f.reenter(); f.drain();
         if (!f.played({}) || !f.misses.empty()) return false;

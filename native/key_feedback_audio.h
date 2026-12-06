@@ -764,9 +764,13 @@ private:
         const auto tick = now();
         const bool unavailable = tick < assetRetryAfter_[index];
         if (!presentation && unavailable) return;
-        if (!scope.current() || !sleeppower::powerCurrent(readPower_, power)) return;
-        if (!sleeppower::samePowerRevocation(throttlePower_, power)) {
-            throttlePower_ = power;
+        sleeppower::SharedPowerV1 admittedPower;
+        if (!scope.current() || !sleeppower::powerAdmitted(power) || !sleeppower::capturePower(readPower_, admittedPower) ||
+            !sleeppower::samePowerRevocation(power, admittedPower)) return;
+        // A receipt can carry an earlier publication of the same live scope.
+        // Queue ordering and debounce use the checked live snapshot, not receipt age.
+        if (!sleeppower::samePowerRevocation(throttlePower_, admittedPower)) {
+            throttlePower_ = admittedPower;
             clearPending();
             retry_ = presentationRetry_ = {};
         }
@@ -805,11 +809,11 @@ private:
 #endif
         } else if (presentation || !pending_) SetEvent(wake_);
         if (presentation) {
-            pendingEdge_ = CueRequest{index, power, true};
+            pendingEdge_ = CueRequest{index, admittedPower, true};
             edgeDue_ = tick + 1ms;
         } else {
             // A higher priority only moves the deadline later; the worker is already armed.
-            pending_ = CueRequest{index, power, false, alternatives, scope};
+            pending_ = CueRequest{index, admittedPower, false, alternatives, scope};
             due_ = tick + 1ms;
         }
     }
