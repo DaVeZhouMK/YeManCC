@@ -441,6 +441,40 @@ void checkPrimaryWrites(const fs::path& root,const fs::path& worker) {
     check(noOp.at("editorSaveFeedback")==json{{"operations",2},{"changed",1}}&&noOp.at("editorBucketSave").at("rows")==savedRows,
         "An unchanged classification was counted as a second write or lost its receipt");
 
+    auto conflictedLaunch=readJson(overridesPath,json::object());
+    auto secondAlias=newAlias;
+    std::transform(secondAlias.begin(),secondAlias.end(),secondAlias.begin(),[](char c){return c>='a'&&c<='z'?static_cast<char>(c-'a'+'A'):c;});
+    auto launchA=priorLaunch,launchB=nextLaunch;
+    launchA["mode"]="auto";
+    const json priorAlias={{"name","Legacy title"},{"igdbId",83},{"launchConfiguration",launchA}};
+    auto competingAlias=priorAlias;
+    competingAlias["launchConfiguration"]=launchB;
+    auto& launchRows=conflictedLaunch["items"];
+    launchRows.erase(newKey);
+    launchRows[newAlias]=priorAlias;
+    launchRows[secondAlias]=competingAlias;
+    writeJsonWithLocalBackup(overridesPath,conflictedLaunch,false);
+    const auto launchKey=workspaceLaunch::launchOverridePathKey(next);
+    check(workspaceLaunch::indexSavedLaunchConfigurations(conflictedLaunch,toWide).at(launchKey).value.is_null(),
+        "Fixture did not begin with conflicting launch aliases");
+    auto rename=name;
+    rename["name"]="Renamed alternate";rename["editorExpectedName"]="Legacy title";
+    const auto mixedConflict=commit(json::array({switchToAlternate,{{"command","saveManualName"},{"arguments",rename}},
+        clear(newExe,editorManualIdentityState(priorAlias)),art(conflictedLaunch),classify(oldExe,newExe,"auto","auto",savedRows)}));
+    const auto afterConflict=readJson(overridesPath,json::object());
+    const auto& canonical=afterConflict.at("items").at(newKey);
+    check(mixedConflict.at("editorSaveFeedback")==json{{"operations",5},{"changed",4}}&&
+        canonical.at("name")=="Renamed alternate"&&canonical.at("idCleared")==true&&canonical.contains("cover")&&
+        !canonical.contains("launchConfiguration")&&afterConflict.at("items").at(newAlias)==priorAlias&&
+        afterConflict.at("items").at(secondAlias)==competingAlias&&
+        workspaceLaunch::indexSavedLaunchConfigurations(afterConflict,toWide).at(launchKey).value.is_null(),
+        "An unrelated mixed editor save made a conflicting legacy launch configuration active");
+    const auto explicitLaunch=commit(json::array({launch(nullptr,nextLaunch)}));
+    check(explicitLaunch.at("editorSaveFeedback")==json{{"operations",1},{"changed",1}}&&
+        workspaceLaunch::indexSavedLaunchConfigurations(readJson(overridesPath,json::object()),toWide).at(launchKey).value==nextLaunch,
+        "A reopened editor could not explicitly resolve the saved launch conflict");
+    (void)commit(json::array({primary(newExe,oldExe)}));
+
     auto ambiguous=readJson(libraryConfigPath,json::object());
     ambiguous["manualBuckets"][otherOwned]["gameDirectory"]=toUtf8((root/L"Other").wstring());
     ambiguous["manualBuckets"][alias].erase("gameDirectory");ambiguous["manualBuckets"][alias]["bucket"]="non-game";

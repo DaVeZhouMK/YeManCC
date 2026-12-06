@@ -73,7 +73,7 @@ async function restart(): Promise<void> {
   if (mounted) { firstValue.value = last; saveDraft(); }
 }
 async function returnToGame(): Promise<void> {
-  if (busy.value) return;
+  if (busy.value || !ownsDialog()) return;
   returning.value = true; error.value = ''; saveDraft();
   try {
     const current = getGameValueState();
@@ -156,7 +156,7 @@ onBeforeUnmount(() => {
             <p class="value-note"><AppIcon name="pause" />扫描沿用CE设置。</p>
           </template>
           <template v-else-if="screen === 'done'">
-            <h3>改好了</h3><div class="value-result">{{ state?.lastWriteValue }}</div><p class="value-hint">{{ state?.lastWriteCount }} 处已一起修改。</p><button type="button" class="value-primary" data-value-return :disabled="busy" @click="returnToGame">返回游戏</button>
+            <h3>改好了</h3><div class="value-result">{{ state?.lastWriteValue }}</div><p class="value-hint">{{ state?.lastWriteCount }} 处已一起修改。</p><button type="button" class="value-primary" data-value-return data-key-feedback-own-cue :disabled="busy" @click="returnToGame">返回游戏</button>
           </template>
           <template v-else-if="['starting', 'scanning', 'writing'].includes(screen)">
             <h3>{{ screen === 'writing' ? '正在修改数值' : screen === 'starting' ? '正在连接当前游戏' : '正在找这个数' }}</h3><p class="value-hint">{{ screen === 'writing' ? '稍等一下。' : screen === 'scanning' ? (state?.totalBytes ? 'CE正在搜索 · ' + scanPercent + '% · ' + Math.floor((state?.scanElapsedMs || 0) / 1000) + ' 秒' : 'CE正在准备搜索…') : '稍等一下。' }}</p>
@@ -167,7 +167,7 @@ onBeforeUnmount(() => {
           </template>
           <p v-if="error" class="value-error" role="alert">{{ error }}</p>
         </div>
-        <footer class="value-buttons" :class="{ single: screen === 'done' }"><button v-if="screen !== 'done'" type="button" data-value-return :disabled="busy" @click="returnToGame">返回游戏</button><button type="button" class="value-close" :disabled="screen === 'writing'" data-key-feedback-own-cue @click="dismiss"><span class="controller-key" data-controller-key="B">B</span>关闭页面</button></footer>
+        <footer class="value-buttons" :class="{ single: screen === 'done' }"><button v-if="screen !== 'done'" type="button" data-value-return data-key-feedback-own-cue :disabled="busy" @click="returnToGame">返回游戏</button><button type="button" class="value-close" :disabled="screen === 'writing'" data-key-feedback-own-cue @click="dismiss"><span class="controller-key" data-controller-key="B">B</span>关闭页面</button></footer>
       </section>
     </div>
   </Teleport>

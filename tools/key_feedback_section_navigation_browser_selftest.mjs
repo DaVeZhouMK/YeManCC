@@ -5453,6 +5453,43 @@ async function valueScannerFeedback(page,input,expected){
   }
   assert.deepEqual(await page.evaluate(()=>window.__trainerScanUi.launches),[]);
 }
+async function valueScannerReturnFeedback(page,input,expected){
+  await page.evaluate(()=>{window.__fixture.shellHandoffFeedback={calls:[]};});
+  const menu=page.locator('[data-trainer-menu]');
+  const scanner=page.locator('[data-value-scan]');
+  const back=scanner.locator('.value-close'), target=scanner.locator('[data-value-return]');
+  const port=()=>window.__fixture.shellHandoffFeedback;
+  const sounds=()=>page.evaluate(()=>window.__sectionFeedback.sounds.slice());
+  const calls=()=>page.evaluate(port).then(f=>f.calls.map(x=>x.kind));
+  const reply=async value=>{
+    await page.waitForFunction(()=>typeof window.__fixture.shellHandoffFeedback.release==='function');
+    await page.evaluate(result=>window.__fixture.shellHandoffFeedback.release(result),value);
+  };
+  await input('edit-game');
+  await page.locator('[data-gp-game-control="trainer-menu"]').focus();
+  assert.deepEqual(await input('confirm'),expected('ShowModal'));
+  await menu.locator('[data-trainer-value-scan]').focus();
+  assert.deepEqual(await input('confirm'),expected('ShowModal'));
+  await scanner.getByRole('button',{name:'重新开始'}).waitFor();
+  await back.focus();
+  assert.deepEqual(await input('nav-left'),expected('BasicNav'));
+  assert.equal(await target.evaluate(el=>el===document.activeElement),true);
+  const cues=await input('confirm');
+  await reply(false);
+  await scanner.getByRole('alert').filter({hasText:'未能返回游戏'}).waitFor();
+  assert.deepEqual(cues,[],'Controller A must not pre-play a generic cue for a window transition');
+  assert.deepEqual(await sounds(),[]);
+  assert.deepEqual(await calls(),['window.minimize']);
+
+  await page.evaluate(()=>{window.__sectionFeedback.sounds.length=0;});
+  await target.tap();
+  await reply(true);
+  await target.locator('xpath=self::button[not(@disabled)]').waitFor();
+  assert.deepEqual(await calls(),['window.minimize','window.minimize']);
+  assert.deepEqual(await sounds(),[],'An accepted IPC request is not a native presentation edge');
+  assert.deepEqual(await input('back'),expected('HideModal'));
+  await scanner.waitFor({state:'detached'});
+}
 async function reachByDirection(page,input,expected,anchor,target,directions){
   await anchor.focus();
   for(const direction of directions){
@@ -6474,7 +6511,7 @@ async function wallpaperPositionFeedback(page,input,expected){
 try{
   browser=await chromium.launch({headless:true,executablePath:process.env.YMCC_UI_BROWSER_EXE||'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'});
   const settingsSwitchCases=[['/settings','feedback-tiers'],['/settings','diagnostic-preferences'],['/settings','switch-receipts'],['/settings','appearance-preferences'],['/settings','appearance-tuning'],['/settings','ccd-settings']];
-  for(const height of [720,800])for(const [route,mode] of [['/fan'],['/sleep'],['/settings'],...settingsSwitchCases,['/settings','update-actions'],['/settings','device-actions'],['/settings','undervolt-actions'],['/settings','wallpaper-position'],['/settings','wallpaper-selection'],['/settings','theme-covered'],['/settings','top-music-notice'],['/settings','top-music-notice-late'],['/button-mapping'],['/button-mapping','shortcuts'],['/button-mapping','shortcut-pager'],['/button-mapping','shortcut-editor-draft'],['/button-mapping','shortcut-card-sync'],['/button-mapping','calibration'],['/button-mapping','manual-vibration'],['/button-mapping','lighting-tuning'],['/touch-mouse'],['/touch-mouse','mouse-rules'],['/touch-mouse','custom-touch-ranges'],['/gyro-motion'],['/gyro-motion','ranges'],['/schedule','dedicated'],['/schedule','undervolt-actions'],['/schedule','top'],['/schedule','profile-create'],['/schedule','rules'],['/schedule','rules-edit'],['/schedule','simulation'],['/schedule','choices'],['/schedule','choices-conflicts'],['/schedule','choices-ccd'],['/rtss'],['/radial'],['/steam'],['/steam','wallpaper'],['/steam','session-actions'],['/steam','library-handoff'],['/steam','linked-launch'],['/steam','linked-config'],['/quick','scanner'],['/quick','trainer-feedback'],['/quick','game-speed'],['/quick','game-refresh'],['/quick','game-menu'],['/quick','game-controls'],['/quick','shell-handoff'],['/quick','opti'],['/quick','lossless'],['/quick','music'],['/quick','music-transport'],['/quick','explicit-reads'],['/quick','music-volume'],['/quick','launch-menu'],['/quick','display-topology']]){
+  for(const height of [720,800])for(const [route,mode] of [['/fan'],['/sleep'],['/settings'],...settingsSwitchCases,['/settings','update-actions'],['/settings','device-actions'],['/settings','undervolt-actions'],['/settings','wallpaper-position'],['/settings','wallpaper-selection'],['/settings','theme-covered'],['/settings','top-music-notice'],['/settings','top-music-notice-late'],['/button-mapping'],['/button-mapping','shortcuts'],['/button-mapping','shortcut-pager'],['/button-mapping','shortcut-editor-draft'],['/button-mapping','shortcut-card-sync'],['/button-mapping','calibration'],['/button-mapping','manual-vibration'],['/button-mapping','lighting-tuning'],['/touch-mouse'],['/touch-mouse','mouse-rules'],['/touch-mouse','custom-touch-ranges'],['/gyro-motion'],['/gyro-motion','ranges'],['/schedule','dedicated'],['/schedule','undervolt-actions'],['/schedule','top'],['/schedule','profile-create'],['/schedule','rules'],['/schedule','rules-edit'],['/schedule','simulation'],['/schedule','choices'],['/schedule','choices-conflicts'],['/schedule','choices-ccd'],['/rtss'],['/radial'],['/steam'],['/steam','wallpaper'],['/steam','session-actions'],['/steam','library-handoff'],['/steam','linked-launch'],['/steam','linked-config'],['/quick','scanner'],['/quick','scanner-return'],['/quick','trainer-feedback'],['/quick','game-speed'],['/quick','game-refresh'],['/quick','game-menu'],['/quick','game-controls'],['/quick','shell-handoff'],['/quick','opti'],['/quick','lossless'],['/quick','music'],['/quick','music-transport'],['/quick','explicit-reads'],['/quick','music-volume'],['/quick','launch-menu'],['/quick','display-topology']]){
     if(routeFilter&&route!==routeFilter)continue;
     if(modeFilter&&mode!==modeFilter)continue;
     if((mode==='library-handoff'||mode==='mouse-rules')&&modeFilter!==mode)continue;
@@ -6553,7 +6590,7 @@ try{
       if(mode==='shortcut-editor-draft')params.set('shortcutEditorPager','1');
       if(mode==='shortcut-pager')params.set('shortcutPager','1');
       if(mode==='shortcut-card-sync')params.set('shortcutCardSync','1');
-      if(mode==='scanner'){params.set('trainerMenu','scanner-close');params.set('controllerScope','global');}
+      if(mode==='scanner'||mode==='scanner-return'){params.set('trainerMenu',mode==='scanner'?'scanner-close':'scanner-restart');params.set('controllerScope','global');}
       if(mode==='trainer-feedback'){params.set('trainerMenu','launch-uncertain');params.set('controllerScope','global');}
       if(mode==='lossless'){params.set('trainerMenu','lossless-xbox');params.set('controllerScope','global');}
       if(mode==='opti'||mode==='launch-menu'||mode==='display-topology'||mode==='game-speed'||mode==='game-refresh'||mode==='game-menu'||mode==='game-controls'||mode==='shell-handoff')params.set('controllerScope','global');
@@ -6699,6 +6736,7 @@ try{
         else if(mode==='rules-edit')await gameRuleEditFeedback(page,input,expected);
         else if(mode==='profile-create')await profileCreateFeedback(page,input,expected);
         else if(mode==='scanner')await valueScannerFeedback(page,input,expected);
+        else if(mode==='scanner-return')await valueScannerReturnFeedback(page,input,expected);
         else if(mode==='trainer-feedback')await trainerMenuFeedback(page,input,expected);
         else if(mode==='game-speed')await gameSpeedFeedback(page,input,expected);
         else if(mode==='game-refresh')await gameRefreshFeedback(page,input,expected);
