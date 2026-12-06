@@ -77,6 +77,7 @@ export async function readBootMirrorState(){record('common.read.bootMirror');ret
 export async function readBootRtssState(){record('common.read.rtss');return false;}
 export async function readHardwareGpuSchedule(){record('common.read.gpuSchedule');return false;}
 export async function readSettingsSection(section:string){record('common.read.settings',section);return copy(settings[section]||{});}
+export async function saveWallpaperPosition(){throw Error('Wallpaper position is outside this fixture scope');}
 export async function saveSettingsSection(section:string,value:any){
  record('common.write.settings',{section,value});
  const fixture=(window as any).__bootCommonFixture;

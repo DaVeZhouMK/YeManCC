@@ -1469,14 +1469,16 @@ export class QuickAppListChanged extends Error {
 }
 
 /** The list is one ordered setting. Never replace a list that changed since it was shown. */
-export async function saveQuickAppList(expected: unknown, apps: unknown[]): Promise<boolean> {
+export async function saveQuickAppList(expected: unknown, apps: unknown[], isCurrent?: () => boolean): Promise<boolean> {
   const generation = settingsGeneration;
   const baseline = snapshotSettingsData(expected);
   const update = snapshotSettingsData(apps);
   const run = writeQueue.then(async () => {
     assertSettingsGeneration(generation);
+    if (isCurrent && !isCurrent()) return false;
     const current = await loadSettings();
     assertSettingsGeneration(generation);
+    if (isCurrent && !isCurrent()) return false;
     if (recoveryState.status !== 'ready') throw new Error(recoveryState.message || '尚未读取可写的应用列表');
     if (!equalSettingsDocuments(current.quickApps.apps, baseline)) throw new QuickAppListChanged();
     if (equalSettingsDocuments(baseline, update)) return false;

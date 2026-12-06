@@ -41,6 +41,13 @@ export function reset() {
 }
 reset();
 export async function loadSettings(){await hooks.settingsRead?.();return copy(settings);}
+export async function saveQuickAppList(expected:any,apps:any[],isCurrent?:()=>boolean){
+ if(isCurrent&&!isCurrent())return false;
+ record('settings.quickApps.write');
+ await hooks.settingsWrite?.({...copy(settings),quickApps:{...copy(settings.quickApps),apps:copy(apps)}});
+ if(JSON.stringify(expected)!==JSON.stringify(settings.quickApps.apps))throw Error('应用列表已在别处更新，请重新读取后再修改');
+ settings.quickApps.apps=copy(apps);return true;
+}
 export async function saveSettingsSection(section:string,value:any){return updateSettings(draft=>{draft[section]={...draft[section],...copy(value)};});}
 export async function updateSettings(update:any){record('settings.update');const draft=copy(settings);await update(draft);await hooks.settingsWrite?.(copy(draft));if(draft.extensions?.bootModesStartupResult&&faults['startup.result.write']){faults['startup.result.write']--;throw Error('injected:startup.result.write');}settings=JSON.parse(JSON.stringify(draft));return copy(settings);}
 export async function updateSettingsForInputReceipt(identity:{revision:number;hash:string},update:any,isCurrent:(settings?:any)=>boolean=()=>true,_options:{origin?:string}={}){

@@ -1402,7 +1402,7 @@ await test('unanswered essential settings reads show a retryable error and a new
  return {readTimeouts:2,underlyingRequests:1,newGenerationIndependent:true,nativeWrites:0,automaticRetries:0};
 });
 await test('duplicate global application paths preserve the existing name across Windows case and slash spelling',async()=>{
- const before=structuredClone(p.settings.quickApps);await b.addBootSharedApplication('Do not rename',String.raw`c:\fixture\APP.exe`);assert.deepEqual(p.settings.quickApps,before);assert(!p.calls.some(c=>c.op==='app.launch'));return {globalNameUnchanged:true,duplicateEntries:0,launchedApplications:0};
+ const before=structuredClone(p.settings.quickApps);await assert.rejects(b.addBootSharedApplication('Do not rename',String.raw`c:\fixture\APP.exe`,before.apps),/已在全局快捷应用库/);assert.deepEqual(p.settings.quickApps,before);assert(!p.calls.some(c=>c.op==='settings.quickApps.write'||c.op==='app.launch'));return {globalNameUnchanged:true,duplicateEntries:0,launchedApplications:0};
 });
 await test('all sixteen scene transitions preserve the current runtime and follow the latest Xbox/Steam startup matrix',async()=>{
  const evidence=[];

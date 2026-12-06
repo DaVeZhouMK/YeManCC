@@ -10,7 +10,7 @@ import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMoun
 import InlineIcon from './InlineIcon.vue';
 import BootModeWorkbench from './BootModeWorkbench.vue';
 import { focusGamepadElement } from '@/gamepad/focus';
-import { isControlAvailable, topGamepadModal } from '@/gamepad/controlScope';
+import { gamepadTargetInCurrentLayer, isControlAvailable, topGamepadModal } from '@/gamepad/controlScope';
 import { BOOT_MODE_IDS, BOOT_MODE_LABELS, cloneBootValue, resolveBootMode, type BootModeDocument, type BootModeSnapshot, type BootModeId, type BootModeCategory, type BootDeviceCapabilities } from '@/bridge/bootModeModel';
 import { loadBootModes, readBootModeSupport, saveBootModes, chooseBootMode, bootModeConnections, addBootSharedApplication, type BootModeReceipt, type BootModeInitialSource } from '@/bridge/bootModes';
 
@@ -36,6 +36,7 @@ const snapshot = computed(() => documentState.value ? resolveBootMode(documentSt
 const personaLabels: Record<string, string> = { disabled: '关闭', elite: 'Xbox', steamdeck: 'SteamDeck', 'dualsense-edge': 'PS5' };
 const mouseLabels: Record<string, string> = { off: '关闭', ymcc: 'YMCC 鼠标', joyxoff: 'JoyXoff', steamdeck: 'SteamDeck 鼠标' };
 let disposed = false, returnFocus: HTMLElement | null = null;
+let panelActive = true, noticeEpoch = 0;
 let editorSupportEpoch = 0;
 const editorSupportReads = new Map<BootModeCategory, Promise<BootDeviceCapabilities>>();
 async function readEditorCategory(category: BootModeCategory) {
@@ -209,56 +210,73 @@ function toggleMute(event: MouseEvent) {
   return feedbackOnSwitch(event, next, () => mute.value, (value, accepted) => { mute.value = value; accepted(); });
 }
 async function addApp(event: MouseEvent) {
-  if (busy.value || !appName.value.trim() || !appPath.value.trim()) return;
+  const owner = dialog.value, epoch = noticeEpoch;
+  const target = event.currentTarget as HTMLElement;
+  const ownsAdd = () => appDialog.value && editor.value && ownsNotice(owner, epoch);
+  if (!ownsAdd() || !gamepadTargetInCurrentLayer(target, owner) || !isControlAvailable(target) || busy.value) return;
   const origin = captureKeyFeedbackPopupActivation(event);
-  const pathKey = (path: string) => path.trim().replace(/\//g, '\\').toLowerCase();
-  if (apps.value.some(app => pathKey(app.path) === pathKey(appPath.value))) {
-    dialogError.value = '该应用已在全局快捷应用库中，请直接选择联动。';
-    return;
-  }
+  const expected = apps.value;
   busy.value = true; dialogError.value = '';
   try {
-    const app = { name: appName.value.trim(), path: appPath.value.trim() };
-    await addBootSharedApplication(app.name, app.path);
-    if (disposed) return;
-    const samePath = (path: string) => path.toLocaleLowerCase() === app.path.toLocaleLowerCase();
-    apps.value = [...apps.value.filter(item => !samePath(item.path)), app];
-    if (dialog.value?.getClientRects().length) sendKeyFeedback('DefaultOk', dialog.value, origin);
+    const saved = await addBootSharedApplication(appName.value, appPath.value, expected, ownsAdd);
+    if (!saved || disposed) return;
+    apps.value = saved;
+    if (!ownsAdd()) return;
+    sendKeyFeedback('DefaultOk', owner, origin);
     noticeFeedback.close(false);
     appDialog.value = false; appName.value = ''; appPath.value = '';
-  } catch (e) { if (!disposed) dialogError.value = message(e); }
+  } catch (e) { if (ownsAdd()) dialogError.value = message(e); }
   finally { if (!disposed) busy.value = false; }
 }
 function sharedApps(event: MouseEvent) {
+  const opener = event.currentTarget as HTMLElement;
+  if (!panelActive || disposed || !editor.value || modalOpen.value || busy.value ||
+      !isControlAvailable(opener) || !gamepadTargetInCurrentLayer(opener)) return;
   noticeOrigin = captureKeyFeedbackPopupActivation(event);
-  noticeOpener = event.currentTarget as HTMLElement;
+  noticeOpener = opener;
   dialogError.value = ''; appDialog.value = true;
 }
 const focusable = 'button:not(:disabled), input:not(:disabled), [tabindex="0"]';
+function ownsNotice(owner = dialog.value, epoch = noticeEpoch) {
+  return panelActive && !disposed && modalOpen.value && epoch === noticeEpoch && dialog.value === owner &&
+    !!owner?.isConnected && isControlAvailable(owner) && topGamepadModal(document) === owner;
+}
+watch(modalOpen, () => { ++noticeEpoch; }, { flush: 'sync' });
 watch(modalOpen, async value => {
+  const epoch = noticeEpoch;
   if (value) {
     const origin = noticeOrigin;
     returnFocus = noticeOpener ?? document.activeElement as HTMLElement;
     await nextTick();
-    if (disposed || !modalOpen.value) return;
+    if (!ownsNotice(dialog.value, epoch)) return;
     noticeFeedback.show(dialog.value, origin);
     focusGamepadElement(dialog.value?.querySelector(focusable) || null);
   }
-  else { await nextTick(); if (returnFocus?.isConnected && !returnFocus.closest('[inert]')) focusGamepadElement(returnFocus); }
+  else {
+    const target = returnFocus;
+    returnFocus = null;
+    await nextTick();
+    if (panelActive && !disposed && epoch === noticeEpoch && !modalOpen.value && target &&
+        isControlAvailable(target) && gamepadTargetInCurrentLayer(target) &&
+        (!document.activeElement || document.activeElement === document.body || document.activeElement === target)) focusGamepadElement(target);
+  }
 });
 function dismissNotice(origin: KeyFeedbackScope | null) {
-  if (busy.value || !modalOpen.value) return;
+  if (busy.value || !ownsNotice()) return;
   noticeFeedback.close(true, origin);
   connections.value = null; appDialog.value = false;
 }
-function cancelNotice(event: MouseEvent) { dismissNotice(captureKeyFeedbackActivationPower(event)); }
+function cancelNotice(event: MouseEvent) {
+  const target = event.currentTarget as HTMLElement;
+  if (isControlAvailable(target) && gamepadTargetInCurrentLayer(target)) dismissNotice(captureKeyFeedbackActivationPower(event));
+}
 function back(event: Event) {
-  if (!modalOpen.value || event.defaultPrevented) return;
+  if (event.defaultPrevented || !ownsNotice()) return;
   event.preventDefault();
   dismissNotice(event instanceof KeyboardEvent ? captureKeyFeedbackActivationPower(event) : captureKeyFeedbackGamepadPower());
 }
 function keydown(event: KeyboardEvent) {
-  if (!modalOpen.value || event.defaultPrevented) return;
+  if (event.defaultPrevented || !ownsNotice()) return;
   if (event.key === 'Escape') { back(event); return; }
   if (event.key !== 'Tab') return;
   const controls = Array.from(dialog.value?.querySelectorAll<HTMLElement>(focusable) || []).filter(el => el.getClientRects().length);
@@ -271,8 +289,14 @@ onMounted(() => { window.addEventListener('boot-mode:changed', bootModeChanged);
 onBeforeUnmount(() => { disposed = true; noticeFeedback.close(false); editorSupportEpoch++; editorSupportReads.clear(); window.removeEventListener('boot-mode:changed', bootModeChanged); window.removeEventListener('ipc:gamepad-back', back); window.removeEventListener('keydown', keydown); });
 // The shared app-content may still carry the previous page's scroll offset.
 // Restore only on route activation, never while a user is editing or scrolling.
-onActivated(() => { const content = panel.value?.closest<HTMLElement>('.app-content'); if (content) content.scrollTop = 0; });
-onDeactivated(() => { ++overviewActivation; });
+onActivated(() => { panelActive = true; const content = panel.value?.closest<HTMLElement>('.app-content'); if (content) content.scrollTop = 0; });
+onDeactivated(() => {
+  panelActive = false; ++overviewActivation;
+  if (appDialog.value) {
+    noticeFeedback.close(false);
+    appDialog.value = false; appName.value = ''; appPath.value = '';
+  }
+});
 function selectMode(id: BootModeId) { selectedByUser = true; selected.value = id; }
 function revealOverviewTop() {
   // The top mode row has no actionable title above it. Returning here must also

@@ -1,6 +1,6 @@
 import { normalizeScreenTouchpadSummon } from './screenTouchpadDefaults';
 /** Scenes replace the one global configuration; dedicated game profiles keep priority. */
-import { loadSettings, updateSettings, updateSettingsForInputReceipt, compareAndSwapInputSettings, getSettingsRecoveryState, getSettingsGeneration, assertSettingsGeneration, type UnifiedSettings, type InputSettingsSnapshot } from './settingsRepository';
+import { loadSettings, updateSettings, updateSettingsForInputReceipt, compareAndSwapInputSettings, getSettingsRecoveryState, getSettingsGeneration, assertSettingsGeneration, saveQuickAppList, type UnifiedSettings, type InputSettingsSnapshot } from './settingsRepository';
 import { inputApplicationRequest, readInputApplicationRequest, inputApplicationFromGamepad, sameInputApplication, type InputApplicationProof, type InputApplicationRequest } from './inputApplicationReceipt';
 import { cloneBootValue, normalizeBootConfig, normalizeBootModeDocument, normalizeBootStartupResult, previewBootMode, unresolvedBootModeModules, mergeBootConfig, isBootModeId, type BootStartupResult, type BootModuleReceipt, type BootModuleReceipts, resolveBootMode, executeBootModeSteps, BOOT_MODE_MODULES, type BootModeDocument, type BootModeId, type BootModeCategory, type BootModeSnapshot, type BootModeModule, type BootDeviceCapabilities, type BootApplyStep } from './bootModeModel';
 import { BOOT_PREPARATION_STEPS, normalizeBootPreparation, sameBootModeEditableContent, startupBootMode, type BootModePreparation, type BootPreparationStep, type BootConfig } from './bootModeModel';
@@ -2088,16 +2088,15 @@ export async function migrateBootTrayPreference(): Promise<void> {
     assertSettingsGeneration(generation);
     await updateSettings(value => { value.extensions = { ...value.extensions, bootTrayMigration: 1 }; });
 }
-export async function addBootSharedApplication(name: string, path: string): Promise<void> {
+export async function addBootSharedApplication(name: string, path: string,
+    expected: readonly { name: string; path: string }[], isCurrent?: () => boolean) {
     const cleanName = name.trim(), cleanPath = path.trim();
     if (!cleanName || !cleanPath)
         throw Error('请输入应用名称和路径');
     if (cleanName.length > 120 || cleanPath.length > 2048 || !(/^(?:[a-z]:[\\/]|\\\\)/i.test(cleanPath)) || /[\r\n\0]/.test(cleanPath))
         throw Error('请选择有效的本地应用路径');
-    await updateSettings(settings => {
-        const apps = Array.isArray(settings.quickApps.apps) ? settings.quickApps.apps : [];
-        if (apps.some((item: any) => applicationKey(String(item.path)) === applicationKey(cleanPath)))
-            throw Error('该应用已在全局快捷应用库中，请直接选择联动。');
-        settings.quickApps = { ...settings.quickApps, apps: [...apps, { id: crypto.randomUUID(), name: cleanName, path: cleanPath }] };
-    });
+    if (expected.some(item => applicationKey(String(item?.path ?? '')) === applicationKey(cleanPath)))
+        throw Error('该应用已在全局快捷应用库中，请直接选择联动。');
+    const apps = [...expected, { id: crypto.randomUUID(), name: cleanName, path: cleanPath }];
+    return await saveQuickAppList(expected, apps, isCurrent) ? apps : undefined;
 }

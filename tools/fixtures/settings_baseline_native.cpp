@@ -1620,7 +1620,7 @@ static void ipc_on(const char* name,std::function<json(const json&)> handler){
  else if(command=="settings.controllerLighting.write")lightingWriteHandler=std::move(handler);
  else if(command=="settings.monitorUnderlay.write")monitorUnderlayWriteHandler=std::move(handler);
  else if(command=="settings.monitorEditor.write")monitorEditorWriteHandler=std::move(handler);
- else if(command=="settings.fanBoot.write"||command=="settings.wallpaperPosition.write")return; // Separate real-file scopes own these endpoints.
+ else if(command=="settings.fanBoot.write"||command=="settings.wallpaperPosition.write"||command=="settings.keyFeedback.write")return; // Separate real-file scopes own these endpoints.
  else if(command=="settings.write")writeHandler=std::move(handler);
  else throw std::runtime_error("unexpected settings registration");
 }

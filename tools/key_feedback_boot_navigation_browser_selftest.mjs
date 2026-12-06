@@ -10,6 +10,7 @@ import { buildBrowser } from './boot_modes_fixture/buildBrowser.mjs';
 assert(process.argv[2], 'Supply a fresh evidence path');
 const acceptanceOnly=process.argv.includes('--acceptance-only');
 const categoryOnly=process.argv.includes('--category-only');
+const sharedAppsOnly=process.argv.includes('--shared-apps-only');
 const out = path.resolve(process.argv[2]);
 fs.mkdirSync(out);
 const runtime = await runtimeBundle(out);
@@ -59,6 +60,79 @@ try {
       await page.waitForFunction(name=>typeof window.__bootMemory[name]==='function',name);
       await page.evaluate(name=>window.__bootMemory[name](),name);
     };
+    if(sharedAppsOnly){
+      await focus(open);
+      await action('confirm','ShowModal');
+      await workbench.locator('[data-boot-category="optimization"]').tap();
+      const entry=workbench.getByRole('button',{name:'管理全局快捷应用',exact:true});
+      const library=page.getByRole('dialog',{name:'全局快捷应用库',exact:true});
+      const name=library.getByRole('textbox',{name:'应用名称'});
+      const appPath=library.getByRole('textbox',{name:'应用路径'});
+      const cancel=library.getByRole('button',{name:'返回',exact:true});
+      const add=library.getByRole('button',{name:'添加到全局应用库',exact:true});
+      const matches=value=>page.evaluate(value=>window.__bootMemory.apps.filter(app=>app.name===value).length,value);
+      async function cover(){
+        await page.evaluate(()=>{
+          const overlay=document.createElement('div');overlay.id='fixture-cover';overlay.dataset.gpModal='fixture-cover';
+          overlay.style.cssText='position:fixed;inset:0;z-index:10000';
+          const button=document.createElement('button');button.textContent='Cover';overlay.append(button);document.body.append(overlay);button.focus();
+          window.addEventListener('ipc:gamepad-back',event=>{
+            if(overlay.isConnected && !event.defaultPrevented){overlay.dataset.back='received';event.preventDefault();}
+          },{once:true});
+        });
+      }
+      const uncover=()=>page.locator('#fixture-cover').evaluate(el=>el.remove());
+      await focus(entry);
+      await action('confirm','ShowModal');
+      await name.fill('From gamepad');await appPath.fill('C:\\Fixture\\Gamepad.exe');await focus(cancel);
+      await action('nav-right','BasicNav');assert.equal(await active(add),true);
+      await cover();
+      await expects(()=>add.evaluate(el=>el.click()),null,'covered old add is silent');
+      assert.equal(await matches('From gamepad'),0,'covered old add must not write');
+      await action('back',null);
+      assert.equal(await library.count(),1,'B belongs to the cover, not the app dialog');
+      assert.equal(await page.locator('#fixture-cover').getAttribute('data-back'),'received');
+      assert.equal(await active(page.getByRole('button',{name:'Cover',exact:true})),true);
+      await uncover();await focus(cancel);
+      await action('nav-right','BasicNav');await action('confirm','DefaultOk');
+      assert.equal(await matches('From gamepad'),1);assert.equal(await library.count(),0);assert.equal(await active(entry),true);
+
+      await expects(()=>entry.tap(),'ShowModal','touch opens');
+      await name.fill('Late app');await appPath.fill('C:\\Fixture\\Late.exe');
+      await fixture({holdNextAppReceipt:true});
+      await expects(()=>add.tap(),null,'touch waits for receipt');
+      await action('back',null);assert.equal(await library.count(),1,'pending B does not close');
+      await cover();
+      await expects(()=>release('releaseAppReceipt'),null,'covered receipt does not play');
+      assert.equal(await matches('Late app'),1,'already committed add is not rolled back');
+      assert.equal(await library.count(),1,'covered receipt does not dismiss the app dialog');
+      assert.equal(await active(page.getByRole('button',{name:'Cover',exact:true})),true);
+      await uncover();await focus(cancel);
+      await action('back','HideModal');assert.equal(await active(entry),true);
+
+      await expects(()=>entry.tap(),'ShowModal','touch reopens');
+      await name.fill('From touch');await appPath.fill('C:\\Fixture\\Touch.exe');
+      await expects(()=>add.tap(),'DefaultOk','touch confirms exactly once');
+      assert.equal(await matches('From touch'),1);assert.equal(await library.count(),0);
+
+      await expects(()=>entry.tap(),'ShowModal','opens before page deactivation');
+      await name.fill('Before leave');await appPath.fill('C:\\Fixture\\Leave.exe');
+      await fixture({holdNextAppReceipt:true});
+      await expects(()=>add.tap(),null,'waits for receipt before route leave');
+      await expects(()=>page.evaluate(async()=>{
+        window.__bootShowPower(false);await window.__bootAfterRender();
+        const next=document.createElement('button');next.id='next-route-focus';
+        document.querySelector('[data-boot-other-route]').append(next);next.focus();
+      }),null,'leaving retires the teleported dialog');
+      assert.equal(await library.count(),0);
+      await expects(()=>release('releaseAppReceipt'),null,'retired route receipt does not play');
+      assert.equal(await active(page.locator('#next-route-focus')),true);
+      await expects(()=>page.evaluate(()=>window.__bootShowPower(true)),null,'return does not replay an old receipt');
+      assert.equal(await library.count(),0);assert.equal(await matches('Before leave'),1);
+      cases.push({height,path:'shared app: direction/A/touch/B, covered stale activation or receipt, and cached route retirement'});
+      await page.close();
+      continue;
+    }
     if(categoryOnly){
       await page.evaluate(()=>{window.__bootFeedback.startNative();});
       let seq=0;
@@ -391,12 +465,25 @@ try {
     const name=library.getByRole('textbox',{name:'应用名称'}), appPath=library.getByRole('textbox',{name:'应用路径'});
     const add=library.getByRole('button',{name:'添加到全局应用库',exact:true});
     await name.fill('Fixture App');
-    await appPath.fill('C:\\Fixture\\App.exe');
-    await page.evaluate(()=>window.__bootMemory.apps.push({name:'External Winner',path:'c:/fixture/app.exe'}));
+    await appPath.fill('C:\\Fixture\\Peer.exe');
+    await page.evaluate(()=>window.__bootMemory.apps.push({name:'External Winner',path:'c:/fixture/peer.exe'}));
+    await focus(add);
+    await action('confirm',null);
+    assert.match(await library.getByRole('alert').textContent(),/列表已在别处更新/);
+    assert.equal(await page.evaluate(()=>window.__bootMemory.apps.filter(app=>app.name==='Fixture App').length),0);
+    await action('back','HideModal');
+    await workbench.locator('[data-boot-close]').tap();
+    await workbench.waitFor({state:'detached'});
+    await focus(open);
+    await action('confirm','ShowModal');
+    await category('optimization').tap();
+    await focus(libraryEntry);
+    await action('confirm','ShowModal');
+    await name.fill('Fixture App');
+    await appPath.fill('C:\\Fixture\\Peer.exe');
     await focus(add);
     await action('confirm',null);
     assert.match(await library.getByRole('alert').textContent(),/已在全局快捷应用库/);
-    assert.equal(await page.evaluate(()=>window.__bootMemory.apps.filter(app=>app.name==='Fixture App').length),0);
     await appPath.fill('C:\\Fixture\\Other.exe');
     await focus(add);
     await action('confirm','DefaultOk');
@@ -479,15 +566,22 @@ try {
     const settingsBefore=structuredClone(runtime.ports.settings);
     let storedWrites=0;
     runtime.ports.hooks.settingsWrite=()=>{storedWrites++;};
-    await assert.rejects(runtime.boot.addBootSharedApplication('Conflicting App','C:\\FIXTURE\\App.exe'),/已在全局快捷应用库/);
+    const expected=settingsBefore.quickApps.apps;
+    await assert.rejects(runtime.boot.addBootSharedApplication('Conflicting App','C:\\FIXTURE\\App.exe',expected),/已在全局快捷应用库/);
     assert.equal(storedWrites,0);
     assert.deepEqual(runtime.ports.settings,settingsBefore);
-    await runtime.boot.addBootSharedApplication('New App','C:\\Fixture\\New.exe');
+    assert.equal(await runtime.boot.addBootSharedApplication('Retired App','C:\\Fixture\\Retired.exe',expected,()=>false),undefined);
+    assert.equal(storedWrites,0);
+    const committed=await runtime.boot.addBootSharedApplication('New App','C:\\Fixture\\New.exe',expected);
     assert.equal(storedWrites,1);
     assert.deepEqual(runtime.ports.settings.quickApps.apps.slice(0,-1),settingsBefore.quickApps.apps);
     assert.equal(runtime.ports.settings.quickApps.apps.at(-1).path,'C:\\Fixture\\New.exe');
     assert.deepEqual({...runtime.ports.settings,quickApps:settingsBefore.quickApps},settingsBefore);
-    cases.push({path:'actual boot bridge rejects a normalized duplicate inside the transaction; unique add touches only quickApps'});
+    assert.deepEqual(committed,runtime.ports.settings.quickApps.apps);
+    await assert.rejects(runtime.boot.addBootSharedApplication('Stale App','C:\\Fixture\\Stale.exe',expected),/列表已在别处更新/);
+    assert.deepEqual(runtime.ports.settings.quickApps.apps,committed);
+    assert.equal(runtime.ports.calls.filter(call=>call.op==='settings.update').length,0,'no fallback to generic write');
+    cases.push({path:'actual boot bridge: normalized duplicate, retired owner, guarded new list and stale list conflict'});
   }
   console.log(JSON.stringify({passed:cases.length}));
 } finally {

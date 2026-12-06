@@ -253,7 +253,7 @@ watch([localModal, () => props.externalModal], async ([local, external], previou
       dialogFeedback.show(dialog.value, origin);
       focusGamepadElement(dialog.value?.querySelector(focusable) || null);
     }
-  } else if (props.active) restoreFocus(modalFocus);
+  } else if (props.active && previous?.[0]) restoreFocus(modalFocus);
 });
 function back(event: Event) {
   if (!props.active || props.externalModal || event.defaultPrevented) return;
