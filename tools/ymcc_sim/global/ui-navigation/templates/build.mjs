@@ -9,8 +9,25 @@ const routes=[['/schedule','性能调度','gauge'],['/fan','风扇控制','fan']
 const legacyMocks={gamedetect:"export const detectedGameName=g=>g?.name?.replace('.exe','')||'';",virtualTargetPolicyState:"import {ref} from 'vue';export const useVirtualTargetPolicy=()=>ref(null);export const currentVirtualTargetPolicy=()=>null;",virtualTargetPolicy:"export const virtualTargetOptions=items=>items;export const virtualTargetSelectionError=()=>null;export const requireVirtualTargetAllowed=()=>{};export const STEAM_DECK_SELF_OUTPUT_MESSAGE='';",settingsRepository:"export const getSettingsGeneration=()=>1;",gameproc:"export const closeJoyxoffIfRunning=async()=>false;",performanceSchedule:schedule,powerSource:"import {ref} from 'vue';export const powerSourceMode=ref('ac');export const powerSourceBatteryPresent=ref(true);export const readPowerSourceMode=async()=>powerSourceMode.value;export const refreshPowerSourceSnapshot=async()=>{};",gamePolicyTarget:"export const subscribePolicyGameStatus=()=>()=>{};",frameRateLimits:"export * from '@/bridge/frameRateModel';export const onFrameRatesChanged=()=>()=>{};",'vue-router':"export const useRouter=()=>({push:()=>{}});export const useRoute=()=>({path:'/schedule'});",router:'export const ROUTES='+JSON.stringify(routes),api:"export const app={exit:async()=>{}};export const shell={open:async()=>{}};export const windowApi={minimize:async()=>{}};",fanHost:"export const fanHostLifecycle={close:async()=>{}};",residentNavigation:"export const residentNavigationRoutes=routes=>routes;",fanFeature:"export const fanNavigationMotion=false;export const fanNavigationSpinDuration='1.1s';"};
 const mocks={sleepRecovery:fs.readFileSync(path.join(task,'sleepRecoveryFixture.ts'),'utf8'),monitorOutput:fs.readFileSync(path.join(task,'monitorFixture.ts'),'utf8'),performanceSchedule:schedule,frameRateLimits:legacyMocks.frameRateLimits,powerSource:legacyMocks.powerSource,gamePolicyTarget:fs.readFileSync(path.join(task,'policyFixture.ts'),'utf8'),
  router:'export const ROUTES='+JSON.stringify(routes),
- // Preview navigation resolves void or throws; it does not model router guard failures.
- 'vue-router':`import {h} from 'vue';import {previewRoute,navigate} from '${task.replaceAll('\\','/')}/previewState.ts';export const useRoute=()=>previewRoute;export const useRouter=()=>({push:navigate,replace:navigate});export const onBeforeRouteLeave=()=>{};export function isNavigationFailure(value){if(value!==undefined)throw Error('UI_PREVIEW_UNSUPPORTED_ROUTER_RESULT');return false;}export const RouterLink={props:['to'],setup(p,{slots}){return()=>h('a',{href:'#',onClick:e=>{e.preventDefault();navigate(p.to)}},slots.default?.())}};`,
+ 'vue-router':`import {h} from 'vue';import {previewRoute,navigate} from '${task.replaceAll('\\','/')}/previewState.ts';
+ ${process.env.YMCC_UI_INCLUDE_NOTICE_ROUTER==='1'?`
+ import {createRouter,createMemoryHistory,isNavigationFailure as failed} from ${JSON.stringify(require.resolve('vue-router/dist/vue-router.mjs').replaceAll('\\','/'))};
+ const params=new URLSearchParams(location.search);
+ // Only the schedule notice fixture needs actual guard results.
+ const router=params.get('route')==='/schedule'&&params.get('uvActions')==='1' ? createRouter({history:createMemoryHistory(),routes:['/schedule','/settings','/quick'].map(path=>({path,component:{}}))}) : null;
+ if(router){
+  router.afterEach((to,from,failure)=>{if(!failure)navigate(to.fullPath);});
+  const result={ready:router.push('/schedule'),router,attempts:[],guard:null};window.__settingsNoticeRoute=result;
+  router.beforeEach(to=>{
+   if(to.path!=='/settings')return;
+   result.attempts.push(to.fullPath);
+   const guard=result.guard;result.guard=null;return guard?.(to);
+  });
+ }
+ `:'const router=null,failed=()=>false;'}
+ export const useRoute=()=>previewRoute;export const useRouter=()=>router??{push:navigate,replace:navigate};export const onBeforeRouteLeave=()=>{};
+ export function isNavigationFailure(value){if(router)return failed(value);if(value!==undefined)throw Error('UI_PREVIEW_UNSUPPORTED_ROUTER_RESULT');return false;}
+ export const RouterLink={props:['to'],setup(p,{slots}){return()=>h('a',{href:'#',onClick:e=>{e.preventDefault();navigate(p.to)}},slots.default?.())}};`,
  ipc:fs.readFileSync(path.join(task,'memoryIpc.ts'),'utf8'),
  calibrationFeedbackFixture:fs.readFileSync(path.join(task,'calibrationFeedbackFixture.ts'),'utf8')};
 mocks.powerSource += 'export const onPowerSourceNotification=()=>()=>{};';

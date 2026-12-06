@@ -1,16 +1,16 @@
 <script setup lang="ts">
-import { captureKeyFeedbackAction, captureKeyFeedbackControlChange, captureKeyFeedbackPopupActivation, feedbackOnChange, type KeyFeedbackScope, type KeyFeedbackCue } from '@/bridge/keyFeedback';
+import { captureKeyFeedbackAction, captureKeyFeedbackControlChange, captureKeyFeedbackPopupActivation, feedbackOnChange, sendKeyFeedback, type KeyFeedbackScope, type KeyFeedbackCue } from '@/bridge/keyFeedback';
 // [AI:USER:PERFORMANCE] 调整参数→作用于当前编辑的AC/DC与公用/游戏专属范围；供电和游戏切换沿各自配置。
 // 切自动/手动→使用对应设置；保存成功、已下发上限与实测功耗分别呈现，不能互当成功证明。
 // 滑块先聚焦、按A再编辑；取消不误提交。UI最低1280×720/1280×800，具体执行读 bridge/performanceSchedule.ts。
 import GameProfileRemoveDialog from './GameProfileRemoveDialog.vue';
 import { focusGamepadElement } from '@/gamepad/focus';
-import { isControlAvailable } from '@/gamepad/controlScope';
+import { gamepadTargetInCurrentLayer, isControlAvailable } from '@/gamepad/controlScope';
 import { tryAcquireQuickAction } from '@/bridge/quickActionLock';
 import GameProfileModeBanner from '@/components/GameProfileModeBanner.vue';
 import { computed, nextTick, onMounted, onBeforeUnmount, onDeactivated, ref, watch } from 'vue';
 import Slider from './Slider.vue';
-import {useRouter} from 'vue-router';
+import {isNavigationFailure,useRouter} from 'vue-router';
 import {undervoltState as uv,undervoltLabel,undervoltAvailable,useUndervoltPresentation,toggleUndervolt} from '@/bridge/undervoltRuntime';
 import {ccdState as ccd,ccdAvailable,ccdOptions,refreshCcdRuntime,selectCcdMode,recordCcdVisibility} from '@/bridge/ccdRuntime';
 const uvRouter=useRouter();
@@ -28,7 +28,30 @@ async function changeCcd(value: number | string, accepted: () => void) {
   if (applied && current()) accepted();
   if (current()) void nextTick(() => panelElement.value?.querySelector('.save-note')?.scrollIntoView({block:'nearest'}));
 }
-function openUvSettings(){void uvRouter.push('/settings?section=device');}
+let openingUvSettings = false;
+async function openUvSettings(event: MouseEvent) {
+  const source = event.currentTarget;
+  if (openingUvSettings || !(source instanceof HTMLButtonElement) || !isControlAvailable(source) ||
+      !gamepadTargetInCurrentLayer(source)) return;
+  const origin = captureKeyFeedbackPopupActivation(event);
+  const destination = '/settings?section=device';
+  openingUvSettings = true;
+  try {
+    const failure = await uvRouter.push(destination);
+    if (!origin || isNavigationFailure(failure)) return;
+    const arrived = uvRouter.currentRoute.value;
+    if (arrived.fullPath !== destination || arrived.redirectedFrom) return;
+    await nextTick();
+    if (uvRouter.currentRoute.value !== arrived) return;
+    // The source is removed; the selected destination now owns the confirmation.
+    const target = document.querySelector<HTMLButtonElement>('.settings-console [data-settings-section="device"][aria-pressed="true"]');
+    if (target && isControlAvailable(target) && gamepadTargetInCurrentLayer(target)) sendKeyFeedback('DefaultOk', target, origin);
+  } catch {
+    // Navigation can fail while loading the destination component.
+  } finally {
+    openingUvSettings = false;
+  }
+}
 async function toggleUv(event: MouseEvent) {
   const feedback = captureKeyFeedbackAction(event, uv.enabled ? 'ToggleOff' : 'ToggleOn');
   quickAction.value = 'uv';
@@ -442,7 +465,7 @@ defineExpose({ reload: () => load(true) });
       </div>
       </template>
     </template>
-    <div v-if="!summaryOnly && (statusNotice || quickNotice)" class="save-note uv-click-note" role="status" aria-live="polite"><span data-performance-status>{{quickNotice || statusNotice}}</span><button v-if="quickNotice" type="button" @click="openUvSettings">前往设置 ›</button></div>
+    <div v-if="!summaryOnly && (statusNotice || quickNotice)" class="save-note uv-click-note" role="status" aria-live="polite"><span data-performance-status>{{quickNotice || statusNotice}}</span><button v-if="quickNotice" type="button" data-gp-row="8" data-gp-col="1" data-key-feedback-own-cue @click="openUvSettings">前往设置 ›</button></div>
   </section>
   <GameProfileRemoveDialog v-if="!summaryOnly && removal" :game-name="removal.gameName" :busy="removalBusy" :error="removalError" :feedback-origin="removal.feedbackOrigin" @cancel="cancelRemoval" @confirm="confirmRemoval" />
 </template>

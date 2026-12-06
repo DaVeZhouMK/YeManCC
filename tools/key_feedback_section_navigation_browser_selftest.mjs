@@ -15,9 +15,12 @@ const out=path.resolve(process.argv[2]);
 fs.mkdirSync(out);
 const preview=path.join(out,'preview');
 fs.cpSync(path.join(root,'tools/ymcc_sim/global/ui-navigation/templates'),preview,{recursive:true,errorOnExist:true,force:false});
+const routeFilter=process.env.YMCC_SECTION_FEEDBACK_ROUTE;
+const modeFilter=process.env.YMCC_SECTION_FEEDBACK_MODE;
 const build=spawnSync(process.execPath,[path.join(preview,'build.mjs')],{
   cwd:root,env:{...process.env,YMCC_UI_SOURCE_ROOT:root,
-    YMCC_UI_INCLUDE_LIBRARY_ENTRY:process.env.YMCC_SECTION_FEEDBACK_MODE==='library-handoff'?'1':'0'},stdio:'inherit',
+    YMCC_UI_INCLUDE_LIBRARY_ENTRY:modeFilter==='library-handoff'?'1':'0',
+    YMCC_UI_INCLUDE_NOTICE_ROUTER:(!routeFilter||routeFilter==='/schedule')&&(!modeFilter||modeFilter==='undervolt-actions')?'1':'0'},stdio:'inherit',
 });
 if(build.error)throw build.error;
 assert.equal(build.status,0,'Production preview build');
@@ -32,8 +35,6 @@ const server=createServer((request,response)=>{
 });
 await new Promise((resolve,reject)=>{server.once('error',reject);server.listen(0,'127.0.0.1',resolve);});
 const cases=[],failures=[];
-const routeFilter=process.env.YMCC_SECTION_FEEDBACK_ROUTE;
-const modeFilter=process.env.YMCC_SECTION_FEEDBACK_MODE;
 async function lightingTuningFeedback(page,input,expected){
   await page.evaluate(()=>{window.__fixture.lightingTuning={writes:[],applies:[]};});
   await page.locator('[data-controller-section="feedback"]').tap();
@@ -1259,6 +1260,48 @@ async function undervoltActionFeedback(page,input,expected,settings){
     await start(toggle,'arm');await finish('failed');
     assert.equal(await toggle.getAttribute('aria-pressed'),'true','The helper may accept voltage before the timer fails');
     await start(toggle,'arm','tap');await finish('ok','ToggleOff');
+    const link=page.getByRole('button',{name:/前往设置/});
+    const selected=page.locator('[data-settings-section="device"][aria-pressed="true"]');
+    const active=button=>button.evaluate(el=>el===document.activeElement);
+    const route=()=>page.evaluate(()=>window.__currentAuditRoute());
+    const goBack=()=>page.evaluate(()=>window.__settingsNoticeRoute.router.push('/schedule'));
+    const attemptCount=()=>page.evaluate(()=>window.__settingsNoticeRoute.attempts.length);
+    const setGuard=mode=>page.evaluate(mode=>{
+      const f=window.__settingsNoticeRoute;
+      f.guard=()=>mode==='deny'?false:mode==='redirect'?'/quick':new Promise(resolve=>{f.release=resolve;});
+    },mode);
+    const waitGuard=()=>page.waitForFunction(()=>window.__settingsNoticeRoute.release);
+    const release=()=>page.evaluate(()=>{const f=window.__settingsNoticeRoute;const release=f.release;f.release=null;release(true);});
+    await page.evaluate(()=>window.__settingsNoticeRoute.ready);
+    await toggle.focus();
+    assert.deepEqual(await input('nav-down'),expected('BasicNav'));
+    assert.equal(await active(link),true,'The current panel can reach the notice by direction');
+    assert.deepEqual(await input('nav-up'),expected('BasicNav'));
+    assert.equal(await active(toggle),true);
+    assert.deepEqual(await input('nav-down'),expected('BasicNav'));
+    assert.deepEqual(await input('back'),[]);
+    assert.equal(await route(),'/schedule');
+    assert.equal(await attemptCount(),0,'B must not follow the link');
+    await toggle.focus();assert.deepEqual(await input('nav-down'),expected('BasicNav'));
+    await setGuard('hold');
+    assert.deepEqual(await input('confirm'),[],'No ordinary A cue before the router accepts');
+    await waitGuard();assert.equal(await route(),'/schedule');
+    assert.deepEqual(await input('confirm'),[]);
+    assert.equal(await attemptCount(),1,'Repeated A cannot start a second navigation while the first is held');
+    await release();await selected.waitFor();await phase();assert.deepEqual(await sounds(),expected('DefaultOk'));
+    await goBack();await clear();await setGuard('deny');
+    await link.tap();await phase();assert.equal(await route(),'/schedule');assert.deepEqual(await sounds(),[]);
+    await setGuard('redirect');await link.tap();await page.waitForFunction(()=>window.__currentAuditRoute()==='/quick');
+    await phase();assert.deepEqual(await sounds(),[]);await goBack();
+    await link.evaluate(el=>el.click());await selected.waitFor();await phase();assert.deepEqual(await sounds(),[]);
+    await goBack();await link.tap();await selected.waitFor();await phase();assert.deepEqual(await sounds(),expected('DefaultOk'));
+    await goBack();await clear();await setGuard('hold');
+    await link.tap();await waitGuard();
+    await page.evaluate(()=>{
+      const state={...window.__uiPowerFixture.state,generation:4,suspendSerial:3,observedNotificationSequence:12,publicationRevision:12};
+      window.__uiPowerFixture.state=state;window.__emitNativeEvent('power.lifecycleChanged',state);
+    });
+    await release();await selected.waitFor();await phase();assert.deepEqual(await sounds(),[],'Old power must not confirm a valid route');
     return;
   }
   await device.focus();assert.deepEqual(await input('confirm'),expected('InnerTabs'));
