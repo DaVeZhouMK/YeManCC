@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { getCurrentInstance, nextTick, onBeforeUnmount, ref, watch } from 'vue';
 import AppIcon from './AppIcon.vue';
+import { gamepadTargetInCurrentLayer, isControlAvailable, openGamepadDropdown, topGamepadModal } from '@/gamepad/controlScope';
 import { focusGamepadElement } from '@/gamepad/focus';
 import {
   captureKeyFeedbackActivationPower, captureKeyFeedbackGamepadPower, captureKeyFeedbackPopupActivation,
@@ -32,32 +33,35 @@ function unlisten(): void {
   window.removeEventListener('keydown', keydown, true);
 }
 function ownsDialog(): boolean {
-  if (!props.active || !showConfirmation.value || !panel.value?.isConnected) return false;
-  const modals = document.querySelectorAll<HTMLElement>('[data-gp-modal]');
-  for (let i = modals.length - 1; i >= 0; i--) {
-    const modal = modals[i];
-    if (modal.getClientRects().length && getComputedStyle(modal).visibility === 'visible') return modal === panel.value;
-  }
-  return false;
+  const target = panel.value;
+  return props.active && showConfirmation.value && !!target?.isConnected &&
+    topGamepadModal(document) === target && !openGamepadDropdown(target);
 }
 async function open(event: MouseEvent): Promise<void> {
-  if (!props.active || props.disabled || showConfirmation.value || busy.value || isDiagnosticLogMaintenanceBusy()) return;
+  const opener = trigger.value;
+  if (!props.active || props.disabled || showConfirmation.value || busy.value || isDiagnosticLogMaintenanceBusy() ||
+      !opener || event.currentTarget !== opener || !isControlAvailable(opener) || !gamepadTargetInCurrentLayer(opener)) return;
   const origin = captureKeyFeedbackPopupActivation(event);
+  const focused = document.activeElement;
   showConfirmation.value = true;
   window.addEventListener('gp:page-command', pageCommand);
   window.addEventListener('keydown', keydown, true);
   await nextTick();
   if (!ownsDialog()) return;
   feedback.show(panel.value, origin);
-  focusGamepadElement(cancelButton.value);
+  if (document.activeElement === focused || document.activeElement === document.body) focusGamepadElement(cancelButton.value);
 }
 async function close(dismissed: boolean, origin: KeyFeedbackScope | null = null): Promise<void> {
-  const restoreFocus = ownsDialog();
-  feedback.close(dismissed && restoreFocus, origin);
+  const owned = ownsDialog();
+  const focused = document.activeElement;
+  const restoreFocus = owned && (focused === document.body || !!panel.value?.contains(focused));
+  feedback.close(dismissed && owned, origin);
   showConfirmation.value = false;
   unlisten();
   await nextTick();
-  if (restoreFocus && props.active && mounted && !showConfirmation.value) focusGamepadElement(trigger.value);
+  const opener = trigger.value;
+  if (restoreFocus && props.active && mounted && !showConfirmation.value && document.activeElement === document.body &&
+      opener && isControlAvailable(opener) && gamepadTargetInCurrentLayer(opener)) focusGamepadElement(opener);
 }
 function dismiss(event: MouseEvent): void {
   if (!busy.value && ownsDialog()) void close(true, captureKeyFeedbackPopupActivation(event));

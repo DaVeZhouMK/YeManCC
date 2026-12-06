@@ -922,6 +922,14 @@ async function diagnosticControlsFeedback(page,input,expected){
   const deleteCalls=()=>page.evaluate(()=>window.__settingsFeedback.deleteCalls);
   const ready=()=>page.locator('.fan-log-actions .diagnostic-log-delete-button:enabled').waitFor();
   const closed=()=>modal.waitFor({state:'detached'});
+  const addCover=()=>page.evaluate(()=>{
+    const cover=document.createElement('div');cover.id='diagnostic-delete-cover';cover.dataset.gpModal='';
+    cover.style.cssText='position:fixed;inset:0;z-index:9999';
+    const button=document.createElement('button');button.textContent='Cover';cover.append(button);document.body.append(cover);
+  });
+  const cover=page.locator('#diagnostic-delete-cover');
+  const removeCover=()=>cover.evaluate(el=>el.remove());
+  const settle=()=>page.evaluate(async()=>{await new Promise(requestAnimationFrame);await new Promise(requestAnimationFrame);});
   await diagnostics.focus();
   assert.deepEqual(await input('confirm'),expected('InnerTabs'));
   await gate.focus();
@@ -933,6 +941,26 @@ async function diagnosticControlsFeedback(page,input,expected){
   assert.deepEqual(await input('back'),expected('HideModal'));
   await closed();
   assert.equal(await active(remove),true);
+
+  await addCover();
+  await clear();await page.keyboard.press('Space');await settle();
+  assert.equal(await modal.count(),0,'A covered opener with stale keyboard focus cannot open the delete dialog');
+  assert.deepEqual(await sounds(),[]);
+  assert.equal(await active(remove),true);
+  await removeCover();
+
+  // Simulate a teleported dropdown using the same ownership contract as Dropdown.
+  await remove.evaluate(el=>{
+    const menu=document.createElement('div');menu.id='diagnostic-delete-menu';menu.dataset.gpDropdownMenu='';
+    menu.setAttribute('role','listbox');menu.style.cssText='position:fixed;top:0;right:0;width:120px;height:40px';
+    const trigger=document.createElement('button');trigger.id='diagnostic-delete-menu-trigger';trigger.dataset.gpDropdown='';
+    trigger.setAttribute('aria-controls',menu.id);trigger.setAttribute('aria-haspopup','listbox');trigger.setAttribute('aria-expanded','true');
+    trigger.textContent='Fixture dropdown';el.parentElement.append(trigger);document.body.append(menu);
+  });
+  await clear();await page.keyboard.press('Space');await settle();
+  assert.equal(await modal.count(),0,'An open dropdown also owns input ahead of the stale opener');
+  assert.deepEqual(await sounds(),[]);
+  await page.locator('#diagnostic-delete-menu, #diagnostic-delete-menu-trigger').evaluateAll(elements=>elements.forEach(el=>el.remove()));
 
   for(const dismiss of ['touch','Escape','confirm','stale-back']){
     await clear();await remove.tap();await modal.waitFor();
@@ -947,13 +975,13 @@ async function diagnosticControlsFeedback(page,input,expected){
   }
   assert.equal(await deleteCalls(),0,'No cancellation can delete logs');
 
-  for(const mode of ['match','malformed','restore-fail','leave','hidden']){
+  for(const mode of ['match','touch-match','malformed','restore-fail','leave','hidden','covered','new-focus']){
     await fixture({hold:true,deleteReply:mode});
     await remove.focus();assert.deepEqual(await input('confirm'),expected('ShowModal'));
     assert.deepEqual(await input('nav-right'),expected('BasicNav'));
     assert.equal(await active(confirm),true);
     await clear();
-    if(mode==='malformed')await confirm.tap();
+    if(mode==='malformed'||mode==='touch-match')await confirm.tap();
     else assert.deepEqual(await input('confirm'),[]);
     await held();
     assert.equal(await confirm.isDisabled(),true);
@@ -976,10 +1004,15 @@ async function diagnosticControlsFeedback(page,input,expected){
       window.dispatchEvent(new Event('ipc:window.hidden'));
       window.dispatchEvent(new Event('ipc:window.shown'));
     });
+    const nextFocus=mode==='covered'?cover.getByRole('button'):mode==='new-focus'?diagnostics:null;
+    if(mode==='covered')await addCover();
+    if(nextFocus){await nextFocus.focus();assert.equal(await active(nextFocus),true,`${mode}: focus must move before completing the request`);}
     await release();await closed();await ready();
-    assert.deepEqual(await sounds(),mode==='match'?expected('DefaultOk'):[]);
+    assert.deepEqual(await sounds(),['match','touch-match','new-focus'].includes(mode)?expected('DefaultOk'):[]);
+    if(nextFocus)assert.equal(await active(nextFocus),true,`${mode}: finishing deletion must not steal a newer focus`);
+    if(mode==='covered')await removeCover();
   }
-  assert.equal(await deleteCalls(),5,'At most one request per explicit confirmation');
+  assert.equal(await deleteCalls(),8,'At most one request per explicit confirmation');
 
   await remove.focus();
   assert.deepEqual(await input('nav-right'),expected('BasicNav'));
@@ -6922,6 +6955,7 @@ async function wallpaperPositionFeedback(page,input,expected){
 try{
   browser=await chromium.launch({headless:true,executablePath:process.env.YMCC_UI_BROWSER_EXE||'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'});
   const settingsSwitchCases=[['/settings','feedback-tiers'],['/settings','diagnostic-preferences'],['/settings','switch-receipts'],['/settings','appearance-preferences'],['/settings','appearance-tuning'],['/settings','ccd-settings']];
+  if(modeFilter==='diagnostic-controls')settingsSwitchCases.push(['/settings','diagnostic-controls']);
   const personaCases=['persona-layer','persona-runtime','persona-conflict','ownership-sound','ownership-conflict','shortcut-editor-entry-layer','shortcut-editor-late-layer'].map(mode=>['/button-mapping',mode]);
   personaCases.push(...['radial-return-entry','radial-return-late'].map(mode=>['/radial',mode]));
   personaCases.push(['/steam','mapping-return']);
@@ -7147,6 +7181,7 @@ try{
         else if(mode==='calibration')await calibrationFeedback(page,input,expected);
         else if(mode==='update-actions')await settingsUpdateActionsFeedback(page,input,expected);
         else if(mode==='diagnostic-preferences')await diagnosticPreferencesFeedback(page,input,expected);
+        else if(mode==='diagnostic-controls')await diagnosticControlsFeedback(page,input,expected);
         else if(mode==='switch-receipts')await settingsSwitchReceiptsFeedback(page,input,expected);
         else if(mode==='feedback-tiers')await keyFeedbackTierControls(page,input,expected);
         else if(mode==='appearance-preferences')await appearancePreferenceFeedback(page,input,expected);
