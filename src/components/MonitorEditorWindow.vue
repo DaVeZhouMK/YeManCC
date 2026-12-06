@@ -3,11 +3,11 @@ import { nextTick, onBeforeMount, onBeforeUnmount, onMounted, ref } from 'vue';
 import MonitorOutputSettings from './MonitorOutputSettings.vue';
 import { windowApi } from '@/bridge/api';
 import { isNativeRuntime } from '@/bridge/ipc';
-import { topGamepadModal } from '@/gamepad/controlScope';
+import { openGamepadDropdown, topGamepadModal } from '@/gamepad/controlScope';
 import { focusGamepadElement } from '@/gamepad/focus';
 import { captureKeyFeedbackActivationPower, captureKeyFeedbackGamepadPower, createPopupKeyFeedback, type KeyFeedbackScope } from '@/bridge/keyFeedback';
 const props=defineProps<{feedbackOrigin:KeyFeedbackScope|null}>();
-const emit=defineEmits<{(event:'close'):void}>();
+const emit=defineEmits<{(event:'close',restoreEntry:boolean):void}>();
 const modal=ref<HTMLElement|null>(null),editor=ref<InstanceType<typeof MonitorOutputSettings>|null>(null);
 const feedback=createPopupKeyFeedback();
 const closing=ref(false),closeError=ref('');
@@ -19,14 +19,15 @@ async function widen(){
 }
 async function releaseWidth(){if(widthOwned){widthOwned=false;await windowApi.controllerEditorWidth(owner,false).catch(()=>undefined);}}
 async function close(power:KeyFeedbackScope|null){
- if(closing.value)return;closing.value=true;closeError.value='';
+ if(closing.value||!ownsBack())return;closing.value=true;closeError.value='';
  try{
   await editor.value?.flushEdits();await releaseWidth();
-  if(alive){feedback.close(ownsBack(),power);emit('close');}
+  if(alive){const owns=ownsBack();feedback.close(owns,power);emit('close',owns&&canRestoreFocus());}
  }
- catch{closeError.value='监控修改未完成，请检查页面提示后重试。';closing.value=false;await nextTick();if(alive&&ownsBack())focusGamepadElement(modal.value?.querySelector<HTMLElement>('.monitor-editor-close')??null);}
+ catch{closeError.value='监控修改未完成，请检查页面提示后重试。';closing.value=false;await nextTick();if(alive&&ownsBack()&&canRestoreFocus())focusGamepadElement(modal.value?.querySelector<HTMLElement>('.monitor-editor-close')??null);}
 }
-function ownsBack(){const panel=modal.value;return !!panel&&topGamepadModal(document)===panel&&!panel.querySelector('.dd-open,[aria-expanded="true"][aria-haspopup="listbox"]');}
+function ownsBack(){const panel=modal.value;return !!panel&&topGamepadModal(document)===panel&&!openGamepadDropdown(panel);}
+function canRestoreFocus(){const focused=document.activeElement;return !focused||focused===document.body||!!modal.value?.contains(focused);}
 function back(event:Event){
  if(event.defaultPrevented||!ownsBack())return;
  event.preventDefault();

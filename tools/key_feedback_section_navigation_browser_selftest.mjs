@@ -3769,7 +3769,80 @@ async function monitorDropdownFeedback(page,input,expected){
   await page.evaluate(()=>document.getElementById('monitor-choice-cover').remove());
   assert.deepEqual(await sounds(),[],'A suppressed receipt cannot replay on uncover');
 }
+async function monitorLayerFeedback(page,input,expected){
+  const entry=page.locator('[data-monitor-edit]');
+  const visibility=page.locator('.monitor-overview-visibility .dd-trigger');
+  const rtss=page.getByRole('button',{name:'RTSS监控',exact:true});
+  const ymcc=page.getByRole('button',{name:'自定义监控',exact:true});
+  const editor=page.locator('[data-gp-modal="monitor-editor"]');
+  const back=editor.getByRole('button',{name:'返回',exact:true});
+  const initialTemplate=await entry.evaluate(()=>document.querySelector('[data-monitor-overview-template][aria-pressed="true"]').dataset.monitorOverviewTemplate);
+  const otherTemplate=initialTemplate==='A'?'B':'A';
+  const sounds=()=>page.evaluate(()=>window.__sectionFeedback.sounds.slice());
+  const clear=()=>page.evaluate(()=>{window.__sectionFeedback.sounds.length=0;});
+  const writes=()=>page.evaluate(()=>window.__monitorWriteFixture.writes.length);
+  const applied=()=>page.evaluate(()=>window.__monitorPreview.applied);
+  const lateClick=el=>el.evaluate(node=>node.click());
+  const cover=()=>page.evaluate(()=>{
+    const overlay=document.createElement('div');overlay.id='monitor-test-cover';overlay.dataset.gpModal='test-cover';
+    overlay.style.cssText='position:fixed;inset:0;z-index:9999';
+    const button=overlay.appendChild(document.createElement('button'));button.textContent='Test cover';
+    document.body.append(overlay);button.focus();
+  });
+  const uncover=()=>page.evaluate(()=>document.querySelector('#monitor-test-cover')?.remove());
+  const coverOwnsFocus=()=>page.evaluate(()=>document.activeElement?.parentElement?.id==='monitor-test-cover');
+  const count=await writes();
+  await visibility.focus();assert.deepEqual(await input('confirm'),expected('DefaultOk'));
+  await clear();await lateClick(rtss);
+  assert.equal(await writes(),count,'An open dropdown rejects an old output activation before any write');
+  await lateClick(page.locator(`[data-monitor-overview-template="${otherTemplate}"]`));
+  assert.equal(await writes(),count,'An open dropdown rejects an old template activation');
+  await lateClick(entry);assert.equal(await editor.count(),0,'An open dropdown blocks an old edit activation');
+  assert.deepEqual(await sounds(),[]);
+  await input('back');await page.locator('[role=listbox]:not([inert])').waitFor({state:'hidden'});
+  await visibility.focus();assert.deepEqual(await input('nav-down'),expected('BasicNav'));
+  assert.equal(await entry.evaluate(node=>node===document.activeElement),true);
+  assert.deepEqual(await input('confirm'),expected('ShowModal'));
+  await back.waitFor();
+  await cover();await clear();await lateClick(back);assert.equal(await editor.count(),1,'A covered editor cannot start closing');
+  assert.equal(await coverOwnsFocus(),true);assert.deepEqual(await sounds(),[]);
+  await lateClick(editor.locator(`[data-monitor-template="${otherTemplate}"]`));
+  assert.equal(await writes(),count,'A covered editor cannot start saving a template');
+  await uncover();await back.focus();assert.deepEqual(await input('back'),expected('HideModal'));
+  await entry.waitFor();await page.waitForFunction(()=>document.activeElement?.matches('[data-monitor-edit]'));
+
+  await entry.tap();await back.waitFor();
+  await page.evaluate(()=>{window.__monitorWriteFixture.nextSave=()=>new Promise(resolve=>{window.__releaseMonitorLayerSave=resolve;});});
+  await clear();await editor.locator(`[data-monitor-template="${otherTemplate}"]`).tap();
+  await page.waitForFunction(()=>typeof window.__releaseMonitorLayerSave==='function');
+  await back.tap();await editor.locator('[data-monitor-editor-viewport][inert]').waitFor();
+  await cover();await page.evaluate(()=>window.__releaseMonitorLayerSave());
+  await editor.waitFor({state:'detached'});await entry.waitFor();
+  assert.equal(await page.evaluate(()=>window.__monitorPreview.preferences.ymccTemplate),otherTemplate,'Closing does not undo an admitted edit');
+  assert.deepEqual(await sounds(),[],'The covered save and close cannot confirm');
+  assert.equal(await coverOwnsFocus(),true,'Completion never steals focus from the new owner');
+  await uncover();await page.locator(`[data-monitor-overview-template="${initialTemplate}"]`).tap();
+  await page.waitForFunction(value=>document.querySelector(`[data-monitor-overview-template="${value}"][aria-pressed="true"]:enabled`),initialTemplate);
+  assert.deepEqual(await sounds(),expected('InnerTabs'),'A fresh template change still gets its own cue');
+
+  const outputCount=await writes();
+  await ymcc.focus();assert.deepEqual(await input('nav-right'),expected('BasicNav'));
+  assert.equal(await rtss.evaluate(node=>node===document.activeElement),true);
+  await page.evaluate(()=>{window.__monitorWriteFixture.nextApply=()=>new Promise(resolve=>{window.__releaseMonitorLayerApply=resolve;});});
+  assert.deepEqual(await input('confirm'),[]);
+  await page.waitForFunction(()=>typeof window.__releaseMonitorLayerApply==='function');
+  await cover();await page.evaluate(()=>window.__releaseMonitorLayerApply());
+  await page.waitForFunction(()=>document.querySelector('.monitor-overview-rtss .seg-btn:enabled'));
+  assert.equal(await applied(),'rtss','An admitted output change still applies under a cover');
+  assert.equal(await writes(),outputCount+1);assert.deepEqual(await sounds(),[],'The old layer cannot announce a late apply');
+  assert.equal(await coverOwnsFocus(),true);
+  await uncover();assert.deepEqual(await sounds(),[],'Removing a cover never replays an old cue');
+  await ymcc.focus();assert.deepEqual(await input('confirm',null),[],'Missing cue provenance does not block an admitted action');
+  await entry.waitFor();assert.equal(await applied(),'ymcc');assert.equal(await writes(),outputCount+2);
+  await page.evaluate(()=>{window.__monitorWriteFixture.applies.length=0;});
+}
 async function monitorEditorFeedback(page,input,expected){
+  await monitorLayerFeedback(page,input,expected);
   await monitorDropdownFeedback(page,input,expected);
   await monitorSelectionFeedback(page,input,expected);
   const entry=page.locator('[data-monitor-edit]');

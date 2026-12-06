@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { captureKeyFeedbackAction, captureKeyFeedbackPopupActivation, feedbackOnChange, feedbackOnSwitch, sendKeyFeedback, type KeyFeedbackScope } from '@/bridge/keyFeedback';
+import { captureKeyFeedbackAction, captureKeyFeedbackControlChange, captureKeyFeedbackPopupActivation, feedbackOnChange, feedbackOnSwitch, type KeyFeedbackScope } from '@/bridge/keyFeedback';
 // [AI:USER:MONITOR] “显示监控”控制显示，“弹出提示”独立；切自定义/RTSS→使用选中的输出，切页不等于关闭监控。
 // 编辑→修改当前模板；返回→回到监控页。缺数据如实显示未知/无数据，不能把预览、期望转速或TDP上限当实测。
 // 输出恢复与失败状态按实际结果呈现；具体协调读 bridge/monitorOutputCoordinator.ts，UI/手柄共性见 [AI:UI:*]。
@@ -19,7 +19,7 @@ import { pickNativeHudUnderlayFile } from '@/bridge/monitorHudUnderlayPicker';
 import { isNativeRuntime } from '@/bridge/ipc';
 import { getSharedPowerLifecycle, isUiPowerReady, onSharedPowerLifecycle, sharedPowerOperationKey } from '@/bridge/powerLifecycleState';
 import { focusGamepadElement } from '@/gamepad/focus';
-import { isControlAvailable, topGamepadModal } from '@/gamepad/controlScope';
+import { gamepadTargetInCurrentLayer, isControlAvailable, topGamepadModal } from '@/gamepad/controlScope';
 import { HUD_DEFAULT_TEMPLATE_SCALES, HUD_TEXT_SCALE_MAX, HUD_TEMPLATES, switchMonitorHudTemplate, resetMonitorHudTemplate, type HudTemplateId, HUD_CROSSHAIRS, HUD_VISIBILITIES, HUD_UNDERLAY_PRESETS, HUD_DATA_PRESETS, hudDataPresetFields, type HudDataPresetId, hudMetricControlLabel, HUD_METRICS, HUD_LAYOUTS, HUD_FONTS, HUD_FPS_FONTS, isHorizontalHudLayout, isVerticalHudLayout, selectableMonitorOutput, monitorOutputChoice, RTSS_MONITOR_TEMPLATES, MONITOR_OUTPUTS, makeHudFixture, hudFromUniformSnapshot, normalizeMonitorOutput, type HudMetricId, type HudAppearance, type HudData } from '@/bridge/monitorHudModel';
 import { readMonitorOutputPreferences, saveMonitorEditorChanges, type MonitorEditorChange, saveMonitorHudChoice, onMonitorOutputPreferencesChanged, readMonitorOutputRuntime, monitorOutputCoordinator, onMonitorHudAvailability } from '@/bridge/monitorOutput';
 import { monitorEditorContext, monitorHudChoiceContext, matchesMonitorHudChoice, MonitorUnderlayChanged, type MonitorHudChoice } from '@/bridge/monitorHudModel';
@@ -183,18 +183,18 @@ let outputChoiceWork: Promise<void> | undefined;
 function commitOutputChoice(event: MouseEvent, matches: (value: MonitorOutputPreferences) => boolean,
   update: (value: MonitorOutputPreferences) => void) {
   if (!active || loading.value || busy.value || (matches(prefs) && !failed.value)) return;
-  const work = applyOutputChoice(event, matches, update).finally(() => {
+  const confirm = captureKeyFeedbackControlChange(event);
+  if (!confirm) return;
+  const work = applyOutputChoice(() => confirm('DefaultOk'), matches, update).finally(() => {
     if (outputChoiceWork === work) outputChoiceWork = undefined;
   });
   outputChoiceWork = work;
   return work;
 }
-async function applyOutputChoice(event: MouseEvent, matches: (value: MonitorOutputPreferences) => boolean,
+async function applyOutputChoice(accepted: () => void, matches: (value: MonitorOutputPreferences) => boolean,
   update: (value: MonitorOutputPreferences) => void) {
   const epoch = feedbackEpoch;
   const context = monitorEditorContext(prefs);
-  const origin = captureKeyFeedbackPopupActivation(event);
-  const target = event.currentTarget as HTMLElement;
   outputChoiceBusy.value = true;
   failed.value = false;
   try {
@@ -213,11 +213,8 @@ async function applyOutputChoice(event: MouseEvent, matches: (value: MonitorOutp
     }
     return;
   } finally { outputChoiceBusy.value = false; }
-  if (!origin) return;
   await nextTick();
-  if (!active || epoch !== feedbackEpoch || !matches(prefs) || !target.isConnected || !isControlAvailable(target)) return;
-  const modal = topGamepadModal(document);
-  if (!modal || modal.contains(target)) sendKeyFeedback('DefaultOk', target, origin);
+  if (active && epoch === feedbackEpoch && matches(prefs)) accepted();
 }
 function choose(value: string | number, event: MouseEvent) {
   if (value !== 'rtss' && value !== 'desktop') return;
@@ -287,12 +284,14 @@ const editingTemplate=computed(()=>prefs.ymccTemplate ?? 'A');
 const templateControlsDisabled=computed(()=>loading.value || busy.value);
 let templateWork: Promise<void> | undefined;
 function chooseTemplate(value:HudTemplateId, event:MouseEvent) {
-  if(value!=='A'&&value!=='B'||templateControlsDisabled.value||value===editingTemplate.value)return;
-  const accepted=captureKeyFeedbackAction(event,'InnerTabs'), context=monitorEditorContext(prefs);
+  if(!active||value!=='A'&&value!=='B'||templateControlsDisabled.value||value===editingTemplate.value)return;
+  const confirm=captureKeyFeedbackControlChange(event);
+  if(!confirm)return;
+  const context=monitorEditorContext(prefs);
   return commitTemplate('template',context,{
     matches: p=>p.ymccTemplate===value,
     update: p=>Object.assign(p,switchMonitorHudTemplate(p,value)),
-  },accepted);
+  },()=>confirm('InnerTabs'));
 }
 function commitTemplate(key: string, context: string, change: Omit<MonitorEditorChange, 'context'>, accepted?: () => void) {
   const epoch=feedbackEpoch;
@@ -484,14 +483,15 @@ onMounted(observePresetEdits); onActivated(observePresetEdits);
 onDeactivated(stopPresetEdits); onUnmounted(stopPresetEdits);
 const resetPresetTitle = computed(() => '恢复'+editingTemplate.value+'模板默认配置：'+(editingTemplate.value==='A'?'简约、单行横版监控':'精简、轻量胶囊')+'、整体大小'+Math.round(HUD_DEFAULT_TEMPLATE_SCALES[editingTemplate.value]*100)+'%');
 function resetTemplate(event:MouseEvent) {
-  if(templateControlsDisabled.value)return;
+  if(!active||templateControlsDisabled.value)return;
+  const confirm=captureKeyFeedbackControlChange(event);
+  if(!confirm)return;
   const selected=editingTemplate.value, context=monitorEditorContext(prefs);
-  const accepted=captureKeyFeedbackAction(event);
   let revision: number | undefined;
   return commitTemplate('resetTemplate',context,{
     matches: p=>revision!==undefined && p.ymccTemplate===selected && p.ymccTemplateResets?.[selected]===revision,
     update: p=>{Object.assign(p,resetMonitorHudTemplate(p));revision=p.ymccTemplateResets?.[selected];},
-  },accepted);
+  },()=>confirm('DefaultOk'));
 }
 function field(id: HudMetricId, value: boolean, accepted: () => void) {
   const preset = prefs.ymcc.dataPreset;
@@ -502,10 +502,12 @@ function field(id: HudMetricId, value: boolean, accepted: () => void) {
 }
 function chooseFieldGroup(group: string, event: MouseEvent) {
   if (!active || loading.value || busy.value || templateSwitching.value || group === activeFieldGroup.value) return;
-  const epoch = feedbackEpoch, accepted = captureKeyFeedbackAction(event, 'InnerTabs');
+  const confirm = captureKeyFeedbackControlChange(event);
+  if (!confirm) return;
+  const epoch = feedbackEpoch;
   const matches = (p: MonitorOutputPreferences) => p.ymcc.fieldGroup === group;
   liveChange('fieldGroup', {update: p => { p.ymcc.fieldGroup = group; }, matches}, {immediate: true, preview: false, confirmation: {
-    key: 'fieldGroup', accepted: saved => { if (active && epoch === feedbackEpoch && matches(saved)) accepted?.(); },
+    key: 'fieldGroup', accepted: saved => { if (active && epoch === feedbackEpoch && matches(saved)) confirm('InnerTabs'); },
   }});
 }
 function appearance(key: keyof Pick<HudAppearance, 'textScale'|'underlayOpacity'|'scale'|'saturation'|'opacity'|'radius'|'gap'>, value: number, immediate = false) {
@@ -540,6 +542,12 @@ function templatePictureNavigation(event: Event) {
  }
 }
 let offHudAvailability: (() => void) | null = null;
+function activateEditor(event: MouseEvent, action: 'edit' | 'close') {
+  const target = event.currentTarget;
+  if (!active || !(target instanceof HTMLElement) || !isControlAvailable(target) || !gamepadTargetInCurrentLayer(target)) return;
+  if (action === 'edit') emit('edit', captureKeyFeedbackPopupActivation(event));
+  else emit('close', captureKeyFeedbackPopupActivation(event));
+}
 onMounted(() => { window.addEventListener('gp:page-command',templatePictureNavigation); observeEditorViewport(); if(!props.previewOnly)void readMonitorCpuName().then(name=>{if(active){cpuName.value=name;projectSnapshot?.();}}); if (!props.previewOnly) offHudAvailability = onMonitorHudAvailability(value => { ymccAvailable.value = value; }); startSnapshotView(); void refresh(); });
 onActivated(() => { if (!active) { active = true; observeEditorViewport(); startSnapshotView(); void refresh(); } else void nextTick(scheduleEditorFit); });
 onDeactivated(() => { void liveEdits.flush(); active = false; ++readEpoch; ++feedbackEpoch; stopEditorViewport(); stopSnapshotView(); });
@@ -562,7 +570,7 @@ defineExpose({ flushEdits });
  </section>
  <template v-if="prefs.output==='ymcc'">
   <div class="monitor-overview-editor-bar">
-   <button type="button" class="monitor-overview-entry" data-monitor-edit data-gp-row="3" data-gp-col="0" data-key-feedback-own-cue :disabled="loading||busy" @click="emit('edit',captureKeyFeedbackPopupActivation($event))"><InlineIcon name="edit"/><span><strong>编辑自定义监控</strong><small>外观与显示数据</small></span></button>
+   <button type="button" class="monitor-overview-entry" data-monitor-edit data-gp-row="3" data-gp-col="0" data-key-feedback-own-cue :disabled="loading||busy" @click="activateEditor($event,'edit')"><InlineIcon name="edit"/><span><strong>编辑自定义监控</strong><small>外观与显示数据</small></span></button>
    <div class="monitor-overview-template-switch" role="group" aria-label="选择监控模板">
     <button v-for="(option,index) in HUD_TEMPLATES" :key="option.value" type="button" class="monitor-overview-template" :class="{active:editingTemplate===option.value}" :data-monitor-overview-template="option.value" :aria-pressed="editingTemplate===option.value" :disabled="templateControlsDisabled" data-gp-row="3" :data-gp-col="index+1" data-key-feedback-own-cue @click="chooseTemplate(option.value,$event)">{{editingTemplate===option.value?'当前模板':'模板'}}{{option.value}}</button>
    </div>
@@ -577,7 +585,7 @@ defineExpose({ flushEdits });
 <div v-else ref="editorElement" class="monitor-output-settings sectioned-monitor monitor-header-layout monitor-template-workspace" :style="editorHeight?{height:editorHeight+'px'}:undefined"  :data-editor-variant="editorVariant" data-gp-scope="monitor" data-gp-spatial="nearest" :data-preview-only="previewOnly"><input ref="underlayInput" type="file" accept="image/png,image/jpeg,image/webp" hidden @change="importUnderlay"/><SettingsSections :layout-variant="editorVariant" :sections="prefs.output === 'ymcc' ? [{id:'output',title:'基础设置',description:'监控显隐与提示',icon:'monitor'},{id:'appearance',title:(prefs.ymccTemplate??'A')+'模板 外观',description:'位置、字体与背景',icon:'layers'},{id:'fields',title:(prefs.ymccTemplate??'A')+'模板 显示数据',description:'选择需要关注的指标',icon:'grid'}] : [{id:'output',title:'输出设置',description:'选择监控输出方式',icon:'monitor'}]" label="监控" @section-change="invalidatePresetEdit"><template #top><header class="monitor-compact-heading">
  <div class="monitor-compact-title"><h1>自定义监控</h1><span aria-live="polite">{{loading?'正在读取':templateSwitching?'正在切换':'正在编辑'}}<strong>{{editingTemplate}}模板</strong></span></div>
  <div class="monitor-compact-templates" role="group" aria-label="选择监控模板"><button v-for="option in HUD_TEMPLATES" :key="option.value" type="button" class="monitor-template-choice" :class="{active:editingTemplate===option.value}" :data-monitor-template="option.value" :aria-label="option.label" :aria-pressed="editingTemplate===option.value" :disabled="templateControlsDisabled" data-key-feedback-own-cue @click="chooseTemplate(option.value,$event)">{{option.label}}<InlineIcon v-if="editingTemplate===option.value" name="check" /></button></div>
- <button type="button" class="monitor-editor-close" aria-label="返回" data-key-feedback-own-cue @click="emit('close',captureKeyFeedbackPopupActivation($event))"><span class="controller-key monitor-back-key" data-controller-key="B">B</span>返回</button>
+ <button type="button" class="monitor-editor-close" aria-label="返回" data-key-feedback-own-cue @click="activateEditor($event,'close')"><span class="controller-key monitor-back-key" data-controller-key="B">B</span>返回</button>
 </header>
  </template><template v-if="prefs.output==='ymcc'" #preview>
   <section class="monitor-live-preview" aria-label="当前模板实时预览">
