@@ -5327,11 +5327,12 @@ static json changeWorkspaceEditorBucket(const json& arguments) {
         catch(...){if(!activated)throw;}
     };
     if(const auto expected=arguments.find("editorExpectedBucketRows");expected!=arguments.end()){
+        const bool primaryBound=jsonBoolOr(arguments,"editorPrimaryBound",false);
         const auto previous=jsonStringOr(arguments,"editorPreviousPrimary");
         const fs::path oldPrimary(toWide(previous));
-        if(!jsonBoolOr(arguments,"editorPrimaryBound",false)||!expected->is_object()||primary.empty()||
+        if((!primaryBound&&arguments.contains("editorPreviousPrimary"))||!expected->is_object()||primary.empty()||
            (!previous.empty()&&!custom_steam_library::launch_file::absolutePath(oldPrimary)))
-            throw std::runtime_error("无法确认换主程序时的分类配置，请重新打开编辑。");
+            throw std::runtime_error("无法确认游戏分类的路径基线，请重新打开编辑。");
         const auto oldKey=workspaceBucketPathKey(oldPrimary.wstring());
         auto actual=json::object();
         std::vector<std::string> changeable;
@@ -5377,7 +5378,7 @@ static json changeWorkspaceEditorBucket(const json& arguments) {
         const auto effective=valid(current)||current=="in-steam"||current=="native-steam"?current:"auto";
         if(*expected!=actual||baseline!=effective)throw std::runtime_error("游戏分类已变化，请重新打开编辑后再保存。");
         if(isNativeSteamRecord(requireWorkspaceEditorTarget(arguments,primary,&exclusiveAliases)))
-            throw std::runtime_error("候选主程序已变为原生 Steam 游戏，请重新打开编辑。");
+            throw std::runtime_error("主程序已变为原生 Steam 游戏，请重新打开编辑。");
         changed=changed||effective!=bucket;
         if(changed){
             if(g_cancelRequested.load()||g_shuttingDown.load())throw std::runtime_error("TASK_CANCELLED");
@@ -6018,7 +6019,7 @@ static json executeWorkspaceCommand(
             }else if(action=="setBucket"&&args.contains("editorExpectedBucket")&&jsonBoolOr(receipt,"saved",false)&&
                      receipt.contains("editorBucketChanged")&&receipt["editorBucketChanged"].is_boolean()){
                 if(receipt["editorBucketChanged"].get<bool>())++confirmedEditorChanges;
-                if(boundPrimary){
+                if(args.contains("editorExpectedBucketRows")){
                     const auto applied=receipt.find("editorBucketSave");
                     if(applied==receipt.end()||!applied->is_object()||bucketSave.is_object())verifiableEditorSave=false;
                     else bucketSave=std::move(*applied);

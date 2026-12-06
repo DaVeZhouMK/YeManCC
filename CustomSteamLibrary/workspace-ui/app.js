@@ -309,10 +309,13 @@ function workspaceDropdownSelect(state, index, item, click) {
   const option = state.select.options[index];
   if (!workspaceDropdownOptionAvailable(option)) return;
   const changed = state.select.selectedIndex !== index;
+  const repairBucket = !changed && (!click || click.isTrusted) && state.select.id === 'edit-bucket-select' &&
+    option.value === 'auto' && !editDraft?.bucketEdits && editorBucketNeedsAliasRepair(editDraft, option.value);
   state.select.selectedIndex = index;
   closeWorkspaceDropdown(true);
-  if (changed) {
+  if (changed || repairBucket) {
     const event = new Event('change', { bubbles: true });
+    event.workspaceBucketRepair = repairBucket;
     event.workspaceUserSelection = workspaceFeedbackTarget(state.trigger);
     event.workspaceTouchSelection = Boolean(click?.isTrusted && click.pointerType === 'touch' && event.workspaceUserSelection);
     state.select.dispatchEvent(event);
@@ -1130,6 +1133,12 @@ function editorBucketForRows(rows,directory,executable){
     const key=normalizedUiPath(spelling);return (key===directory||key===executable)&&row.bucket;
   })?.[1].bucket;
   return validManualBucket(effective);
+}
+function editorBucketNeedsAliasRepair(draft,value){
+  if(!canConfigureEditLaunch(draft?.game))return false;
+  const directory=keyFor(draft.game);
+  return Object.entries(draft.bucketRows).some(([spelling,row])=>row.bucket&&row.bucket!==value&&
+    (normalizedUiPath(spelling)===directory||normalizedUiPath(row.gameDirectory)===directory));
 }
 function manualBucket(game) {
   const buckets = snapshot.config?.manualBuckets || {};
@@ -4587,11 +4596,13 @@ async function persistEditDraft(onArtworkSaved,withFeedback=false) {
     }
     operations.push({command:'saveArtworkOverride',arguments:args});
   }
-  if(primaryChanged&&saved.bucketEdits){
+  if(canConfigureEditLaunch(game)&&saved.bucketEdits&&
+     (primaryChanged||saved.bucket!==saved.originalBucket||editorBucketNeedsAliasRepair(saved,saved.bucket))){
     const previous=normalizedUiPath(original.primaryExecutable);
     const rows=editorBucketRows(saved.bucketRows,key,new Set([previous,target]));
     add('setBucket',{gameDirectory:game.gameDirectory,bucket:saved.bucket,expectedPrimary:game.primaryExecutable,
-      editorPreviousPrimary:original.primaryExecutable||'',editorExpectedBucketRows:rows,editorExpectedBucket:editorBucketForRows(rows,key,target)});
+      ...(primaryChanged?{editorPreviousPrimary:original.primaryExecutable||''}:{}),
+      editorExpectedBucketRows:rows,editorExpectedBucket:editorBucketForRows(rows,key,target)});
   }else if(!primaryChanged&&saved.bucket!==saved.originalBucket)add('setBucket',{gameDirectory:game.gameDirectory,bucket:saved.bucket,
     editorExpectedBucket:saved.originalBucket,expectedPrimary:original.primaryExecutable||''});
   if(saved.launchEdits&&canConfigureEditLaunch(game)){
@@ -5515,10 +5526,12 @@ $('#edit-primary-select').addEventListener('change', event => {
   renderEditDraft(selectedActionGame);showNotice('主程序已暂存；点击“保存内容”才会写入配置。',false,libraryNotice);
 });
 $('#edit-bucket-select').addEventListener('change', event => {
-  if(!editDraft||!selectedActionGame||editDraft.bucket===event.target.value)return;
+  if(!editDraft||!selectedActionGame||editDraft.bucket===event.target.value&&!event.workspaceBucketRepair)return;
   ++editDraft.bucketEdits;editDraft.bucket=event.target.value;
+  event.selectionChanged=true;
   setBucketOptions(editDraft.bucket);renderEditDraft(selectedActionGame);
   showNotice('页面归类已暂存；点击“保存内容”才会写入配置。',false,libraryNotice);
+  if(event.workspaceTouchSelection)libraryInteractionMessage('librarySelectionFeedback');
 });
 $('#identity-form').addEventListener('submit', async event => { event.preventDefault(); syncIdentityDraft(); await searchGame(); });
 $('#identity-name-candidates').addEventListener('change',event=>{
@@ -5693,6 +5706,7 @@ function workspaceActionSnapshot(directional) {
   if (directional) return { focus, dropdown, highlight: dropdown?.highlight };
   return { focus, dropdown, modal: activeWorkspaceModal(), tab: activeTab, page: librarySidebarState()?.page,
     draft: dropdown && workspaceDraftDropdownValue(dropdown.select), editor: editDraft,
+    bucketEdits: dropdown?.select.id==='edit-bucket-select' ? editDraft?.bucketEdits : undefined,
     actionable: workspaceFeedbackTarget(focus),
     editing: focus?.dataset.controllerEditing === 'true', details: focus?.matches('summary') ? focus.parentElement : null,
     expanded: focus?.matches('summary') && focus.parentElement?.open };
@@ -5720,7 +5734,8 @@ function workspaceActionResult(action, before, directional) {
   if (action === 'accept' && before.dropdown && !openWorkspaceDropdownState && before.draft !== undefined && before.editor === editDraft) {
     const select = before.dropdown.select;
     const value = workspaceDraftDropdownValue(select);
-    if (value !== before.draft && value === select.value) return workspaceFeedback.confirm;
+    if (value === select.value && (value !== before.draft ||
+        before.bucketEdits !== undefined && before.bucketEdits !== editDraft.bucketEdits)) return workspaceFeedback.confirm;
   }
   if (action === 'back' && before.dropdown && !openWorkspaceDropdownState) return workspaceFeedback.confirm;
   if (action === 'accept' && (!before.editing && focus === before.focus && focus?.dataset.controllerEditing === 'true' ||

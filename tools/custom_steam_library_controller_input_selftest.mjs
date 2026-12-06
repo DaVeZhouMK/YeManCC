@@ -224,7 +224,7 @@ try {
           window.saveTraces=()=>fixtureCalls.filter(call=>call.command==='libraryEditorSaveFeedback');
           window.saveRequests=()=>fixtureCalls.filter(call=>call.command==='saveEditor');
           window.saveAction=action=>{const e=new CustomEvent('workspace-action',{detail:action});e.ymccFeedback=0;window.dispatchEvent(e);return e.ymccFeedback;};
-          window.stageSave=async(kind='name',reply='match')=>{
+          window.stageSave=async(kind='name',reply='match',touchBucket=false)=>{
             if(editorOpen())closeEdit();
             editorSaveTasks.delete(normalizedUiPath(fixtureGame.gameDirectory));
             fixtureCalls.length=0;fixtureHoldSave=false;window.fixtureReleaseSave=null;
@@ -236,6 +236,7 @@ try {
             const occupied=kind.startsWith('primary-name-');
             const mixedIdentity=kind.startsWith('primary-id-');
             const mixedBucket=kind.startsWith('primary-bucket'),full=kind==='primary-bucket-full';
+            const reopenedBucket=kind.startsWith('bucket-reopen');
             const mixedArtwork=full||kind.startsWith('primary-artwork'),mixedLaunch=full||kind.startsWith('primary-launch')||kind==='primary-artwork-launch';
             const coverPath='G:/Fixture/Data/original.bmp';
             const priorLaunch={mode:'manual',source:'',workingDirectory:'',command:'Alternate.exe --safe'};
@@ -245,6 +246,13 @@ try {
               delete data.manualOverrides.items[key].name;
               data.config.manualBuckets={[key]:{gameDirectory:owner,bucket:'non-game'},
                 [targetAlias]:{gameDirectory:owner,bucket:'unclassified'},
+                ['G:/Other/Unrelated.exe']:{gameDirectory:'G:/Other',bucket:'non-game'}};
+            }
+            if(reopenedBucket){
+              const owner=fixtureGame.gameDirectory;
+              data.library.games[0].primaryExecutable=alternate;
+              data.config.manualBuckets={[bucketKey]:{gameDirectory:owner,bucket:kind==='bucket-reopen-same'?'auto':'unclassified'},
+                [key]:{gameDirectory:owner,bucket:'non-game'},
                 ['G:/Other/Unrelated.exe']:{gameDirectory:'G:/Other',bucket:'non-game'}};
             }
             if(mixedArtwork){
@@ -377,8 +385,8 @@ try {
               if(reply!=='no-tombstone')next.manualOverrides.items[key].idCleared=true;
             }
             if(kind==='launch'){changeEditLaunch(config);next.manualOverrides.items[key].launchConfiguration=config;next.launchSave={saved:true,configuration:config};}
-            if(['bucket','auto-bucket','name-and-bucket'].includes(kind)||mixedBucket&&kind!=='primary-bucket-preserve'){
-              const wanted=kind==='auto-bucket'||kind==='primary-bucket-auto'?'auto':'non-game',select=$('#edit-bucket-select');
+            if(['bucket','auto-bucket','name-and-bucket'].includes(kind)||reopenedBucket||mixedBucket&&kind!=='primary-bucket-preserve'){
+              const wanted=kind==='auto-bucket'||kind==='primary-bucket-auto'||reopenedBucket?'auto':'non-game',select=$('#edit-bucket-select');
               const dropdown=workspaceDropdownForSelect(select);
               focusWorkspaceElement(dropdown.trigger);check(saveAction('accept')===5,'Could not open bucket');
               await frames();
@@ -386,8 +394,11 @@ try {
               while(dropdown.highlight!==index){
                 lastDirectionalActionAt=0;check(saveAction(dropdown.highlight<index?'navigate-down':'navigate-up')===1,'Bucket direction did not move the highlight');
               }
-              const cue=saveAction('accept');
-              check(cue===5&&editDraft.bucket===wanted&&!saveRequests().length,'Bucket selection mismatch: '+kind+'/'+reply+', cue='+cue+', draft='+editDraft.bucket);
+              if(touchBucket)check(editDraft.bucket===wanted&&editDraft.bucketEdits===0,'Touch fixture must start on unsaved Auto');
+              else{
+                const cue=saveAction('accept');
+                check(cue===5&&editDraft.bucket===wanted&&!saveRequests().length,'Bucket selection mismatch: '+kind+'/'+reply+', cue='+cue+', draft='+editDraft.bucket);
+              }
               if(mixedBucket){
                 const owner=fixtureGame.gameDirectory,rows=next.config.manualBuckets;
                 for(const spelling of [bucketKey,key,targetAlias])rows[spelling]={gameDirectory:owner,bucket:wanted};
@@ -398,8 +409,15 @@ try {
                 if(reply==='concurrent-bucket'){
                   const newer=structuredClone(data);newer.config.manualBuckets[targetAlias].bucket='not-in-steam';applyLibrarySnapshot(newer);
                 }
-              }else if(reply==='no-bucket')delete next.config.manualBuckets;
-              else next.config.manualBuckets={[bucketKey]:{gameDirectory:reply==='foreign-bucket-owner'?'G:/Other':fixtureGame.gameDirectory,bucket:reply==='foreign-bucket'?'unclassified':wanted}};
+              }else{
+                const owner=fixtureGame.gameDirectory,rows=next.config.manualBuckets??={};
+                rows[bucketKey]={gameDirectory:reply==='foreign-bucket-owner'?'G:/Other':owner,bucket:reply==='foreign-bucket'?'unclassified':wanted};
+                if(reopenedBucket&&reply!=='old-bucket-reappeared')rows[key].bucket=wanted;
+                if(reply!=='no-bucket-receipt')next.editorBucketSave={gameDirectory:owner,previousExecutable:'',
+                  primaryExecutable:reopenedBucket?alternate:fixtureGame.primaryExecutable,bucket:wanted,
+                  rows:editorBucketRows(rows,bucketKey,new Set([reopenedBucket?targetKey:key]))};
+                if(reply==='no-bucket')delete next.config.manualBuckets;
+              }
             }
             const operations=full?4:['primary-id-and-name','primary-artwork-launch'].includes(kind)?3:kind.startsWith('name-and-')||
               mixedBucket&&kind!=='primary-bucket-preserve'||
@@ -408,6 +426,7 @@ try {
             if(kind!=='none'&&reply!=='missing')next.editorSaveFeedback={operations,changed:reply==='zero'?0:reply==='malformed'?'1':1};
             if(reply==='wrong-root')next.dataRoot='G:/Fixture/Other';
             window.fixtureSaveReply=next;
+            if(touchBucket)return;
             focusWorkspaceElement($(kind==='native-cover'?'#edit-folder':'#edit-search-game'));
             lastDirectionalActionAt=0;
             const navigation=saveAction('navigate-right');
@@ -423,6 +442,7 @@ try {
             if(committed)check(cues[1].committed===true&&cues[1].sequence===cues[0].sequence,'Wrong commit feedback sequence');
           };
           fixtureEmit({kind:'event',event:'library-editor-save-feedback'});
+          fixtureEmit({kind:'event',event:'library-interaction-feedback'});
           await stageSave();pressSave();await checkSave(true);
           check(saveRequests()[0].arguments.operations[0].arguments.editorExpectedName==='Saved name','Name write did not carry its original baseline');
           await stageSave('launch');pressSave();await checkSave(true);
@@ -450,6 +470,20 @@ try {
           for(const [kind,reply] of [['bucket','foreign-bucket'],['bucket','foreign-bucket-owner'],['auto-bucket','no-bucket'],['name-and-bucket','foreign-bucket']]){
             await stageSave(kind,reply);pressSave();await checkSave(false);
           }
+          for(const reply of ['old-bucket-reappeared','no-bucket-receipt']){
+            await stageSave('bucket-reopen',reply);pressSave();await checkSave(false);
+          }
+          await stageSave('bucket-reopen');pressSave();await checkSave(true);
+          const reopened=saveRequests()[0].arguments.operations;
+          check(reopened.length===1&&reopened[0].command==='setBucket'&&reopened[0].arguments.editorPreviousPrimary===undefined&&
+            reopened[0].arguments.editorExpectedBucket==='unclassified'&&
+            reopened[0].arguments.editorExpectedBucketRows?.[normalizedUiPath(fixtureGame.primaryExecutable)]?.bucket==='non-game',
+            'Reopened card omitted the exclusion owned by its former EXE');
+          await stageSave('bucket-reopen-same');pressSave();await checkSave(true);
+          const repaired=workspaceDropdownForSelect($('#edit-bucket-select'));
+          focusWorkspaceElement(repaired.trigger);check(saveAction('accept')===5,'Could not reopen repaired category');
+          await frames();check(saveAction('accept')===0,'Re-selecting already repaired Auto staged another change');
+          focusWorkspaceElement($('#edit-save-content'));pressSave();await checkSave(true);
           await stageSave('bucket');fixtureFailures.saveEditor='Category changed';pressSave();await checkSave(false);delete fixtureFailures.saveEditor;
           await stageSave('bucket');fixtureHoldSave=true;pressSave();
           const bucket=$('#edit-bucket-select');for(const value of ['unclassified','non-game']){bucket.value=value;bucket.dispatchEvent(new Event('change',{bubbles:true}));}
@@ -574,8 +608,15 @@ try {
             await stageSave('artwork',reply);pressSave();await checkSave(false);
           }
           await stageSave('artwork');fixtureHoldSave=true;pressSave();clearArtwork('cover');fixtureReleaseSave();await checkSave(false);
-          await stageSave('bucket');
+          await stageSave('bucket-reopen-same','match',true);
         })()`);
+        const autoPoint=await evaluate(`(()=>{const menu=workspaceDropdownForSelect($('#edit-bucket-select')).menu;
+          const r=menu.querySelector('[role="option"][aria-selected="true"]').getBoundingClientRect();return {x:r.x+r.width/2,y:r.y+r.height/2};})()`);
+        await command('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[autoPoint]});
+        await command('Input.dispatchTouchEvent',{type:'touchEnd',touchPoints:[]});
+        await evaluate(`(async()=>{await waitFor(()=>editDraft.bucketEdits===1);
+          check(!saveRequests().length&&fixtureCalls.filter(call=>call.command==='librarySelectionFeedback').length===1,
+            'Trusted touch did not stage the Auto repair with one selection cue');})()`);
         const point=await evaluate(`(()=>{const r=$('#edit-save-content').getBoundingClientRect();return {x:r.x+r.width/2,y:r.y+r.height/2};})()`);
         await command('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[point]});
         await command('Input.dispatchTouchEvent',{type:'touchEnd',touchPoints:[]});

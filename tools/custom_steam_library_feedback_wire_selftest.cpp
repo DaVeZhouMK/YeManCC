@@ -482,6 +482,30 @@ void checkPrimaryWrites(const fs::path& root,const fs::path& worker) {
     auto oldUnproved=savedRows;oldUnproved.erase(otherOwned);oldUnproved[alias]={{"gameDirectory",""},{"bucket","non-game"}};
     reject(json::array({switchToAlternate,classify(oldExe,newExe,"auto","unclassified",oldUnproved)}),"游戏分类归属冲突");
     check(readJson(libraryConfigPath,json::object()).at("manualBuckets")==ambiguous.at("manualBuckets"),"An unowned old EXE category was overwritten");
+
+    // The previous save already published Alternate.exe, so reopening no longer submits setPrimary.
+    auto reopened=readJson(libraryConfigPath,json::object());
+    reopened["manualBuckets"]=savedBuckets;
+    reopened["manualBuckets"][alias]["bucket"]="non-game";
+    auto reopenedRows=savedRows;reopenedRows[alias]["bucket"]="non-game";
+    writeJsonWithLocalBackup(libraryConfigPath,reopened,false);
+    auto retryCategory=classify("",newExe,"auto","auto",reopenedRows);
+    retryCategory["arguments"].erase("editorPreviousPrimary");
+    const auto unchangedBytes=readText(libraryConfigPath,1u<<20,true);
+    auto staleCategory=retryCategory;
+    staleCategory["arguments"]["editorExpectedBucketRows"][alias]["bucket"]="auto";
+    reject(json::array({staleCategory}),"游戏分类已变化");
+    check(readText(libraryConfigPath,1u<<20,true)==unchangedBytes,"A stale retry overwrote an unseen old EXE bucket");
+    const auto retried=commit(json::array({retryCategory}));
+    const auto& retriedRows=retried.at("config").at("manualBuckets");
+    check(retried.at("editorSaveFeedback")==json{{"operations",1},{"changed",1}}&&
+        retried.at("editorBucketSave").at("previousExecutable")==""&&retried.at("editorBucketSave").at("rows")==savedRows&&
+        retriedRows.at(alias).at("bucket")=="auto"&&retriedRows.at(otherOwned).at("keep")==5&&
+        retriedRows.at(unrelated)==savedBuckets.at(unrelated),"Reopened category falsely confirmed Auto or overwrote unrelated settings");
+    retryCategory["arguments"]["editorExpectedBucketRows"]=savedRows;
+    const auto settled=readText(libraryConfigPath,1u<<20,true);
+    check(!commit(json::array({retryCategory})).contains("editorSaveFeedback")&&
+        readText(libraryConfigPath,1u<<20,true)==settled,"An already repaired category was written or confirmed again");
     std::cout<<"EDITOR_PRIMARY_REAL_WORKER_WRITES_OK\n";
 }
 void checkLaunchFileWrites(const fs::path& root) {
