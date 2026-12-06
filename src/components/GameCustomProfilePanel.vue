@@ -1,11 +1,11 @@
 <script setup lang="ts">
 // 专属只记忆性能与锁帧；输入设置由全局及四模式统一拥有。
-import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import AppIcon from './AppIcon.vue';
 import OverflowGameName from './OverflowGameName.vue';
 import GameProfileRemoveDialog from './GameProfileRemoveDialog.vue';
 import { focusGamepadElement } from '@/gamepad/focus';
-import { topGamepadModal } from '@/gamepad/controlScope';
+import { gamepadTargetInCurrentLayer, isControlAvailable, topGamepadModal } from '@/gamepad/controlScope';
 import { captureGameCustomProfileTarget } from '@/bridge/gameCustomProfileTarget';
 import { detectedGameName, type DetectedGame } from '@/bridge/gamedetect';
 import { gamePolicyKey } from '@/bridge/gamePolicyHysteresis';
@@ -27,6 +27,7 @@ const emit = defineEmits<{
 const config = ref<GameCustomConfig>({ version: 1, entries: {}, rtss: {}, autoMemory: false });
 const busy = ref(false), removalError = ref('');
 const removal = ref<{ target: GameCustomProfileTarget; gameName: string; revision: string; feedbackOrigin: KeyFeedbackScope | null } | null>(null);
+const panel = ref<HTMLElement | null>(null);
 const key = computed(() => props.game ? gamePolicyKey(props.game) : '');
 const entry = computed(() => config.value.entries[key.value]);
 const gameAvailable = computed(() => !!props.game && !!key.value);
@@ -35,12 +36,13 @@ const autoMemory = computed(() => config.value.autoMemory === true);
 let alive = false, loadRevision = 0, presentationRevision = 0, stopConfigListener: (() => void) | undefined;
 
 function announce(message = '', error = '') { if (alive) emit('status', { message, error }); }
-function focusEntry() {
+const activePresentation = (revision: number) => alive && props.open && presentationRevision === revision;
+function focusEntry(revision: number) {
   void nextTick(() => {
-    if (!alive || !props.open) return;
-    const element = document.querySelector<HTMLElement>('[data-gp-custom-entry]:not(:disabled)')
-      || document.querySelector<HTMLElement>('[data-gp-custom-auto-memory]:not(:disabled)');
-    if (element) focusGamepadElement(element);
+    if (!activePresentation(revision) || removal.value || document.activeElement !== document.body) return;
+    const element = panel.value?.querySelector<HTMLElement>('[data-gp-custom-entry]:not(:disabled)')
+      || panel.value?.querySelector<HTMLElement>('[data-gp-custom-auto-memory]:not(:disabled)');
+    if (element && isControlAvailable(element) && gamepadTargetInCurrentLayer(element)) focusGamepadElement(element);
   });
 }
 async function reload() {
@@ -109,7 +111,9 @@ async function setAutoMemory(enabled: boolean, accepted: () => void) {
   finally { busy.value = false; }
 }
 function requestRemoval(event: MouseEvent) {
-  if (busy.value || !entry.value || !props.game) return;
+  const opener = event.currentTarget as HTMLElement;
+  if (!alive || !props.open || busy.value || removal.value || !entry.value || !props.game ||
+      !isControlAvailable(opener) || !gamepadTargetInCurrentLayer(opener)) return;
   removalError.value = '';
   removal.value = {
     target: captureGameCustomProfileTarget(props.game, getSettingsGeneration()), gameName: gameName.value,
@@ -117,30 +121,39 @@ function requestRemoval(event: MouseEvent) {
     feedbackOrigin: captureKeyFeedbackPopupActivation(event),
   };
 }
-function cancelRemoval() { if (!busy.value) { removal.value = null; focusEntry(); } }
-async function confirmRemoval(accepted: () => void) {
+function cancelRemoval() { if (!busy.value && removal.value) { removal.value = null; focusEntry(presentationRevision); } }
+async function confirmRemoval(accepted: () => boolean) {
   const request = removal.value;
-  if (!request || busy.value) return;
+  const presentation = presentationRevision;
+  if (!request || busy.value || !activePresentation(presentation)) return;
   const release = tryAcquireQuickAction('top-custom-profile-remove');
   if (!release) { removalError.value = '已有其它快捷操作正在执行，请稍候'; return; }
   busy.value = true; removalError.value = '';
-  let deleted = false;
+  let deleted = false, returnFocus = false;
   try {
     await removeGameCustomProfile(request.target, request.revision);
-    accepted();
     deleted = true;
-    config.value = await loadGameCustomConfig(); removal.value = null;
+    if (activePresentation(presentation) && removal.value === request) {
+      returnFocus = accepted();
+      removal.value = null;
+      const loaded = await loadGameCustomConfig();
+      if (activePresentation(presentation)) config.value = loaded;
+    }
     const owner = await restorePerformanceScheduleIfConfigured();
-    announce(`已删除 ${request.gameName} 专属配置${owner === 'none' ? '，等待全局性能调度应用' : '，恢复全局性能设置'}`);
-    if (alive) emit('changed');
+    if (activePresentation(presentation)) {
+      announce(`已删除 ${request.gameName} 专属配置${owner === 'none' ? '，等待全局性能调度应用' : '，恢复全局性能设置'}`);
+      emit('changed');
+    }
   } catch (error) {
-    if (deleted) { removal.value = null; announce('', `专属配置已删除，恢复全局性能调度未完成：${(error as Error).message}`); }
-    else removalError.value = `删除专属失败：${(error as Error).message}`;
-  } finally { busy.value = false; release(); if (deleted) focusEntry(); }
+    if (activePresentation(presentation)) {
+      if (deleted) announce('', `专属配置已删除，恢复全局性能调度未完成：${(error as Error).message}`);
+      else removalError.value = `删除专属失败：${(error as Error).message}`;
+    }
+  } finally { busy.value = false; release(); if (returnFocus) focusEntry(presentation); }
 }
 watch(() => [props.open, props.game?.pid, props.game?.processCreated, props.game?.identityGeneration, props.game?.path], () => {
   ++presentationRevision;
-  if (!busy.value) removal.value = null;
+  removal.value = null;
   if (props.open) void reload();
 });
 onMounted(() => {
@@ -148,11 +161,11 @@ onMounted(() => {
   stopConfigListener = onGameCustomConfigChanged(next => { if (alive) config.value = next; });
   if (props.open) void reload();
 });
-onUnmounted(() => { alive = false; ++loadRevision; stopConfigListener?.(); });
+onBeforeUnmount(() => { alive = false; ++loadRevision; stopConfigListener?.(); });
 </script>
 
 <template>
-  <div class="custom-top-panel" data-gp-custom-panel>
+  <div ref="panel" class="custom-top-panel" data-gp-custom-panel>
     <div class="custom-top-entry-row">
       <div class="custom-top-label">
         <AppIcon name="settings" aria-hidden="true" />

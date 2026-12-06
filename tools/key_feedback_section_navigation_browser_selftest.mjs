@@ -2657,13 +2657,40 @@ async function profileCreateFeedback(page,input,expected){
   assert.deepEqual(await sounds(),[],'The original menu cannot confirm after it closes');
   assert.deepEqual(await calls(),[5,3,3]);
 }
-async function profileRemovalFeedback(page,input,expected,trigger){
+async function profileRemovalFeedback(page,input,expected,trigger,dedicated){
   const dialog=page.getByRole('dialog',{name:'解除专属游戏模式'});
   const cancel=dialog.getByRole('button',{name:/取消/});
   const confirm=dialog.getByRole('button',{name:'确认解除'});
   const sounds=()=>page.evaluate(()=>window.__sectionFeedback.sounds.slice());
+  const clear=()=>page.evaluate(()=>{window.__sectionFeedback.sounds.length=0;});
   const writes=()=>page.evaluate(()=>window.__fixture.writes.filter(w=>w.scope==='remove-profile').length);
   const before=await writes();
+  const cover=()=>page.evaluate(()=>{
+    const layer=document.createElement('div');layer.id='remove-cover';layer.dataset.gpModal='';
+    layer.style.cssText='position:fixed;inset:0;z-index:22000';
+    const button=document.createElement('button');button.id='remove-cover-focus';layer.append(button);
+    document.body.append(layer);button.focus();
+  });
+  const uncover=()=>page.locator('#remove-cover').evaluate(el=>el.remove());
+  const flush=()=>page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
+  await cover();
+  await trigger.evaluate(el=>el.click());
+  await flush();
+  assert.equal(await dialog.count(),0,'A covered remove opener must not create a second dialog');
+  assert.equal(await page.locator('#remove-cover-focus').evaluate(el=>el===document.activeElement),true);
+  await uncover();
+  if(dedicated){
+    await page.evaluate(()=>{window.__fixture.holdNextProfileRead=true;});
+    await trigger.tap();
+    await page.waitForFunction(()=>typeof window.__fixture.resumeProfileRead==='function');
+    await cover();
+    await page.evaluate(()=>window.__fixture.resumeProfileRead());
+    await flush();
+    assert.equal(await dialog.count(),0,'A covered asynchronous read must not open a modal');
+    assert.equal(await page.locator('#remove-cover-focus').evaluate(el=>el===document.activeElement),true);
+    assert.deepEqual(await sounds(),[]);
+    await uncover();
+  }
   async function open(){
     await trigger.focus();
     await input('confirm');
@@ -2711,6 +2738,49 @@ async function profileRemovalFeedback(page,input,expected,trigger){
   });
   assert.deepEqual(await sounds(),expected('DefaultOk'),'No close or restore sound on acknowledged removal');
   assert.equal(await writes(),before+1);
+  async function reopenForTouch(pending){
+    await page.evaluate(async pending=>{
+      window.__fixture.profileDeleted=false;window.__fixture.holdProfileRemoval=pending;
+      delete window.__fixture.resumeProfileRemoval;await window.__profileChanged();
+    },pending);
+    await trigger.waitFor();await clear();await trigger.tap();await cancel.waitFor();
+    assert.deepEqual(await sounds(),expected('ShowModal'));
+    await clear();await confirm.tap();
+  }
+  await reopenForTouch(false);
+  await dialog.waitFor({state:'detached'});
+  assert.deepEqual(await sounds(),expected('DefaultOk'),'Trusted touch confirms exactly once');
+  assert.equal(await writes(),before+2);
+  await reopenForTouch(true);
+  await page.waitForFunction(()=>typeof window.__fixture.resumeProfileRemoval==='function');
+  await cover();
+  await page.evaluate(()=>window.__fixture.resumeProfileRemoval());
+  await dialog.waitFor({state:'detached'});await flush();
+  assert.deepEqual(await sounds(),[],'Covered deletion receipt must be silent');
+  assert.equal(await writes(),before+3);
+  assert.equal(await page.locator('#remove-cover-focus').evaluate(el=>el===document.activeElement),true);
+  await uncover();
+  if(dedicated){
+    await page.evaluate(async()=>{window.__fixture.profileDeleted=false;window.__fixture.holdProfileRemoval=true;delete window.__fixture.resumeProfileRemoval;await window.__profileChanged();});
+    await trigger.waitFor();await clear();await open();
+    assert.deepEqual(await input('nav-right'),expected('BasicNav'));
+    await input('confirm');
+    await page.waitForFunction(()=>typeof window.__fixture.resumeProfileRemoval==='function');
+    await page.evaluate(()=>window.__navigate('/settings'));
+    await page.locator('[data-route="/settings"]').waitFor();
+    await cover();
+    assert.equal(await dialog.count(),0,'A cached page must retire its Teleported confirmation on leave');
+    await page.evaluate(()=>window.__fixture.resumeProfileRemoval());
+    await flush();
+    assert.deepEqual(await sounds(),[],'The old receipt is silent after leaving a cached page');
+    assert.equal(await writes(),before+4,'An already admitted deletion can settle');
+    assert.equal(await page.locator('#remove-cover-focus').evaluate(el=>el===document.activeElement),true);
+    await uncover();
+    await page.evaluate(()=>window.__navigate('/schedule'));
+    await page.locator('[data-route="/schedule"]').waitFor();
+    assert.equal(await dialog.count(),0);
+    assert.deepEqual(await sounds(),[]);
+  }
 }
 async function customTouchRanges(page,input,expected){
   await page.evaluate(()=>{window.__customTouchMemory.config.gamepad=true;});
@@ -6661,6 +6731,7 @@ try{
         };
       });
       const params=new URLSearchParams({route,nativeWidth:'1',sectionFeedback:'1',controllerScope:mode&&mode!=='simulation'&&!settingsSwitchCases.some(([,name])=>name===mode)?'dedicated':'global'});
+      if(route==='/schedule'&&mode==='dedicated')params.set('keepAlive','1');
       if(route==='/settings')params.set('settingsFeedback','1');
       if(mode?.startsWith('top-music-notice'))params.set('topMusicNotice','1');
       if(mode==='device-actions')params.set('deviceActions','1');
@@ -6876,7 +6947,7 @@ try{
         else if(mode==='choices')await performanceChoicesFeedback(page,input,expected);
         else if(mode==='choices-conflicts')await performanceChoiceConflicts(page,input,expected);
         else if(mode==='choices-ccd')await performanceCcdFeedback(page,input,expected);
-        else await profileRemovalFeedback(page,input,expected,trigger);
+        else await profileRemovalFeedback(page,input,expected,trigger,mode==='dedicated');
         assert.deepEqual(errors,[]);
         assert.deepEqual(await page.evaluate(()=>window.__previewErrors),[]);
         cases.push(name);

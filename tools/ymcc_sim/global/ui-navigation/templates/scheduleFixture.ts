@@ -49,7 +49,11 @@ export async function createGameCustomProfile(expected,displayName,options={}){
  }
  f.profileDeleted=false;f.profileInput={displayName,enabled:true,padPersona:'follow',gyroOverride:'follow'};f.dedicatedControls=copy(f.controls);f.dedicatedFrames=copy(f.frames);f.writes.push({scope:'create-profile',exe:expected.exe});await publish();return true;
 }
-export const loadGameCustomConfig=async()=>getGameCustomConfig();
+export const loadGameCustomConfig=async()=>{
+ const f=fixture(),snapshot=getGameCustomConfig();
+ if(f.holdNextProfileRead){f.holdNextProfileRead=false;await new Promise<void>(resolve=>{f.resumeProfileRead=resolve;});delete f.resumeProfileRead;}
+ return snapshot;
+};
 // Full document reads/writes remain fixture-owned memory, matching the newer
 // radial consumer contract without touching product configuration files.
 export async function saveGameCustomConfig(config){

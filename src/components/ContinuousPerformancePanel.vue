@@ -8,7 +8,7 @@ import { focusGamepadElement } from '@/gamepad/focus';
 import { gamepadTargetInCurrentLayer, isControlAvailable } from '@/gamepad/controlScope';
 import { tryAcquireQuickAction } from '@/bridge/quickActionLock';
 import GameProfileModeBanner from '@/components/GameProfileModeBanner.vue';
-import { computed, nextTick, onMounted, onBeforeUnmount, onDeactivated, ref, watch } from 'vue';
+import { computed, nextTick, onActivated, onMounted, onBeforeUnmount, onDeactivated, ref, watch } from 'vue';
 import Slider from './Slider.vue';
 import {isNavigationFailure,useRouter} from 'vue-router';
 import {undervoltState as uv,undervoltLabel,undervoltAvailable,useUndervoltPresentation,toggleUndervolt} from '@/bridge/undervoltRuntime';
@@ -91,40 +91,70 @@ watch(draft, value => { if (value && snapshot.value) props.panelSource?.preview?
 const panelElement=ref<HTMLElement|null>(null);
 const removal = ref<{target:GameCustomProfileTarget;gameName:string;revision:string;feedbackOrigin:KeyFeedbackScope|null}|null>(null);
 const removalError = ref(''), removalBusy = ref(false);
+let removalActive = true, removalPresentation = 0;
+const removalCurrent = (presentation: number) => alive && removalActive && presentation === removalPresentation;
+function restoreRemovalFocus(presentation: number, selector: string) {
+  void nextTick(() => {
+    if (!removalCurrent(presentation) || removal.value || document.activeElement !== document.body) return;
+    const target = panelElement.value?.querySelector<HTMLElement>(selector);
+    if (target && isControlAvailable(target) && gamepadTargetInCurrentLayer(target)) focusGamepadElement(target);
+  });
+}
 async function requestRemoval(event: MouseEvent) {
-  if (props.summaryOnly || props.readonlyPreview || saving.value || removalBusy.value || snapshot.value?.identity.scope !== 'dedicated') return;
+  if (!removalActive || props.summaryOnly || props.readonlyPreview || saving.value || removal.value || removalBusy.value || snapshot.value?.identity.scope !== 'dedicated') return;
+  const opener = event.currentTarget as HTMLElement;
+  if (!isControlAvailable(opener) || !gamepadTargetInCurrentLayer(opener)) return;
+  const presentation = ++removalPresentation;
+  const ownsRequest = () => removalCurrent(presentation) && !props.readonlyPreview && !!panelElement.value &&
+    isControlAvailable(panelElement.value) && gamepadTargetInCurrentLayer(opener);
   const identity = {...snapshot.value.identity}, gameName = snapshot.value.gameName || identity.exe;
   const feedbackOrigin = captureKeyFeedbackPopupActivation(event);
   removalBusy.value = true; note.value = '';
   try {
     const config = await loadGameCustomConfig();
     const current = snapshot.value?.identity, entry = config.entries[identity.exe];
-    if (!alive || !current || current.scope !== 'dedicated' || current.exe !== identity.exe || current.pid !== identity.pid || current.processCreated !== identity.processCreated || current.generation !== identity.generation || !entry) throw new Error('当前游戏已变化，请重新打开专属配置');
+    if (!ownsRequest()) return;
+    if (!current || current.scope !== 'dedicated' || current.exe !== identity.exe || current.pid !== identity.pid ||
+        current.processCreated !== identity.processCreated || current.path !== identity.path ||
+        current.identityGeneration !== identity.identityGeneration || current.generation !== identity.generation || !entry)
+      throw new Error('当前游戏已变化，请重新打开专属配置');
     removalError.value = '';
     removal.value = {target:identity,gameName,revision:JSON.stringify([entry,config.rtss[identity.exe]]),feedbackOrigin};
-  } catch(error) { if(alive) note.value = (error as Error).message; }
+  } catch(error) { if(ownsRequest()) note.value = (error as Error).message; }
   finally { removalBusy.value = false; }
 }
 function cancelRemoval() {
-  if(removalBusy.value)return; removal.value=null;
-  void nextTick(()=>focusGamepadElement(panelElement.value?.querySelector<HTMLElement>('[data-performance-remove]') || panelElement.value?.querySelector<HTMLElement>('.control-modes button') || null));
+  if (!removalActive || removalBusy.value || !removal.value) return;
+  removal.value = null;
+  restoreRemovalFocus(++removalPresentation, '[data-performance-remove]');
 }
-async function confirmRemoval(accepted: () => void) {
-  if(props.summaryOnly || props.readonlyPreview)return;
+async function confirmRemoval(accepted: () => boolean) {
+  if(!removalActive || props.summaryOnly || props.readonlyPreview)return;
   const request=removal.value;if(!request || removalBusy.value)return;
+  const presentation = removalPresentation;
   const release=tryAcquireQuickAction('performance-profile-remove');
   if(!release){removalError.value='已有其它快捷操作正在执行，请稍候';return;}
-  removalBusy.value=true;removalError.value='';let deleted=false;
+  removalBusy.value=true;removalError.value='';let deleted=false, returnFocus=false;
   try {
     await removeGameCustomProfile(request.target,request.revision);
-    accepted();deleted=true;removal.value=null;
+    deleted = true;
+    if (removalCurrent(presentation) && removal.value === request) {
+      returnFocus = accepted();
+      removal.value = null;
+    }
     await restorePerformanceScheduleIfConfigured();
-    if(alive)note.value=`已删除 ${request.gameName} 专属预设，恢复公用设置`;
+    if(removalCurrent(presentation))note.value=`已删除 ${request.gameName} 专属预设，恢复公用设置`;
   } catch(error) {
-    if(alive){if(deleted)note.value=`专属预设已删除，恢复公用调度未完成：${(error as Error).message}`;else removalError.value=(error as Error).message;}
+    if(removalCurrent(presentation)){if(deleted)note.value=`专属预设已删除，恢复公用调度未完成：${(error as Error).message}`;else removalError.value=(error as Error).message;}
   } finally {
     removalBusy.value=false;release();
-    if(deleted && alive){await load(true);await nextTick();focusGamepadElement(panelElement.value?.querySelector<HTMLElement>('.control-modes button') || null);emit('changed');}
+    if (deleted && removalCurrent(presentation)) {
+      await load(true);
+      if (removalCurrent(presentation)) {
+        if (returnFocus) restoreRemovalFocus(presentation, '.control-modes button');
+        emit('changed');
+      }
+    }
   }
 }
 const note = ref(''), saving = ref(false), savingChoice = ref(false), editSide = ref<ControlSide | null>(null);
@@ -353,7 +383,9 @@ function toggleSmt(event: MouseEvent) {
 }
 watch(() => props.scope, () => void load(true));
 watch(powerSourceMode, () => { if (!props.readonlyPreview && !props.panelSource) { note.value = ''; void load(true); } });
-onDeactivated(cancelActiveDraft);
+function retireRemoval() { removalActive = false; ++removalPresentation; removal.value = null; }
+onActivated(() => { removalActive = true; });
+onDeactivated(() => { retireRemoval(); cancelActiveDraft(); });
 onMounted(() => {
   if (props.readonlyPreview) { void load(); return; }
   const onVisibility = () => { if (document.visibilityState === 'hidden') cancelActiveDraft(); };
@@ -380,7 +412,7 @@ onMounted(() => {
   subscriptionsReady = true;
   void load();
 });
-onBeforeUnmount(() => { invalidateDraft(); alive = false; epoch++; pending = null; for (const stop of stops) stop(); });
+onBeforeUnmount(() => { retireRemoval(); invalidateDraft(); alive = false; epoch++; pending = null; for (const stop of stops) stop(); });
 defineExpose({ reload: () => load(true) });
 </script>
 

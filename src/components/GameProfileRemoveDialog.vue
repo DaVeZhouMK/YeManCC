@@ -2,20 +2,16 @@
 import { nextTick, onMounted, onBeforeUnmount, ref } from 'vue';
 import AppIcon from './AppIcon.vue';
 import { focusGamepadElement } from '@/gamepad/focus';
+import { isControlAvailable, topGamepadModal } from '@/gamepad/controlScope';
 import { captureKeyFeedbackGamepadPower, captureKeyFeedbackPopupActivation, createPopupKeyFeedback, sendKeyFeedback, type KeyFeedbackScope } from '@/bridge/keyFeedback';
 const props = defineProps<{ gameName: string; busy: boolean; error?: string; feedbackOrigin?: KeyFeedbackScope | null }>();
-const emit = defineEmits<{ (e: 'cancel'): void; (e: 'confirm', accepted: () => void): void }>();
+const emit = defineEmits<{ (e: 'cancel'): void; (e: 'confirm', accepted: () => boolean): void }>();
 const panel = ref<HTMLElement | null>(null);
 const cancel = ref<HTMLButtonElement | null>(null);
 const feedback = createPopupKeyFeedback();
 function ownsDialog(): boolean {
-  if (!panel.value?.isConnected) return false;
-  const modals = document.querySelectorAll<HTMLElement>('[data-gp-modal]');
-  for (let i = modals.length - 1; i >= 0; i--) {
-    const modal = modals[i];
-    if (modal.getClientRects().length && getComputedStyle(modal).visibility === 'visible') return modal === panel.value;
-  }
-  return false;
+  const owner = panel.value;
+  return !!owner?.isConnected && isControlAvailable(owner) && topGamepadModal(document) === owner;
 }
 function cancelDialog(power: KeyFeedbackScope | null): void {
   feedback.close(true, power);
@@ -31,12 +27,14 @@ function pageCommand(event: Event): void {
 }
 function confirm(event: MouseEvent): void {
   if (props.busy || !ownsDialog()) return;
-  let power = captureKeyFeedbackPopupActivation(event);
+  const power = captureKeyFeedbackPopupActivation(event);
+  let pending = true;
   emit('confirm', () => {
-    if (!power) return;
-    const origin = power;
-    power = null;
-    if (ownsDialog()) sendKeyFeedback('DefaultOk', panel.value, origin);
+    if (!pending) return false;
+    pending = false;
+    if (!ownsDialog()) return false;
+    sendKeyFeedback('DefaultOk', panel.value, power);
+    return true;
   });
 }
 onMounted(() => {
