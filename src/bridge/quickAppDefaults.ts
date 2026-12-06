@@ -14,3 +14,8 @@ export function createDefaultQuickApps(): { apps: Array<{ name: string; path: st
     ],
   };
 }
+
+/** Compare shared-list paths without changing their stored spelling. */
+export function quickAppPathKey(path: string): string {
+  return path.trim().replace(/\//g, '\\').toLowerCase();
+}

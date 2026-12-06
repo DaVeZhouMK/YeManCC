@@ -6515,6 +6515,12 @@ async function launchMenuFeedback(page,input,expected){
 
   await beginAdd(false);await replyPicker(null);await addReady();
   assert.equal((await writes()).length,2);assert.deepEqual(await sounds(),[]);
+  for(const [touch,path] of [[false,'c:\\WINDOWS\\EXPLORER.EXE'],[true,'C:/Windows/explorer.exe']]){
+    await beginAdd(touch);await replyPicker(path);await phase();
+    assert.equal((await writes()).length,2,'An equivalent Windows application path must not enter the write queue');
+    await addReady();await page.getByText('该应用已在列表中。',{exact:true}).waitFor({timeout:3000});
+    assert.deepEqual(await sounds(),[],'Duplicate paths do not play a success cue');
+  }
   for(const [touch,reply,path] of [
     [false,'mismatch','C:\\Fixture\\Unconfirmed.exe'],
     [false,'ok','C:\\Fixture\\Handheld.exe'],

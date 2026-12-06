@@ -567,7 +567,8 @@ try {
     let storedWrites=0;
     runtime.ports.hooks.settingsWrite=()=>{storedWrites++;};
     const expected=settingsBefore.quickApps.apps;
-    await assert.rejects(runtime.boot.addBootSharedApplication('Conflicting App','C:\\FIXTURE\\App.exe',expected),/已在全局快捷应用库/);
+    for(const duplicate of ['C:\\FIXTURE\\App.exe','c:/Fixture/App.exe'])
+      await assert.rejects(runtime.boot.addBootSharedApplication('Conflicting App',duplicate,expected),/已在全局快捷应用库/);
     assert.equal(storedWrites,0);
     assert.deepEqual(runtime.ports.settings,settingsBefore);
     assert.equal(await runtime.boot.addBootSharedApplication('Retired App','C:\\Fixture\\Retired.exe',expected,()=>false),undefined);

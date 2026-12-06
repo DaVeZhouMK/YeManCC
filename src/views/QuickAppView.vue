@@ -71,7 +71,7 @@ import { getOptiDialogPlacement } from '@/components/optiDialogLayout';
 import Dropdown from '@/components/Dropdown.vue';
 import Slider from '@/components/Slider.vue';
 import QuickAppIcon from '@/components/QuickAppIcon.vue';
-import { createDefaultQuickApps } from '@/bridge/quickAppDefaults';
+import { createDefaultQuickApps, quickAppPathKey } from '@/bridge/quickAppDefaults';
 import { quickAppIconKind, quickAppIconVariant } from '@/bridge/quickAppIcons';
 
 // 保留功能实现，仅从快捷应用内页移除入口；不渲染，鼠标/键盘/手柄均不可到达。
@@ -1049,7 +1049,8 @@ async function addLaunchApp(event: MouseEvent) {
     ]);
     if (!picked || !stillOwnsPicker()) return;
     const name = basename(picked);
-    if (launchApps.value.some(app => app.path === picked)) {
+    const key = quickAppPathKey(picked);
+    if (launchApps.value.some(app => quickAppPathKey(app.path) === key)) {
       errMsg.value = '该应用已在列表中。';
       return;
     }

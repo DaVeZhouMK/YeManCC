@@ -14,6 +14,7 @@ import { readMonitorOutputPreferences, saveMonitorOutputPreferences, monitorOutp
 import { screenTouchpadsGet, screenTouchpadsSaveProfiles, screenTouchpadDefaults, type ScreenTouchpadPersona, type ScreenTouchpadConfig } from './screenTouchpads';
 import { getMouseModeState, setMouseModeEnabled, setMouseModePolicy, setMouseBackend, type MouseModeState, type MouseBootContext } from './gameproc';
 import { batteryCharge } from './batteryCharge';
+import { quickAppPathKey as applicationKey } from './quickAppDefaults';
 import { steamUi, type SteamUiState } from './steamUi';
 import { steamAppearance } from './steamAppearance';
 import { deckySidebar } from './deckySidebar';
@@ -63,7 +64,6 @@ function normalizeBootGyroSnapshots(document: BootModeDocument): BootModeDocumen
 }
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
 const text = (error: unknown) => error instanceof Error ? error.message : String(error);
-const applicationKey = (path: string) => path.trim().replace(/\//g, '\\').toLowerCase();
 const steamConnected = (state: SteamUiState | null | undefined) => state?.known === true && state.running && state.pid > 0 && !!state.birth && state.birth !== '0';
 const READ_TIMEOUT_MS = 4000;
 const pendingReads = new Map<string, Promise<unknown>>();
