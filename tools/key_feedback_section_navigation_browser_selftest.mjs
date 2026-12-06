@@ -459,6 +459,21 @@ async function gameRuleEditFeedback(page,input,expected){
   const release=(kind,value)=>page.evaluate(([kind,value])=>window.__fixture.gameRulesFeedback['release'+kind](value),[kind,value]);
   const idle=()=>body.locator('xpath=self::*[@aria-busy="false"]').waitFor();
   const draft=pick('manual-input'), confirm=pick('manual-confirm'), file=pick('file-add');
+  const speed=page.getByRole('button',{name:'游戏变速倍率',exact:true});
+  const speedOptions=page.locator('[role=listbox][data-gp-dropdown-menu]:not([inert])');
+  const settle=()=>page.evaluate(async()=>{await new Promise(requestAnimationFrame);await new Promise(requestAnimationFrame);});
+  const openSpeed=async()=>{
+    await clear();await speed.tap();await speedOptions.waitFor();
+    assert.deepEqual(await sounds(),expected('DefaultOk'));
+    await clear();
+  };
+  const closeSpeed=async()=>{
+    assert.deepEqual(await input('back'),expected('DefaultOk'));
+    await speedOptions.waitFor({state:'detached'});
+    assert.equal(await active(speed),true,'B returns to the speed trigger, not the rule editor');
+    assert.equal(await body.isVisible(),true);
+    await clear();
+  };
   const row=label=>body.getByRole('button',{name:new RegExp(`移除.* ${label}\\.exe`)});
   const status=text=>body.locator('.game-rules-message').filter({hasText:text}).waitFor();
   const nav=async (direction,to)=>{
@@ -499,6 +514,16 @@ async function gameRuleEditFeedback(page,input,expected){
   assert.equal((await writes()).length,2,'Duplicate rule is a local no-op');
   assert.deepEqual(await sounds(),[]);
 
+  await draft.fill('covered-draft.exe');
+  await openSpeed();
+  await draft.evaluate(el=>el.focus({preventScroll:true}));
+  assert.equal(await active(draft),true);
+  await page.keyboard.press('Enter');await settle();
+  assert.equal((await writes()).length,2,'A stale Enter cannot save a rule beneath the speed dropdown');
+  assert.equal(await draft.inputValue(),'covered-draft.exe');
+  assert.deepEqual(await sounds(),[]);
+  await closeSpeed();
+
   await draft.fill('contended.exe');await draft.press('Enter');await pending('Write');
   await page.evaluate(()=>window.__fixture.gameRulesFeedback.lists.blacklist.push('contended'));
   await release('Write','saved');await status('请核对后重试');
@@ -515,6 +540,13 @@ async function gameRuleEditFeedback(page,input,expected){
   await release('Pick','C:\\Fixture\\Picked.exe');await pending('Write');assert.deepEqual(await sounds(),[]);
   await release('Write','saved');await row('picked').waitFor();assert.deepEqual(await sounds(),expected('DefaultOk'));
 
+  await clear();await file.tap();await pending('Pick');
+  await openSpeed();
+  await release('Pick','C:/Fixture/Covered-Picker.exe');await settle();
+  assert.equal((await writes()).length,5,'A picker result cannot start a write after the dropdown takes over');
+  assert.deepEqual(await sounds(),[]);
+  await closeSpeed();
+
   await draft.fill('broken.exe');await clear();await confirm.tap();await pending('Write');
   await release('Write','malformed');await status('保存名单失败');
   assert.deepEqual(await sounds(),[],'Claimed changes without matching state are not accepted');
@@ -526,6 +558,14 @@ async function gameRuleEditFeedback(page,input,expected){
   await page.evaluate(()=>{const modal=document.createElement('div');modal.id='rules-test-cover';modal.dataset.gpModal='';modal.style='position:fixed;inset:0;z-index:99999';document.body.append(modal);});
   await release('Write','saved');await idle();assert.deepEqual(await sounds(),[]);
   await page.evaluate(()=>document.getElementById('rules-test-cover').remove());
+
+  await draft.fill('covered-receipt.exe');await confirm.tap();await pending('Write');
+  const admitted=(await writes()).length;
+  await openSpeed();
+  await release('Write','saved');await row('covered-receipt').waitFor();await idle();
+  assert.equal((await writes()).length,admitted,'A covered receipt still settles the original write, without retry');
+  assert.deepEqual(await sounds(),[],'The rule receipt cannot sound beneath an active dropdown');
+  await closeSpeed();
 
   await draft.fill('stale-power.exe');await draft.focus();await nav('right',confirm);
   assert.deepEqual(await input('confirm',[2,2,9]),[]);

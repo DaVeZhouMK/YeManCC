@@ -3,7 +3,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { dialog, keyboard } from '@/bridge/api';
 import AppIcon from '@/components/AppIcon.vue';
 import { focusGamepadElement } from '@/gamepad/focus';
-import { isControlAvailable, topGamepadModal } from '@/gamepad/controlScope';
+import { gamepadTargetInCurrentLayer, isControlAvailable } from '@/gamepad/controlScope';
 import { detectedGameName, type DetectedGame } from '@/bridge/gamedetect';
 import { editGameRule, gameRuleNameFromPath, getGameRules, type GameRuleList, type GameRulesSnapshot } from '@/bridge/gameRules';
 import { tryAcquireQuickAction } from '@/bridge/quickActionLock';
@@ -77,9 +77,7 @@ function canEdit(): boolean {
 }
 
 function visibleOwner(target: HTMLElement): boolean {
-  const modal = topGamepadModal(document);
-  return target.isConnected && isControlAvailable(target) &&
-    (!modal || modal.contains(target));
+  return target.isConnected && isControlAvailable(target) && gamepadTargetInCurrentLayer(target);
 }
 
 function captureRuleAction(event: MouseEvent | KeyboardEvent) {
@@ -191,7 +189,8 @@ function confirmDraft(event: MouseEvent | KeyboardEvent): void {
   if (editorOpen.value && action && canEdit()) saveDraft(editorOpen.value, draft.value, action);
 }
 
-async function summonTouchKeyboard(): Promise<void> {
+async function summonTouchKeyboard(event: FocusEvent): Promise<void> {
+  if (!(event.currentTarget instanceof HTMLElement) || !visibleOwner(event.currentTarget)) return;
   // 点击/聚焦输入框时调用原生可见启动路径，确保 TabTip 真正出现在
   // WebView2 上层；shell.hidden 会把键盘启动到隐藏窗口，不能用于这里。
   await keyboard.open().catch(() => undefined);
@@ -217,11 +216,13 @@ async function chooseRuleExecutable(event: MouseEvent): Promise<void> {
 }
 
 function focusOpenedBody(): void {
+  const from = document.activeElement, owner = ownerEpoch;
   nextTick(() => {
+    if (owner !== ownerEpoch || (document.activeElement !== from && document.activeElement !== document.body)) return;
     const first = panel.value?.querySelector<HTMLElement>(
       '[data-gp-game-rules-body] button:not(:disabled), [data-gp-game-rules-body] select:not(:disabled), [data-gp-game-rules-body] input:not(:disabled), [data-gp-game-rules-body] [tabindex]:not([tabindex="-1"])',
     );
-    if (first) focusGamepadElement(first);
+    if (first && visibleOwner(first)) focusGamepadElement(first);
   });
 }
 
@@ -238,11 +239,14 @@ function focusBack(target: HTMLElement | null, origin: BackOrigin): void {
 }
 
 function restoreRulesEntry(origin: BackOrigin | null): void {
+  const from = document.activeElement;
+  const restore = from === document.body || panel.value?.contains(from);
   nextTick(() => {
     if (props.open) return;
     const entry = panel.value?.querySelector<HTMLElement>('[data-gp-game-rules-entry]') ?? null;
     if (origin) focusBack(entry, origin);
-    else focusGamepadElement(entry);
+    else if (restore && entry && visibleOwner(entry) && (document.activeElement === from || document.activeElement === document.body))
+      focusGamepadElement(entry);
   });
 }
 
@@ -253,7 +257,7 @@ function disableLeavingBody(el: Element): void {
 }
 
 function onBack(): void {
-  if (!props.open) return;
+  if (!props.open || !panel.value || !visibleOwner(panel.value)) return;
   const origin = backOrigin();
   if (editorOpen.value) {
     ++ownerEpoch;
@@ -376,7 +380,7 @@ onBeforeUnmount(() => {
             data-gp-col="0"
             type="text"
             placeholder="手动输入进程名按回车确认"
-            @focus="void summonTouchKeyboard()"
+            @focus="void summonTouchKeyboard($event)"
             @keydown.enter.prevent="confirmDraft"
           />
           <button type="button" class="game-rule-confirm" data-gp-rule-focus="manual-confirm" data-gp-row="4" data-gp-col="1" data-key-feedback-own-cue @click="confirmDraft">确认</button>
