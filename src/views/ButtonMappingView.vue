@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { captureKeyFeedbackPopupActivation, feedbackOnChange, feedbackOnGamepadReturn, sendKeyFeedback, type KeyFeedbackScope } from '@/bridge/keyFeedback';
+import { gamepadTargetInCurrentLayer, isControlAvailable } from '@/gamepad/controlScope';
 // [AI:USER:CONTROLLER] 选择SteamDeck/PS5/Xbox→请求对应虚拟输出；关闭虚拟手柄→结束虚拟输出、返回本机手柄并停止相关体感联动。
 // 切换、唤醒与退出不能留下旧输出继续响应；未确认恢复时须如实显示，保存选择不等于运行成功。
 // 切页/重新进入不是新的开启动作；公用与当前游戏专属分别编辑，外置优先是独立选择。
@@ -487,18 +488,22 @@ async function saveTarget(nextEnabled: boolean, nextPersona: ControllerPersona, 
     const committedEditor = await readGameInputEditor();
     if (!targetRequestCurrent(epoch)) return;
     inputEditor.value = committedEditor;
+    const matchesSelection = (input: InputSettingsSnapshot) => input.outputTarget?.persona === nextPersona &&
+      (input.outputTarget?.buttonMappingEnabled === true) === nextEnabled;
+    if (!matchesSelection(result.value) || !matchesSelection(committedEditor.input) ||
+        persona.value !== nextPersona || targetEnabled.value !== nextEnabled) {
+      applyInputSnapshot(committedEditor.input);
+      return;
+    }
     // A manual selection wins over a runtime-only shortcut, even if reselecting the saved persona.
     const cleared = await invoke<{ ok?: boolean; reason?: string; startProtection?: VirtualStartProtectionState }>('input.shortcutRuntime.clear', { observeProtection: true });
     if (!targetRequestCurrent(epoch)) return;
     // Both successful and refused ACKs carry the producer's original deadline.
     // This observes admission only; it cannot declare target creation complete.
     if (cleared?.startProtection) acceptStartProtection(cleared.startProtection);
-    if (cleared?.ok === false) return;
+    if (cleared?.ok !== true) return;
     shortcutRuntime.value = null;
-    const matchesSelection = (input: InputSettingsSnapshot) => input.outputTarget?.persona === nextPersona &&
-      (input.outputTarget?.buttonMappingEnabled === true) === nextEnabled;
-    if (accepted && cleared?.ok === true && matchesSelection(result.value) && matchesSelection(committedEditor.input) &&
-      persona.value === nextPersona && targetEnabled.value === nextEnabled) accepted();
+    if (accepted && persona.value === nextPersona && targetEnabled.value === nextEnabled) accepted();
     // S4 常驻（2026-09-15 用户定案）：关闭开关 = 停写不拆（虚拟设备保持
     // 存活、身份不变、物理手柄持续隐藏）；仅切回「本机手柄」才真正拆除解隐。
     // 2026-09-27 用户裁决：状态行整行移除，保存结果不再回显文案。
@@ -510,29 +515,30 @@ async function saveTarget(nextEnabled: boolean, nextPersona: ControllerPersona, 
 // 用户裁决（2026-09-16）：删除「启用虚拟手柄」开关——「本机手柄」即关闭态，
 // 由输出控制器按钮直接控制（选中即启用，选回本机手柄即关闭/拆塔解隐）。
 // 原 onTargetEnabled 已随之删除。
-function onPersona(value: string | number, event?: MouseEvent): void {
+function onPersona(value: string | number, event: MouseEvent): void {
+  const button = event.currentTarget;
+  if (!snapshot.value || !inputEditor.value || !controllerActive || controllerPage.value !== 'controller' ||
+      editorOpen.value || profileRemoval.value || !(button instanceof HTMLButtonElement) ||
+      !controllerRoot.value?.contains(button) || !isControlAvailable(button) || !gamepadTargetInCurrentLayer(button)) return;
   refreshTargetWait();
   if (gameLocked.value || externalPriorityBusy.value || frontendIsolationBusy.value || profileRemovalBusy.value) return;
   const next = isControllerPersona(value) ? value : 'disabled';   // 批112
   if (targetBusy.value || startProtectionLocked.value) return;
   if (controllerTargetSelectionError(next)) return;
   const enabled = next !== 'disabled';
-  // Reselecting can still clear a runtime override. It is not a new selection cue.
-  const changed = (next !== persona.value || enabled !== targetEnabled.value) &&
-    (next !== displayPersona.value || enabled !== displayTargetEnabled.value);
-  const origin = changed && event ? captureKeyFeedbackPopupActivation(event) : null;
-  const button = event?.currentTarget as HTMLButtonElement | undefined;
+  // Returning from a runtime override changes the visible choice even if the setting already matches.
+  const changed = next !== displayPersona.value || enabled !== displayTargetEnabled.value;
+  const origin = changed ? captureKeyFeedbackPopupActivation(event) : null;
   const presentation = personaPresentation;
   // 2026-09-30 用户裁决：切到 SteamDeck 虚拟手柄时鼠标交给 Steam，JoyXoff 若在跑
   // 强行关掉（存在才关）；顶部专属菜单里切同一人格时走同一处理。
   if (next === 'steamdeck') void closeJoyxoffIfRunning().catch(() => undefined);
-  void saveTarget(enabled, next, origin && button ? () => {
+  void saveTarget(enabled, next, origin ? () => {
     if (!controllerActive || presentation !== personaPresentation || controllerPage.value !== 'controller' ||
       editorOpen.value || profileRemoval.value || !controllerRoot.value?.contains(button) ||
+      button.closest('[inert], [hidden], [aria-hidden="true"]') || !gamepadTargetInCurrentLayer(button) ||
       !button.getClientRects().length || getComputedStyle(button).visibility !== 'visible') return;
-    const covered = Array.from(document.querySelectorAll<HTMLElement>('[data-gp-modal], [role="listbox"]'))
-      .some(layer => !layer.contains(button) && layer.getClientRects().length > 0 && getComputedStyle(layer).visibility === 'visible');
-    if (!covered) sendKeyFeedback('DefaultOk', button, origin);
+    sendKeyFeedback('DefaultOk', button, origin);
   } : undefined);
 }
 onMounted(() => {

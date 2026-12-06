@@ -104,6 +104,7 @@ const heldVirtualReplies=new Map<number,()=>void>();
 let virtualStartShortcutRuntime:any={active:false};
 const virtualStartFixture=virtualStartSeed?{
  armed:false, rejectNextWrite:false, failNextTargetCommit:false, holdNextStart:false, holdNextClear:false, holdNextFeed:false, sameTargetClearSucceeds:false, heldFeeds:[] as any[], accepted:0, rejected:0,
+ nextPersonaAfterCommit:null as string|null,
  nativeFailedCommit: null as null | {response:{ok:false;content:string};state:{requestId:number;persona:string;[key:string]:unknown}},
  backendNowMs:0, nextReplyId:1, feeds:[] as {atMs:number;state:any}[], replies:[] as VirtualReplyTrace[],
  facts:[] as {kind:string;atMs:number;state?:any}[],
@@ -888,7 +889,16 @@ export async function invoke(cmd:string,args:any={}){
    }
    // Preserve the original fixture contract: a held write returns the actual
    // current document, including any newer confirmed document.
-   return virtualStartFixture.finishReply(reply,{ok:true,content:files.get(args.path)});
+   const receipt=virtualStartFixture.finishReply(reply,{ok:true,content:files.get(args.path)});
+   if(virtualStartFixture.nextPersonaAfterCommit){
+    // The first write has a valid ACK; the next read sees a competing writer.
+    const competing=virtualStartFixture.read();
+    competing.input.revision++;
+    competing.input.outputTarget.persona=virtualStartFixture.nextPersonaAfterCommit;
+    virtualStartFixture.nextPersonaAfterCommit=null;
+    files.set(args.path,JSON.stringify(competing));stamp++;
+   }
+   return receipt;
   }
   files.set(args.path,args.content);stamp++;
   if(args.path===shortcutSettingsPath)emitNativeEvent('input.shortcutRuntime',shortcutRuntimeFromMemory());
