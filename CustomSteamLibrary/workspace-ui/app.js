@@ -3305,7 +3305,14 @@ async function performEditLaunchFile(command,withFeedback=false) {
   if(editLaunchMenu===owner&&activeWorkspaceModal()===$('#edit-launch-modal')&&!visibleFocusables($('#edit-launch-modal')).includes(document.activeElement))
     focusWorkspaceElement($('#edit-launch-main').disabled?$('#edit-launch-cancel'):$('#edit-launch-main'));
 }
-$('#edit-launch-mode').addEventListener('change',event=>changeEditLaunch({mode:event.target.value}));
+$('#edit-launch-mode').addEventListener('change',event=>{
+  const mode=event.target.value;
+  if(!editDraft||!canConfigureEditLaunch(editDraft.game)||!['direct','auto','manual'].includes(mode)||
+     editorLaunchConfiguration(editDraft.game).mode===mode)return;
+  changeEditLaunch({mode});
+  event.selectionChanged=true;
+  if(event.workspaceTouchSelection&&libraryRenderAllowed())libraryInteractionMessage('librarySelectionFeedback');
+});
 $('#edit-launch-command').addEventListener('input',event=>changeEditLaunch({command:event.target.value}));
 $('#edit-launch-reset').addEventListener('click',()=>{changeEditLaunch({source:'',workingDirectory:''});focusWorkspaceElement($('#edit-launch-pick'));});
 $('#edit-launch-pick').addEventListener('click',async()=>{
@@ -5523,7 +5530,9 @@ $('#edit-primary-select').addEventListener('change', event => {
   editDraft.primaryDirty=normalizedUiPath(value)!==normalizedUiPath(editDraft.original.primaryExecutable);
   applyEditorPrimaryBucketDraft(editDraft);
   applyEditorPrimaryLaunchDraft(editDraft);
+  event.selectionChanged=true;
   renderEditDraft(selectedActionGame);showNotice('主程序已暂存；点击“保存内容”才会写入配置。',false,libraryNotice);
+  if(event.workspaceTouchSelection&&libraryRenderAllowed())libraryInteractionMessage('librarySelectionFeedback');
 });
 $('#edit-bucket-select').addEventListener('change', event => {
   if(!editDraft||!selectedActionGame||editDraft.bucket===event.target.value&&!event.workspaceBucketRepair)return;

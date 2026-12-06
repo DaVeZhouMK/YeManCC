@@ -17,6 +17,7 @@ fs.mkdirSync(root, { recursive: true });
 fs.mkdirSync(path.join(root,'case-observations'),{recursive:false});
 const selectedSidebarCases=process.env.YMCC_LIBRARY_CONTROLLER_CASES?JSON.parse(process.env.YMCC_LIBRARY_CONTROLLER_CASES):null;
 const editorSaveCases=[720,800].map(height=>'editor-save-feedback-'+height);
+const draftDropdownCases=[720,800].flatMap(height=>['primary','launch'].map(kind=>'editor-'+kind+'-draft-feedback-'+height));
 const interactionCases=[720,800].map(height=>'vbs-and-management-feedback-'+height);
 const scanRootCases=[720,800].map(height=>'scan-root-removal-feedback-'+height);
 const steamCardFeedbackCases=[720,800].map(height=>'single-card-steam-feedback-'+height);
@@ -34,6 +35,7 @@ const steamRemovalCases=[720,800].map(height=>'library-steam-removal-feedback-'+
 const steamArtworkCases=[720,800].map(height=>'library-steam-artwork-feedback-'+height);
 const sidebarCaseNames=[[1280,720],[1280,800],[1920,1080]].map(([w,h])=>'single-card-action-row-and-controller-navigation-'+w+'x'+h).concat([...fs.readFileSync(fileURLToPath(import.meta.url),'utf8').matchAll(/await test\('([^']+)'\s*,/g)].map(match=>match[1]).filter(name=>!name.endsWith('-')));
 sidebarCaseNames.push(...editorSaveCases,...interactionCases,...scanRootCases,...steamCardFeedbackCases,...batchSteamCommitCases,...cardSelectionCases,...densityCases,...manualScanCases,...manualRefreshCases,...steamStatusCases,...identityCandidateCases,...inlineIdentityCases,...libraryPickerCases,...gameRemovalCases,...steamRemovalCases,...steamArtworkCases);
+sidebarCaseNames.push(...draftDropdownCases);
 if(selectedSidebarCases)assert(Array.isArray(selectedSidebarCases)&&selectedSidebarCases.length>0&&new Set(selectedSidebarCases).size===selectedSidebarCases.length&&selectedSidebarCases.every(name=>sidebarCaseNames.includes(name)),'Unknown/empty/duplicate controller sidebar selection');
 const ui = process.env.YEMAN_LIBRARY_UI_DIRECTORY ? path.resolve(process.env.YEMAN_LIBRARY_UI_DIRECTORY) : path.join(repo, 'CustomSteamLibrary/workspace-ui');
 assert(ui === path.join(repo, 'CustomSteamLibrary/workspace-ui') || ui.startsWith(build + path.sep), 'UI override must be an isolated Build package');
@@ -899,6 +901,76 @@ try {
     await frames();focusWorkspaceElement($('#confirm-cancel'));
     check(feedback('accept')===4&&$('#confirm-modal').classList.contains('hidden'),'Explicit cancel did not report dismissal');
     check(await cancellation===false,'Cancel did not preserve its original result');closeEdit();await frames();`);
+  if(!selectedSidebarCases||draftDropdownCases.some(name=>selectedSidebarCases.includes(name))){
+    await command('Emulation.setFocusEmulationEnabled',{enabled:true});
+    await command('Emulation.setTouchEmulationEnabled',{enabled:true,maxTouchPoints:1});
+    for(const height of [720,800]){
+      await command('Emulation.setDeviceMetricsOverride',{width:1280,height,deviceScaleFactor:1,mobile:false});
+      for(const kind of ['primary','launch']) await test('editor-'+kind+'-draft-feedback-'+height,`
+        if(editorOpen())closeEdit();
+        const source=structuredClone(fixtureGame);
+        source.candidates=[{path:source.primaryExecutable},{path:source.gameDirectory+String.fromCharCode(92)+'Alternative.exe'}];
+        if(${kind==='launch'})source.override={launchConfiguration:{mode:'auto'}};
+        openEdit(source);await frames();fixtureCalls.length=0;
+        const primary=${kind==='primary'},select=$(primary?'#edit-primary-select':'#edit-launch-mode');
+        const state=workspaceDropdownForSelect(select);
+        window.draftDropdownFixture={select,state,act:action=>{
+          lastDirectionalActionAt=0;
+          const event=new CustomEvent('workspace-action',{detail:action});event.ymccFeedback=0;
+          window.dispatchEvent(event);return event.ymccFeedback;
+        },count:()=>primary?editDraft.primaryEdits:editDraft.launchEdits,
+        cues:()=>fixtureCalls.filter(call=>call.command==='librarySelectionFeedback').length,
+        writes:()=>fixtureCalls.filter(call=>['saveEditor','setBucket','saveLaunchConfiguration','setPrimaryExecutable'].includes(call.command)).length};
+        const {act,count,cues,writes}=draftDropdownFixture;
+        const neighbors=primary?[workspaceDropdownTriggerForSelect($('#edit-bucket-select'))]:editModalFocusItems().filter(item=>item!==state.trigger);
+        const directions=primary?['navigate-up']:['navigate-up','navigate-down','navigate-left','navigate-right'];
+        check(neighbors.some(item=>directions.some(direction=>{
+          focusWorkspaceElement(item);
+          return act(direction)===1&&document.activeElement===state.trigger;
+        })),'Direction did not reach the actual '+select.id+' trigger');
+        const old=select.value;
+        check(act('accept')===5&&state.open,'A did not open the dropdown');await frames();
+        check(act('accept')===0&&count()===0,'A reselect edited the same draft value');
+        check(act('accept')===5&&act('back')===5&&!state.open&&count()===0,'B did not close only the dropdown');
+        check(act('accept')===5,'A did not reopen the dropdown');await frames();
+        const direction=select.selectedIndex+1<select.options.length?'navigate-down':'navigate-up';
+        check(act(direction)===1&&state.menu.contains(document.activeElement),'Direction did not move once inside the dropdown');
+        check(act('accept')===5&&select.value!==old&&count()===1&&cues()===0,'A lacked a draft confirmation or duplicated it through the touch bridge');
+        const originalItem=()=>[...state.menu.children].find(item=>select.options[Number(item.dataset.optionIndex)].value===old);
+        state.trigger.click();originalItem().click();
+        check(select.value===old&&count()===2&&cues()===0,'Program click fabricated touch feedback or failed to stage');
+        state.trigger.click();const covered=originalItem();const pending=askConfirm('Covered','Fixture');await frames();covered.click();
+        check(count()===2&&cues()===0&&act('back')===4&&await pending===false,'Covered option consumed input');
+        focusWorkspaceElement(state.trigger);check(act('accept')===5&&state.open,'Could not reopen after cover');await frames();
+        check(writes()===0,'Dropdown actions performed a persistent write');
+      `,async()=>{
+        for(const [changed,edits] of [[false,2],[true,3],[false,3]]){
+          const point=await evaluate(`(async()=>{
+            const {select,state,act}=draftDropdownFixture;
+            if(!state.open){check(act('accept')===5,'Could not open for touch');await frames();}
+            const item=[...state.menu.children].find(item=>(Number(item.dataset.optionIndex)!==select.selectedIndex)===${changed});
+            item.scrollIntoView({block:'nearest'});
+            const r=item.getBoundingClientRect(),x=r.left+r.width/2,y=r.top+r.height/2;
+            check(document.elementFromPoint(x,y)?.closest('[data-option-index]')===item,'Touch target was not visible');return{x,y};
+          })()`);
+          await command('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[point]});
+          await command('Input.dispatchTouchEvent',{type:'touchEnd',touchPoints:[]});
+          await evaluate(`(async()=>{
+            const {state,count,cues,writes}=draftDropdownFixture;await frames();
+            check(!state.open&&count()===${edits},'Touch applied the wrong number of draft changes');
+            check(cues()===${edits-2}&&writes()===0,'Trusted touch did not report exactly one confirmation for the changed draft');
+          })()`);
+        }
+        await evaluate(`(()=>{
+          const {select,count,cues}=draftDropdownFixture;
+          select.dispatchEvent(new Event('change',{bubbles:true}));
+          check(count()===3&&cues()===1,'Unchanged program change marked the draft dirty');closeEdit();
+        })()`);
+      });
+    }
+    await command('Emulation.setTouchEmulationEnabled',{enabled:false});
+    await command('Emulation.setFocusEmulationEnabled',{enabled:false});
+  }
   const dropdownOwnership = `
     await resetEditor();
     const select=$('#edit-bucket-select'), state=workspaceDropdownForSelect(select);
