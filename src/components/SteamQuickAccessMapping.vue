@@ -1,10 +1,12 @@
 <script setup lang="ts">
-import { computed, defineAsyncComponent, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref } from 'vue';
+import { computed, defineAsyncComponent, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref } from 'vue';
 import { on } from '@/bridge/ipc';
 import { captureKeyFeedbackControlChange, captureKeyFeedbackPopupActivation, type KeyFeedbackScope } from '@/bridge/keyFeedback';
 import { getSettingsRecoveryState, onInputSettingsChanged, readSettingsSection, type InputSettingsSnapshot } from '@/bridge/settingsRepository';
 import { CONTROLLER_TRIGGER_OPTIONS, formatControllerShortcutInputs, readControllerShortcutRules } from '@/bridge/controllerShortcutRules';
 import { gamepadTargetInCurrentLayer, isControlAvailable } from '@/gamepad/controlScope';
+import { focusGamepadElement } from '@/gamepad/focus';
+import { isUiVisible } from '@/bridge/uiLifecycle';
 
 const ShortcutEditor = defineAsyncComponent(() => import('@/views/ControllerShortcutEditorView.vue').then(module => module.default));
 const props = defineProps<{ enabled: boolean }>();
@@ -14,10 +16,12 @@ const reading = ref(false);
 const receipt = ref('');
 const editorOpen = ref(false);
 let editorOrigin: KeyFeedbackScope | null = null;
+let editorEntry: HTMLButtonElement | null = null;
 function openEditor(event: MouseEvent) {
   const target = event.currentTarget;
-  if (!active || editorOpen.value || !(target instanceof HTMLElement) ||
+  if (!active || !isUiVisible() || editorOpen.value || !(target instanceof HTMLButtonElement) ||
       !isControlAvailable(target) || !gamepadTargetInCurrentLayer(target)) return;
+  editorEntry = target;
   editorOrigin = captureKeyFeedbackPopupActivation(event);
   editorOpen.value = true;
 }
@@ -43,7 +47,7 @@ function refreshMapping() {
   if (!reading.value) void readMapping();
 }
 function retryMapping(event: MouseEvent) {
-  if (!active || reading.value || state.value !== 'failed' || editorOpen.value) return;
+  if (!active || !isUiVisible() || reading.value || state.value !== 'failed' || editorOpen.value) return;
   const confirm = captureKeyFeedbackControlChange(event);
   if (!confirm) return;
   dirty = true;
@@ -90,9 +94,15 @@ function acceptReceipt(raw: unknown) {
   };
   receipt.value = value.ok ? '已发送 Steam 三点键指令' : `三点键未完成：${typeof value.reason === 'string' ? reasons[value.reason] || '请检查 Steam 和输入状态' : '请检查 Steam 和输入状态'}`;
 }
-function closeEditor() {
+function closeEditor(restoreFocus: boolean) {
+  const entry = editorEntry, generation = epoch;
+  editorEntry = editorOrigin = null;
   editorOpen.value = false;
   refreshMapping();
+  if (restoreFocus && entry) void nextTick(() => {
+    if (active && epoch === generation && isUiVisible() && !editorOpen.value && document.activeElement === document.body &&
+        isControlAvailable(entry) && gamepadTargetInCurrentLayer(entry)) focusGamepadElement(entry);
+  });
 }
 function start() {
   if (active) return;
@@ -109,6 +119,7 @@ function stop() {
   ++epoch;
   dirty = false;
   editorOpen.value = false;
+  editorEntry = editorOrigin = null;
   receipt.value = '';
   unsubscribeInput?.(); unsubscribeInput = null;
   unsubscribeReceipt?.(); unsubscribeReceipt = null;

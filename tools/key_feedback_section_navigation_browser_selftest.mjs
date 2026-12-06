@@ -12,6 +12,7 @@ import { controllerPersonaFeedback } from './key_feedback_controller_persona_cas
 import { controllerOwnershipFeedback } from './key_feedback_controller_ownership_cases.mjs';
 import { shortcutEditorLayerFeedback } from './key_feedback_shortcut_editor_layer_cases.mjs';
 import { radialReturnFeedback } from './key_feedback_radial_return_cases.mjs';
+import { steamMappingReturnFeedback } from './key_feedback_steam_mapping_return_cases.mjs';
 
 const root=path.resolve(import.meta.dirname,'..');
 assert(process.argv[2],'Specify a new evidence directory');
@@ -6840,6 +6841,7 @@ try{
   const settingsSwitchCases=[['/settings','feedback-tiers'],['/settings','diagnostic-preferences'],['/settings','switch-receipts'],['/settings','appearance-preferences'],['/settings','appearance-tuning'],['/settings','ccd-settings']];
   const personaCases=['persona-layer','persona-runtime','persona-conflict','ownership-sound','ownership-conflict','shortcut-editor-entry-layer','shortcut-editor-late-layer'].map(mode=>['/button-mapping',mode]);
   personaCases.push(...['radial-return-entry','radial-return-late'].map(mode=>['/radial',mode]));
+  personaCases.push(['/steam','mapping-return']);
   for(const height of [720,800])for(const [route,mode] of [...personaCases,['/fan'],['/sleep'],['/settings'],...settingsSwitchCases,['/settings','update-actions'],['/settings','device-actions'],['/settings','undervolt-actions'],['/settings','wallpaper-position'],['/settings','wallpaper-selection'],['/settings','theme-covered'],['/settings','top-music-notice'],['/settings','top-music-notice-late'],['/button-mapping'],['/button-mapping','shortcuts'],['/button-mapping','shortcut-pager'],['/button-mapping','shortcut-editor-draft'],['/button-mapping','shortcut-card-sync'],['/button-mapping','calibration'],['/button-mapping','manual-vibration'],['/button-mapping','lighting-tuning'],['/touch-mouse'],['/touch-mouse','mouse-rules'],['/touch-mouse','custom-touch-ranges'],['/gyro-motion'],['/gyro-motion','ranges'],['/schedule','dedicated'],['/schedule','undervolt-actions'],['/schedule','top'],['/schedule','profile-create'],['/schedule','rules'],['/schedule','rules-edit'],['/schedule','simulation'],['/schedule','choices'],['/schedule','choices-conflicts'],['/schedule','choices-ccd'],['/rtss'],['/radial'],['/steam'],['/steam','wallpaper'],['/steam','session-actions'],['/steam','library-handoff'],['/steam','linked-launch'],['/steam','linked-config'],['/quick','scanner'],['/quick','scanner-return'],['/quick','trainer-feedback'],['/quick','game-speed'],['/quick','game-refresh'],['/quick','game-menu'],['/quick','game-controls'],['/quick','shell-handoff'],['/quick','opti'],['/quick','lossless'],['/quick','music'],['/quick','music-transport'],['/quick','explicit-reads'],['/quick','music-volume'],['/quick','launch-menu'],['/quick','display-topology']]){
     if(routeFilter&&route!==routeFilter)continue;
     if(modeFilter&&mode!==modeFilter)continue;
@@ -6919,6 +6921,7 @@ try{
       if(mode==='shortcuts'||mode==='shortcut-pager'||mode==='shortcut-card-sync'||mode==='shortcut-editor-draft'){params.set('shortcutSeed','empty');params.set('shortcutFeedback','1');}
       if(mode==='shortcut-editor-draft')params.set('shortcutEditorPager','1');
       if(mode?.startsWith('radial-return-')){params.set('shortcutSeed','empty');params.set('shortcutFeedback','1');params.set('controllerScope','global');}
+      if(mode==='mapping-return'){params.set('shortcutSeed','empty');params.set('shortcutFeedback','1');params.set('controllerScope','global');}
       if(mode?.endsWith('-layer')&&mode.startsWith('shortcut-editor-')){params.set('shortcutSeed','empty');params.set('shortcutFeedback','1');params.set('controllerScope','global');}
       if(mode==='shortcut-pager')params.set('shortcutPager','1');
       if(mode==='shortcut-card-sync')params.set('shortcutCardSync','1');
@@ -6968,6 +6971,14 @@ try{
         return f.sounds.slice();
       },{action,stamp,keyFeedbackConfirm,uiSeq:++seq});
       const expected=cue=>[{cue,document:'section-feedback',power}];
+      if(mode==='mapping-return'){
+        await steamMappingReturnFeedback(page,input,expected,reachByDirection);
+        assert.deepEqual(errors,[]);
+        assert.deepEqual(await page.evaluate(()=>window.__previewErrors),[]);
+        cases.push(name);
+        console.log('PASS '+name);
+        continue;
+      }
       if(mode?.startsWith('persona-')||mode?.startsWith('ownership-')){
         await (mode.startsWith('persona-')?controllerPersonaFeedback:controllerOwnershipFeedback)(page,input,expected,mode);
         assert.deepEqual(errors,[]);
