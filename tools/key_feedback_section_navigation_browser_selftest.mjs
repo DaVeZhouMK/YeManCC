@@ -11,6 +11,7 @@ import { topMusicNoticeFeedback } from './key_feedback_top_music_notice_cases.mj
 import { controllerPersonaFeedback } from './key_feedback_controller_persona_cases.mjs';
 import { controllerOwnershipFeedback } from './key_feedback_controller_ownership_cases.mjs';
 import { shortcutEditorLayerFeedback } from './key_feedback_shortcut_editor_layer_cases.mjs';
+import { radialReturnFeedback } from './key_feedback_radial_return_cases.mjs';
 
 const root=path.resolve(import.meta.dirname,'..');
 assert(process.argv[2],'Specify a new evidence directory');
@@ -3646,6 +3647,14 @@ async function radialEditorFeedback(page,input,expected){
   assert.deepEqual(await input('nav-right'),expected('SliderUp'));
   await input('confirm');
   assert.equal((await saved()).holdMs,priorHold,'Slider edits its draft before applying');
+  const beforeCoveredWrite=await writes(),beforeCoveredPreview=await requests();
+  await cover();await clear();
+  await applyHold.dispatchEvent('click');
+  await preview.dispatchEvent('click');
+  assert.equal(await writes(),beforeCoveredWrite,'Covered hold application cannot write');
+  assert.deepEqual(await requests(),beforeCoveredPreview,'Covered preview cannot issue a Native request');
+  assert.deepEqual(await sounds(),[]);
+  await uncover();
   await applyHold.focus();
   await input('confirm');
   await applyHold.evaluate(el=>{if(!el.disabled)throw Error('Hold draft was not committed');});
@@ -6830,6 +6839,7 @@ try{
   browser=await chromium.launch({headless:true,executablePath:process.env.YMCC_UI_BROWSER_EXE||'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'});
   const settingsSwitchCases=[['/settings','feedback-tiers'],['/settings','diagnostic-preferences'],['/settings','switch-receipts'],['/settings','appearance-preferences'],['/settings','appearance-tuning'],['/settings','ccd-settings']];
   const personaCases=['persona-layer','persona-runtime','persona-conflict','ownership-sound','ownership-conflict','shortcut-editor-entry-layer','shortcut-editor-late-layer'].map(mode=>['/button-mapping',mode]);
+  personaCases.push(...['radial-return-entry','radial-return-late'].map(mode=>['/radial',mode]));
   for(const height of [720,800])for(const [route,mode] of [...personaCases,['/fan'],['/sleep'],['/settings'],...settingsSwitchCases,['/settings','update-actions'],['/settings','device-actions'],['/settings','undervolt-actions'],['/settings','wallpaper-position'],['/settings','wallpaper-selection'],['/settings','theme-covered'],['/settings','top-music-notice'],['/settings','top-music-notice-late'],['/button-mapping'],['/button-mapping','shortcuts'],['/button-mapping','shortcut-pager'],['/button-mapping','shortcut-editor-draft'],['/button-mapping','shortcut-card-sync'],['/button-mapping','calibration'],['/button-mapping','manual-vibration'],['/button-mapping','lighting-tuning'],['/touch-mouse'],['/touch-mouse','mouse-rules'],['/touch-mouse','custom-touch-ranges'],['/gyro-motion'],['/gyro-motion','ranges'],['/schedule','dedicated'],['/schedule','undervolt-actions'],['/schedule','top'],['/schedule','profile-create'],['/schedule','rules'],['/schedule','rules-edit'],['/schedule','simulation'],['/schedule','choices'],['/schedule','choices-conflicts'],['/schedule','choices-ccd'],['/rtss'],['/radial'],['/steam'],['/steam','wallpaper'],['/steam','session-actions'],['/steam','library-handoff'],['/steam','linked-launch'],['/steam','linked-config'],['/quick','scanner'],['/quick','scanner-return'],['/quick','trainer-feedback'],['/quick','game-speed'],['/quick','game-refresh'],['/quick','game-menu'],['/quick','game-controls'],['/quick','shell-handoff'],['/quick','opti'],['/quick','lossless'],['/quick','music'],['/quick','music-transport'],['/quick','explicit-reads'],['/quick','music-volume'],['/quick','launch-menu'],['/quick','display-topology']]){
     if(routeFilter&&route!==routeFilter)continue;
     if(modeFilter&&mode!==modeFilter)continue;
@@ -6908,6 +6918,7 @@ try{
       if(route==='/touch-mouse')params.set('steamMouseSeed','standard');
       if(mode==='shortcuts'||mode==='shortcut-pager'||mode==='shortcut-card-sync'||mode==='shortcut-editor-draft'){params.set('shortcutSeed','empty');params.set('shortcutFeedback','1');}
       if(mode==='shortcut-editor-draft')params.set('shortcutEditorPager','1');
+      if(mode?.startsWith('radial-return-')){params.set('shortcutSeed','empty');params.set('shortcutFeedback','1');params.set('controllerScope','global');}
       if(mode?.endsWith('-layer')&&mode.startsWith('shortcut-editor-')){params.set('shortcutSeed','empty');params.set('shortcutFeedback','1');params.set('controllerScope','global');}
       if(mode==='shortcut-pager')params.set('shortcutPager','1');
       if(mode==='shortcut-card-sync')params.set('shortcutCardSync','1');
@@ -6973,8 +6984,8 @@ try{
         console.log('PASS '+name);
         continue;
       }
-      if(mode?.endsWith('-layer')&&mode.startsWith('shortcut-editor-')){
-        await shortcutEditorLayerFeedback(page,input,expected,reachByDirection,mode);
+      if(mode?.startsWith('radial-return-')||mode?.endsWith('-layer')&&mode.startsWith('shortcut-editor-')){
+        await (mode.startsWith('radial-return-')?radialReturnFeedback:shortcutEditorLayerFeedback)(page,input,expected,reachByDirection,mode);
         assert.deepEqual(errors,[]);
         assert.deepEqual(await page.evaluate(()=>window.__previewErrors),[]);
         cases.push(name);

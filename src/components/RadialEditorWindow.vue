@@ -6,13 +6,14 @@ import RadialWheel from '@/components/RadialWheel.vue';
 import Dropdown from '@/components/Dropdown.vue';
 import { windowApi } from '@/bridge/api';
 import { isNativeRuntime } from '@/bridge/ipc';
+import { isUiVisible } from '@/bridge/uiLifecycle';
 import { focusGamepadElement } from '@/gamepad/focus';
-import { gamepadTargetInCurrentLayer, openGamepadDropdown, topGamepadModal } from '@/gamepad/controlScope';
+import { gamepadTargetInCurrentLayer, isControlAvailable, openGamepadDropdown, topGamepadModal } from '@/gamepad/controlScope';
 import { captureKeyFeedbackActivationPower, captureKeyFeedbackControlChange, captureKeyFeedbackGamepadPower, captureKeyFeedbackPopupActivation, createPopupKeyFeedback, feedbackOnChange, type KeyFeedbackScope } from '@/bridge/keyFeedback';
 import { ACTIONS, defaultRadialSettings, findRadialItem, type RadialSettings, type RadialAction } from '@/radial/model';
 import { loadRadialSettings, saveRadialSettings } from '@/radial/settings';
 const props=defineProps<{feedbackOrigin:KeyFeedbackScope|null}>();
-const emit=defineEmits<{close:[]}>();
+const emit=defineEmits<{close:[restoreFocus:boolean]}>();
 const modal=ref<HTMLElement|null>(null),draft=ref<RadialSettings>(defaultRadialSettings()),baseline=ref(''),revision=ref(0),busy=ref(false),closing=ref(false),error=ref(''),recordOpen=ref(false),selected=ref('ymcc'),page=ref(0);
 const feedback=createPopupKeyFeedback();
 const dirty=computed(()=>JSON.stringify(draft.value)!==baseline.value),current=computed(()=>findRadialItem(draft.value,selected.value)),items=computed(()=>draft.value.pages[page.value]?.items??[]);
@@ -89,19 +90,23 @@ async function close(power:KeyFeedbackScope|null){
   if(!canEdit())return;
   closing.value=true;
   await releaseWidth();
-  if(alive){feedback.close(ownsModal(),power);emit('close');}
+  if(!alive)return;
+  const ownsClose=ownsModal()&&!openGamepadDropdown(modal.value);
+  const focused=document.activeElement;
+  feedback.close(ownsClose,power);
+  emit('close',ownsClose&&(focused===document.body||!!modal.value?.contains(focused)));
 }
-function closeFromClick(event:MouseEvent){if(event.currentTarget instanceof HTMLElement&&ownsModal()&&gamepadTargetInCurrentLayer(event.currentTarget))void close(captureKeyFeedbackPopupActivation(event));}
+function closeFromClick(event:MouseEvent){if(event.currentTarget instanceof HTMLElement&&ownsModal()&&isControlAvailable(event.currentTarget)&&gamepadTargetInCurrentLayer(event.currentTarget))void close(captureKeyFeedbackPopupActivation(event));}
 let recordingTransition=false;
 let recorderOrigin: KeyFeedbackScope | null = null;
 async function recording(event: MouseEvent){
-  if(!canEdit()||!ownsModal()||!(event.currentTarget instanceof HTMLElement)||!gamepadTargetInCurrentLayer(event.currentTarget))return;
+  if(!canEdit()||!ownsModal()||!(event.currentTarget instanceof HTMLElement)||!isControlAvailable(event.currentTarget)||!gamepadTargetInCurrentLayer(event.currentTarget))return;
   recorderOrigin=captureKeyFeedbackPopupActivation(event);
   recordingTransition=true;
   try{await releaseWidth();if(alive&&ownsModal())recordOpen.value=true;else if(alive)void widen();}finally{recordingTransition=false;}
 }
 let recordingClosing=false;
-async function recordingClosed(){
+async function recordingClosed(restoreFocus:boolean){
   if(!recordOpen.value||recordingClosing)return;
   recordingClosing=true;
   // Await an accepted but still unacknowledged child acquisition before
@@ -113,16 +118,20 @@ async function recordingClosed(){
   // order before the parent reacquires the same single-owner window session.
   await nextTick();if(!alive)return;
   await widen();if(!alive)return;
-  if(ownsModal())focusGamepadElement(modal.value?.querySelector<HTMLElement>('[data-radial-record]')??null);
+  if(restoreFocus&&document.activeElement===document.body)focusOwned('[data-radial-record]');
 }
 function ownsModal(){return !!modal.value&&!recordOpen.value&&topGamepadModal(document)===modal.value;}
+function focusOwned(selector:string){
+  const target=modal.value?.querySelector<HTMLElement>(selector);
+  if(!closing.value&&isUiVisible()&&ownsModal()&&target&&isControlAvailable(target)&&gamepadTargetInCurrentLayer(target))focusGamepadElement(target);
+}
 function back(event:Event){
   if(event.defaultPrevented||!ownsModal()||openGamepadDropdown(modal.value))return;
   event.preventDefault();
   void close(event instanceof KeyboardEvent?(event.repeat?null:captureKeyFeedbackActivationPower(event)):captureKeyFeedbackGamepadPower());
 }
 function key(event:KeyboardEvent){if(event.key==='Escape')back(event);}
-onMounted(async()=>{window.addEventListener('ipc:gamepad-back',back);window.addEventListener('keydown',key);feedback.show(modal.value,props.feedbackOrigin);void widen();await load();await nextTick();if(alive&&ownsModal())focusGamepadElement(modal.value?.querySelector<HTMLElement>('[data-radial-select]')??null);});
+onMounted(async()=>{const initialFocus=document.activeElement;window.addEventListener('ipc:gamepad-back',back);window.addEventListener('keydown',key);feedback.show(modal.value,props.feedbackOrigin);void widen();await load();await nextTick();if(alive&&(document.activeElement===document.body||document.activeElement===initialFocus))focusOwned('[data-radial-select]');});
 onBeforeUnmount(()=>{alive=false;feedback.close(false);window.removeEventListener('ipc:gamepad-back',back);window.removeEventListener('keydown',key);void releaseWidth();});
 </script>
 <template><Teleport to="body"><div ref="modal" class="radial-editor-window" data-gp-modal="radial-editor" data-gp-scope="radial-editor" data-gp-spatial="nearest" role="dialog" aria-modal="true" aria-label="编辑触摸轮盘" :inert="recordOpen||undefined">

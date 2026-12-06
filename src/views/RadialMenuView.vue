@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { captureKeyFeedbackPopupActivation, feedbackOnSwitch, sendKeyFeedback, type KeyFeedbackScope } from '@/bridge/keyFeedback';
+import { captureKeyFeedbackControlChange, captureKeyFeedbackPopupActivation, feedbackOnSwitch, type KeyFeedbackScope } from '@/bridge/keyFeedback';
+import { isUiVisible } from '@/bridge/uiLifecycle';
 import { nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, shallowRef } from 'vue';
 import IntegratedPage from '@/components/IntegratedPage.vue';
 import Slider from '@/components/Slider.vue';
@@ -9,10 +10,22 @@ import { defaultRadialSettings } from '@/radial/model';
 import { loadRadialSettings, saveRadialSettings } from '@/radial/settings';
 import { invoke, isNativeRuntime, on as onNative } from '@/bridge/ipc';
 import { focusGamepadElement } from '@/gamepad/focus';
+import { gamepadTargetInCurrentLayer, isControlAvailable } from '@/gamepad/controlScope';
 const settings=ref(defaultRadialSettings()),editorOpen=ref(false),recordOpen=ref(false),busy=ref(false),status=ref(''),holdDraft=ref(650),page=ref<HTMLElement|null>(null);
 const editorOrigin=shallowRef<KeyFeedbackScope|null>(null);
-function openEditor(event:MouseEvent){editorOrigin.value=captureKeyFeedbackPopupActivation(event);editorOpen.value=true;}
-function openRecorder(event:MouseEvent){if(editorOpen.value||recordOpen.value)return;editorOrigin.value=captureKeyFeedbackPopupActivation(event);recordOpen.value=true;}
+let pageActive=true,presentation=0;
+let entry:HTMLButtonElement|null=null;
+function ownsControl(target:EventTarget|null):target is HTMLButtonElement {
+  return pageActive&&isUiVisible()&&target instanceof HTMLButtonElement&&!!page.value?.contains(target)&&
+    isControlAvailable(target)&&gamepadTargetInCurrentLayer(target);
+}
+function open(event:MouseEvent,recorder:boolean){
+  const target=event.currentTarget;
+  if(editorOpen.value||recordOpen.value||!ownsControl(target))return;
+  ++presentation;entry=target;
+  editorOrigin.value=captureKeyFeedbackPopupActivation(event);
+  if(recorder)recordOpen.value=true;else editorOpen.value=true;
+}
 let alive=true,statusTicket=0;let stopTouchStatus:(()=>void)|undefined;
 const touchStatus=ref('');
 interface TouchSourceStatus {fullScreenRequested?:boolean;fullScreenInstalled?:boolean;rawObservedDevices?:number}
@@ -34,27 +47,40 @@ async function readTouchStatus(){
 async function load(){++statusTicket;try{settings.value=await loadRadialSettings();holdDraft.value=settings.value.holdMs;void readTouchStatus();}catch(e){status.value=(e as Error).message;}}
 async function save(patch:Partial<typeof settings.value>){if(busy.value)return;busy.value=true;try{const result=await saveRadialSettings(settings.value.revision,{...settings.value,...patch});settings.value=result;status.value='已保存。';return result;}catch(e){status.value=(e as Error).message;await load();}finally{busy.value=false;}}
 function toggle(key:'enabled'|'monitorHold'|'feedback'|'fullScreenHold', event: MouseEvent){
-  if (busy.value) return;
-  const next = !settings.value[key];
+  if (busy.value || !ownsControl(event.currentTarget)) return;
+  const next = !settings.value[key],owner=presentation;
   return feedbackOnSwitch(event,next,()=>settings.value[key],async(value,accepted)=>{
     const saved=await save({[key]:value});
-    if(alive&&saved?.[key]===value)accepted();
+    if(alive&&pageActive&&presentation===owner&&saved?.[key]===value)accepted();
   });
 }
 async function applyHold(event:MouseEvent){
   const value=holdDraft.value;
   if(busy.value||settings.value.holdMs===value)return;
-  const power=captureKeyFeedbackPopupActivation(event),target=event.currentTarget as HTMLElement;
+  if(!ownsControl(event.currentTarget))return;
+  const accepted=captureKeyFeedbackControlChange(event),owner=presentation;
+  if(!accepted)return;
   const saved=await save({holdMs:value});
-  if(alive&&power&&saved?.holdMs===value&&target.getClientRects().length&&getComputedStyle(target).visibility==='visible')sendKeyFeedback('DefaultOk',target,power);
+  if(alive&&pageActive&&presentation===owner&&saved?.holdMs===value)accepted('DefaultOk');
 }
-async function preview(){if(!isNativeRuntime){status.value='使用端可在主线测试窗口中呼出。';return;}try{const result=await invoke<{ok:boolean;reason?:string}>('radial.request',{source:'settings'});if(!result.ok)throw new Error(result.reason||'呼出失败');}catch(e){status.value=(e as Error).message;}}
-async function closed(){editorOpen.value=false;recordOpen.value=false;editorOrigin.value=null;await load();await nextTick();focusGamepadElement(page.value?.querySelector<HTMLElement>('[data-radial-edit]')??null);}
-onMounted(()=>{stopTouchStatus=onNative('radial.source-status',showTouchStatus);void load();});onActivated(load);onBeforeUnmount(()=>{alive=false;++statusTicket;stopTouchStatus?.();});onDeactivated(()=>{editorOpen.value=false;recordOpen.value=false;editorOrigin.value=null;});
+async function preview(event:MouseEvent){if(!ownsControl(event.currentTarget))return;if(!isNativeRuntime){status.value='使用端可在主线测试窗口中呼出。';return;}try{const result=await invoke<{ok:boolean;reason?:string}>('radial.request',{source:'settings'});if(!result.ok)throw new Error(result.reason||'呼出失败');}catch(e){status.value=(e as Error).message;}}
+function closed(restoreFocus:boolean){
+  const target=entry,owner=presentation;
+  editorOpen.value=false;recordOpen.value=false;entry=null;editorOrigin.value=null;
+  if(restoreFocus&&target)void nextTick(()=>{
+    if(alive&&presentation===owner&&document.activeElement===document.body&&ownsControl(target))focusGamepadElement(target);
+  });
+  // Refresh settings independently; their reply does not own focus.
+  void load();
+}
+onMounted(()=>{stopTouchStatus=onNative('radial.source-status',showTouchStatus);void load();});
+onActivated(()=>{pageActive=true;return load();});
+onBeforeUnmount(()=>{alive=false;pageActive=false;++statusTicket;stopTouchStatus?.();});
+onDeactivated(()=>{pageActive=false;++presentation;editorOpen.value=false;recordOpen.value=false;entry=null;editorOrigin.value=null;});
 </script>
 <template><IntegratedPage title="触摸轮盘" hide-heading><div ref="page" class="radial-settings-page" :inert="editorOpen||recordOpen||undefined"><header><h2>触摸轮盘</h2><p>长按监控，松手呼出；手柄、触摸与快捷键共用一个菜单</p></header>
   <section class="radial-settings-card"><div class="setting-row"><div><h3>启用一体化轮盘</h3><p>保留监控位置，关闭后返回监控</p></div><button :disabled="busy" :aria-pressed="settings.enabled" data-key-feedback-own-cue @click="toggle('enabled', $event)">{{settings.enabled?'已开启':'已关闭'}}</button></div><div class="setting-row"><div><h3>监控长按呼出</h3><p>按住达到时长后松手呼出；拖动可取消呼出并移动监控</p></div><button :disabled="busy" :aria-pressed="settings.monitorHold" data-key-feedback-own-cue @click="toggle('monitorHold', $event)">{{settings.monitorHold?'已开启':'已关闭'}}</button></div><div data-gp-slider-draft @gp:slider-edit-cancel="holdDraft=settings.holdMs"><Slider v-model="holdDraft" :min="400" :max="1500" :step="50" label="长按时长" aria-label="长按呼出时长" unit="ms" :disabled="busy"/></div><button :disabled="busy||holdDraft===settings.holdMs" data-key-feedback-own-cue @click="applyHold">应用长按时长</button><div class="setting-row"><div><h3>触觉反馈</h3><p>沿用触摸板滑动反馈和强度设置，与游戏反馈协调</p></div><button :disabled="busy" :aria-pressed="settings.feedback" data-key-feedback-own-cue @click="toggle('feedback', $event)">{{settings.feedback?'已开启':'已关闭'}}</button></div></section>
-  <section class="radial-settings-card"><h3>菜单与呼出</h3><div class="radial-entry-actions"><button data-radial-edit data-key-feedback-own-cue @click="openEditor">编辑菜单 <span>8 个扇区 / 二级滑动</span></button><button data-key-feedback-own-cue @click="openRecorder">录制呼出按键 <span>键盘 / 手柄 / 单个背键</span></button><button data-radial-preview data-key-feedback-own-cue @click="preview">呼出轮盘 <span>按键呼出位于 YMCC 对侧</span></button></div></section>
+  <section class="radial-settings-card"><h3>菜单与呼出</h3><div class="radial-entry-actions"><button data-radial-edit data-key-feedback-own-cue @click="open($event,false)">编辑菜单 <span>8 个扇区 / 二级滑动</span></button><button data-key-feedback-own-cue @click="open($event,true)">录制呼出按键 <span>键盘 / 手柄 / 单个背键</span></button><button data-radial-preview data-key-feedback-own-cue @click="preview">呼出轮盘 <span>按键呼出位于 YMCC 对侧</span></button></div></section>
   <section class="radial-settings-card"><div class="setting-row"><div><h3>全屏触摸长按</h3><p>全屏长按呼出；轮盘显示在 YMCC 对侧，设备支持需实测</p></div><button :disabled="busy" :aria-pressed="settings.fullScreenHold" data-key-feedback-own-cue @click="toggle('fullScreenHold', $event)">{{settings.fullScreenHold?'已开启':'已关闭'}}</button></div><p v-if="settings.fullScreenHold&&touchStatus" role="status">{{touchStatus}}</p></section><p role="status" class="radial-settings-status">{{status}}</p>
 </div></IntegratedPage><RadialEditorWindow v-if="editorOpen" :feedback-origin="editorOrigin" @close="closed"/><ControllerShortcutEditorView v-if="recordOpen" initial-action-id="radial.summon" :feedback-origin="editorOrigin" @close="closed"/></template>
 <style scoped>
