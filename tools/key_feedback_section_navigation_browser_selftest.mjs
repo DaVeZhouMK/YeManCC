@@ -20,7 +20,7 @@ const modeFilter=process.env.YMCC_SECTION_FEEDBACK_MODE;
 const build=spawnSync(process.execPath,[path.join(preview,'build.mjs')],{
   cwd:root,env:{...process.env,YMCC_UI_SOURCE_ROOT:root,
     YMCC_UI_INCLUDE_LIBRARY_ENTRY:modeFilter==='library-handoff'?'1':'0',
-    YMCC_UI_INCLUDE_NOTICE_ROUTER:(!routeFilter||routeFilter==='/schedule')&&(!modeFilter||modeFilter==='undervolt-actions')?'1':'0'},stdio:'inherit',
+    YMCC_UI_INCLUDE_NOTICE_ROUTER:(!routeFilter||routeFilter==='/sleep'||routeFilter==='/schedule')&&(!modeFilter||modeFilter==='undervolt-actions')?'1':'0'},stdio:'inherit',
 });
 if(build.error)throw build.error;
 assert.equal(build.status,0,'Production preview build');

@@ -307,4 +307,48 @@ export async function sleepControlFeedback(page, input, expected) {
   assert.match(await sleepPage.getAttribute('class'), /\bactive\b/);
   assert.deepEqual(await input('page-prev', [2,2,9]), [], 'A stale stamp can navigate but must not play');
   assert.match(await bootPage.getAttribute('class'), /\bactive\b/);
+
+  const route=()=>page.evaluate(()=>window.__currentAuditRoute());
+  const settle=()=>page.evaluate(async()=>{await new Promise(requestAnimationFrame);await new Promise(requestAnimationFrame);});
+  const guard=mode=>page.evaluate(mode=>{
+    const f=window.__settingsNoticeRoute;
+    f.guard=()=>mode==='hold'?new Promise(resolve=>{f.release=resolve;}):mode==='redirect'?'/settings':false;
+  },mode);
+  const held=()=>page.waitForFunction(()=>window.__settingsNoticeRoute.release);
+  const release=()=>page.evaluate(()=>{const f=window.__settingsNoticeRoute;const release=f.release;f.release=null;release(true);});
+  const jump=path=>page.evaluate(path=>window.__settingsNoticeRoute.router.push(path),path);
+  const cover=()=>page.evaluate(()=>{
+    const panel=document.createElement('section');panel.id='primary-route-cover';panel.dataset.gpModal='';
+    panel.style.cssText='position:fixed;inset:0;z-index:99999';const button=document.createElement('button');
+    panel.append(button);document.body.append(panel);button.focus();
+  });
+  const panel=page.locator('#primary-route-cover');
+  const uncover=()=>panel.evaluate(el=>el.remove());
+  const panelFocused=()=>active(panel.locator('button'));
+  await clear(page);await cover();
+  await sleepPage.evaluate(el=>el.click());await settle();
+  assert.equal(await route(),'/power','A covered sidebar item may not route beneath the dialog');
+  assert.deepEqual(await output(page),[]);
+  assert.deepEqual(await input('page-next'),[]);
+  assert.equal(await route(),'/power');await uncover();
+
+  await guard('deny');await sleepPage.tap();await settle();
+  assert.equal(await route(),'/power');assert.deepEqual(await output(page),[]);
+  await guard('redirect');await sleepPage.tap();await page.waitForFunction(()=>window.__currentAuditRoute()==='/settings');
+  assert.deepEqual(await output(page),[]);await jump('/power');
+
+  await guard('hold');await sleepPage.tap();await held();assert.deepEqual(await output(page),[]);
+  await cover();await release();await page.waitForFunction(()=>window.__currentAuditRoute()==='/sleep');await settle();
+  assert.deepEqual(await output(page),[]);assert.ok(await panelFocused());await uncover();
+
+  await guard('hold');
+  const coveredGamepad=input('page-prev');await held();assert.deepEqual(await output(page),[]);
+  await cover();await release();assert.deepEqual(await coveredGamepad,[],'A covered route receipt has no controller switch cue');
+  assert.equal(await route(),'/power');assert.ok(await panelFocused(),'Delayed controller focus must not take over the dialog');
+  await uncover();
+
+  await guard('hold');
+  const cancelledGamepad=input('page-next');await held();await jump('/settings');await release();
+  const appearance=page.locator('[data-settings-section="appearance"]');await appearance.focus();
+  assert.deepEqual(await cancelledGamepad,[]);assert.ok(await active(appearance),'A cancelled route has no authority to refocus');
 }

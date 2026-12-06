@@ -13,19 +13,20 @@ const mocks={sleepRecovery:fs.readFileSync(path.join(task,'sleepRecoveryFixture.
  ${process.env.YMCC_UI_INCLUDE_NOTICE_ROUTER==='1'?`
  import {createRouter,createMemoryHistory,isNavigationFailure as failed} from ${JSON.stringify(require.resolve('vue-router/dist/vue-router.mjs').replaceAll('\\','/'))};
  const params=new URLSearchParams(location.search);
- // Only the schedule notice fixture needs actual guard results.
- const router=params.get('route')==='/schedule'&&params.get('uvActions')==='1' ? createRouter({history:createMemoryHistory(),routes:['/schedule','/settings','/quick'].map(path=>({path,component:{}}))}) : null;
+ const start=params.get('route');
+ const guarded=start==='/sleep'||(start==='/schedule'&&params.get('uvActions')==='1');
+ const router=guarded ? createRouter({history:createMemoryHistory(),routes:${JSON.stringify(routes.map(r=>r.path))}.map(path=>({path,component:{}}))}) : null;
  if(router){
   router.afterEach((to,from,failure)=>{if(!failure)navigate(to.fullPath);});
-  const result={ready:router.push('/schedule'),router,attempts:[],guard:null};window.__settingsNoticeRoute=result;
   router.beforeEach(to=>{
-   if(to.path!=='/settings')return;
+   if(!result.guard&&start==='/schedule'&&to.path!=='/settings')return;
    result.attempts.push(to.fullPath);
    const guard=result.guard;result.guard=null;return guard?.(to);
   });
+  const result={ready:router.push(start),router,attempts:[],guard:null};window.__settingsNoticeRoute=result;
  }
  `:'const router=null,failed=()=>false;'}
- export const useRoute=()=>previewRoute;export const useRouter=()=>router??{push:navigate,replace:navigate};export const onBeforeRouteLeave=()=>{};
+ export const useRoute=()=>previewRoute;export const useRouter=()=>router??{currentRoute:{value:previewRoute},push:navigate,replace:navigate};export const onBeforeRouteLeave=()=>{};
  export function isNavigationFailure(value){if(router)return failed(value);if(value!==undefined)throw Error('UI_PREVIEW_UNSUPPORTED_ROUTER_RESULT');return false;}
  export const RouterLink={props:['to'],setup(p,{slots}){return()=>h('a',{href:'#',onClick:e=>{e.preventDefault();navigate(p.to)}},slots.default?.())}};`,
  ipc:fs.readFileSync(path.join(task,'memoryIpc.ts'),'utf8'),

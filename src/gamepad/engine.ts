@@ -628,13 +628,16 @@ async function navigateNow(opts: GamepadEngineOptions, dir: -1 | 1, link: Native
   let failureAt: 'router-push' | 'after-push' = 'router-push';
   try {
     const result = await opts.router.push(target);
-    if (target !== cur && !isNavigationFailure(result) && opts.router.currentRoute.value.path === target && browserLoopAllowed()) {
-      sendKeyFeedback('ChangeTabs', null, power);
-    }
+    const arrived = opts.router.currentRoute.value;
+    const routerFailure = isNavigationFailure(result) ? result.type : null;
+    const ownsArrival = () => routerFailure === null && target !== cur && !arrived.redirectedFrom &&
+      opts.router.currentRoute.value === arrived && arrived.path === target && browserLoopAllowed() &&
+      !navigationModalOpen() && !document.querySelector('[data-gp-page-lock]');
+    const focusAtArrival = document.activeElement;
+    if (ownsArrival()) sendKeyFeedback('ChangeTabs', null, power);
     failureAt = 'after-push';
     await new Promise<void>((resolve) => window.setTimeout(resolve, 80));
-    const initialFocusApplied = focusFirst();
-    const routerFailure = isNavigationFailure(result) ? result.type : null;
+    const initialFocusApplied = ownsArrival() && document.activeElement === focusAtArrival && focusFirst();
     tracePageNavigation(routerFailure === null ? 'nav-done' : 'nav-rejected', dir, link, {
       from: cur, to: String(target), route: opts.router.currentRoute.value.path,
       ms: Math.round(performance.now() - startedAt),

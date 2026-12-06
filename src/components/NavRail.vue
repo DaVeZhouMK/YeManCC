@@ -8,7 +8,8 @@ import MouseStatusIcon from '@/components/MouseStatusIcon.vue';
 const inputRuntime=useInputShortcutRuntime();
 const controllerGlyph=computed(()=>!inputRuntime.value?'gamepad':!inputRuntime.value.virtualEnabled?'controller-native':({'elite':'controller-xbox','steamdeck':'controller-sd','dualsense-edge':'controller-ps5'}[inputRuntime.value.persona]??'gamepad'));
 import { app, shell, windowApi } from '@/bridge/api';
-import { captureKeyFeedbackActivationPower, sendKeyFeedback } from '@/bridge/keyFeedback';
+import { captureKeyFeedbackPopupActivation, sendKeyFeedback } from '@/bridge/keyFeedback';
+import { gamepadTargetInCurrentLayer, isControlAvailable } from '@/gamepad/controlScope';
 import AppIcon from '@/components/AppIcon.vue';
 import { fanHostLifecycle } from '@/bridge/fanHost';
 import { residentNavigationRoutes } from '@/bridge/residentNavigation';
@@ -114,11 +115,18 @@ onBeforeUnmount(()=>{
 
 
 async function go(path: string, event: MouseEvent) {
-  const target = event.currentTarget as HTMLButtonElement;
-  const power = route.path !== path ? captureKeyFeedbackActivationPower(event) : null;
-  const result = await router.push(path);
-  if (power && target.isConnected && !isNavigationFailure(result) && route.path === path) {
-    sendKeyFeedback('ChangeTabs', target, power);
+  const target = event.currentTarget;
+  if (!(target instanceof HTMLButtonElement) || !isControlAvailable(target) || !gamepadTargetInCurrentLayer(target)) return;
+  const power = route.path !== path ? captureKeyFeedbackPopupActivation(event) : null;
+  try {
+    const result = await router.push(path);
+    const arrived = router.currentRoute.value;
+    if (power && !isNavigationFailure(result) && arrived.path === path && !arrived.redirectedFrom &&
+        isControlAvailable(target) && gamepadTargetInCurrentLayer(target)) {
+      sendKeyFeedback('ChangeTabs', target, power);
+    }
+  } catch {
+    // A rejected or failed destination load cannot confirm a page change.
   }
 }
 async function openHome() {
