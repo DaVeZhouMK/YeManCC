@@ -224,9 +224,12 @@ async function openEditor(event: MouseEvent) {
   if (!snapshot.value) await read();
 }
 async function closeEditor() {
-  editorOpen.value = false; editorOrigin.value = null; await nextTick();
+  const epoch = observationEpoch;
   const target = returnFocus?.isConnected ? returnFocus : editButton.value;
-  if (target) focusGamepadElement(target);
+  returnFocus = null;
+  editorOpen.value = false; editorOrigin.value = null; await nextTick();
+  if (epoch === observationEpoch && cardActionCurrent() && document.activeElement === document.body &&
+      target && isControlAvailable(target) && gamepadTargetInCurrentLayer(target)) focusGamepadElement(target);
 }
 function scheduleObservation() {
   if (!appearanceReadQueued || !alive || !active || !readVisible() || reading.value || observationBlocked.value || appearanceReadTimer) return;

@@ -217,6 +217,36 @@ async function appearanceFeedback(page){
  await input('back',[2,2,9]);await panel.waitFor({state:'detached'});await expect();
  await entry.evaluate(el=>el.click());await opened();await expect();
  await input('back');await panel.waitFor({state:'detached'});await expect();
+
+ await open();
+ const backButton=panel.locator('.appearance-back'),refreshButton=panel.locator('.appearance-apply');
+ await page.evaluate(()=>window.__appearanceFeedback.sounds.length=0);
+ await backButton.evaluate(el=>{
+  el.click();
+  const layer=document.createElement('section');layer.id='appearance-new-owner';layer.dataset.gpModal='appearance-new-owner';
+  layer.style.cssText='position:fixed;inset:0;z-index:99999';
+  const next=layer.appendChild(document.createElement('button'));next.textContent='New layer';
+  document.body.append(layer);next.focus();
+ });
+ await panel.waitFor({state:'detached'});
+ const newOwner=page.locator('#appearance-new-owner');
+ assert.equal(await newOwner.getByRole('button').evaluate(el=>document.activeElement===el),true,'Closing the editor must not replace newer modal focus');
+ await expect();await newOwner.evaluate(el=>el.remove());
+
+ await open();
+ const beforeInert=await count();
+ await page.evaluate(()=>window.__appearanceFeedback.sounds.length=0);
+ await refreshButton.evaluate(el=>{
+  el.parentElement.inert=true;
+  el.click();
+ });
+ await appReady();assert.equal(await count(),beforeInert,'A retired header button must not dispatch refresh');
+ await backButton.evaluate(el=>el.click());assert.equal(await panel.count(),1,'A retired header button must not close the editor');
+ await expect();
+ await refreshButton.evaluate(el=>{el.parentElement.inert=false;});
+ await refreshButton.tap();await appReady();await expect('DefaultOk');
+ assert.equal(await count(),beforeInert+1,'A fresh touch dispatches exactly once');
+ await input('back');await panel.waitFor({state:'detached'});await expect('HideModal');
 }
 try{
  browser=await chromium.launch({headless:true,executablePath:'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'});const page=await browser.newPage({viewport:{width:720,height:900}});activePage=page;page.on('pageerror',error=>pageErrors.push(error.message));await page.goto('http://127.0.0.1:'+server.address().port);await page.waitForFunction(()=>document.querySelector('.appearance-master')?.disabled===false);
