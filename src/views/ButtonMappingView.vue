@@ -656,13 +656,27 @@ onActivated(() => { controllerActive=true; observeShortcutRuntime(); setGyroTele
 // modal visible after navigating to another page.
 onDeactivated(() => { controllerActive=false; ++personaPresentation; setGyroTelemetryInterest(physicalGyroSupported, false); channelWasInactive=true; retireChannelRead(); releaseShortcutRuntime(); observedOemKeys.value=[]; physicalGyroSupported.value=null; ++profileRemovalEpoch; editorOpen.value=false; profileRemoval.value=null; });
 let shortcutEditorOrigin: KeyFeedbackScope | null = null;
+let shortcutEditorEntry: { button: HTMLButtonElement; presentation: number } | null = null;
 function openShortcutEditor(event: MouseEvent): void {
-  if (editorOpen.value) return;
+  const button = event.currentTarget;
+  if (editorOpen.value || !controllerActive || controllerPage.value !== 'controller' || !isUiVisible() ||
+      !(button instanceof HTMLButtonElement) || !controllerRoot.value?.contains(button) ||
+      !isControlAvailable(button) || !gamepadTargetInCurrentLayer(button)) return;
+  shortcutEditorEntry = { button, presentation: personaPresentation };
   shortcutEditorOrigin = captureKeyFeedbackPopupActivation(event);
   editorOpen.value = true;
 }
-function closeShortcutEditor(): void {
+function closeShortcutEditor(restoreFocus: boolean): void {
+  const entry = shortcutEditorEntry;
+  shortcutEditorEntry = shortcutEditorOrigin = null;
   editorOpen.value = false;
+  if (restoreFocus && entry) void nextTick(() => {
+    if (document.activeElement === document.body && isUiVisible() && controllerActive && !editorOpen.value &&
+        controllerPage.value === 'controller' && personaPresentation === entry.presentation &&
+        controllerRoot.value?.contains(entry.button) && isControlAvailable(entry.button) && gamepadTargetInCurrentLayer(entry.button)) {
+      focusGamepadElement(entry.button);
+    }
+  });
 }
 </script>
 

@@ -26,7 +26,7 @@ import { windowApi } from '@/bridge/api';
 import { oemKeysGet, setShortcutRecording, getShortcutRecordingState, summonGet, syncSummonShortcutRules, type GamepadSettings } from '@/bridge/yeman';
 import { compareAndSwapInputSettings, loadSettings, type InputSettingsSnapshot } from '@/bridge/settingsRepository';
 import { focusGamepadElement } from '@/gamepad/focus';
-import { isControlAvailable } from '@/gamepad/controlScope';
+import { gamepadTargetInCurrentLayer, isControlAvailable, openGamepadDropdown, topGamepadModal } from '@/gamepad/controlScope';
 import { captureKeyFeedbackAction, captureKeyFeedbackActivationPower, captureKeyFeedbackGamepadPower, captureKeyFeedbackPopupActivation, captureKeyFeedbackPower, createPopupKeyFeedback, sendKeyFeedback, type KeyFeedbackScope } from '@/bridge/keyFeedback';
 import { formatControllerShortcutDisplayInputs } from '@/bridge/controllerOemPresentation';
 import {
@@ -60,7 +60,7 @@ import {
 
 export interface ControllerShortcutPresetDraft { name:string; rules:ControllerShortcutRule[]; apps?:Array<{name:string;path:string}>; }
 const props = withDefaults(defineProps<{ feedbackOrigin?: KeyFeedbackScope | null; presetDraft?: ControllerShortcutPresetDraft; initialActionId?: string; persona?: string; teleportTo?: string | HTMLElement; layoutVariant?: 'dock' | 'inline' | 'popover'; globalActionsLayout?: 'top' | 'bottom' | 'split'; inputFlowVariant?: 'quick' | 'confirm' | 'picker'; outputActionVariant?: 'tiles' | 'steps' | 'library' }>(), { persona: '', teleportTo: 'body', layoutVariant: 'popover', globalActionsLayout: 'top', inputFlowVariant: 'quick', outputActionVariant: 'tiles' });
-const emit = defineEmits<{ (event: 'close'): void; (event:'preset-apply',rules:ControllerShortcutRule[]):void }>();
+const emit = defineEmits<{ (event: 'close', restoreFocus: boolean): void; (event:'preset-apply',rules:ControllerShortcutRule[]):void }>();
 const acquireBackgroundHold = inject(controllerEditorBackgroundHoldKey, null);
 let releaseBackgroundHold: (() => void) | null = null;
 function holdCoveredBackground(): void {
@@ -139,13 +139,13 @@ function managementPanel() {
   return dialogEl.value?.querySelector<HTMLElement>('[data-gp-modal="controller-action-management"]') ?? null;
 }
 function ownsFeedbackLayer(panel: HTMLElement | null): boolean {
-  if (!panel || editorDisposed || document.querySelector('.dd-open,[aria-expanded="true"][aria-haspopup="listbox"]')) return false;
-  const layers = document.querySelectorAll<HTMLElement>('[data-gp-modal]');
-  for (let i = layers.length - 1; i >= 0; --i) {
-    const layer = layers[i];
-    if (layer.getClientRects().length && getComputedStyle(layer).visibility === 'visible') return layer === panel;
-  }
-  return false;
+  if (!panel || editorDisposed || !panel.isConnected || !isControlAvailable(panel)) return false;
+  const root = panel.getRootNode() as Document | ShadowRoot;
+  return topGamepadModal(root) === panel && !openGamepadDropdown(panel, undefined, root);
+}
+function canUseEditorControl(event: MouseEvent): boolean {
+  const target = event.currentTarget;
+  return target instanceof HTMLElement && isControlAvailable(target) && gamepadTargetInCurrentLayer(target);
 }
 function confirmFeedback(panel: HTMLElement | null, origin: KeyFeedbackScope | null) {
   if (origin && ownsFeedbackLayer(panel)) sendKeyFeedback('DefaultOk', panel, origin);
@@ -1169,26 +1169,31 @@ function requestClose(origin: KeyFeedbackScope | null): void {
     else editorFeedback.close(true, origin);
   });
 }
+function closeFromControl(event: MouseEvent): void {
+  if (canUseEditorControl(event)) requestClose(captureKeyFeedbackPopupActivation(event));
+}
 function resumeEditing(origin: KeyFeedbackScope | null): void {
   if (!closeConfirm.value || busy.value || closing.value || closeSaving.value || !ownsFeedbackLayer(closeDialog.value)) return;
+  const focused = document.activeElement;
+  const canRestore = focused === document.body || closeDialog.value?.contains(focused);
   closeFeedback.close(true, origin);
   closeConfirm.value = false;
   closeProblem.value = '';
   void nextTick(() => {
-    if (editorDisposed || closeConfirm.value) return;
-    if (closeFocus?.isConnected && dialogEl.value?.contains(closeFocus) && focusGamepadElement(closeFocus)) return;
+    if (!canRestore || document.activeElement !== document.body || closing.value || closeConfirm.value || !ownsFeedbackLayer(overlayEl.value)) return;
+    if (closeFocus?.isConnected && dialogEl.value?.contains(closeFocus) && isControlAvailable(closeFocus) && focusGamepadElement(closeFocus)) return;
     focusEditorControl();
   });
 }
 function discardAndClose(event: MouseEvent): void {
-  if (!closeConfirm.value || busy.value || closing.value || closeSaving.value || !ownsFeedbackLayer(closeDialog.value)) return;
+  if (!closeConfirm.value || busy.value || closing.value || closeSaving.value || !ownsFeedbackLayer(closeDialog.value) || !canUseEditorControl(event)) return;
   const origin = captureKeyFeedbackPopupActivation(event);
   cancel(() => {
     if (ownsFeedbackLayer(closeDialog.value)) closeFeedback.close(true, origin);
   });
 }
 async function saveAndClose(event: MouseEvent): Promise<void> {
-  if (!closeConfirm.value || busy.value || closing.value || closeSaving.value || !ownsFeedbackLayer(closeDialog.value)) return;
+  if (!closeConfirm.value || busy.value || closing.value || closeSaving.value || !ownsFeedbackLayer(closeDialog.value) || !canUseEditorControl(event)) return;
   const origin = captureKeyFeedbackPopupActivation(event);
   closeProblem.value = '';
   // Half-created actions and unconfirmed input must never be silently omitted.
@@ -1206,7 +1211,9 @@ async function saveAndClose(event: MouseEvent): Promise<void> {
     cancel(() => confirmFeedback(closeDialog.value, origin));
   } finally {
     closeSaving.value = false;
-    void nextTick(() => { if (!editorDisposed && closeConfirm.value) focusGamepadElement(closeCancel.value); });
+    void nextTick(() => {
+      if (!closing.value && closeConfirm.value && ownsFeedbackLayer(closeDialog.value) && document.activeElement === document.body) focusGamepadElement(closeCancel.value);
+    });
   }
 }
 function closeKeydown(event: KeyboardEvent): void {
@@ -1223,8 +1230,11 @@ function cancel(acknowledge: () => void): void {
   cancelRecording();
   const finish = () => {
     if (editorDisposed) return;
+    const layer = closeConfirm.value ? closeDialog.value : overlayEl.value;
+    const focused = document.activeElement;
+    const restoreFocus = ownsFeedbackLayer(layer) && (focused === document.body || !!layer?.contains(focused));
     acknowledge();
-    emit('close');
+    emit('close', restoreFocus);
   };
   // Preset rules belong to the outer draft; closing needs no native reload.
   if (props.presetDraft) { finish(); return; }
@@ -1251,7 +1261,7 @@ function onKeydown(event: KeyboardEvent): void {
  * underneath on the next A/D-pad frame.
  */
 function focusEditorControl(preferTrigger = false): void {
-  if (editorDisposed) return;
+  if (closing.value || !ownsFeedbackLayer(closeConfirm.value ? closeDialog.value : overlayEl.value)) return;
   if (closeConfirm.value) { if (!closeSaving.value) focusGamepadElement(closeCancel.value); return; }
   const root = dialogEl.value;
   if (!root) return;
@@ -1288,6 +1298,7 @@ function onGamepadBack(event: Event): void {
 
 let firstLoadPending = true;
 onMounted(() => {
+  const initialFocus = document.activeElement;
   if (props.feedbackOrigin) editorFeedback.show(overlayEl.value, props.feedbackOrigin);
   holdCoveredBackground();
   observePreviewStage();
@@ -1295,7 +1306,13 @@ onMounted(() => {
   void load()
     .then(loaded => { if (loaded && props.initialActionId) { const existing = rules.value.find(rule => rule.actionId === props.initialActionId); if (existing) selectRule(existing.id); else addRule(); } })
     .catch((error) => { status.value = `读取失败：${(error as Error).message}`; })
-    .finally(() => { firstLoadPending = false; void nextTick(() => focusEditorControl()); });
+    .finally(() => {
+      firstLoadPending = false;
+      void nextTick(() => {
+        const focused = document.activeElement;
+        if (focused === initialFocus || focused === document.body || focused === dialogEl.value) focusEditorControl();
+      });
+    });
   document.addEventListener('keydown', onKeydown);
   window.addEventListener('ipc:gamepad-back', onGamepadBack);
   window.addEventListener('keydown', onCaptureKeydown, true);
@@ -1306,7 +1323,12 @@ onMounted(() => {
   window.addEventListener('blur', onWindowBlur);
   stopGamepadRecording = onIpc('shortcut.recording.gamepad', onNativeGamepadRecording);
   stopGamepadRecordingState = onIpc('shortcut.recording.stopped', onNativeRecordingStopped);
-  nextTick(() => dialogEl.value?.focus({ preventScroll: true }));
+  void nextTick(() => {
+    const focused = document.activeElement;
+    if ((focused === initialFocus || focused === document.body) && !closing.value && !closeConfirm.value && ownsFeedbackLayer(overlayEl.value)) {
+      dialogEl.value?.focus({ preventScroll: true });
+    }
+  });
 });
 onActivated(() => { holdCoveredBackground(); if (!firstLoadPending && !props.initialActionId && !dirty.value && !recording.value) void load().catch(() => undefined); });
 onDeactivated(releaseCoveredBackground);
@@ -1337,7 +1359,7 @@ onBeforeUnmount(() => {
       <section ref="dialogEl" class="editor-dialog" :data-controller-editor-scale="editorScale" :inert="closeConfirm || closing || undefined" :data-layout-variant="layoutVariant" :data-global-layout="globalActionsLayout" :data-input-flow="'record'" :data-output-variant="outputActionVariant" role="dialog" aria-modal="true" aria-label="自定义快捷规则编辑器" tabindex="-1">
         <header class="editor-top">
           <div class="editor-heading"><div><h3>{{presetDraft?'手柄自定义':'快捷动作'}}</h3><small class="shortcut-scope">{{ presetDraft ? presetDraft.name : '全局快捷动作' }}</small></div><span class="editor-save-state" :class="{ dirty: dirty || Boolean(newDraft) }" aria-live="polite"><i aria-hidden="true" />{{ newDraft ? '正在新建' : dirty ? '未保存修改' : '已同步' }}</span></div>
-          <div class="editor-toolbar"><label class="preview-selector"><span>手柄图示</span><Dropdown :teleport-to="teleportTo" :model-value="diagramSelection" :options="diagramPersonaOptions" aria-label="手柄图示" :disabled="triggerDisabled" :commit="chooseDiagram"/><small v-if="previewKind==='keyboard'">当前预览：键盘</small></label><ControllerEditorGlobalActions v-if="globalActionsLayout !== 'bottom'" :mode="globalActionsLayout === 'split' ? 'draft' : 'all'" :dirty="dirty" :pending="Boolean(pendingCombination || newDraft)" :busy="busy" :recording="recording || recordingBusy" @restore="restoreNativeDefaults" @discard="discardChanges" own-feedback @apply="applyFromClick" @close="requestClose(captureKeyFeedbackPopupActivation($event))" /></div>
+          <div class="editor-toolbar"><label class="preview-selector"><span>手柄图示</span><Dropdown :teleport-to="teleportTo" :model-value="diagramSelection" :options="diagramPersonaOptions" aria-label="手柄图示" :disabled="triggerDisabled" :commit="chooseDiagram"/><small v-if="previewKind==='keyboard'">当前预览：键盘</small></label><ControllerEditorGlobalActions v-if="globalActionsLayout !== 'bottom'" :mode="globalActionsLayout === 'split' ? 'draft' : 'all'" :dirty="dirty" :pending="Boolean(pendingCombination || newDraft)" :busy="busy" :recording="recording || recordingBusy" @restore="restoreNativeDefaults" @discard="discardChanges" own-feedback @apply="applyFromClick" @close="closeFromControl" /></div>
         </header>
         <main class="editor-layout">
           <aside class="preview-column">
@@ -1451,7 +1473,7 @@ onBeforeUnmount(() => {
           </section>
         </main>
         <footer v-if="globalActionsLayout !== 'top'" class="editor-global-footer" :class="{ 'editor-global-footer-split': globalActionsLayout === 'split' }">
-          <ControllerEditorGlobalActions :mode="globalActionsLayout === 'split' ? 'commit' : 'all'" :dirty="dirty" :pending="Boolean(pendingCombination || newDraft)" :busy="busy" :recording="recording || recordingBusy" @restore="restoreNativeDefaults" @discard="discardChanges" own-feedback @apply="applyFromClick" @close="requestClose(captureKeyFeedbackPopupActivation($event))" />
+          <ControllerEditorGlobalActions :mode="globalActionsLayout === 'split' ? 'commit' : 'all'" :dirty="dirty" :pending="Boolean(pendingCombination || newDraft)" :busy="busy" :recording="recording || recordingBusy" @restore="restoreNativeDefaults" @discard="discardChanges" own-feedback @apply="applyFromClick" @close="closeFromControl" />
         </footer>
       </section>
       </div>
@@ -1463,7 +1485,7 @@ onBeforeUnmount(() => {
           <div class="editor-close-actions">
             <button class="discard" type="button" data-close-choice="discard" data-key-feedback-own-cue :disabled="busy || closeSaving || closing" @click="discardAndClose">放弃变动并退出</button>
             <button class="save" type="button" data-close-choice="save" data-key-feedback-own-cue :disabled="busy || closeSaving || closing" @click="saveAndClose">{{ closeSaving ? '保存中…' : '保存并退出' }}</button>
-            <button ref="closeCancel" type="button" data-close-choice="cancel" data-key-feedback-own-cue :disabled="busy || closeSaving || closing" @click="resumeEditing(captureKeyFeedbackPopupActivation($event))"><span class="controller-key" data-controller-key="B">B</span> 取消</button>
+            <button ref="closeCancel" type="button" data-close-choice="cancel" data-key-feedback-own-cue :disabled="busy || closeSaving || closing" @click="canUseEditorControl($event) && resumeEditing(captureKeyFeedbackPopupActivation($event))"><span class="controller-key" data-controller-key="B">B</span> 取消</button>
           </div>
         </section>
       </div>
