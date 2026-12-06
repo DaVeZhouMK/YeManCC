@@ -2600,6 +2600,12 @@ function handleModalGamepadKey(event) {
       event.selectionChanged=clearIdentityDraftSteamId(active)&&feedback;
       return true;
     }
+    if(event.workspaceAction&&modal.id==='edit-modal'&&active.id==='edit-launch-reset'){
+      event.preventDefault();event.stopPropagation();
+      const feedback=event.acceptFeedback&&workspaceFeedbackTarget(active);
+      event.selectionChanged=resetEditLaunchSource(active)&&feedback;
+      return true;
+    }
     if (event.workspaceAction && modal.id === 'steam-commit-modal' && active?.id === 'steam-commit-confirm') {
       event.preventDefault(); event.stopPropagation();
       void confirmBatchSteamCommit(event.acceptFeedback && workspaceFeedbackTarget(active));
@@ -3314,7 +3320,19 @@ $('#edit-launch-mode').addEventListener('change',event=>{
   if(event.workspaceTouchSelection&&libraryRenderAllowed())libraryInteractionMessage('librarySelectionFeedback');
 });
 $('#edit-launch-command').addEventListener('input',event=>changeEditLaunch({command:event.target.value}));
-$('#edit-launch-reset').addEventListener('click',()=>{changeEditLaunch({source:'',workingDirectory:''});focusWorkspaceElement($('#edit-launch-pick'));});
+function resetEditLaunchSource(button) {
+  if(!editDraft||editDraft.game!==selectedActionGame||!canConfigureEditLaunch(selectedActionGame)||
+     !workspaceInputTarget(button)||activeWorkspaceModal()!==$('#edit-modal')||workspaceDropdownCurrent(openWorkspaceDropdownState))return false;
+  const config=editorLaunchConfiguration(selectedActionGame);
+  if(config.mode!=='auto'||!config.source&&!config.workingDirectory)return false;
+  changeEditLaunch({source:'',workingDirectory:''});
+  focusWorkspaceElement($('#edit-launch-pick'));
+  return true;
+}
+$('#edit-launch-reset').addEventListener('click',event=>{
+  const button=event.currentTarget,feedback=workspaceTouchFeedback(event,button)&&libraryRenderAllowed();
+  if(resetEditLaunchSource(button)&&feedback)libraryInteractionMessage('librarySelectionFeedback');
+});
 let editLaunchPickerOwner=null;
 function editLaunchPickerCurrent(owner) {
   if(!owner||owner!==editLaunchPickerOwner||editDraft!==owner.draft||selectedActionGame!==owner.draft.game||

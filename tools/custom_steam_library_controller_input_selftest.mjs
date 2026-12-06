@@ -18,6 +18,7 @@ fs.mkdirSync(path.join(root,'case-observations'),{recursive:false});
 const selectedSidebarCases=process.env.YMCC_LIBRARY_CONTROLLER_CASES?JSON.parse(process.env.YMCC_LIBRARY_CONTROLLER_CASES):null;
 const editorSaveCases=[720,800].map(height=>'editor-save-feedback-'+height);
 const draftDropdownCases=[720,800].flatMap(height=>['primary','launch'].map(kind=>'editor-'+kind+'-draft-feedback-'+height));
+const launchDefaultCases=[720,800].map(height=>'launch-default-draft-feedback-'+height);
 const interactionCases=[720,800].map(height=>'vbs-and-management-feedback-'+height);
 const scanRootCases=[720,800].map(height=>'scan-root-removal-feedback-'+height);
 const steamCardFeedbackCases=[720,800].map(height=>'single-card-steam-feedback-'+height);
@@ -35,7 +36,7 @@ const steamRemovalCases=[720,800].map(height=>'library-steam-removal-feedback-'+
 const steamArtworkCases=[720,800].map(height=>'library-steam-artwork-feedback-'+height);
 const sidebarCaseNames=[[1280,720],[1280,800],[1920,1080]].map(([w,h])=>'single-card-action-row-and-controller-navigation-'+w+'x'+h).concat([...fs.readFileSync(fileURLToPath(import.meta.url),'utf8').matchAll(/await test\('([^']+)'\s*,/g)].map(match=>match[1]).filter(name=>!name.endsWith('-')));
 sidebarCaseNames.push(...editorSaveCases,...interactionCases,...scanRootCases,...steamCardFeedbackCases,...batchSteamCommitCases,...cardSelectionCases,...densityCases,...manualScanCases,...manualRefreshCases,...steamStatusCases,...identityCandidateCases,...inlineIdentityCases,...libraryPickerCases,...gameRemovalCases,...steamRemovalCases,...steamArtworkCases);
-sidebarCaseNames.push(...draftDropdownCases);
+sidebarCaseNames.push(...draftDropdownCases,...launchDefaultCases);
 if(selectedSidebarCases)assert(Array.isArray(selectedSidebarCases)&&selectedSidebarCases.length>0&&new Set(selectedSidebarCases).size===selectedSidebarCases.length&&selectedSidebarCases.every(name=>sidebarCaseNames.includes(name)),'Unknown/empty/duplicate controller sidebar selection');
 const ui = process.env.YEMAN_LIBRARY_UI_DIRECTORY ? path.resolve(process.env.YEMAN_LIBRARY_UI_DIRECTORY) : path.join(repo, 'CustomSteamLibrary/workspace-ui');
 assert(ui === path.join(repo, 'CustomSteamLibrary/workspace-ui') || ui.startsWith(build + path.sep), 'UI override must be an isolated Build package');
@@ -969,6 +970,50 @@ try {
           select.dispatchEvent(new Event('change',{bubbles:true}));
           check(count()===3&&cues()===1,'Unchanged program change marked the draft dirty');closeEdit();
         })()`);
+      });
+    }
+    await command('Emulation.setTouchEmulationEnabled',{enabled:false});
+    await command('Emulation.setFocusEmulationEnabled',{enabled:false});
+  }
+  if(!selectedSidebarCases||launchDefaultCases.some(name=>selectedSidebarCases.includes(name))){
+    await command('Emulation.setFocusEmulationEnabled',{enabled:true});
+    await command('Emulation.setTouchEmulationEnabled',{enabled:true,maxTouchPoints:1});
+    for(const [index,height] of [720,800].entries()){
+      await command('Emulation.setDeviceMetricsOverride',{width:1280,height,deviceScaleFactor:1,mobile:false});
+      await test(launchDefaultCases[index],`
+        const reset=$('#edit-launch-reset'),pick=$('#edit-launch-pick');
+        const stage=async()=>{
+          if(editorOpen())closeEdit();
+          const game=structuredClone(fixtureGame);
+          game.override={launchConfiguration:{mode:'auto',source:'G:/Fixture/Tool.exe',workingDirectory:'G:/Fixture'}};
+          openEdit(game);await frames();fixtureCalls.length=0;
+        };
+        const act=action=>{
+          lastDirectionalActionAt=0;
+          const event=new CustomEvent('workspace-action',{detail:action});event.ymccFeedback=0;
+          window.dispatchEvent(event);return event.ymccFeedback;
+        };
+        const expect=cue=>{
+          const config=editorLaunchConfiguration(editDraft.game);
+          check(!config.source&&!config.workingDirectory&&editDraft.launchEdits===1&&reset.disabled&&document.activeElement===pick,'Default did not clear the live draft once and restore focus');
+          check(fixtureCalls.filter(call=>call.command==='librarySelectionFeedback').length===cue&&
+            !fixtureCalls.some(call=>['saveEditor','saveLaunchConfiguration','pickLaunchFile'].includes(call.command)),'Default duplicated feedback or started a native operation');
+        };
+        await stage();focusWorkspaceElement(pick);
+        check(act('navigate-right')===1&&document.activeElement===reset,'Right did not reach Default');
+        check(act('accept')===5,'A did not confirm the cleared launch draft');expect(0);
+        reset.dispatchEvent(new MouseEvent('click',{bubbles:true}));expect(0);
+        await stage();reset.click();expect(0);
+        await stage();window.expectLaunchDefault=expect;
+      `,async()=>{
+        const point=await evaluate(`(()=>{
+          const button=$('#edit-launch-reset');button.scrollIntoView({block:'center'});
+          const r=button.getBoundingClientRect(),x=r.left+r.width/2,y=r.top+r.height/2;
+          check(button.contains(document.elementFromPoint(x,y)),'Default was not a trusted touch target');return{x,y};
+        })()`);
+        await command('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[point]});
+        await command('Input.dispatchTouchEvent',{type:'touchEnd',touchPoints:[]});
+        await evaluate(`frames().then(()=>{expectLaunchDefault(1);closeEdit();delete window.expectLaunchDefault;})`);
       });
     }
     await command('Emulation.setTouchEmulationEnabled',{enabled:false});
