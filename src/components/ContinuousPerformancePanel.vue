@@ -76,6 +76,11 @@ import { CONTROL_CORE_OPTIONS, CONTROL_POWER_SCHEMES, SAVING_LEVELS, SAVING_RULE
   type ControlSide, type ManualPowerScheme, type ContinuousSideControls, type ContinuousSidePatch } from '@/bridge/performanceControls';
 const props = withDefaults(defineProps<{ scope?: 'global' | 'dedicated' | 'effective'; summaryOnly?: boolean; showSimulation?: boolean; panelSource?: PerformancePanelSource; readonlyPreview?: boolean }>(), { scope: 'global', summaryOnly: false, showSimulation: false });
 const emit = defineEmits<{ (e: 'simulation', origin: KeyFeedbackScope | null): void; (e: 'changed'): void }>();
+function requestSimulation(event: MouseEvent) {
+  const target = event.currentTarget;
+  if (!(target instanceof HTMLElement) || !isControlAvailable(target) || !gamepadTargetInCurrentLayer(target)) return;
+  emit('simulation', captureKeyFeedbackPopupActivation(event));
+}
 const showUv=computed(()=>!props.summaryOnly&&!props.panelSource&&props.scope!=='dedicated');
 const showCcd=computed(()=>showUv.value && snapshot.value?.hybrid===false && ccdAvailable.value);
 const quickNotice=computed(()=>quickAction.value==='ccd'?(showCcd.value?ccd.notice:''):(showUv.value?uv.notice:''));
@@ -418,7 +423,7 @@ defineExpose({ reload: () => load(true) });
 
 <template>
   <section ref="panelElement" class="continuous-performance" :class="[side,{'performance-compact':nativeLayout,'integrated-ui':nativeLayout}]" aria-label="连续性能调度" :inert="readonlyPreview || undefined" :data-gp-scope="panelSource?.sharedNavigation ? undefined : 'performance-controls'" data-gp-performance-panel @gp:performance-edit-cancel="load(true)" @gp:slider-edit-start="beginSliderEdit" @gp:slider-edit-end="endSliderEdit" @gp:slider-edit-cancel="load(true)">
-    <header v-if="!summaryOnly && !panelSource" class="integrated-heading"><div class="integrated-title"><AppIcon v-if="scope!=='dedicated'" name="gauge"/><h1 v-if="scope!=='dedicated'">性能调度</h1><span class="integrated-supply" role="status"><i :class="{battery:actualSide==='dc'}"/>{{actualSide==='ac'?'插电 · AC':actualSide==='dc'?'电池 · DC':'确认供电中'}}</span></div><button v-if="showSimulation" class="simulation-entry" data-performance-simulation-entry data-gp-row="-1" data-gp-col="3" data-key-feedback-own-cue @click="emit('simulation', captureKeyFeedbackPopupActivation($event))"><AppIcon name="play"/>模拟测试/重置<span>↗</span></button></header>
+    <header v-if="!summaryOnly && !panelSource" class="integrated-heading"><div class="integrated-title"><AppIcon v-if="scope!=='dedicated'" name="gauge"/><h1 v-if="scope!=='dedicated'">性能调度</h1><span class="integrated-supply" role="status"><i :class="{battery:actualSide==='dc'}"/>{{actualSide==='ac'?'插电 · AC':actualSide==='dc'?'电池 · DC':'确认供电中'}}</span></div><button v-if="showSimulation" class="simulation-entry" data-performance-simulation-entry data-gp-row="-1" data-gp-col="3" data-key-feedback-own-cue @click="requestSimulation"><AppIcon name="play"/>模拟测试/重置<span>↗</span></button></header>
     <div v-else-if="!summaryOnly && !nativeLayout" class="supply-status" role="status"><AppIcon :name="actualSide === 'dc' ? 'battery' : 'plug'" /><strong>{{ actualSide === 'ac' ? '当前插电 AC 模式' : actualSide === 'dc' ? '当前电池 DC 模式' : '正在确认供电状态' }}</strong></div>
     <GameProfileModeBanner v-if="!summaryOnly && !panelSource && scope !== 'dedicated' && snapshot?.identity.scope === 'dedicated'" :game-name="snapshot.gameName || snapshot.identity.exe"><template #actions><button class="profile-delete" data-performance-remove data-gp-row="-0.5" data-gp-col="3" data-key-feedback-own-cue :disabled="saving || removalBusy" @click="requestRemoval">删除预设</button></template></GameProfileModeBanner>
     <template v-if="draft && snapshot && frame">
@@ -426,7 +431,7 @@ defineExpose({ reload: () => load(true) });
       <div class="control-modes control-bubble" :class="{ three: showSimulation && !!panelSource }" data-gp-group="continuous-modes">
         <button :class="{ active: draft.mode === 'auto' }" :aria-pressed="draft.mode === 'auto'" :disabled="saving || readonlyPreview || removalBusy" data-gp-row="0" data-gp-col="0" data-key-feedback-own-cue @click="selectMode('auto', $event)">自动模式</button>
         <button :class="{ active: draft.mode === 'manual' }" :aria-pressed="draft.mode === 'manual'" :disabled="saving || readonlyPreview || removalBusy" data-gp-row="0" data-gp-col="1" data-key-feedback-own-cue @click="selectMode('manual', $event)">手动模式</button>
-        <button v-if="showSimulation && panelSource" data-performance-simulation-entry data-gp-row="0" data-gp-col="2" data-key-feedback-own-cue @click="emit('simulation', captureKeyFeedbackPopupActivation($event))">模拟测试/重置</button>
+        <button v-if="showSimulation && panelSource" data-performance-simulation-entry data-gp-row="0" data-gp-col="2" data-key-feedback-own-cue @click="requestSimulation">模拟测试/重置</button>
       </div>
       <div class="power-modes control-bubble" role="group" aria-label="编辑供电配置">
         <button :class="{active:side==='ac'}" :aria-pressed="side==='ac'" :disabled="saving || (panelSource?.sideLocked && side!=='ac')" :data-gp-row="nativeLayout?0:1" :data-gp-col="nativeLayout?2:0" data-key-feedback-own-cue @click="selectPowerSide('ac', $event)"><AppIcon name="plug" />交流电模式</button>
