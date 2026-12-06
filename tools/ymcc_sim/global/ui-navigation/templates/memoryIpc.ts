@@ -752,6 +752,24 @@ export async function invoke(cmd:string,args:any={}){
   return {status:'changed',position};
  }
  if(cmd==='settings.write'||cmd==='settings.controllerLighting.write'){
+  const ownership=fixture()?.controllerOwnershipFeedback;
+  if(ownership&&cmd==='settings.write'&&args.path===shortcutSettingsPath&&args.expectedInputRevision!==undefined){
+   const submitted=JSON.parse(args.content), baseline=args.baseline.input.ownership;
+   const fields=Object.keys(submitted.input.ownership).filter(key=>submitted.input.ownership[key]!==baseline[key]);
+   ownership.attempts.push(fields);
+   const reply=ownership.hold?await new Promise<any>(resolve=>{
+    ownership.hold=false;ownership.release=(result:any)=>{delete ownership.release;resolve(result);};
+   }):null;
+   const current=JSON.parse(files.get(args.path)!);
+   if(reply?.peer){
+    Object.assign(current.input.ownership,reply.peer);current.input.revision++;
+    files.set(args.path,JSON.stringify(current));stamp++;
+   }
+   if(reply?.reject)return {ok:false,content:''};
+   if(args.expectedInputRevision!==current.input.revision)return {ok:false,reason:'revision-conflict',content:JSON.stringify(current)};
+   files.set(args.path,args.content);stamp++;ownership.commits++;ownership.document=structuredClone(submitted);
+   return {ok:true,content:args.content};
+  }
   const retry=fixture()?.launchMenuFeedback?.retry;
   if(retry&&args.path===retry.path)retry.generalWrites++;
   const lighting=fixture()?.lightingTuning;

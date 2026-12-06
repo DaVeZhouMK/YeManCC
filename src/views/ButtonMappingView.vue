@@ -29,7 +29,7 @@ import { compareAndSwapInputSettings, onInputSettingsChanged, VirtualStartProtec
 import { invoke, on, setGyroTelemetryInterest } from '@/bridge/ipc';
 import { getSharedPowerLifecycle, onSharedPowerLifecycle, requestSharedPowerLifecycleScopedReadback, sharedPowerOperationKey, sharedPowerWriteScope, type SharedPowerLifecycleSnapshot, type SharedPowerWriteScope } from '@/bridge/powerLifecycleState';
 import { onInputShortcutRuntime, type InputShortcutRuntimeSnapshot } from '@/bridge/inputShortcutRuntimeState';
-import { isUiPowerReady } from '@/bridge/uiLifecycle';
+import { isUiPowerReady, isUiVisible, onUiVisibilityChange } from '@/bridge/uiLifecycle';
 import { gamepadEnvironmentNotice, LEGACY_HIDHIDE_TARGET_MESSAGE } from '@/bridge/gamepadEnvironmentNotice';
 import type { HidHideSetupSnapshot } from '@/bridge/hidHideSetupPrompt';
 import { normalizeOemKeysSnapshot } from '@/bridge/controllerShortcutRules';
@@ -383,61 +383,66 @@ async function loadTarget(): Promise<void> {
   inputEditor.value = editor;
   applyInputSnapshot(editor.input);
 }
-async function saveFrontendIsolation(requested: boolean): Promise<void> {
-  if (!snapshot.value || frontendIsolationBusy.value || externalPriorityBusy.value || targetBusy.value ||
-      startProtectionLocked.value || profileRemovalBusy.value || profileRemoval.value) return;
-  frontendIsolationError.value = '';
-  frontendIsolationBusy.value = true;
+async function saveControllerOwnership(field: 'frontendIsolationEnabled' | 'externalControllerPriority', requested: boolean, accepted: () => void): Promise<void> {
+  const isolation = field === 'frontendIsolationEnabled';
+  const read = (input: InputSettingsSnapshot) => isolation
+    ? input.ownership?.frontendIsolationEnabled !== false : input.ownership?.externalControllerPriority === true;
+  const baseline = !requested;
+  if (!snapshot.value || read(snapshot.value) !== baseline || frontendIsolationBusy.value || externalPriorityBusy.value ||
+      targetBusy.value || (isolation && startProtectionLocked.value) || profileRemovalBusy.value) return;
+  const row = controllerRoot.value?.querySelector<HTMLElement>(`[data-controller-ownership="${field}"]`);
+  const presentation = personaPresentation;
+  const power = getSharedPowerLifecycle();
+  const powerKey = sharedPowerOperationKey(power);
+  let presentationRetired = false;
+  const current = () => {
+    const live = getSharedPowerLifecycle();
+    return !presentationRetired && isUiVisible() && controllerActive && presentation === personaPresentation && controllerPage.value === 'controller' &&
+      !editorOpen.value && !profileRemoval.value && !!row && isControlAvailable(row) && gamepadTargetInCurrentLayer(row) &&
+      (powerKey ? sharedPowerOperationKey(live) === powerKey && isUiPowerReady(live) : live === power && (!live || isUiPowerReady(live)));
+  };
+  if (!current()) return;
+  const busy = isolation ? frontendIsolationBusy : externalPriorityBusy;
+  const error = isolation ? frontendIsolationError : externalPriorityError;
+  const name = isolation ? '呼出隔离' : '外置优先';
+  const conflict = `${name}设置已被其他操作更新，请重试`;
+  const failed = `${name}保存失败，请重试`;
+  error.value = '';
+  busy.value = true;
+  const stopVisibility = onUiVisibilityChange(state => { if (!state.visible) presentationRetired = true; });
   try {
-    // Keep the same narrow intent when retrying against a newer shared snapshot.
     for (let attempt = 0; attempt < 2; attempt++) {
-      const result = await compareAndSwapInputSettings(snapshot.value.revision, {
-        ownership: { frontendIsolationEnabled: requested },
-      });
-      inputEditor.value = await readGameInputEditor();
-      applyInputSnapshot(inputEditor.value.input);
-      if (result.ok === true || (result.reason === 'revision-conflict' && frontendIsolationEnabled.value === requested)) {
-        if (frontendIsolationEnabled.value !== requested) frontendIsolationError.value = '呼出隔离设置已被其他操作更新，请重试';
+      const result = await compareAndSwapInputSettings(snapshot.value.revision, { ownership: { [field]: requested } },
+        latest => current() && (!isolation || !startProtectionLocked.value) && (!latest || read(latest.input) === baseline));
+      const committed = await readGameInputEditor();
+      if (committed.input.revision >= snapshot.value.revision) {
+        inputEditor.value = committed;
+        applyInputSnapshot(committed.input);
+      }
+      if (!current()) return;
+      const actual = read(snapshot.value);
+      if (result.ok === true) {
+        if (read(result.value) === requested && read(committed.input) === requested && actual === requested) accepted();
+        else error.value = conflict;
         return;
       }
-      if (result.reason === 'revision-conflict' && attempt === 0) continue;
-      frontendIsolationError.value = result.reason === 'revision-conflict'
-        ? '呼出隔离设置已被其他操作更新，请重试' : '呼出隔离保存失败，请重试';
+      if (result.reason === 'revision-conflict' || result.reason === 'cancelled') {
+        if (actual === requested) return; // Another writer already settled the field.
+        if (result.reason === 'revision-conflict' && attempt === 0 && read(result.value) === baseline &&
+            read(committed.input) === baseline && (!isolation || !startProtectionLocked.value)) continue;
+        error.value = conflict;
+      } else error.value = failed;
       return;
     }
   } catch {
-    frontendIsolationError.value = '呼出隔离保存失败，请重试';
-    await loadTarget().catch(() => undefined);
-  } finally { frontendIsolationBusy.value = false; }
-}
-async function saveExternalPriority(): Promise<void> {
-  if (!snapshot.value || externalPriorityBusy.value || frontendIsolationBusy.value || targetBusy.value || profileRemovalBusy.value) return;
-  const requested = !externalControllerPriority.value;
-  externalPriorityError.value = '';
-  externalPriorityBusy.value = true;
-  try {
-    // Retry one revision conflict with the same narrow intent. Never resend a
-    // whole ownership/target snapshot that could erase another writer's fields.
-    for (let attempt = 0; attempt < 2; attempt++) {
-      const result = await compareAndSwapInputSettings(snapshot.value.revision, {
-        ownership: { externalControllerPriority: requested },
-      });
-      inputEditor.value = await readGameInputEditor();
-      applyInputSnapshot(inputEditor.value.input);
-      if (result.ok === true || (result.reason === 'revision-conflict' && externalControllerPriority.value === requested)) {
-        if (externalControllerPriority.value !== requested) externalPriorityError.value = '设置已被其他操作更新，请重试';
-        return;
-      }
-      if (result.reason === 'revision-conflict' && attempt === 0) continue;
-      externalPriorityError.value = result.reason === 'revision-conflict'
-        ? '设置已被其他操作更新，请重试' : '保存失败，请重试';
-      return;
+    if (current()) {
+      error.value = failed;
+      await loadTarget().catch(() => undefined);
     }
-  } catch {
-    externalPriorityError.value = '保存失败，请重试';
-    await loadTarget().catch(() => undefined);
-  } finally { externalPriorityBusy.value = false; }
+  } finally { stopVisibility(); busy.value = false; }
 }
+const saveFrontendIsolation = (value: boolean, accepted: () => void) => saveControllerOwnership('frontendIsolationEnabled', value, accepted);
+const saveExternalPriority = (value: boolean, accepted: () => void) => saveControllerOwnership('externalControllerPriority', value, accepted);
 async function saveTarget(nextEnabled: boolean, nextPersona: ControllerPersona, accepted?: () => void): Promise<void> {   // 批112
   refreshTargetWait();
   if (gameLocked.value || !snapshot.value || externalPriorityBusy.value || frontendIsolationBusy.value || profileRemovalBusy.value) return;
@@ -665,12 +670,12 @@ function closeShortcutEditor(): void {
   <IntegratedPage :title="controllerTitle" hide-heading>
   <div ref="controllerRoot" class="page controller-page controller-paged" :data-controller-panel="controllerPage" data-gp-scope="controller-page" data-gp-spatial="nearest">
     <header class="console-heading controller-unified-header"><h1 class="controller-page-title"><InlineIcon :name="controllerPage==='calibration'?'calibration-steam':'gamepad'"/><span>{{controllerPage==='controller'?controllerTitle:controllerPage==='calibration'?'校对':'灯光与震动'}}</span></h1><div v-if="controllerPage==='controller'" class="controller-heading-actions">
-        <Toggle :model-value="frontendIsolationEnabled" label="呼出隔离" compact
+        <Toggle :model-value="frontendIsolationEnabled" label="呼出隔离" data-controller-ownership="frontendIsolationEnabled" compact
           title="开启时，YMCC 呼出或最大化会隔离后台手柄输入，界面导航仍可用；关闭时允许手柄输入传递到后台。"
           aria-describedby="frontend-isolation-status"
           :disabled="!snapshot || frontendIsolationBusy || targetBusy || startProtectionLocked || externalPriorityBusy || profileRemovalBusy || !!profileRemoval"
           :commit="saveFrontendIsolation" />
-        <Toggle :model-value="externalControllerPriority" label="外置优先" compact aria-describedby="external-priority-status" :title="externalPriorityDescription" :disabled="!snapshot || externalPriorityBusy || frontendIsolationBusy || targetBusy || profileRemovalBusy" :commit="saveExternalPriority"/>
+        <Toggle :model-value="externalControllerPriority" label="外置优先" data-controller-ownership="externalControllerPriority" compact aria-describedby="external-priority-status" :title="externalPriorityDescription" :disabled="!snapshot || externalPriorityBusy || frontendIsolationBusy || targetBusy || profileRemovalBusy || !!profileRemoval" :commit="saveExternalPriority"/>
       </div><span v-if="controllerPage==='controller' && mouseModeState?.on && mouseModeState.stateKnown && mouseModeState.provider === 'ymcc'" class="controller-mouse-active" role="status"><InlineIcon name="mouse"/>{{mouseModeState.verification === 'process-liveness' ? '鼠标映射待确认' : '模拟鼠标开启'}}</span><span v-if="controllerPage==='feedback'" class="controller-current-persona"><InlineIcon name="gamepad"/>当前设备</span><span id="external-priority-status" class="policy-accessible-status" role="status" aria-live="polite">{{externalPriorityDescription}}</span></header>
     <GameProfileModeBanner v-if="editingGame" class="controller-profile-banner" :game-name="editingGame"><template #actions><button class="controller-profile-exit" data-controller-profile-exit data-gp-pane="controller-editor" :disabled="targetBusy || externalPriorityBusy || frontendIsolationBusy || profileRemovalBusy" @click="requestProfileRemoval">退出专属</button></template></GameProfileModeBanner>
     <p v-if="profileRemovalNote" class="controller-profile-note" role="status">{{profileRemovalNote}}</p>
