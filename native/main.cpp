@@ -98840,7 +98840,9 @@ struct KeyFeedbackStartThrottle {
     ymcc::sleeppower::SharedPowerV1 power;
     ULONGLONG tick=0;
     bool suppresses(const ymcc::sleeppower::SharedPowerV1& current,ULONGLONG now) const noexcept {
-        return tick && now-tick<150 && ymcc::sleeppower::samePowerRevocation(power,current);
+        // Admission already checked both receipts; publication order alone is not a revocation.
+        return tick && now>=tick && now-tick<150 && (power.publicationRevision<=current.publicationRevision ?
+            ymcc::sleeppower::samePowerRevocation(power,current) : ymcc::sleeppower::samePowerRevocation(current,power));
     }
 };
 
@@ -98856,7 +98858,7 @@ static ymcc::touchhaptic::Receipt nativePhysicalFeedbackStart(int strength,int d
     if(!hardwareWriteAllowed()){
         receipt.reason=Reason::PowerTransition;return receipt;}
     const bool game=gameMotors!=nullptr;
-    unsigned long long reservedKeyStop=0;
+    unsigned long long reservedKeyStop=0,reservedKeyStartTick=0;
     static KeyFeedbackStartThrottle lastKeyFeedbackStart; // Accessed under g_feedbackPulseMx, only on key confirms.
     if(keyConfirm && (g_feedbackPulseActive || !keyFeedbackConfirmCurrent(*keyConfirm))) return receipt;
     if(g_feedbackPulseActive&&g_feedbackPulseTarget.keyPulse){receipt.reason=Reason::ManualPulseActive;return receipt;}
@@ -98870,7 +98872,7 @@ static ymcc::touchhaptic::Receipt nativePhysicalFeedbackStart(int strength,int d
         reservedKeyStop=++g_rogVibratePulseGen;
         if(gamepadSerialScheduleFeedbackStop(reservedKeyStop,receipt.durationMs,keyConfirm->epoch)) {
             if(!keyFeedbackConfirmCurrent(*keyConfirm)){receipt.reason=Reason::Cancelled;return false;}
-            lastKeyFeedbackStart={keyConfirm->power,now};
+            reservedKeyStartTick=now;
             return true;
         }
         receipt.reason=Reason::StopUnavailable;return false;
@@ -99022,7 +99024,10 @@ static ymcc::touchhaptic::Receipt nativePhysicalFeedbackStart(int strength,int d
     target.keyPulse=keyConfirm!=nullptr;
     g_feedbackPulseTarget=target;g_feedbackPulseActive=!(game&&receipt.ok&&(*gameMotors)[0]==0&&(*gameMotors)[1]==0);g_feedbackPulseTouch=touch;
     receipt.pulseGeneration=keyConfirm?reservedKeyStop:++g_rogVibratePulseGen;
-    if(keyConfirm)keyFeedbackPublishAttemptedReturn(reservedKeyStop,keyConfirm->epoch);
+    if(keyConfirm){
+        lastKeyFeedbackStart={keyConfirm->power,reservedKeyStartTick};
+        keyFeedbackPublishAttemptedReturn(reservedKeyStop,keyConfirm->epoch);
+    }
     if(!game&&!touch)gamepadSerialGameManualStarted(receipt.pulseGeneration);
     return receipt;
 }
@@ -99659,6 +99664,11 @@ static json nativeTouchFeedbackOutputSelfTest() {
         throttle.suppresses(projected,1149)&&!throttle.suppresses(projected,1150)&&
         !throttle.suppresses(gateReopened,1001)&&!throttle.suppresses(notificationChanged,1001)&&
         !throttle.suppresses(nextGeneration,1001));
+    const KeyFeedbackStartThrottle newerPublicationThrottle{projected,1000};
+    check("key-publication-reorder-preserves-same-scope-throttle",
+        newerPublicationThrottle.suppresses(beforeSleep,1001)&&
+        !newerPublicationThrottle.suppresses(beforeSleep,1150)&&
+        !newerPublicationThrottle.suppresses(gateReopened,1001));
     g_hardwareWriteGate=false;
     g_feedbackPulseActive=true;writes.clear();++g_feedbackPulseTarget.sourceTopology;
     physicalFeedbackFinish(++g_rogVibratePulseGen);
