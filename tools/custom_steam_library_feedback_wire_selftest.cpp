@@ -740,6 +740,37 @@ int child(const fs::path& root,DWORD parent) {
     pathPick(87,true);armLibraryPathWrite(187,pathBinding,true,writeArguments(87));
     windowProcedure(window,WM_ACTIVATE,WA_INACTIVE,0);windowProcedure(window,WM_ACTIVATE,WA_ACTIVE,0);
     pathWritten(87,true,true);
+    const auto dialog=CreateWindowExW(WS_EX_TOOLWINDOW,L"Static",L"Owned picker fixture",WS_POPUP,
+        0,0,20,20,window,nullptr,GetModuleHandleW(nullptr),nullptr);
+    check(dialog&&GetWindow(dialog,GW_OWNER)==window,"Owned dialog fixture failed");
+    const auto pickerBegin=[&](uint64_t id,HWND other){
+        beginLibraryLaunchPicker(id,pathBinding,true);
+        check(g_libraryLaunchPickerTicket.ticket!=0,"launch picker grant missing");
+        windowProcedure(window,WM_ACTIVATE,WA_INACTIVE,reinterpret_cast<LPARAM>(other));fixtureForeground=nullptr;
+    };
+    const auto pickerReturn=[&](uint64_t id,bool cancelled=false){
+        fixtureForeground=window;windowProcedure(window,WM_ACTIVATE,WA_ACTIVE,reinterpret_cast<LPARAM>(dialog));
+        json reply={{"id",id},{"ok",true},{"result",{{"cancelled",cancelled},{"path",pickedPath}}}};
+        annotateLibraryLaunchPickerReply(reply);
+        return jsonStringOr(reply["result"],"launchPickerFeedbackToken");
+    };
+    const auto confirmLaunch=[&](uint64_t id,const std::string& path){
+        confirmLibraryLaunchPicker(pathBinding,{{"path",path},{"launchPickerFeedbackToken",std::to_string(id)}});
+    };
+    pickerBegin(91,dialog);windowProcedure(window,WM_ACTIVATEAPP,FALSE,GetWindowThreadProcessId(dialog,nullptr));
+    check(pickerReturn(91)=="91","Owned cross-thread activation retired the launch picker");
+    confirmLaunch(92,pickedPath);confirmLaunch(91,"wrong path");confirmLaunch(91,pickedPath);confirmLaunch(91,pickedPath);
+    pickerBegin(92,dialog);check(pickerReturn(92).empty(),"Sleep during launch picker armed");
+    pickerBegin(93,dialog);check(pickerReturn(93).empty(),"Sound policy change armed launch picker");
+    pickerBegin(94,nullptr);check(pickerReturn(94).empty(),"Foreign activation armed launch picker");
+    pickerBegin(95,dialog);windowProcedure(window,WM_ACTIVATEAPP,FALSE,0);
+    check(pickerReturn(95).empty(),"App switch in the picker revived launch receipt");
+    pickerBegin(96,dialog);check(pickerReturn(96,true).empty(),"Cancelled launch picker armed");
+    pickerBegin(97,dialog);check(pickerReturn(97)=="97","Valid reply should arm before loss of foreground");
+    windowProcedure(window,WM_ACTIVATE,WA_INACTIVE,0);windowProcedure(window,WM_ACTIVATE,WA_ACTIVE,0);
+    confirmLaunch(97,pickedPath);
+    pickerBegin(98,dialog);check(pickerReturn(98)=="98","Expected eligible reply before suspend");confirmLaunch(98,pickedPath);
+    DestroyWindow(dialog);
     check(!hostDataRootReadiness().ready&&!startLibraryPipeline(true),"unready root started manual scan");
     checkEditorWrites(root);
     check(hostDataRootReadiness().ready,"expected isolated root to be ready");
@@ -860,6 +891,7 @@ Pending scanRootGrants(Action::ScanRootRemoval);
 Pending steamCardGrants(Action::SteamCardCommit);
 Pending manualScanGrants(Action::ManualScan);
 Pending pathWriteGrants(Action::PathWrite);
+Pending launchPickerGrants(Action::LaunchPicker);
 Pending gameRemovalGrants(Action::GameRemoval);
 std::vector<uint64_t> reached,accepted;
 std::vector<uint64_t> editorReached,editorAccepted;
@@ -875,9 +907,11 @@ uint64_t scanRootStarts{};
 uint64_t steamCardStarts{};
 uint64_t manualScanStarts{};
 uint64_t pathWriteStarts{};
+uint64_t launchPickerStarts{};
 uint64_t gameRemovalStarts{};
 std::vector<uint64_t> gameRemovalReached,gameRemovalAccepted;
 std::vector<uint64_t> pathWriteArmed,pathWriteReached,pathWriteAccepted;
+std::vector<uint64_t> launchPickerArmed,launchPickerReached,launchPickerAccepted;
 std::uintptr_t preReentryEpoch{};
 bool parentRetiredReenteredReceipt{};
 Scope parentScope{};
@@ -923,6 +957,27 @@ LRESULT CALLBACK receive(HWND window,UINT msg,WPARAM w,LPARAM l) {
         Receipt receipt{};std::memcpy(&receipt,data->lpData,sizeof(receipt));pathWriteReached.push_back(receipt.id);
         if(pathWriteGrants.take(receipt,parentScope,GetTickCount64()).cue!=L"DefaultOk")return FALSE;
         pathWriteAccepted.push_back(receipt.id);return TRUE;
+    }
+    if((data->dwData==launchPickerBeginTag||data->dwData==launchPickerArmTag)&&data->cbData==sizeof(Request)){
+        Request request{};std::memcpy(&request,data->lpData,sizeof(request));
+        if(request.reserved||request.action!=Action::LaunchPicker)return FALSE;
+        parentScope.child=reinterpret_cast<uintptr_t>(source);parentScope.pid=pid;
+        if(data->dwData==launchPickerArmTag){
+            if(!launchPickerGrants.armOwnedPicker(request,parentScope,GetTickCount64()))return FALSE;
+            launchPickerArmed.push_back(request.id);
+            if(request.id==8)++parentScope.power.suspendSerial;
+            return TRUE;
+        }
+        if(request.id)return FALSE;
+        const auto grant=launchPickerGrants.issue(request.action,parentScope,GetTickCount64());
+        if(++launchPickerStarts==2)++parentScope.power.suspendSerial;
+        if(launchPickerStarts==3)++parentScope.policy;
+        return static_cast<LRESULT>(grant.id);
+    }
+    if(data->dwData==launchPickerResultTag&&data->cbData==sizeof(Receipt)){
+        Receipt receipt{};std::memcpy(&receipt,data->lpData,sizeof(receipt));launchPickerReached.push_back(receipt.id);
+        if(launchPickerGrants.take(receipt,parentScope,GetTickCount64()).cue!=L"DefaultOk")return FALSE;
+        launchPickerAccepted.push_back(receipt.id);return TRUE;
     }
     if(data->dwData==testReenteredTag&&data->cbData==sizeof(Receipt)){
         Receipt receipt{};std::memcpy(&receipt,data->lpData,sizeof(receipt));
@@ -1039,6 +1094,7 @@ int parent(const fs::path& root) {
         {"steamCardStarts",steamCardStarts},{"steamCardReached",steamCardReached},{"steamCardAccepted",steamCardAccepted},
         {"manualScanStarts",manualScanStarts},{"manualScanReached",manualScanReached},{"manualScanAccepted",manualScanAccepted},
         {"pathWriteStarts",pathWriteStarts},{"pathWriteArmed",pathWriteArmed},{"pathWriteReached",pathWriteReached},{"pathWriteAccepted",pathWriteAccepted},
+        {"launchPickerStarts",launchPickerStarts},{"launchPickerArmed",launchPickerArmed},{"launchPickerReached",launchPickerReached},{"launchPickerAccepted",launchPickerAccepted},
         {"gameRemovalStarts",gameRemovalStarts},{"gameRemovalReached",gameRemovalReached},{"gameRemovalAccepted",gameRemovalAccepted}}.dump()<<'\n';
     check(exit==0,"child failed; see child-failure.txt");
     check(parentRetiredReenteredReceipt,"parent missed same-HWND focus epoch change");
@@ -1055,6 +1111,8 @@ int parent(const fs::path& root) {
         localCue(Action::ManualScan).empty(),"invalid manual scan feedback sequence");
     check(pathWriteStarts==7&&pathWriteArmed==std::vector<uint64_t>{1,4,5,6,7}&&pathWriteReached==std::vector<uint64_t>{1,4,6}&&
         pathWriteAccepted==std::vector<uint64_t>{1,4}&&localCue(Action::PathWrite).empty(),"Invalid path write feedback sequence");
+    check(launchPickerStarts==8&&launchPickerArmed==std::vector<uint64_t>{1,7,8}&&launchPickerReached==std::vector<uint64_t>{1,8}&&
+        launchPickerAccepted==std::vector<uint64_t>{1}&&localCue(Action::LaunchPicker).empty(),"Invalid launch picker feedback sequence");
     check(gameRemovalStarts==4&&gameRemovalReached==std::vector<uint64_t>{1,4}&&
         gameRemovalAccepted==std::vector<uint64_t>{1}&&localCue(Action::GameRemoval).empty(),"Invalid removal feedback sequence");
     DestroyWindow(window);

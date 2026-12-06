@@ -2606,6 +2606,11 @@ function handleModalGamepadKey(event) {
       event.selectionChanged=resetEditLaunchSource(active)&&feedback;
       return true;
     }
+    if(event.workspaceAction&&modal.id==='edit-modal'&&active.id==='edit-launch-pick'){
+      event.preventDefault();event.stopPropagation();
+      void pickEditLaunchSource(active,event.acceptFeedback&&workspaceFeedbackTarget(active));
+      return true;
+    }
     if (event.workspaceAction && modal.id === 'steam-commit-modal' && active?.id === 'steam-commit-confirm') {
       event.preventDefault(); event.stopPropagation();
       void confirmBatchSteamCommit(event.acceptFeedback && workspaceFeedbackTarget(active));
@@ -3343,23 +3348,32 @@ function editLaunchPickerCurrent(owner) {
   const config=editorLaunchConfiguration(selectedActionGame);
   return config.mode==='auto'&&Object.keys(config).every(field=>config[field]===owner.config[field]);
 }
-$('#edit-launch-pick').addEventListener('click',async event=>{
+async function pickEditLaunchSource(button,withFeedback=false){
   const draft=editDraft,game=selectedActionGame,config=editorLaunchConfiguration(game);
   if(!draft||draft.game!==game||!canConfigureEditLaunch(game)||config.mode!=='auto'||
-     activeWorkspaceModal()!==$('#edit-modal')||workspaceDropdownCurrent(openWorkspaceDropdownState)||!workspaceInputTarget(event.currentTarget)||
+     activeWorkspaceModal()!==$('#edit-modal')||workspaceDropdownCurrent(openWorkspaceDropdownState)||!workspaceInputTarget(button)||
      editLaunchPickerCurrent(editLaunchPickerOwner))return;
+  const feedback=Boolean(withFeedback&&libraryRenderAllowed()&&libraryInteractionFeedbackAvailable);
   const owner={draft,config,epoch:editPresentationEpoch,context:captureSteamActionContext(),executable:normalizedUiPath(game.primaryExecutable),
     primaryEdits:draft.primaryEdits,launchEdits:draft.launchEdits};
   editLaunchPickerOwner=owner;
   try{
-    const chosen=await invoke('pickLaunchFile',editLaunchArgs(game));
+    const args=editLaunchArgs(game);
+    if(feedback)args.keyFeedback=true;
+    const chosen=await invoke('pickLaunchFile',args);
     if(!editLaunchPickerCurrent(owner)||chosen?.cancelled||typeof chosen?.path!=='string'||!chosen.path)return;
     const path=normalizedUiPath(chosen.path),wrapper=normalizedUiPath(game.gameDirectory)+'\\startgame.vbs';
     if(path===wrapper){editLaunchFeedback('不能将生成的 StartGame.vbs 指向自身。');return;}
     if(path===normalizedUiPath(config.source)&&!config.workingDirectory)return;
     changeEditLaunch({source:chosen.path,workingDirectory:''});
+    if(feedback&&libraryRenderAllowed()&&typeof chosen.launchPickerFeedbackToken==='string'&&/^[1-9][0-9]{0,19}$/.test(chosen.launchPickerFeedbackToken))
+      libraryInteractionMessage('libraryLaunchPickerFeedback',{launchPickerFeedbackToken:chosen.launchPickerFeedbackToken,path:chosen.path});
   }catch(error){if(editLaunchPickerCurrent(owner))editLaunchFeedback(error.message);}
   finally{if(editLaunchPickerOwner===owner)editLaunchPickerOwner=null;}
+}
+$('#edit-launch-pick').addEventListener('click',event=>{
+  const button=event.currentTarget;
+  void pickEditLaunchSource(button,workspaceTouchFeedback(event,button));
 });
 $('#edit-launch-open').addEventListener('click',openEditLaunchMenu);
 $('#edit-launch-main').addEventListener('click',event=>performEditLaunchFile(editLaunchMenu?.fileState==='present'?'editLaunchFile':'createLaunchFile',workspaceTouchFeedback(event,event.currentTarget)));

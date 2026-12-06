@@ -11060,6 +11060,14 @@ struct LibraryPathWriteTicket {
     std::string path;
 };
 static LibraryPathWriteTicket g_libraryPathWriteTicket;
+struct LibraryLaunchPickerTicket {
+    enum class Focus { Original, InPicker, Returned } phase{};
+    uint64_t reply{}, ticket{}, binding{}, document{}, focus{}, armedAt{};
+    HWND parent{}, dialog{};
+    DWORD dialogThread{};
+    std::string path;
+};
+static LibraryLaunchPickerTicket g_libraryLaunchPickerTicket;
 
 static bool libraryFeedbackDocumentCurrent(HWND window,uint64_t binding) {
     return libraryFeedbackCurrent(window)&&g_libraryFeedbackDocument&&g_libraryFeedbackDocument==g_webviewExpectedNavigationId.load()&&
@@ -11072,6 +11080,63 @@ static DWORD_PTR sendLibraryPathWriteFeedback(HWND parent,ULONG_PTR tag,void* pa
     if(SendMessageTimeoutW(parent,WM_COPYDATA,reinterpret_cast<WPARAM>(g_window.load()),reinterpret_cast<LPARAM>(&data),
         SMTO_ABORTIFHUNG|SMTO_BLOCK,25,&result))return result;
     return 0;
+}
+static void beginLibraryLaunchPicker(uint64_t id,uint64_t binding,bool enabled) {
+    using namespace ymcc::libraryfeedback;
+    g_libraryLaunchPickerTicket={};
+    if(!enabled||!id||!libraryFeedbackDocumentCurrent(g_window.load(),binding))return;
+    const auto parent=librarySaveFeedbackParent(interactionCapability);
+    if(!parent)return;
+    const auto document=g_libraryFeedbackDocument,focus=g_libraryFeedbackFocusEpoch;
+    Request request{0,Action::LaunchPicker};
+    const auto ticket=sendLibraryPathWriteFeedback(parent,launchPickerBeginTag,&request,sizeof(request));
+    if(ticket&&document==g_libraryFeedbackDocument&&focus==g_libraryFeedbackFocusEpoch)
+        g_libraryLaunchPickerTicket={LibraryLaunchPickerTicket::Focus::Original,id,ticket,binding,document,focus,0,parent,nullptr,0,{}};
+}
+static void observeLibraryLaunchPickerActivation(HWND owner,bool active,HWND other) {
+    using Focus=LibraryLaunchPickerTicket::Focus;
+    auto& pending=g_libraryLaunchPickerTicket;
+    if(!pending.ticket)return;
+    if(pending.focus+1==g_libraryFeedbackFocusEpoch){
+        if(!active&&pending.phase==Focus::Original&&other&&GetWindow(other,GW_OWNER)==owner){
+            DWORD pid=0;const auto thread=GetWindowThreadProcessId(other,&pid);
+            if(thread&&pid==GetCurrentProcessId()){
+                pending.dialog=other;pending.dialogThread=thread;pending.focus=g_libraryFeedbackFocusEpoch;pending.phase=Focus::InPicker;return;
+            }
+        }
+        if(active&&pending.phase==Focus::InPicker&&other==pending.dialog){
+            pending.focus=g_libraryFeedbackFocusEpoch;pending.phase=Focus::Returned;return;
+        }
+    }
+    pending={};
+}
+static void annotateLibraryLaunchPickerReply(json& message) {
+    using namespace ymcc::libraryfeedback;
+    auto& pending=g_libraryLaunchPickerTicket;
+    if(!pending.ticket||message.value("id",uint64_t{0})!=pending.reply)return;
+    const auto result=message.find("result");
+    const auto window=g_window.load();
+    if(pending.phase!=LibraryLaunchPickerTicket::Focus::Returned||!pending.path.empty()||!message.value("ok",false)||
+       result==message.end()||!result->contains("cancelled")||(*result)["cancelled"]!=false||
+       (pending.path=jsonStringOr(*result,"path")).empty()||pending.focus!=g_libraryFeedbackFocusEpoch||
+       pending.document!=g_libraryFeedbackDocument||!libraryFeedbackDocumentCurrent(window,pending.binding)||
+       librarySaveFeedbackParent(interactionCapability)!=pending.parent){pending={};return;}
+    Request request{pending.ticket,Action::LaunchPicker};
+    if(!sendLibraryPathWriteFeedback(pending.parent,launchPickerArmTag,&request,sizeof(request))){pending={};return;}
+    pending.armedAt=GetTickCount64();
+    (*result)["launchPickerFeedbackToken"]=std::to_string(pending.reply);
+}
+static void confirmLibraryLaunchPicker(uint64_t binding,const json& arguments) {
+    using namespace ymcc::libraryfeedback;
+    const auto& pending=g_libraryLaunchPickerTicket;
+    if(pending.path.empty()||jsonStringOr(arguments,"launchPickerFeedbackToken")!=std::to_string(pending.reply)||
+       jsonStringOr(arguments,"path")!=pending.path)return;
+    const auto saved=std::exchange(g_libraryLaunchPickerTicket,{});
+    if(binding!=saved.binding||saved.document!=g_libraryFeedbackDocument||saved.focus!=g_libraryFeedbackFocusEpoch||
+       GetTickCount64()-saved.armedAt>receiptLifetime(Action::LaunchPicker)||!libraryFeedbackDocumentCurrent(g_window.load(),binding)||
+       librarySaveFeedbackParent(interactionCapability)!=saved.parent)return;
+    Receipt receipt{saved.ticket,Result::Confirm};
+    (void)sendLibraryPathWriteFeedback(saved.parent,launchPickerResultTag,&receipt,sizeof(receipt));
 }
 static void beginLibraryPathWritePicker(uint64_t id,uint64_t binding,bool directory,bool enabled) {
     using namespace ymcc::libraryfeedback;
@@ -11918,6 +11983,7 @@ static void handleWorkspaceNavigationCompleted(
     g_libraryFeedbackDocument = navigationId;
     g_libraryPlaybackFeedbackTicket = {};
     g_libraryPathWriteTicket = {};
+    g_libraryLaunchPickerTicket = {};
     g_libraryGameRemovalFeedbackTicket = {};
     if(librarySaveFeedbackParent(ymcc::libraryfeedback::playbackCapability))postWebMessageNoThrow({{"kind","event"},{"event","library-playback-feedback"}});
     if(librarySaveFeedbackParent(ymcc::libraryfeedback::editorSaveCapability))postWebMessageNoThrow({{"kind","event"},{"event","library-editor-save-feedback"}});
@@ -12007,6 +12073,10 @@ static bool bindWorkspaceWebView(ICoreWebView2Controller* controller) {
                         confirmLibraryPathWrite(binding,arguments);
                         return S_OK;
                     }
+                    if(!browserId&&command=="libraryLaunchPickerFeedback"){
+                        confirmLibraryLaunchPicker(binding,arguments);
+                        return S_OK;
+                    }
                     if(!browserId&&command=="libraryGameRemovalFeedback"){
                         handleLibrarySaveFeedback(arguments,binding,ymcc::libraryfeedback::Action::GameRemoval);
                         return S_OK;
@@ -12020,6 +12090,7 @@ static bool bindWorkspaceWebView(ICoreWebView2Controller* controller) {
                     id=registerWorkspaceReply(browserId);
                     if(command=="pickDirectory"||command=="pickExecutable")
                         beginLibraryPathWritePicker(id,binding,command=="pickDirectory",jsonBoolOr(arguments,"keyFeedback",false));
+                    if(command=="pickLaunchFile")beginLibraryLaunchPicker(id,binding,jsonBoolOr(arguments,"keyFeedback",false));
                     if(command=="addRoot"||command=="addGame")armLibraryPathWrite(id,binding,command=="addRoot",arguments);
                     if(command=="removeGame"||command=="deleteFromSteam")bindGameRemovalFeedback(id,binding,arguments);
                     beginCommand(id, command, std::move(arguments));
@@ -12265,12 +12336,18 @@ static LRESULT CALLBACK windowProcedure(HWND window, UINT message, WPARAM wParam
             return 0;
         case WM_ACTIVATE:
             advanceLibraryFeedbackFocus(window);
+            observeLibraryLaunchPickerActivation(window,LOWORD(wParam)!=WA_INACTIVE,reinterpret_cast<HWND>(lParam));
             syncWorkspaceGamepadTimer(LOWORD(wParam)!=WA_INACTIVE);
             break;
         case WM_SETFOCUS:
             syncWorkspaceGamepadTimer();
             break;
         case WM_ACTIVATEAPP:
+            // The file picker runs on the command worker: even an owned dialog
+            // can cause this message when it activates on another thread.
+            if(!wParam&&g_libraryLaunchPickerTicket.ticket&&
+               (g_libraryLaunchPickerTicket.phase!=LibraryLaunchPickerTicket::Focus::InPicker||
+                static_cast<DWORD>(lParam)!=g_libraryLaunchPickerTicket.dialogThread))g_libraryLaunchPickerTicket={};
             syncWorkspaceGamepadTimer(wParam!=FALSE);
             ymcc::media::downloads::notifyOwner(g_dataRoot);
             break;
@@ -12337,6 +12414,7 @@ static LRESULT CALLBACK windowProcedure(HWND window, UINT message, WPARAM wParam
                             }
                         }
                         annotateLibraryPathWriteReply(result->message);
+                        annotateLibraryLaunchPickerReply(result->message);
                         postWebMessageNoThrow(result->message);
                     }
                 }

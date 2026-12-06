@@ -21,11 +21,15 @@ inline constexpr std::uint32_t steamCardCommitBeginTag=0x594D4659, steamCardComm
 inline constexpr std::uint32_t manualScanBeginTag=0x594D465B, manualScanResultTag=0x594D465C;
 inline constexpr std::uint32_t pathWriteBeginTag=0x594D465D, pathWriteArmTag=0x594D465E, pathWriteResultTag=0x594D465F;
 inline constexpr std::uint32_t gameRemovalBeginTag=0x594D4660, gameRemovalResultTag=0x594D4661;
+inline constexpr std::uint32_t launchPickerBeginTag=0x594D4662, launchPickerArmTag=0x594D4663, launchPickerResultTag=0x594D4664;
 inline constexpr std::uint64_t lifetimeMs=450;
 inline constexpr std::uint64_t playbackLifetimeMs=5000;
-enum class Action : std::uint32_t { None, Left, Right, Up, Down, Accept, Back, Previous, Next, Edit, Playback, EditorSave, LaunchFile, ManagementPage, ScanRootRemoval, SteamCardCommit, CardSelection, ManualScan, PathWrite, GameRemoval };
+enum class Action : std::uint32_t { None, Left, Right, Up, Down, Accept, Back, Previous, Next, Edit, Playback, EditorSave, LaunchFile, ManagementPage, ScanRootRemoval, SteamCardCommit, CardSelection, ManualScan, PathWrite, GameRemoval, LaunchPicker };
+inline constexpr bool ownsPicker(Action action) noexcept {
+    return action==Action::PathWrite||action==Action::LaunchPicker;
+}
 inline constexpr std::uint64_t receiptLifetime(Action deferred) noexcept {
-    return deferred==Action::None?lifetimeMs:(deferred==Action::SteamCardCommit||deferred==Action::PathWrite||deferred==Action::GameRemoval)?30000:playbackLifetimeMs;
+    return (deferred==Action::None||deferred==Action::LaunchPicker)?lifetimeMs:(deferred==Action::SteamCardCommit||deferred==Action::PathWrite||deferred==Action::GameRemoval)?30000:playbackLifetimeMs;
 }
 enum class Result : std::uint32_t { Silent, Move, Section, Open, Close, Confirm };
 struct Request { std::uint64_t id{}; Action action{}; std::uint32_t reserved{}; };
@@ -42,7 +46,7 @@ inline constexpr Action action(std::wstring_view text) noexcept {
     return Action::None;
 }
 inline constexpr std::wstring_view cue(Action a,Result result) noexcept {
-    if(a==Action::Playback||a==Action::EditorSave||a==Action::LaunchFile||a==Action::ScanRootRemoval||a==Action::SteamCardCommit||a==Action::ManualScan||a==Action::PathWrite||a==Action::GameRemoval)return result==Result::Confirm?L"DefaultOk":L"";
+    if(a==Action::Playback||a==Action::EditorSave||a==Action::LaunchFile||a==Action::ScanRootRemoval||a==Action::SteamCardCommit||a==Action::ManualScan||ownsPicker(a)||a==Action::GameRemoval)return result==Result::Confirm?L"DefaultOk":L"";
     if(a==Action::ManagementPage)return result==Result::Section?L"InnerTabs":L"";
     if(a==Action::CardSelection)return result==Result::Confirm?L"DefaultOk":L"";
     if(a>=Action::Left&&a<=Action::Down)return result==Result::Move?L"BasicNav":L"";
@@ -91,7 +95,7 @@ public:
         std::lock_guard guard(lock_);
         if(++last_==0)++last_;
         const Request request{last_,value};
-        slots_[last_%slots_.size()]={request,scope,now,value!=Action::PathWrite};
+        slots_[last_%slots_.size()]={request,scope,now,!ownsPicker(value)};
         return request;
     }
     void discard(std::uint64_t id) {
@@ -100,7 +104,7 @@ public:
         if(slot.request.id==id)slot.request={};
     }
     bool armOwnedPicker(const Request& request,const Scope& live,std::uint64_t now) {
-        if(deferred_!=Action::PathWrite||request.action!=deferred_||!request.id||request.reserved||!live.focusEpoch)return false;
+        if(!ownsPicker(deferred_)||request.action!=deferred_||!request.id||request.reserved||!live.focusEpoch)return false;
         std::lock_guard guard(lock_);
         auto& slot=slots_[request.id%slots_.size()];
         if(slot.request.id!=request.id||slot.scope.child!=live.child||slot.scope.pid!=live.pid||slot.armed)return false;

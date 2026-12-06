@@ -981,6 +981,7 @@ try {
     for(const [index,height] of [720,800].entries()){
       await command('Emulation.setDeviceMetricsOverride',{width:1280,height,deviceScaleFactor:1,mobile:false});
       await test(launchDefaultCases[index],`
+        fixtureEmit({kind:'event',event:'library-interaction-feedback'});
         const reset=$('#edit-launch-reset'),pick=$('#edit-launch-pick');
         const stage=async()=>{
           if(editorOpen())closeEdit();
@@ -1047,7 +1048,37 @@ try {
     begin();await complete({path:picked});check(editDraft.launchEdits===1,'Same file marked the draft dirty again');
     begin();await complete({cancelled:true});check(source()===picked&&editDraft.launchEdits===1,'Cancellation changed the draft');
     check(!fixtureCalls.some(call=>call.id===0||['saveEditor','saveLaunchConfiguration'].includes(call.command)),'Picker fabricated feedback or performed a persistent write');
-    delete window.fixtureLaunchPickerReleases;closeEdit();await frames();`;
+    fixtureEmit({kind:'event',event:'library-interaction-feedback'});
+    const feedbackCalls=()=>fixtureCalls.filter(call=>call.command==='libraryLaunchPickerFeedback');
+    const reply={path:picked,launchPickerFeedbackToken:'81'};
+    const act=action=>{
+      lastDirectionalActionAt=0;
+      const event=new CustomEvent('workspace-action',{detail:action});event.ymccFeedback=0;
+      window.dispatchEvent(event);return event.ymccFeedback;
+    };
+    const start=()=>{
+      focusWorkspaceElement(pick);
+      check(act('accept')===0&&fixtureLaunchPickerReleases.length===1&&fixtureCalls.at(-1).arguments.keyFeedback===true&&feedbackCalls().length===0,'Controller did not request one deferred grant without an opening cue');
+    };
+    await stage();start();await complete(reply);
+    check(source()===picked&&feedbackCalls().length===1&&feedbackCalls()[0].arguments.launchPickerFeedbackToken==='81'&&feedbackCalls()[0].arguments.path===picked,'Controller draft change did not confirm the exact native reply');
+    fixtureCalls.length=0;start();await complete(reply);check(feedbackCalls().length===0,'Same path consumed a grant');
+    await stage();start();await complete({path:picked});check(source()===picked&&feedbackCalls().length===0,'Legacy reply did not stay silent');
+    await stage();start();await complete({...reply,cancelled:true});check(!source()&&feedbackCalls().length===0,'Cancellation consumed a grant');
+    await stage();start();choose('#edit-primary-select',other);choose('#edit-primary-select',exe);await complete(reply);
+    check(!source()&&feedbackCalls().length===0,'Old draft consumed a grant');
+    await stage();begin();await complete(reply);check(source()===picked&&feedbackCalls().length===0,'Program click borrowed a grant');
+    await stage();window.finishLaunchPickerTouch=async()=>{
+      check(fixtureLaunchPickerReleases.length===1&&fixtureCalls.at(-1).arguments.keyFeedback===true&&feedbackCalls().length===0,'Touch did not request one deferred grant');
+      await complete(reply);check(source()===picked&&feedbackCalls().length===1,'Touch did not confirm once');
+      delete window.fixtureLaunchPickerReleases;delete window.finishLaunchPickerTouch;closeEdit();await frames();
+    };`;
+  async function launchPickerTouch(){
+    const point=await evaluate(`(()=>{const button=$('#edit-launch-pick');button.scrollIntoView({block:'center'});const r=button.getBoundingClientRect();return{x:r.left+r.width/2,y:r.top+r.height/2};})()`);
+    await command('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[point]});
+    await command('Input.dispatchTouchEvent',{type:'touchEnd',touchPoints:[]});
+    await evaluate('finishLaunchPickerTouch()');
+  }
   const dropdownOwnership = `
     await resetEditor();
     const select=$('#edit-bucket-select'), state=workspaceDropdownForSelect(select);
@@ -1133,11 +1164,23 @@ try {
     check(feedback('accept')===4&&!editorOpen(),'The now-current target did not own its dismissal feedback');
     await frames();`;
   await command('Emulation.setDeviceMetricsOverride',{width:1280,height:720,deviceScaleFactor:1,mobile:false});
-  await test('launch-picker-draft-ownership-720',launchPickerOwnership);
+  if(!selectedSidebarCases||selectedSidebarCases.includes('launch-picker-draft-ownership-720')){
+    await command('Emulation.setFocusEmulationEnabled',{enabled:true});
+    await command('Emulation.setTouchEmulationEnabled',{enabled:true,maxTouchPoints:1});
+    await test('launch-picker-draft-ownership-720',launchPickerOwnership,launchPickerTouch);
+    await command('Emulation.setTouchEmulationEnabled',{enabled:false});
+    await command('Emulation.setFocusEmulationEnabled',{enabled:false});
+  }
   await test('workspace-dropdown-owns-input-and-draft-at-720p',dropdownOwnership);
   await test('workspace-covered-editor-rejects-accept-at-720p',coveredEditorOwnership);
   await command('Emulation.setDeviceMetricsOverride',{width:1280,height:800,deviceScaleFactor:1,mobile:false});
-  await test('launch-picker-draft-ownership-800',launchPickerOwnership);
+  if(!selectedSidebarCases||selectedSidebarCases.includes('launch-picker-draft-ownership-800')){
+    await command('Emulation.setFocusEmulationEnabled',{enabled:true});
+    await command('Emulation.setTouchEmulationEnabled',{enabled:true,maxTouchPoints:1});
+    await test('launch-picker-draft-ownership-800',launchPickerOwnership,launchPickerTouch);
+    await command('Emulation.setTouchEmulationEnabled',{enabled:false});
+    await command('Emulation.setFocusEmulationEnabled',{enabled:false});
+  }
   await test('workspace-dropdown-owns-input-and-draft-at-800p',dropdownOwnership);
   await test('workspace-covered-editor-rejects-accept-at-800p',coveredEditorOwnership);
   await command('Emulation.clearDeviceMetricsOverride');
