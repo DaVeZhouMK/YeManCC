@@ -6487,6 +6487,52 @@ async function launchMenuFeedback(page,input,expected){
   await dialog.waitFor({state:'hidden'});
   assert.equal((await writes()).length,2,'Restoring the current default list is a no-op');
   assert.deepEqual(await sounds(),[]);
+
+  await page.evaluate(()=>{window.__fixture.launchMenuFeedback.picker={calls:0};});
+  const pickerCalls=()=>page.evaluate(()=>window.__fixture.launchMenuFeedback.picker.calls);
+  const heldPicker=()=>page.waitForFunction(()=>window.__fixture.launchMenuFeedback.picker.release);
+  const replyPicker=path=>page.evaluate(path=>window.__fixture.launchMenuFeedback.picker.release(path),path);
+  const addReady=()=>add.locator('xpath=self::*[not(@disabled)]').waitFor({timeout:3000});
+  const beginAdd=async touch=>{
+    await clear();
+    if(touch)await add.tap();
+    else{
+      await reachByDirection(page,act,cues,restore,add,['right']);
+      assert.deepEqual(await act('confirm'),[]);
+    }
+    await heldPicker();assert.deepEqual(await sounds(),[]);
+  };
+  await beginAdd(false);
+  await cover();
+  await replyPicker('C:\\Fixture\\Covered.exe');
+  await phase();
+  assert.equal((await writes()).length,2,'A covered picker result must not write the application list');
+  await addReady();assert.deepEqual(await sounds(),[]);await uncover();
+
+  await cover();await clear();await add.evaluate(el=>el.click());await phase();
+  assert.equal(await pickerCalls(),1,'A covered Add opener must not launch a picker');
+  assert.deepEqual(await sounds(),[]);await uncover();
+
+  await beginAdd(false);await replyPicker(null);await addReady();
+  assert.equal((await writes()).length,2);assert.deepEqual(await sounds(),[]);
+  for(const [touch,reply,path] of [
+    [false,'mismatch','C:\\Fixture\\Unconfirmed.exe'],
+    [false,'ok','C:\\Fixture\\Handheld.exe'],
+    [true,'ok','C:\\Fixture\\Touch.exe'],
+  ]){
+    await beginAdd(touch);await replyPicker(path);await heldRestore();
+    assert.equal((await writes()).at(-1).at(-1).path,path);
+    assert.deepEqual(await sounds(),[],'Picking a file is not a save receipt');
+    await replyRestore(reply);await addReady();
+    assert.deepEqual(await sounds(),reply==='ok'?cues('DefaultOk'):[]);
+  }
+  await beginAdd(true);await replyPicker('C:\\Fixture\\CommittedUnderCover.exe');await heldRestore();
+  assert.equal((await writes()).at(-1).at(-1).path,'C:\\Fixture\\CommittedUnderCover.exe');
+  await cover();await replyRestore('ok');await addReady();
+  await page.getByText('CommittedUnderCover',{exact:true}).waitFor({timeout:3000});
+  assert.equal((await writes()).length,6,'Each admitted changed list is submitted once');
+  assert.deepEqual(await sounds(),[],'An already submitted write can commit under the cover but cannot beep');
+  await uncover();assert.deepEqual(await sounds(),[]);
 }
 async function displayTopologyFeedback(page,input,expected){
   await page.evaluate(()=>{window.__fixture.displayTopologyFeedback={calls:[]};});

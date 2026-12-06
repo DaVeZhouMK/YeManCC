@@ -969,12 +969,12 @@ async function retryLaunchApps(event: MouseEvent) {
   confirmLaunchAction(epoch, origin);
 }
 
-async function saveLaunchApps(next: LaunchApp[]): Promise<boolean | null> {
+async function saveLaunchApps(next: LaunchApp[], isCurrent?: () => boolean): Promise<boolean | null> {
   try {
     // Own a JSON snapshot; neither live Vue proxies nor later edits may enter
     // the durable settings cache. Update the page only after native write ACK.
     const snapshot = JSON.parse(JSON.stringify(next)) as LaunchApp[];
-    if (!await saveQuickAppList(launchAppsBaseline, snapshot)) return null;
+    if (!await saveQuickAppList(launchAppsBaseline, snapshot, isCurrent)) return null;
     launchAppsBaseline = snapshot;
     launchApps.value = snapshot;
     return true;
@@ -1027,8 +1027,15 @@ function confirmLaunchAction(epoch: number, origin: KeyFeedbackScope | null, tar
 }
 
 async function addLaunchApp(event: MouseEvent) {
-  if (launchBusy.value || !launchAppsReady.value) return;
-  const epoch = quickPageEpoch, origin = captureKeyFeedbackPopupActivation(event);
+  const trigger = event.currentTarget;
+  const section = launchSection.value;
+  if (launchBusy.value || !(trigger instanceof HTMLElement) || !section) return;
+  const epoch = quickPageEpoch;
+  const stillOwnsPicker = () => quickPageActive && epoch === quickPageEpoch && launchAppsReady.value &&
+    launchSection.value === section && section.contains(trigger) && isControlAvailable(section) &&
+    !fsrDialogOpen.value && !optiPickerOpen.value && !menuOpen.value && gamepadTargetInCurrentLayer(trigger);
+  if (!isControlAvailable(trigger) || !stillOwnsPicker()) return;
+  const origin = captureKeyFeedbackPopupActivation(event);
   launchBusy.value = true;
   errMsg.value = '';
   statusMsg.value = '';
@@ -1040,18 +1047,18 @@ async function addLaunchApp(event: MouseEvent) {
       { name: '快捷方式', extensions: ['lnk'] },
       { name: '脚本/批处理', extensions: ['bat', 'cmd', 'ps1'] },
     ]);
-    if (!picked || !quickPageActive || epoch !== quickPageEpoch) return;
+    if (!picked || !stillOwnsPicker()) return;
     const name = basename(picked);
     if (launchApps.value.some(app => app.path === picked)) {
       errMsg.value = '该应用已在列表中。';
       return;
     }
-    if (await saveLaunchApps([...launchApps.value, { name, path: picked }])) {
+    if (await saveLaunchApps([...launchApps.value, { name, path: picked }], stillOwnsPicker)) {
       statusMsg.value = `已添加：${name}`;
-      confirmLaunchAction(epoch, origin);
+      if (stillOwnsPicker()) sendKeyFeedback('DefaultOk', trigger, origin);
     }
   } catch (e) {
-    errMsg.value = '添加自定义应用失败：' + (e as Error).message;
+    if (stillOwnsPicker()) errMsg.value = '添加自定义应用失败：' + (e as Error).message;
   } finally {
     launchBusy.value = false;
   }
