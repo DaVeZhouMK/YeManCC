@@ -12,7 +12,7 @@ import {DESKTOP_MODE_BOOT_TASK,DESKTOP_MODE_BOOT_CHANGED_EVENT,setDesktopModeSta
 import {NETWORK_ACCELERATION_BOOT_CHANGED_EVENT,readNetworkAccelerationStartup,setNetworkAccelerationStartup} from '@/bridge/networkAccelerationStartup';
 import {readSettingsSection,saveSettingsSection,saveFanBootPreference} from '@/bridge/settingsRepository';
 import {readGameBarControllerEnabled,setGameBarControllerEnabled,GAME_BAR_CONTROLLER_CHANGED_EVENT} from '@/bridge/gameBarControllerStartup';
-import {captureKeyFeedbackPopupActivation,sendKeyFeedback,type KeyFeedbackSwitchCommit} from '@/bridge/keyFeedback';
+import {captureKeyFeedbackControlChange,type KeyFeedbackSwitchCommit} from '@/bridge/keyFeedback';
 const desktopBootOn=ref(false),bootOn=ref(false),fanControlOnBoot=ref(false),rtssBootOn=ref(false),steamCommunityBoot=ref(false);
 const steamOverlayOnBoot=ref(true);
 const gameBarControllerOn=ref(false),gameBarControllerKnown=ref(false);
@@ -173,18 +173,15 @@ async function toggleTaskSafe(name: string, on: boolean, key: TaskKey, accepted:
 }
 
 async function runStartupTool(event: MouseEvent, failure: string, perform: () => Promise<boolean>, refreshTasks = false) {
-  if (busy.value) return;
-  const origin = captureKeyFeedbackPopupActivation(event);
-  const target = event.currentTarget as HTMLElement;
+  if (busy.value || !canRefresh()) return;
+  const confirm = captureKeyFeedbackControlChange(event);
+  if (!confirm) return;
   const epoch = startupFeedbackEpoch;
   busy.value = true;
   errMsg.value = '';
   if (refreshTasks) taskToolsMsg.value = '';
   try {
-    if (await perform() && origin && ownsStartupFeedback(epoch) && target.isConnected &&
-        target.getClientRects().length && getComputedStyle(target).visibility === 'visible') {
-      sendKeyFeedback('DefaultOk', target, origin);
-    }
+    if (await perform() && ownsStartupFeedback(epoch)) confirm('DefaultOk');
   } catch (e) {
     errMsg.value = failure + '：' + (e as Error).message;
   } finally {

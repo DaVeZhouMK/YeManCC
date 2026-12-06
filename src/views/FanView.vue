@@ -17,7 +17,7 @@ let fanControlSwitchProtectionDeadline = 0;
 </script>
 
 <script setup lang="ts">
-import { captureKeyFeedbackActivationPower, captureKeyFeedbackPopupActivation, captureKeyFeedbackPower, feedbackOnChange, sameKeyFeedbackScope, sendKeyFeedback } from '@/bridge/keyFeedback';
+import { captureKeyFeedbackActivationPower, captureKeyFeedbackControlChange, captureKeyFeedbackPower, feedbackOnChange, sameKeyFeedbackScope, sendKeyFeedback } from '@/bridge/keyFeedback';
 import { DEFAULT_FAN_PRESET_CURVES } from '@/bridge/fanPresetDefaults';
 import { isGamepadActivation } from '@/gamepad/activationEvidence';
 import { isGamepadFocusCandidate, openGamepadDropdown, topGamepadModal } from '@/gamepad/controlScope';
@@ -1446,6 +1446,9 @@ async function choosePreset(rawValue: string | number, accepted: () => void): Pr
 }
 
 async function resetCurve(event: MouseEvent): Promise<void> {
+  if (!viewActive || !viewVisible || !supported.value || !controlReady.value || busy.value) return;
+  const confirm = captureKeyFeedbackControlChange(event);
+  if (!confirm) return;
   // Reset only the currently selected preset. Other presets retain their
   // independently edited curves and will be restored when selected again.
   discardCurveDrag();
@@ -1453,13 +1456,11 @@ async function resetCurve(event: MouseEvent): Promise<void> {
   const factory = DEFAULT_FAN_PRESET_CURVES[selectedPreset.value];
   if (!curveSaveFailure.value && factory.length === nodes.value.length &&
       factory.every((node, i) => !curveNodeChange(node, nodes.value[i]))) return;
-  const target = event.currentTarget as HTMLElement;
-  const origin = captureKeyFeedbackPopupActivation(event);
   const epoch = curveFeedbackEpoch;
   const before = nodes.value;
   nodes.value = structuredClone(factory);
   await saveAndApplySelectedCurve('重置保存失败，硬件控制未改变', undefined, () => {
-    if (viewActive && viewVisible && epoch === curveFeedbackEpoch) sendKeyFeedback('DefaultOk', target, origin);
+    if (viewActive && viewVisible && epoch === curveFeedbackEpoch) confirm('DefaultOk');
   }, before);
 }
 

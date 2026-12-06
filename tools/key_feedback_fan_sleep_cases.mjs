@@ -132,6 +132,23 @@ export async function fanCurveFeedback(page, input, expected) {
     return before;
   };
   const beforeCoverCurve = await curve();
+  const reset = page.getByRole('button', { name: '重置转速', exact: true });
+  const preset = page.getByRole('button', { name: '转速预设', exact: true });
+  await preset.focus();
+  await tap('confirm', 'DefaultOk');
+  await page.locator('[data-gp-dropdown-menu]:not([inert])').waitFor();
+  await clear(page);
+  await reset.evaluate(el => el.click());
+  assert.deepEqual(await curve(), beforeCoverCurve, 'A stale reset under the preset dropdown cannot save');
+  assert.deepEqual(await output(page), []);
+  await tap('back', 'DefaultOk');
+  await showCover();
+  await clear(page);
+  await reset.evaluate(el => el.click());
+  assert.deepEqual(await curve(), beforeCoverCurve, 'An overlay blocks a stale reset');
+  assert.deepEqual(await output(page), []);
+  await cover.evaluate(el => el.remove());
+
   const beforeDirectionLabel = await armDraft();
   await showCover();
   assert.equal(await active(second), true, 'Cover must retain the old DOM focus');
@@ -185,6 +202,13 @@ export async function fanCurveFeedback(page, input, expected) {
     pointerResult: { sounds: [], restored: true, storedCurve: beforeCoveredDrag },
   }, 'Fan draft must yield to the top modal regardless of retained focus or pointer capture');
   assert.deepEqual(await curve(), beforeCoverCurve, 'Covered input cannot save a curve');
+
+  await preset.focus();await tap('nav-right', 'BasicNav');
+  assert.equal(await active(reset), true);
+  await tap('confirm', 'DefaultOk');
+  assert.deepEqual(await curve(), original, 'A resets only the selected curve to its original preset');
+  await tap('confirm');
+  assert.deepEqual(await curve(), original, 'Confirming an unchanged curve is silent');
 
   // Sound is an output policy, not permission to edit the curve.
   await page.evaluate(() => window.__sectionFeedback.setSound(false));

@@ -17,6 +17,7 @@ assert(process.argv[2], 'Supply a fresh evidence path');
 const staticWakeFeedbackOnly = process.argv.includes('--static-wake-feedback-only');
 const sleepProtectionOnly = process.argv.includes('--sleep-protection-only');
 const fanFeedbackOnly = process.argv.includes('--fan-feedback-only');
+const startupToolsOnly = process.argv.includes('--startup-tools-only');
 const outputFeedbackOnly = process.argv.includes('--output-feedback-only');
 const receiptLayerOnly = process.argv.includes('--receipt-layer-only');
 const feedbackTiersOnly = process.argv.includes('--feedback-tiers-only');
@@ -297,7 +298,7 @@ const mocks = {
     export const setRtssZoom=async()=>{},readRtssZoom=async()=>5;`,
 };
 const entry = `
-import {createApp,h,ref,nextTick} from 'vue';
+import {createApp,h,ref,nextTick,KeepAlive} from 'vue';
 import Power from './src/views/PowerView.vue';
 import Rtss from './src/views/RtssView.vue';
 import Settings from 'settings-rows';
@@ -453,7 +454,7 @@ const cssHidden=ref(false);f.hidePanelCss=async()=>{cssHidden.value=true;await n
 f.provider();bindKeyFeedbackDocument('switch-commit-fixture',readKeyFeedback(query.has('mute')?{sound:false}:f.settings.keyFeedback));
 const globalRefreshKey=ref(0);
 f.refreshPage=()=>{globalRefreshKey.value++;};
-createApp({setup:()=>()=>h('section',{hidden:hidden.value,style:{display:cssHidden.value?'none':undefined}},[h(Page,query.has('compact')?{compact:true}:undefined)])}).provide('globalRefreshKey',globalRefreshKey).mount('#app');`;
+createApp({setup:()=>()=>h('section',{hidden:hidden.value,style:{display:cssHidden.value?'none':undefined}},[Page===Power?h(KeepAlive,null,{default:()=>h(Power)}):h(Page,query.has('compact')?{compact:true}:undefined)])}).provide('globalRefreshKey',globalRefreshKey).mount('#app');`;
 const styles = [];
 function compile(source, file) {
   const { descriptor, errors } = parse(source, { filename: file });
@@ -503,6 +504,7 @@ try {
   const button = name => page.getByRole('switch', { name, exact:true });
   const sounds = () => page.evaluate(() => window.fixture.sounds);
   async function check(name, pageName, run) {
+    if (startupToolsOnly && !name.startsWith('Startup tools direction and receipt feedback')) return;
     if (sleepProtectionOnly && !pageName.startsWith('sleep-guard&protectionFeedback=1')) return;
     if (staticWakeFeedbackOnly && !pageName.startsWith('sleep-guard&staticWake=')) return;
     if (fanFeedbackOnly && !/^fan(?:&|$)/.test(pageName)) return;
@@ -1400,6 +1402,18 @@ try {
         assert.equal(await active(target),true,`${direction} should reach ${await target.textContent()}`);
         await expected('BasicNav');
       }
+      const cover=()=>page.evaluate(()=>{
+        const layer=document.createElement('section');layer.id='startup-tool-cover';layer.dataset.gpModal='startup-tool-cover';
+        layer.style.cssText='position:fixed;inset:0;z-index:99999';
+        const button=layer.appendChild(document.createElement('button'));button.textContent='Cover';
+        document.body.append(layer);button.focus();
+      });
+      const uncover=()=>page.locator('#startup-tool-cover').evaluate(el=>el.remove());
+      await clearCues();await cover();
+      for(const target of [open,search,close,restore])await target.evaluate(el=>el.click());
+      assert.deepEqual(await calls(),[],'Covered startup controls may not launch a tool or mutate tasks');
+      assert.deepEqual(await sounds(),[]);
+      await uncover();
       await action(open,'open-startup-tool');
       assert.deepEqual(await page.evaluate(()=>window.fixture.startupLaunch),{program:'C:\\SOFT\\开机启动-计划任务.exe',args:[]});
       await action(search,'open-search-folder',{touch:true});
@@ -1412,12 +1426,15 @@ try {
       await action(restore,'restore-startup-tasks',{fields:{restoredTasks:{imported:1,failed:['fixture']}},cue:null});
       await action(restore,'restore-startup-tasks',{fields:{restoredTasks:{imported:0,failed:[]}},cue:null});
       await action(restore,'restore-startup-tasks',{stamp:[6,2,9],cue:null});
+      await action(close,'delete-startup-tasks',{touch:true,during:cover,cue:null});
+      assert.deepEqual(await sounds(),[],'A covered task deletion settles without confirming');
+      await uncover();assert.deepEqual(await sounds(),[],'A late confirmation is never replayed');
       await action(open,'open-startup-tool',{during:()=>set({power:{ready:true,gen:8,serial:3,sequence:15}}),cue:null});
       await set({hold:'open-startup-tool',release:null});await clearCues();await open.tap();await waitHeld();
       await page.evaluate(()=>window.fixture.hidePanelCss());await release();await ready();assert.deepEqual(await sounds(),[]);
       assert.deepEqual(await calls(),['open-startup-tool','open-search-folder','delete-startup-tasks','restore-startup-tasks',
         'open-startup-tool','open-search-folder','delete-startup-tasks','delete-startup-tasks','restore-startup-tasks','restore-startup-tasks',
-        'restore-startup-tasks','open-startup-tool','open-startup-tool']);
+        'restore-startup-tasks','delete-startup-tasks','open-startup-tool','open-startup-tool']);
     });
   }
   await check('Power rejected save restores state and remains silent in overlay', 'power', async () => {
@@ -1719,7 +1736,7 @@ try {
     assert.deepEqual(await sounds(),[]);assert.deepEqual(await page.evaluate(()=>window.fixture.calls),[]);
     await action('nav-left');await expected('BasicNav');assert.equal(await active(first),true);
   });
-  for(const mode of ['confirm','fail','old-power']){
+  for(const mode of ['confirm','fail','old-power','touch','covered']){
     await check('Fan reset acknowledges only a live successful save: '+mode, 'fan&fanReset=1', async () => {
       await page.evaluate(()=>window.fixture.startGamepad());
       const reset=page.getByRole('button',{name:'重置转速',exact:true});
@@ -1727,11 +1744,17 @@ try {
       await preset.focus();await page.evaluate(()=>window.fixture.nativeAction('nav-right'));await expected('BasicNav');
       assert.equal(await active(reset),true);
       await clearCues();await set({hold:'curve',fail:mode==='fail'?'curve':null});
-      await page.evaluate(()=>window.fixture.nativeAction('confirm'));await waitHeld();
+      if(mode==='touch'||mode==='covered')await reset.tap();
+      else await page.evaluate(()=>window.fixture.nativeAction('confirm'));
+      await waitHeld();
       assert.deepEqual(await sounds(),[]);
       if(mode==='old-power')await set({power:{ready:true,gen:8,serial:3,sequence:15}});
+      if(mode==='covered')await page.evaluate(()=>{
+        const cover=document.createElement('section');cover.dataset.gpModal='fan-reset-cover';
+        cover.style.cssText='position:fixed;inset:0;z-index:99999';document.body.append(cover);
+      });
       await release();
-      if(mode==='confirm'){
+      if(mode==='confirm'||mode==='touch'){
         await expected('DefaultOk');await clearCues();
         await page.evaluate(()=>window.fixture.nativeAction('confirm'));
         assert.deepEqual(await sounds(),[]);
@@ -1740,6 +1763,10 @@ try {
         assert.deepEqual(await sounds(),[]);
       }
       assert.deepEqual(await page.evaluate(()=>window.fixture.calls),['curve']);
+      if(mode==='covered'){
+        await page.locator('[data-gp-modal="fan-reset-cover"]').evaluate(el=>el.remove());
+        assert.deepEqual(await sounds(),[],'Removing a cover does not replay the cue');
+      }
     });
   }
   for (const mode of ['gamepad', 'touch', 'conflict', 'old-power']) {
