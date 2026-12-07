@@ -14,7 +14,8 @@ concurrency:
 
 jobs:
   build:
-    runs-on: windows-latest
+    # Keep preparation and publication on the same MSVC toolset family.
+    runs-on: windows-2022
     timeout-minutes: 45
     env:
       # Keep build outputs and acceptance evidence outside tracked product sources.

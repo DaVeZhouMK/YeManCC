@@ -122,15 +122,10 @@ runs:
     run: |
       # Only provision the disposable hosted runner. No tracked source is edited.
       $locator = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
-      # Reuse a selected installation or discover MSVC directly (including preview VS).
-      $installation = $env:VSINSTALLDIR
-      if (-not $installation -or -not (Test-Path -LiteralPath $installation -PathType Container)) {
-        $locations = @(& $locator -latest -prerelease -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath)
-        $discoveryExit = $LASTEXITCODE
-        if ($discoveryExit -ne 0) { throw "Installed MSVC toolchain discovery failed: $discoveryExit" }
-        $installation = $locations | Select-Object -First 1
-      }
-      if (-not $installation) { throw 'No installed x86/x64 MSVC toolchain was found.' }
+      $locations = @(& $locator -latest -version '[17.0,18.0)' -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath)
+      if ($LASTEXITCODE -ne 0) { throw "Installed MSVC toolchain discovery failed: $LASTEXITCODE" }
+      $installation = $locations | Select-Object -First 1
+      if (-not $installation) { throw 'No VS 2022 x86/x64 MSVC toolchain was found.' }
       $actualRoot = Join-Path $installation 'VC\Auxiliary\Build'
       $legacyRoot = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build'
       $entries = @()
@@ -160,20 +155,24 @@ runs:
     shell: pwsh
     run: |
       $locator = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
-      $locations = @(& $locator -latest -prerelease -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath)
+      $locations = @(& $locator -latest -version '[17.0,18.0)' -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath)
       if ($LASTEXITCODE -ne 0) { throw 'MSVC x64 discovery failed' }
       $installation = $locations | Select-Object -First 1
       if (!$installation) { throw 'MSVC x64 toolchain is missing' }
       $entry = Join-Path $installation 'VC/Auxiliary/Build/vcvars64.bat'
       $batch = Join-Path $env:RUNNER_TEMP 'ymcc-x64-environment.cmd'
-      [IO.File]::WriteAllText($batch, "@echo off`r`ncall `"$entry`" >nul`r`nif errorlevel 1 exit /b 1`r`nset`r`n", [Text.Encoding]::ASCII)
+      # MSVC 14.52 ICEs on the frozen main.cpp; match the local VS 2022 quick export.
+      [IO.File]::WriteAllText($batch, "@echo off`r`ncall `"$entry`" -vcvars_ver=14.44 >nul`r`nif errorlevel 1 exit /b 1`r`nset`r`n", [Text.Encoding]::ASCII)
       $rows = & cmd.exe /d /c $batch
       if ($LASTEXITCODE -ne 0) { throw 'MSVC x64 environment failed' }
+      $toolset = $rows | Where-Object { $_ -match '^VCToolsVersion=14\.44\.[0-9]+$' } | Select-Object -First 1
+      if (!$toolset) { throw 'Release requires MSVC 14.44 as used by the local export.' }
+      Write-Output $toolset
       foreach ($row in $rows) {
         $i = $row.IndexOf('=')
         if ($i -le 0) { continue }
         $name = $row.Substring(0, $i)
-        if ($name -match '^(PATH|INCLUDE|LIB|LIBPATH|VCToolsInstallDir|WindowsSdkDir|WindowsSDKVersion|VSINSTALLDIR|VSCMD_ARG_TGT_ARCH)$') { $row | Out-File $env:GITHUB_ENV -Encoding utf8 -Append }
+        if ($name -match '^(PATH|INCLUDE|LIB|LIBPATH|VCToolsInstallDir|VCToolsVersion|WindowsSdkDir|WindowsSDKVersion|VSINSTALLDIR|VSCMD_ARG_TGT_ARCH)$') { $row | Out-File $env:GITHUB_ENV -Encoding utf8 -Append }
       }
       'Platform=' | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
   - name: Install dependencies

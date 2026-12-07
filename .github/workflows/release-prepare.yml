@@ -20,7 +20,8 @@ concurrency:
 
 jobs:
   prepare:
-    runs-on: windows-latest
+    # Match the VS 2022 toolset used for local quick exports and formal builds.
+    runs-on: windows-2022
     timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && inputs.build_packages && 60 || 10 }}
     env:
       pnpm_config_verify_deps_before_run: 'false'
