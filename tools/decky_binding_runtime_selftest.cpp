@@ -492,7 +492,7 @@ inline Json sessionRevalidation(const std::filesystem::path& output,const std::s
         (!off||!measured.enabled)&&destroyed.fullyDestroyed&&destroyed.handles==0&&destroyed.pendingIo==0&&before==handles()&&context.alive();
     const bool finiteRetryOkay=preResultRetirementProbe.empty()||!shouldHeal||previousReturnedBeforePlan;
     return {{"id","native.typed-history-session-"+variant+(retained?"-retained":"-owned")},{"passed",pass&&finiteRetryOkay},
-        {"preResultRetirementProbe",preResultRetirementProbe},{"preResultFailureReason",preResultFailureReason()},
+        {"preResultRetirementProbe",preResultRetirementProbe},{"preResultFailureReason",preResultRetirementProbe.empty()?std::string{}:preResultFailureReason()},
         {"preResultFailures",preResultFailureCount},{"firstChildIdentity",preResultChildIdentity},
         {"previousReturnedBeforePlan",previousReturnedBeforePlan},{"previousAtPlan",previousAtPlan},{"previousExitCode",previousExit},
         {"positiveHealthReadsDuringRetry",positiveRetryHealthReads.load()},
@@ -1941,6 +1941,70 @@ inline bool isHealthy(Harness& h,bool retained,std::uint64_t generation){
         c.enabled&&!c.canceled&&c.processId&&!c.childExited&&!c.fullyDestroyed&&!r.bindingRetry&&
         r.enabled&&(retained?(r.phase=="frontend-attached"&&r.reason=="retained-frontend-connected"&&!r.pid):
         (r.phase=="loader-started"&&r.reason=="mirror-handshake-pending"&&r.pid!=0));
+}
+inline Json watchThenLoaderExit(const std::filesystem::path& output){
+    using namespace ymcc::deckysidebar;
+    using Action=ConnectionRecoveryWindow::Action;
+    Controls controls(L"runtime-success-exit");Context context;ContextJob contextOwner(worker::number(context.lease.at("pid")));
+    detail::Handle loader;
+    std::atomic<bool> lost{false},retained{false},confirmed{false},loaderExited{false};
+    std::atomic<unsigned> missingReads{0},pageReservations{0};
+    std::atomic<ULONGLONG> lostAt{0};
+    const auto admission=[&]{return LaunchAdmission{true,retained?"retained-frontend-rebind":"",false,{},retained.load()};};
+    const auto health=[&]{
+        const bool connected=!lost||confirmed;
+        if(!connected){
+            if(++missingReads==1){
+                lostAt=GetTickCount64();
+                loaderExited=TerminateProcess(loader.value,37)&&WaitForSingleObject(loader.value,1000)==WAIT_OBJECT_0;
+                retained=true;
+            }
+        }
+        ConnectionHealth value{true,connected,connected?"decky-channels-connected":"authenticated-peer-missing",false,"field-shape-same-session"};
+        value.transportConnected=connected;return value;
+    };
+    Harness h(output,context,false,admission,{},{},{},{},health,{},{},{},[&](Config& config){
+        config.reserveConnectionStep=[&](Action){++pageReservations;return std::shared_ptr<ymcc::steamcommand::Reservation>{};};
+        auto diagnostic=std::move(config.bindingDiagnostic);
+        config.bindingDiagnostic=[&,diagnostic=std::move(diagnostic)](const Json& value){
+            if(value.value("bootstrapStage",std::string{})=="failed"&&value.value("reason",std::string{})=="binding-channel-ended")lost=true;
+            diagnostic(value);
+        };
+    });
+    need(h.runtime.setEnabled(true),"watch-loader-enable");
+    h.waitForCheckpoint([&]{return isHealthy(h,false,1);},"watch-loader-initial");
+    loader.value=OpenProcess(PROCESS_TERMINATE|SYNCHRONIZE|PROCESS_QUERY_LIMITED_INFORMATION,FALSE,h.runtime.snapshot().pid);
+    need(loader.value&&h.runtime.ownsLiveProcess(loader.value),"only the fixture-owned inert Loader may exit");
+    detail::Handle watch{OpenProcess(SYNCHRONIZE,FALSE,h.client->snapshot().processId)};
+    need(watch.value!=nullptr,"watch-loader-original-watch");
+    setEnvironment(L"YMCC_BINDING_CLIENT_FIXTURE_MODE",L"runtime-success-checkpoint");controls.releaseNow();
+    need(WaitForSingleObject(watch.value,3000)==WAIT_OBJECT_0,"original watch must exit");
+    if(!waitFor([&]{return lost.load();},1500)){
+        h.runtime.shutdown();
+        return {{"id","native.typed-watch-then-loader-exit"},{"passed",false},{"error","no matching watch-end receipt"},{"watchFailures",h.watchFailures.load()}};
+    }
+    need(h.runtime.requestConnectionCheck(),"drive first missing-health read");
+    const bool attached=waitFor([&]{return h.runtime.snapshot().phase=="frontend-attached";},8500);
+    const auto before=h.runtime.snapshot();
+    unsigned checksWhileMissing=0;
+    if(attached){
+        for(unsigned i=0;i<3;++i){
+            const auto prior=missingReads.load();
+            if(h.runtime.requestConnectionCheck()&&waitFor([&]{return missingReads>prior;},350))++checksWhileMissing;
+        }
+        confirmed=true;h.runtime.requestConnectionCheck();
+        waitFor([&]{return h.globalConnected.load()>0;},1500);
+    }
+    h.runtime.shutdown();
+    bool emptyRecycle=false;
+    for(const auto& row:h.globalRecoveryLog)if(row.value("stage",std::string{})=="no-owned-loader")emptyRecycle=true;
+    const auto terminal=h.client->snapshot();
+    const bool passed=lost&&loaderExited&&h.loaderFaultPublications==1&&attached&&emptyRecycle&&checksWhileMissing==3&&
+        h.globalConnected==1&&pageReservations==0&&h.plans==2&&terminal.fullyDestroyed&&terminal.jobActiveProcesses==0&&context.alive();
+    return {{"id","native.typed-watch-then-loader-exit"},{"passed",passed},{"loaderExited",loaderExited.load()},
+        {"loaderFaults",h.loaderFaultPublications.load()},{"attached",attached},{"phaseBeforeProof",before.phase},{"plans",h.plans.load()},
+        {"checksWhileMissing",checksWhileMissing},{"pageReservations",pageReservations.load()},{"globalConnected",h.globalConnected.load()},
+        {"emptyRecycle",emptyRecycle},{"recovery",h.globalRecoveryLog},{"atExit",state(terminal)}};
 }
 inline Json intentReady(const std::filesystem::path& output,bool retained){
     Controls controls(L"runtime-success-checkpoint");Context context;ContextJob contextOwner(worker::number(context.lease.at("pid")));
@@ -4425,6 +4489,7 @@ int main(int argc,char** argv){
     test("native.typed-loader-temp-path-budget",[&]{return loaderTempPathBudget(output/"temp-path");});
     test("native.typed-admission-park-resume",[&]{return admissionParkResume(output/"admission-park");});
     test("native.typed-runtime-live-watch",[&]{return healthy(output/"healthy");});
+    if(selection=="native.typed-watch-then-loader-exit")test("native.typed-watch-then-loader-exit",[&]{return watchThenLoaderExit(output/"watch-loader-exit");});
     test("native.typed-stalled-binding-stop",[&]{return stalled(output/"stalled-cv",L"runtime-stall-cv");});
     test("native.typed-stalled-binding-descendants",[&]{return stalled(output/"stalled-descendants",L"stubborn-descendant");});
     test("native.typed-rejected-final-admission",[&]{
@@ -4494,7 +4559,7 @@ int main(int argc,char** argv){
         need(waitFor([&]{return slow.preparations==1&&slow.runtime.snapshot().admissionAttempts>=2;},3000),"persistent pending did not restore preparation on retry");
         slow.runtime.shutdown();
         need(slow.preparations==1&&slow.plans==0&&slow.client->snapshot().fullyDestroyed,"persistent pending duplicated work or authorized booking");
-        return Json{{"passed",true},{"retainedPreparations",quick.preparations.load()},{"retainedPlans",quick.plans.load()},
+        return Json{{"id","native.typed-initial-mode-prewarm"},{"passed",true},{"retainedPreparations",quick.preparations.load()},{"retainedPlans",quick.plans.load()},
             {"slowPreparations",slow.preparations.load()},{"slowPlans",slow.plans.load()}};
     });
     test("native.typed-healing-resume-disconnect-owned",[&]{return healing(output/"resume-owned",false,"resume-disconnect");});

@@ -177,39 +177,49 @@ export async function readPowerSourceMode(): Promise<PowerSourceMode | null> {
 
 /** App owns the event lifetime. Every page/action observes the same receipt. */
 export function startForegroundPowerSourceRefresh(onForegroundSnapshot: SourceHandler): () => void {
-  let active = true, visibilityEpoch = 0, queued = false, inFlightEpoch: number | null = null;
+  let active = true, visibilityEpoch = 0, inFlightEpoch: number | null = null;
+  let queued: { allowRecheck: boolean; confirmed: boolean } | null = null;
   let readyRecheckEpoch: number | null = null;
+  let inFlightAllowsRecheck = false;
   let lifecycleKey = '';
   let notificationSequence: number | undefined;
   let admissionRevision: number | undefined;
   const retireRead = (): void => {
     // Detach the foreground wait and shared transport before abort can reenter.
     ++visibilityEpoch; ++readEpoch;
+    queued = null;
     inFlightEpoch = readyRecheckEpoch = null;
+    inFlightAllowsRecheck = false;
     const retired = readInFlight;
     readInFlight = null;
     retired?.abort.abort();
   };
-  const request = (): void => {
+  const queueRead = (allowRecheck: boolean): void => {
     if (!active || !lifecycleKey || suspended || !isUiVisible()) return;
     if (inFlightEpoch !== null) return;
     if (queued) return;
-    queued = true;
+    const owner = { allowRecheck, confirmed: false };
+    queued = owner;
     queueMicrotask(() => {
-      queued = false;
+      if (queued !== owner) return;
+      queued = null;
       if (!active || suspended || !isUiVisible()) return;
       const epoch = visibilityEpoch; inFlightEpoch = epoch;
+      inFlightAllowsRecheck = owner.allowRecheck;
+      if (owner.confirmed) readyRecheckEpoch = epoch;
       void refreshSnapshot(true).then(reliable => {
         if (reliable && active && canReadSource() && isUiVisible() && epoch === visibilityEpoch && sourceMode.value) callConsumer(onForegroundSnapshot, sourceMode.value);
       }).finally(() => {
         if (inFlightEpoch !== epoch) return;
         inFlightEpoch = null;
+        inFlightAllowsRecheck = false;
         const recheck = readyRecheckEpoch === epoch && sourceMode.value === null;
         readyRecheckEpoch = null;
-        if (recheck) request();
+        if (recheck) queueRead(false);
       });
     });
   };
+  const request = (): void => queueRead(true);
   const observe = (state: PowerSourceSnapshot, repair = false, kind?: SourceNotification) => {
     // The shared cache moves before this subscriber receives its callback.
     const scope = readyReadScope;
@@ -258,10 +268,13 @@ export function startForegroundPowerSourceRefresh(onForegroundSnapshot: SourceHa
   }, {
     observeSuspendSerial: true, observeNotificationSequence: true,
     onReadyRecheck: () => {
-      if (!active || !isUiVisible() || sourceMode.value !== null || !currentReadyReadScope(readyReadScope)) return;
-      // Do not lose the public confirmation if the current source read returns unknown.
-      if (inFlightEpoch === visibilityEpoch) readyRecheckEpoch = visibilityEpoch;
-      else request();
+      if (!active || !isUiVisible() || !currentReadyReadScope(readyReadScope)) return;
+      // Even a refresh of known state can invalidate the source on failure.
+      if (inFlightEpoch === visibilityEpoch) {
+        if (inFlightAllowsRecheck) readyRecheckEpoch = visibilityEpoch;
+      } else if (queued) {
+        if (queued.allowRecheck) queued.confirmed = true;
+      } else if (sourceMode.value === null) queueRead(false);
     },
   });
   const stops = [

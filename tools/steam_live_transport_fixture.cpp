@@ -127,6 +127,8 @@ static bool processIdentityProbe=false;
 static bool dispatchProbe=false, dispatchExitOnUpgrade=false, dispatchOwner=true, dispatchSendFails=false;
 static unsigned dispatchSends=0, dispatchHttpOpen=0, dispatchHttpClose=0, dispatchRead=0;
 static std::function<void()> dispatchReplyHook;
+static bool dispatchTimeoutFragment=false;
+static DWORD dispatchUpgradeResponseDelay=0;
 static std::function<void()> modeDiscoveryHook;
 static std::function<void()> dispatchUpgradeHook;
 static std::string dispatchReplyValue=R"({"ok":true,"mutated":false})";
@@ -149,7 +151,7 @@ static HINTERNET WINAPI observedHttpConnect(HINTERNET h,LPCWSTR a,INTERNET_PORT 
 static HINTERNET WINAPI observedHttpRequest(HINTERNET h,LPCWSTR a,LPCWSTR b,LPCWSTR c,LPCWSTR d,LPCWSTR* e,DWORD f){if(!dispatchHttpOwned(h))return ::WinHttpOpenRequest(h,a,b,c,d,e,f);if(documentProbe&&wcscmp(b,L"/json/list")==0)dispatchRead=0;if(documentPopupMapping&&wcscmp(b,L"/json/list")!=0){auto r=dispatchNewHttp(0x100+documentPopupNext++);std::string fixturePath;for(const wchar_t* ch=b;*ch;++ch)fixturePath.push_back(static_cast<char>(*ch));documentPopupRequests[r]=std::move(fixturePath);documentPopupActive.insert(r);return r;}return dispatchNewHttp(wcscmp(b,L"/json/list")==0?3:4);}
 static BOOL WINAPI observedHttpOption(HINTERNET h,DWORD a,LPVOID b,DWORD c){return dispatchHttpOwned(h)?TRUE : ::WinHttpSetOption(h,a,b,c);}
 static BOOL WINAPI observedHttpSend(HINTERNET h,LPCWSTR a,DWORD b,LPVOID c,DWORD d,DWORD e,DWORD_PTR f){if(dispatchHttpOwned(h)){if(failureDiagnosticsProbe&&h==dispatchHttp(failureHttpSendAt)){SetLastError(failureHttpError);return FALSE;}return TRUE;}if(failureDiagnosticsProbe){++failureExternalCalls;return FALSE;}return ::WinHttpSendRequest(h,a,b,c,d,e,f);}
-static BOOL WINAPI observedHttpResponse(HINTERNET h,LPVOID a){if(dispatchHttpOwned(h)){if(failureDiagnosticsProbe&&h==dispatchHttp(failureHttpReceiveAt)){SetLastError(failureHttpError);return FALSE;}return TRUE;}if(failureDiagnosticsProbe){++failureExternalCalls;return FALSE;}return ::WinHttpReceiveResponse(h,a);}
+static BOOL WINAPI observedHttpResponse(HINTERNET h,LPVOID a){if(dispatchHttpOwned(h)){if(h==dispatchHttp(4)&&dispatchUpgradeResponseDelay)Sleep(dispatchUpgradeResponseDelay);if(failureDiagnosticsProbe&&h==dispatchHttp(failureHttpReceiveAt)){SetLastError(failureHttpError);return FALSE;}return TRUE;}if(failureDiagnosticsProbe){++failureExternalCalls;return FALSE;}return ::WinHttpReceiveResponse(h,a);}
 static BOOL WINAPI observedHttpHeaders(HINTERNET h,DWORD a,LPCWSTR b,LPVOID c,LPDWORD d,LPDWORD e){if(!dispatchHttpOwned(h))return ::WinHttpQueryHeaders(h,a,b,c,d,e);if(failureDiagnosticsProbe&&h==dispatchHttp(4)&&failureHttpQueryDenied){SetLastError(failureHttpError);return FALSE;}*static_cast<DWORD*>(c)=h==dispatchHttp(3)?200:failureDiagnosticsProbe&&failureHttpStatus?failureHttpStatus:101;*d=sizeof(DWORD);return TRUE;}
 static BOOL WINAPI observedHttpRead(HINTERNET h,LPVOID b,DWORD cap,LPDWORD n){
  if(!dispatchHttpOwned(h))return ::WinHttpReadData(h,b,cap,n);
@@ -180,6 +182,7 @@ static DWORD WINAPI observedSocketReceive(HINTERNET h,PVOID b,DWORD cap,LPDWORD 
    if(!failurePacket.empty()){if(dispatchReplyHook){auto hook=std::move(dispatchReplyHook);dispatchReplyHook={};hook();}const auto count=(std::min)(std::size_t(cap),failurePacket.size()-failurePacketOffset);memcpy(b,failurePacket.data()+failurePacketOffset,count);failurePacketOffset+=count;*n=static_cast<DWORD>(count);*kind=failurePacketOffset<failurePacket.size()?WINHTTP_WEB_SOCKET_UTF8_FRAGMENT_BUFFER_TYPE:WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE;return NO_ERROR;}
  }
  if(dispatchReplyHook){auto hook=std::move(dispatchReplyHook);dispatchReplyHook={};hook();}
+ if(dispatchTimeoutFragment){*n=0;*kind=WINHTTP_WEB_SOCKET_UTF8_FRAGMENT_BUFFER_TYPE;return NO_ERROR;}
 #ifdef YMCC_STEAM_DOCUMENT_READ_ONLY
  if(documentProbe&&!documentEvaluationOverride.empty()){
    *n=static_cast<DWORD>(documentEvaluationOverride.size());if(*n>cap)return ERROR_INSUFFICIENT_BUFFER;
@@ -1062,6 +1065,30 @@ static void mainSharedIdentityFixture(bool nativeOwnerOnly=false,const std::stri
    setup();dispatchProbe=processIdentityProbe=false;admissionProbe=false;
    std::cout<<"MAIN_DISCOVERY_CANCEL_RESULT "<<Json{{"selection","discovery-cancel"},{"caseCount",cases.size()},{"checks",listenerChecks-checksBefore},{"cases",observations},{"originalDefaultGroupExecuted",false},{"realSteamOperations",0},{"wholeProcessCpuMeasured",false}}.dump()<<"\n";return;
  }
+ if(nativeOwnerOnly&&startAt=="mode-timeout-stage"){
+   using Transport=ymcc::steamlive::ModeTransportObservation;
+   using Stage=Transport::TimeoutStage;
+   const auto session=fresh().session;
+   for(const auto stage:{Stage::BeforeDispatch,Stage::AfterDispatch,Stage::None}){
+     setup();g_exitRequested=false;
+     const auto sends=dispatchSends;
+     dispatchUpgradeResponseDelay=stage==Stage::BeforeDispatch?450:0;
+     if(stage==Stage::AfterDispatch)dispatchReplyHook=[]{Sleep(450);dispatchTimeoutFragment=true;};
+     Transport facts;
+     const auto result=ymcc::steamlive::run(session.root,{{"operation","ui.mode.get"}},{},300,
+       []{return true;},&session,nullptr,ymcc::steamlive::ModeTransportWait::SharedObserver,&facts);
+     dispatchUpgradeResponseDelay=0;dispatchTimeoutFragment=false;dispatchReplyHook={};
+     const bool expectedSend=stage!=Stage::BeforeDispatch;
+     std::cout<<"MODE_TIMEOUT_CASE "<<Json{{"expected",static_cast<int>(stage)},{"observed",static_cast<int>(facts.timeoutStage)},{"result",result}}.dump()<<'\n';
+     expect(dispatchSends==sends+expectedSend,"Shared mode timeout preserves the original dispatch count");
+     expect(facts.timeoutStage==stage,"Shared mode timeout records the actual native dispatch phase");
+     expect(stage==Stage::None?result.value("ok",false):!result.value("ok",true)&&
+       result.value("reason",std::string{})=="live-ui-read-timeout"&&!result.value("mutated",true)&&
+       result.value("requestDispatched",!expectedSend)==expectedSend,"Existing success, timeout and mutation reporting is unchanged");
+   }
+   setup();dispatchProbe=processIdentityProbe=admissionProbe=false;
+   std::cout<<"MAIN_MODE_TIMEOUT_STAGE_OK checks="<<(listenerChecks-checksBefore)<<" realSteam=0\n";return;
+ }
  if(nativeOwnerOnly&&startAt.starts_with("source-drain")){
    setup();g_exitRequested=false;
    g_steamSettingsObserver.realSourceReads=true;
@@ -1649,6 +1676,19 @@ static void uiReceiptFixture(bool lateCaughtOnly=false,bool clientStateOnly=fals
    const auto retired=productionUiModeRead(g_steamSettingsObserver.value);modeReadProjectionHook={};
    expect(!retired.value("known",true)&&retired.value("reason",std::string{})=="shared-mode-read-cancelled",
           "optional Decky mode projection failure still honors the final power fence");
+   for(const bool dispatched:{false,true}){
+     setup();
+     dispatchUpgradeResponseDelay=dispatched?0:450;
+     if(dispatched)dispatchReplyHook=[]{Sleep(450);dispatchTimeoutFragment=true;};
+     const ymcc::steamlive::listenersource::Deadline limit(GetTickCount64()+300);
+     const auto state=productionUiModeRead(g_steamSettingsObserver.value);
+     dispatchUpgradeResponseDelay=0;dispatchTimeoutFragment=false;dispatchReplyHook={};
+     expect(state.value("mode",std::string{})=="unknown"&&state.value("reason",std::string{})=="live-ui-read-timeout",
+            "Actual shared timeout remains unverified mode state");
+     expect(modeReadDiagnosticRows.size()==1&&modeReadDiagnosticRows[0].value("modeTransportTimeoutStage",std::string{})==
+            (dispatched?"after-dispatch":"before-dispatch"),"Actual shared mode callback logs native phase without publishing it as mode proof");
+     expect(!state.contains("modeTransportTimeoutStage"),"Timeout phase stays out of shared mode state");
+   }
 #endif
    expect(processIdentityOpens==processIdentityCloses&&processIdentityUnexpected==0,"finite frontend diagnostic returns all actual process leases");
    expect(dispatchHttpOpen-httpBefore==dispatchHttpClose-closedBefore,"finite frontend diagnostic returns all actual HTTP/socket handles");
@@ -2054,6 +2094,7 @@ int main(int argc,char** argv) {try {
 #endif
  }
  if(argc==4&&std::string(argv[1])=="--main-shared-identity-only"&&std::string(argv[2])=="--case"&&std::string(argv[3])=="discovery-cancel"){mainSharedIdentityFixture(true,"discovery-cancel");return 0;}
+ if(argc==4&&std::string(argv[1])=="--main-shared-identity-only"&&std::string(argv[2])=="--case"&&std::string(argv[3])=="mode-timeout-stage"){mainSharedIdentityFixture(true,"mode-timeout-stage");return 0;}
  if(argc==4&&std::string(argv[1])=="--main-shared-identity-only"&&std::string(argv[2])=="--case"&&std::string(argv[3])=="native-return"){mainSharedIdentityFixture(true,"native-return");return 0;}
  if(argc==4&&std::string(argv[1])=="--main-shared-identity-only"&&std::string(argv[2])=="--case"&&std::string(argv[3])=="mutation-policy"){mainSharedIdentityFixture(true,"mutation-policy");return 0;}
  if(argc==4&&std::string(argv[1])=="--main-shared-identity-only"&&std::string(argv[2])=="--case"&&std::string(argv[3])=="menu-mutation-fields"){mainSharedIdentityFixture(true,"menu-mutation-fields");return 0;}

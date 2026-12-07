@@ -129,23 +129,28 @@ function Check([string]$Name,[scriptblock]$Action) {
  Write-TaskPackageProgress 'case-enter' @{name=$Name;ordinal=$cases.Count+1}
  if($taskBudgetExhausted){$cases.Add([pscustomobject]@{name=$Name;pass=$false;executed=$false;status='NOT_RUN';error='DECKY_PACKAGE_TEST_RUN_BUDGET_EXHAUSTED'});Write-TaskPackageProgress 'case-not-run' $cases[$cases.Count-1];return}
  $caseStarted=$false
- try{[void](Get-TaskPackageRemaining);$caseStarted=$true; & $Action;$cases.Add([pscustomobject]@{name=$Name;pass=$true;executed=$true})}
+ try{[void](Get-TaskPackageRemaining);$caseStarted=$true; & $Action;[void](Get-TaskPackageRemaining);$cases.Add([pscustomobject]@{name=$Name;pass=$true;executed=$true})}
  catch{$cases.Add([pscustomobject]@{name=$Name;pass=$false;executed=$caseStarted;error=$_.Exception.Message;stack=$_.ScriptStackTrace;position=$_.InvocationInfo.PositionMessage})}
  Write-TaskPackageProgress 'case-complete' $cases[$cases.Count-1]
 }
+$taskUtf8NoBom=[Text.UTF8Encoding]::new($false)
 function Put([string]$Base,[string]$Name,[string]$Text) {
   $file=Join-Path $Base $Name.Replace('/','\')
   [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($file)) | Out-Null
-  [IO.File]::WriteAllText($file,$Text,(New-Object Text.UTF8Encoding($false)))
+  [IO.File]::WriteAllText($file,$Text,$taskUtf8NoBom)
   return $file
 }
 function Get-TaskTextHash([string]$Text) {
   $sha=[Security.Cryptography.SHA256]::Create();try{return ([BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($Text)))).Replace('-','').ToLowerInvariant()}finally{$sha.Dispose()}
 }
+function Get-TaskCommonFixturePayload([string]$Name) {
+  if($Name -ceq 'plugins/ymcc-sidebar/plugin.json'){return '{"name":"ymcc-sidebar"}'}
+  return ('inert-v330-'+$Name)
+}
 function Get-TaskCommonFixtureCacheKey([string]$LockText) {
   $parts=New-Object 'System.Collections.Generic.List[string]'
   foreach($name in @(Get-YmccDeckyFiles)){
-    $payload=if($name -ceq 'plugins/ymcc-sidebar/plugin.json'){'{"name":"ymcc-sidebar"}'}else{'inert-v330-'+$name}
+    $payload=Get-TaskCommonFixturePayload $name
     $parts.Add($name);$parts.Add(([Text.Encoding]::UTF8.GetByteCount($payload)).ToString([Globalization.CultureInfo]::InvariantCulture));$parts.Add($payload)
   }
   $parts.Add($LockText)
@@ -162,8 +167,7 @@ function New-Case([string]$Name) {
     $incoming=Join-Path $caseRoot 'incoming';$installed=Join-Path $caseRoot 'installed'
     [IO.Directory]::CreateDirectory($incoming) | Out-Null
     [IO.Directory]::CreateDirectory($installed) | Out-Null
-    foreach ($name in Get-YmccDeckyFiles) { Put $incoming $name ('inert-v330-'+$name) | Out-Null }
-    Put $incoming 'plugins/ymcc-sidebar/plugin.json' '{"name":"ymcc-sidebar"}' | Out-Null
+    foreach ($name in Get-YmccDeckyFiles) { Put $incoming $name (Get-TaskCommonFixturePayload $name) | Out-Null }
     $lock=[ordered]@{schemaVersion=1;repository='SteamDeckHomebrew/decky-loader';origin='official-release';byteIdentical=$true;loaderPatches=0;version='v3.3.0';asset=@{sha256=(Get-YmccDeckyHash (Join-Path $incoming 'PluginLoader_noconsole.exe'));size=([IO.FileInfo](Join-Path $incoming 'PluginLoader_noconsole.exe')).Length}}
     $lockText=$lock | ConvertTo-Json -Depth 8 -Compress
     $lockFile=Put $caseRoot 'inert-lock.json' $lockText
@@ -551,7 +555,7 @@ Check 'native updater includes production transaction and excludes generic merge
   $ordinaryRestore=Get-TaskNativeUpdaterLine $native 'try { Restore-OrdinaryFiles }'
   Need ($manifest.Index -lt $ordinary.Index) 'Decky manifest validation no longer precedes ordinary writes'
   Need ($plan.Index -lt $install.Index -and $install.Index -lt $start.Index) 'Decky plan/install/start order changed'
-  $guard='f << "  if ($rollbackChildExitConfirmed -and !$updateCommitted) {\n";'
+  $guard='f << "  if ($rollbackChildExitConfirmed -and !$updateCommitted -and !$script:ymccInstallIssues[''parent-exit'']) {\n";'
   $gate=$native.LastIndexOf($guard,$deckyRestore.Index,[StringComparison]::Ordinal)
   $end=$native.IndexOf('f << "  }\n";',$deckyRestore.Index,[StringComparison]::Ordinal)
   Need ($gate -gt $start.Index -and $end -gt $ordinaryRestore.Index -and $deckyRestore.Index -lt $ordinaryRestore.Index) 'Decky and ordinary rollback no longer share the post-exit uncommitted guard'
@@ -574,7 +578,7 @@ Check 'native updater includes production transaction and excludes generic merge
   $tokens=$null;$errors=$null
   $ast=[Management.Automation.Language.Parser]::ParseInput($recoveryBody,[ref]$tokens,[ref]$errors)
   Need ($errors.Count -eq 0) 'Embedded ordinary rollback source does not parse'
-  foreach($name in @('Add-YmccInstallIssue','Clear-YmccManagedReadOnly','Copy-YmccManagedFile','Copy-YmccManagedTree','Restore-OrdinaryFiles')){
+  foreach($name in @('Add-YmccInstallIssue','Clear-YmccManagedReadOnly','Get-YmccOrdinaryFileHash','Test-YmccUpdaterUserSettingsTarget','Copy-YmccManagedFile','Copy-YmccManagedTree','Restore-OrdinaryFiles')){
     $functions=@($ast.EndBlock.Statements | Where-Object { $_ -is [Management.Automation.Language.FunctionDefinitionAst] -and $_.Name -ceq $name })
     Need ($functions.Count -eq 1) ('Embedded ordinary consumer function count changed: '+$name)
     . ([scriptblock]::Create($functions[0].Extent.Text))
@@ -624,6 +628,7 @@ function Initialize-ReceiptStorm($Case,[string]$ManifestJson) {
     Need ($ManifestJson -ceq $script:taskReceiptStormPreimage.manifest) 'Receipt storm preimage manifest changed'
     Need (@([IO.Directory]::EnumerateFileSystemEntries($Case.target)).Count -eq 0) 'Receipt storm target is not fresh'
     foreach($row in $script:taskReceiptStormPreimage.files){
+      [void](Get-TaskPackageRemaining)
       $file=Resolve-YmccDeckyPath $Case.target $row.path
       [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($file))|Out-Null
       $stream=[IO.File]::Open($file,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
@@ -641,6 +646,7 @@ foreach($kind in @('empty','truncated','duplicate','escaped-duplicate','case-dup
   $c=New-Case 'storm-receipt'
   $good=$c.manifest|ConvertTo-Json -Depth 12 -Compress
   Initialize-ReceiptStorm $c $good
+  [void](Get-TaskPackageRemaining)
   $bad=$good
   switch($kind){
    'empty'{$bad=''}

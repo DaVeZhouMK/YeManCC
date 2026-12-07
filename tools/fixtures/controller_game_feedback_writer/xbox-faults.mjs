@@ -81,11 +81,21 @@ export const XBOX_NATIVE_FAULTS=Object.freeze([
  }
 ]);
 
+const steamCompatibility='(protocol_==2&&sample.compatibility==3)';
+const xboxCompatibility='(protocol_==3&&sample.compatibility==4)';
+export function xboxNativeFaultsForCurrent(receipt){return XBOX_NATIVE_FAULTS.map(f=>{
+ if(f.id!=='steam-compatibility-admitted-under-xbox'||!receipt.includes(xboxCompatibility))return f;
+ if(receipt.split(xboxCompatibility).length!==2)throw Error('CURRENT_XBOX_SOURCE_FAULT_ANCHOR_DRIFT:'+f.id);
+ return {...f,before:xboxCompatibility,after:'(protocol_==3)'};
+});}
 export function steamNativeFaultsForCurrent(main,receipt){return STEAM_NATIVE_FAULTS.map(f=>{
  const text=f.kind==='source'?main:receipt;if(text.split(f.before).length===2)return f;
  let before=f.before,after=f.after;
  if(f.kind==='source'){before=before.replace('token<=2','token<=3');after=after.replace('token<=2','token<=3');}
- else if(f.id==='cross-profile-compatibility-admitted')before=before.replace('||(protocol_==2&&sample.compatibility!=3))','||(protocol_==2&&sample.compatibility!=3)||(protocol_==3&&sample.compatibility!=4))');
+ else if(f.id==='cross-profile-compatibility-admitted'){
+  if(receipt.includes(steamCompatibility)){before=steamCompatibility;after='(protocol_==2)';}
+  else before=before.replace('||(protocol_==2&&sample.compatibility!=3))','||(protocol_==2&&sample.compatibility!=3)||(protocol_==3&&sample.compatibility!=4))');
+ }
  else if(f.id==='steam-compatibility-rejected-before-consumer'){before=before.replace('words[4]!=3)','words[4]!=3&&words[4]!=4)');after=after.replace('words[4]!=2)','words[4]!=2&&words[4]!=4)');}
  if(text.split(before).length!==2)throw Error('CURRENT_STEAM_SOURCE_FAULT_ANCHOR_DRIFT:'+f.id);
  return {...f,before,after,currentThreeTargetSourceAnchor:true};
@@ -96,11 +106,11 @@ export function inspectXboxIntegration(repo){
  ['InputHost/HostGameOutputObservation.cs','motors = new(data[1], data[3], 4);'],
  ['InputHost/HostGameOutputObservation.cs','if ((flags & 0x02) == 0) return Result.NoMotorUpdate;'],
  ['InputHost/HostGameOutputObservation.cs','if ((flags & ~0x03) != 0) return Result.Malformed;'],
- ['native/game_feedback_receipt.h','(protocol_==3&&sample.compatibility!=4)'],
+ ['native/game_feedback_receipt.h',xboxCompatibility,'(protocol_==3&&sample.compatibility!=4)'],
  ['capabilities/HcControllerFeedbackCapabilityCatalog.generated.h','xbox-elite-v2-xinput-classic-v1'],
  ['capabilities/HcControllerGameFeedbackCapabilityCatalog.generated.cs','"xbox-elite-v2" => (ushort)3']
  ];
- const checks=specs.map(([relative,anchor])=>{const p=path.join(repo,relative),exists=fs.existsSync(p),bytes=exists?fs.readFileSync(p):null;return{relative,exists,sha256:bytes?crypto.createHash('sha256').update(bytes).digest('hex'):null,anchor,matched:bytes?bytes.toString('utf8').includes(anchor):false};});
+ const checks=specs.map(([relative,anchor,legacyAnchor])=>{const p=path.join(repo,relative),exists=fs.existsSync(p),bytes=exists?fs.readFileSync(p):null,text=bytes?.toString('utf8');const matchedAnchor=text?.includes(anchor)?anchor:legacyAnchor&&text?.includes(legacyAnchor)?legacyAnchor:null;return{relative,exists,sha256:bytes?crypto.createHash('sha256').update(bytes).digest('hex'):null,anchor:matchedAnchor??anchor,matched:matchedAnchor!==null};});
  const relative='capabilities/CONTROLLER-XBOX-XINPUT-RUMBLE-RECEIPT.json',p=path.join(repo,relative),exists=fs.existsSync(p);let v=null;if(exists)try{v=JSON.parse(fs.readFileSync(p,'utf8').replace(/^\uFEFF/,''));}catch{}
  checks.push({relative,exists,sha256:exists?crypto.createHash('sha256').update(fs.readFileSync(p)).digest('hex'):null,matched:v?.protocolToken===3&&v?.compatibilityToken===4&&v?.physicalAcceptance===false});
  const ready=checks.every(c=>c.matched);return{status:ready?'CURRENT_G_D12_SOURCE_PRESENT':'WAITING_FOR_CURRENT_G_D12_SOURCE_INTEGRATION',ready,checks,productCandidateInjected:false,wholeFileIdentityExemptions:false};

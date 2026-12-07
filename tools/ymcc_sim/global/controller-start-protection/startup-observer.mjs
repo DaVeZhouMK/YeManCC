@@ -2,6 +2,14 @@ import fs from 'node:fs';import path from 'node:path';import crypto from 'node:c
 import {calibrationToolchainPreamble} from '../../../fixtures/hc_reviewed_calibration/toolchain.mjs';
 import {artifacts,compilerEnvironment} from './adapter.mjs';
 
+export function startupStageBudget(cap,inherited=process.env.YMCC_SIM_CASE_DEADLINE_EPOCH_MS,now=Date.now()){
+ if(inherited===undefined)return cap;
+ const deadline=Number(inherited);
+ if(!/^[1-9]\d*$/.test(inherited)||!Number.isSafeInteger(deadline))throw Error('START_PROTECTION_PARENT_DEADLINE_INVALID');
+ if(deadline<=now)throw Error('START_PROTECTION_PARENT_DEADLINE_EXHAUSTED');
+ return Math.min(cap,deadline-now);
+}
+
 // Share setup only inside one producer invocation. Each variant still builds its own EXE.
 export function prepareStartupCompiler(out){
  const vcvars='C:/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools/VC/Auxiliary/Build/vcvars64.bat';
@@ -10,10 +18,11 @@ export function prepareStartupCompiler(out){
  if(/["%\r\n]/.test(recipe))throw Error('START_PROTECTION_UNSUPPORTED_SETUP_PATH');
  fs.writeFileSync(recipe,calibrationToolchainPreamble(vcvars)+compilerEnvironment+'set\r\nexit /b %errorlevel%\r\n',{flag:'wx'});
  const start=performance.now();
- const setup=spawnSync(cmd,['/d','/u','/c',recipe],{cwd:out,windowsHide:true,encoding:'utf16le',timeout:45000});
+ const setupTimeout=startupStageBudget(45000);
+ const setup=spawnSync(cmd,['/d','/u','/c',recipe],{cwd:out,windowsHide:true,encoding:'utf16le',timeout:setupTimeout});
  const setupMs=performance.now()-start;
  // The snapshot may contain inherited local settings. Never persist or print it.
- const evidence={initializations:1,setupMs,exitCode:setup.status,signal:setup.signal,error:setup.error?.code??null};
+ const evidence={initializations:1,setupMs,timeoutMs:setupTimeout,exitCode:setup.status,signal:setup.signal,error:setup.error?.code??null};
  fs.writeFileSync(path.join(out,'compiler-environment-process.json'),JSON.stringify(evidence,null,2),{flag:'wx'});
  if(setup.status!==0||setup.error||setup.signal)throw Error('START_PROTECTION_TOOL_SETUP_FAILED');
  const env=Object.create(null),keys=new Set();
@@ -38,9 +47,10 @@ export function prepareStartupCompiler(out){
    ...(configuration==='Release'?['/O2','/DNDEBUG']:['/Od','/RTC1','/Zi']),source,'/Fe'+exe,'/Fo'+path.join(dir,stem+'.obj'),'/Fd'+path.join(dir,stem+'.pdb')];
   summary.compilerInvocations++;
   const began=performance.now();
-  const process=spawnSync(compiler,args,{cwd:dir,env,windowsHide:true,encoding:'utf8',timeout:45000});
+  const timeoutMs=startupStageBudget(45000);
+  const process=spawnSync(compiler,args,{cwd:dir,env,windowsHide:true,encoding:'utf8',timeout:timeoutMs});
   const buildMs=performance.now()-began;
-  fs.writeFileSync(path.join(dir,'build-command.json'),JSON.stringify({compiler,args,elapsedMs:buildMs,timeoutMs:45000,exitCode:process.status,signal:process.signal,error:process.error?.code??null},null,2),{flag:'wx'});
+  fs.writeFileSync(path.join(dir,'build-command.json'),JSON.stringify({compiler,args,elapsedMs:buildMs,timeoutMs,exitCode:process.status,signal:process.signal,error:process.error?.code??null},null,2),{flag:'wx'});
   fs.writeFileSync(path.join(dir,'build.log'),(process.stdout??'')+(process.stderr??''),{flag:'wx'});
   return {process,buildMs};
  }};
@@ -73,7 +83,7 @@ export function runStartupObserver(repo,out,compiler){
   if(built.status!==0||built.error||built.signal)throw Error('STARTUP_COMPILE_FAILED:'+dir+':'+(built.error??built.signal??built.status));
   const negative=Boolean(row.expected),args=negative?[row.name]:[];
   const runStart=performance.now();
-  const run=spawnSync(exe,args,{cwd:dir,windowsHide:true,encoding:'utf8',timeout:10000});
+  const run=spawnSync(exe,args,{cwd:dir,windowsHide:true,encoding:'utf8',timeout:startupStageBudget(10000)});
   const runMs=performance.now()-runStart,stdout=run.stdout??'',stderr=run.stderr??'';
   fs.writeFileSync(path.join(dir,'result.log'),stdout+stderr);
   const outLines=stdout.trimEnd().split(/\r?\n/),errLines=stderr.trimEnd().split(/\r?\n/);
@@ -85,6 +95,7 @@ export function runStartupObserver(repo,out,compiler){
   results.push({configuration,name:row.name,passed:ok,exitCode:run.status,expectedNegative:negative,expected:row.expected??null,
     selected:args[0]??null,checks:count?+count[1]:null,failureNames:errLines.filter(x=>x.startsWith('FAIL: ')).map(x=>x.slice(6)),
     buildMs,runMs,sourceSha256:hash(fs.readFileSync(cpp)),exeSha256:hash(fs.readFileSync(exe))});
+  if(!ok)return results;
  }
  return results;
 }

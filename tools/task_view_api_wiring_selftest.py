@@ -39,6 +39,12 @@ def main():
           'shell.taskView pool rejection':span(dispatch,rejection),
           'shell.taskView worker registration':span(source,worker)+');'}
  ipc=ipc_blocks(text)
+ def handover_case(source):
+  label='    case WM_TASK_VIEW_HANDOVER:\n'
+  assert source.count(label)==1,'expected one WndProc handover case'
+  start=source.index(label)
+  return source[start:source.index('\n    case ',start)]
+ handover=handover_case(text)
  assert not any(name in text for name in ['TaskViewKeyboardOps','g_taskViewKeyboardFallback','#include "task_view_keyboard_fallback.h"','#include "task_view_keyboard_windows.h"'])
  assert not any(name in '\n'.join(blocks.values()) for name in ['SendInput','GetAsyncKeyState','ymcc::taskView::keyboard::'])
  receipt_header=(REPO/'native/task_view_foreground_grant.h').read_bytes();rt=receipt_header.decode('utf-8-sig');receipt_types=rt[rt.index('enum class DeliveryStage'):rt.index('// YMCC') ]
@@ -46,7 +52,6 @@ def main():
  handover_types=text[text.index('struct TaskViewHandoverReceipt {'):text.index('static std::atomic<std::shared_ptr<const TaskViewHandoverReceipt>>')]
  for sig in ['static void focusClearSession(', 'static bool focusPrepareSummonSession(']:
   assert 'taskViewInvalidateHandover();' in extract(text,sig),sig+' must cancel old request context'
- assert 'case WM_TASK_VIEW_HANDOVER:' in text and 'taskViewConsumeHandover(static_cast<std::uint64_t>(w))' in text,'posted minimize must consume exact receipt'
  fixture=r"""
 #define NOMINMAX
 #include <windows.h>
@@ -63,6 +68,7 @@ def main():
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <unordered_set>
 #include <vector>
 #include "json.hpp"
@@ -195,6 +201,33 @@ static auto taskViewWaitForPriorFocus(ULONGLONG deadline,ULONGLONG power,std::ui
 static void taskViewRememberHandover(const json& args,ULONGLONG deadline,ULONGLONG power,std::uint64_t token,std::uint64_t invocation){
  taskViewRememberHandover(args,deadline,power,token,invocation,0);
 }
+static bool fixtureOverlayActive=false;
+static unsigned fixtureHideCalls=0,fixtureMinimizeCalls=0;
+static struct {
+ bool active() const {
+   fake::check(!g_taskViewHandoverReceipt.load()&&g_taskViewFocusToken==0,"overlay checked before receipt consumption");
+   return fixtureOverlayActive;
+ }
+} g_gameOverlay;
+static void hideWindowAnimated(HWND h,bool preserveRestoreIntent,const char* entrypoint){
+ fake::check(h==g_hwnd&&!preserveRestoreIntent&&std::string_view(entrypoint)=="ipc.window.minimize","wrong explicit hide port arguments");
+ ++fixtureHideCalls;
+}
+static LRESULT fixtureSendMessage(HWND h,UINT message,WPARAM w,LPARAM l){
+ fake::check(h==g_hwnd&&message==WM_SYSCOMMAND&&w==SC_MINIMIZE&&l==0,"ordinary minimize no longer uses the original message");
+ fake::check(!g_taskViewHandoverReceipt.load()&&g_taskViewFocusToken==0,"ordinary minimize preceded receipt consumption");
+ ++fixtureMinimizeCalls;
+ return 0;
+}
+#define SendMessageW fixtureSendMessage
+static LRESULT fixtureTaskViewHandover(WPARAM w){
+ const auto h=g_hwnd;
+ switch(WM_TASK_VIEW_HANDOVER){
+__HANDOVER_CASE__
+ default:throw std::logic_error("missing handover case");
+ }
+}
+#undef SendMessageW
 int main(){try{
  using namespace ymcc::taskView;using fake::check;
  for(int mode:{-1,0,1,2}){g_asyncMode=mode;check(ipc_cmd_async("shell.taskView"),"target must stay off UI in every async mode");check(!ipc_cmd_async("window.minimize"),"window control affinity changed");check(ipc_cmd_async("shell.run")==bool(mode>0),"unrelated shell async rule changed");}
@@ -285,6 +318,18 @@ int main(){try{
  const auto handoverArgs=json{{"diagnosticAction","game-recognition-switch-program"},{"diagnosticActionId","switch-program:fixture"}};
  const auto prepareHandover=[&]{fake::powerReady=true;g_exitRequested=false;g_taskViewFocusToken=81;g_taskViewFocusSession=g_focusSessionSequence=7;g_taskViewFocusUntil=fake::tick+2000;taskViewCapturePower(g_taskViewFocusPower);taskViewRememberHandover(handoverArgs,fake::tick+500,1,81,g_taskViewHandoverSerial.fetch_add(1)+1,fixtureSuspendSerial);return g_taskViewHandoverReceipt.load();};
  auto receipt=prepareHandover();check(receipt&&taskViewHandoverCurrent(receipt),"current accepted action lost handover");check(taskViewQueueHandover(handoverArgs)&&fake::postedSerial==receipt->serial,"accepted minimize did not post exact serial");check(taskViewConsumeHandover(receipt->serial),"current posted handover rejected");check(!taskViewConsumeHandover(receipt->serial)&&g_taskViewFocusToken==0,"handover was not one-use");
+ fixtureOverlayActive=true;
+ receipt=prepareHandover();check(receipt&&taskViewQueueHandover(handoverArgs),"overlay handover did not post");
+ fixtureTaskViewHandover(fake::postedSerial+1);
+ check(fixtureHideCalls==0&&fixtureMinimizeCalls==0&&g_taskViewHandoverReceipt.load()==receipt,"wrong serial triggered dismissal or spent the receipt");
+ fixtureTaskViewHandover(fake::postedSerial);
+ check(fixtureHideCalls==1&&fixtureMinimizeCalls==0,"active overlay must take explicit hide, not native minimize");
+ fixtureTaskViewHandover(fake::postedSerial);
+ check(fixtureHideCalls==1&&fixtureMinimizeCalls==0,"replayed handover acted again");
+ receipt=prepareHandover();check(receipt&&taskViewQueueHandover(handoverArgs),"second handover did not post");
+ fixtureOverlayActive=false; // Retired after posting; route using the live UI state.
+ fixtureTaskViewHandover(fake::postedSerial);
+ check(fixtureHideCalls==1&&fixtureMinimizeCalls==1,"no active overlay must keep native minimize");
  for(int boundary:{0,1,2,3,4}){receipt=prepareHandover();const auto tick=fake::tick;if(boundary==0)fake::powerReady=false;if(boundary==1)g_taskViewFocusToken=82;if(boundary==2)++g_focusSessionSequence;if(boundary==3)fake::tick=receipt->expires;if(boundary==4)g_exitRequested=true;const auto posts=fake::posts;check(!taskViewQueueHandover(handoverArgs)&&fake::posts==posts,"stale handover was posted");check(!taskViewConsumeHandover(receipt->serial),"queued stale handover consumed new UI");fake::tick=tick;}
  receipt=prepareHandover();auto otherArgs=handoverArgs;otherArgs["diagnosticActionId"]="switch-program:new";check(!taskViewQueueHandover(otherArgs),"another action stole accepted receipt");check(!taskViewConsumeHandover(receipt->serial+1)&&g_taskViewHandoverReceipt.load()==receipt,"forged serial consumed receipt");taskViewRememberHandover(otherArgs,fake::tick+500,1,81,g_taskViewHandoverSerial.fetch_add(1)+1);const auto newer=g_taskViewHandoverReceipt.load();check(newer->serial!=receipt->serial&&!taskViewConsumeHandover(receipt->serial),"old queued message consumed newer receipt");check(!taskViewQueueHandover(handoverArgs)&&taskViewQueueHandover(otherArgs),"old action matched new return receipt");check(taskViewConsumeHandover(newer->serial),"new accepted action failed consumption");
  receipt=prepareHandover();const auto oldInvocation=receipt->serial;const auto laterInvocation=g_taskViewHandoverSerial.fetch_add(1)+1;taskViewRememberHandover(otherArgs,fake::tick+500,1,81,laterInvocation);const auto later=g_taskViewHandoverReceipt.load();taskViewRememberHandover(handoverArgs,fake::tick+500,1,81,oldInvocation);check(g_taskViewHandoverReceipt.load()==later&&!taskViewQueueHandover(handoverArgs),"late native completion replaced newer accepted action");
@@ -309,6 +354,10 @@ int main(){try{
        "the original handover can complete once when the same public scope is readmitted");
  receipt=prepareHandover();check(receipt&&taskViewQueueHandover(handoverArgs),"new current Task View did not post a handover");
  const auto stalePower=g_taskViewFocusPower;++fixtureSuspendSerial;
+ fixtureOverlayActive=true;
+ fixtureTaskViewHandover(fake::postedSerial);
+ check(fixtureHideCalls==1&&fixtureMinimizeCalls==1,"stale-power handover reached a window action");
+ fixtureOverlayActive=false;
  check(!taskViewFocusHandoffPaused()&&!taskViewConsumeHandover(receipt->serial),"posted stale handover minimized after same-generation sleep");
  ymcc::sleeppower::SharedPowerV1 ready;check(taskViewCapturePower(ready)&&taskViewSharedPowerChanged(ready)&&!g_taskViewHandoverReceipt.load()&&g_taskViewFocusToken==0,"coalesced Ready did not clean retired Task View token and receipt");
  const auto freshReceipt=prepareHandover();
@@ -350,9 +399,9 @@ int main(){try{
  check(!g_taskViewHandoverReceipt.beforePublish&&!g_taskViewHandoverReceipt.load(),"late receipt publication left ownership after public retirement");
  fake::powerReady=true;g_exitRequested=false;g_taskViewFocusToken=0;
  check(fake::inputCalls==0&&fake::keyReads==0,"producer performed keyboard operations");
- std::cout<<json{{"pass",true},{"checks",fake::checks},{"realOSInput",false},{"realProcessOperations",false},{"scope","actual producer/queue-budget/async code with fake dispatcher and OS; not dispatcher or COM acceptance"}}.dump()<<'\n';return 0;
+ std::cout<<json{{"pass",true},{"checks",fake::checks},{"realOSInput",false},{"realProcessOperations",false},{"scope","actual producer/queue-budget/async/handover routing with fake dispatcher and OS; not dispatcher or COM acceptance"}}.dump()<<'\n';return 0;
  }catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}}
-""".replace('__HANDOVER_TYPES__',handover_types).replace('__RECEIPT__',receipt_types).replace('__STATUS__',status).replace('__FUNCTIONS__','\n\n'.join(blocks.values())).replace('__IPC_ADMISSION__',ipc['shell.taskView UI admission']).replace('__IPC_REJECTION__',ipc['shell.taskView pool rejection']).replace('__IPC_WORKER__',ipc['shell.taskView worker registration'])
+""".replace('__HANDOVER_TYPES__',handover_types).replace('__RECEIPT__',receipt_types).replace('__STATUS__',status).replace('__FUNCTIONS__','\n\n'.join(blocks.values())).replace('__HANDOVER_CASE__',handover).replace('__IPC_ADMISSION__',ipc['shell.taskView UI admission']).replace('__IPC_REJECTION__',ipc['shell.taskView pool rejection']).replace('__IPC_WORKER__',ipc['shell.taskView worker registration'])
  sdk=Path('C:/Program Files (x86)/Windows Kits/10')
  versions=sorted((sdk/'Include').iterdir(),key=lambda x:tuple(int(v) for v in x.name.split('.')),reverse=True)
  sdk_version=next((v.name for v in versions if all((sdk/sub/v.name/part/file).exists() for sub,part,file in [('Include','um','Windows.h'),('Include','ucrt','crtdbg.h'),('Lib','um/x64','kernel32.lib'),('Lib','ucrt/x64','ucrt.lib')])),None)
@@ -370,7 +419,7 @@ int main(){try{
   imports=(run/(profile+'-imports.txt')).read_text(encoding='utf-8',errors='replace').lower();assert all(k not in imports for k in ['user32.dll','ole32.dll','shell32.dll','createprocessw','sendinput'])
   p=subprocess.run([str(run/(profile+'.exe'))],cwd=run,capture_output=True,encoding='utf-8',errors='replace',timeout=30);(run/(profile+'-result.json')).write_text(p.stdout,encoding='utf-8');(run/(profile+'-stderr.txt')).write_text(p.stderr,encoding='utf-8');assert p.returncode==0,p.stderr;result=json.loads(p.stdout);assert result['pass'];profiles.append({'profile':profile,**result})
  current=(REPO/'native/main.cpp').read_text(encoding='utf-8-sig');assert all(extract(current,sig)==body for sig,body in blocks.items());assert (REPO/'native/task_view_dispatch.h').read_bytes()==header;assert (REPO/'native/task_view_foreground_grant.h').read_bytes()==receipt_header
- assert ipc_blocks(current)==ipc and all((REPO/'native'/name).read_bytes()==data for name,data in sleep_headers.items())
- result={'pass':True,'profiles':profiles,'run':str(run),'functionHashes':{sig:sha(body.encode()) for sig,body in {**blocks,**ipc}.items()},'dispatcherHeaderSha256':sha(header),'receiptHeaderSha256':sha(receipt_header),'inputPins':{name:sha(data) for name,data in sleep_headers.items()},'realInputOrProductExecuted':False}
+ assert handover_case(current)==handover and ipc_blocks(current)==ipc and all((REPO/'native'/name).read_bytes()==data for name,data in sleep_headers.items())
+ result={'pass':True,'profiles':profiles,'run':str(run),'functionHashes':{sig:sha(body.encode()) for sig,body in {**blocks,**ipc,'WM_TASK_VIEW_HANDOVER':handover}.items()},'dispatcherHeaderSha256':sha(header),'receiptHeaderSha256':sha(receipt_header),'inputPins':{name:sha(data) for name,data in sleep_headers.items()},'realInputOrProductExecuted':False}
  (run/'result.json').write_text(json.dumps(result,ensure_ascii=False,indent=2)+'\n',encoding='utf-8');(output/'latest.json').write_text(json.dumps(result,ensure_ascii=False,indent=2)+'\n',encoding='utf-8');print(json.dumps(result,ensure_ascii=False))
 if __name__=='__main__':main()

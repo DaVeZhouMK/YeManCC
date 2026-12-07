@@ -1,6 +1,8 @@
 // Retired light isolation: actual source consumers with inert OS/UI ports.
 #include "sleep_power_state.h"
 #include "sleep_power_observation.h"
+#include <optional>
+[[maybe_unused]] static std::uint64_t desktopMouseSummonBoundary() noexcept {return 1;}
 #ifndef FOCUS_CONTROLLER_DIAGNOSTIC
 #define FOCUS_CONTROLLER_DIAGNOSTIC 0
 #endif
@@ -331,7 +333,7 @@ static FocusSessionState g_focusSession;
 static FocusTargetSnapshot g_pendingSummonTarget;
 static unsigned long long g_focusSessionSequence=0;
 static std::atomic<unsigned long long> g_summonGeneration{0},g_summonRegistrationGeneration{0};
-static std::atomic<bool> g_focusIsolationPrepared{false},g_focusIsolationGameOpen{false},g_keyboardModifierEventGate{false},g_fullHeight{false};
+static std::atomic<bool> g_focusIsolationPrepared{false},g_focusIsolationGameOpen{false},g_focusIsolationNonSteamFse{false},g_keyboardModifierEventGate{false},g_fullHeight{false};
 static std::pair<std::uint64_t,std::uint64_t> g_focusIsolationPowerPeriod;
 static unsigned long long currentPowerGeneration(){return 1;}
 static std::atomic<std::uint64_t> g_sharedPowerSuspendSerial{0};
@@ -344,7 +346,7 @@ static ymcc::idle::Accumulator g_inputIdleActivity;
 namespace ymcc::idle::detail {struct AccumulatorTestAccess {
 static void lock(Accumulator& a){a.mx_.lock();}static void unlock(Accumulator& a){a.mx_.unlock();}
 };}
-static bool focusPrepareSummonSession();
+static bool focusPrepareSummonSession(std::uint64_t* mouseSummonTicket,std::optional<bool> outsideSteamFse);
 static void appendNativeLifecycleLog(const char*,const json& value){fake::controls.push_back("lifecycle-log");fake::error=999;fake::lifecycleRows.push_back(value);}
 static void appendDomainLog(const char* domain,const char* event,const json& row){if(std::string(event)!="focus-shortcut-input")throw std::runtime_error("wrong event");fake::error=123;if(fake::throwSink)throw std::runtime_error("fake sink failure");fake::domains.emplace_back(domain);fake::rows.push_back(row);}
 static void controllerIsolationSummonEvidence(const char*,unsigned long long,bool) noexcept {}
@@ -354,7 +356,7 @@ static void focusLightHandoffCancel(){++fake::handoffCancels;}
 static void focusReleaseOwnedTopmost(){++fake::topmostReleases;}
 static FocusTargetSnapshot focusCaptureTarget(HWND h){FocusTargetSnapshot t;t.hwnd=h;t.valid=true;return t;}
 static void focusBeginReturnToPreviousWindow(ULONGLONG){fake::controls.push_back("return-request");fake::foregroundPid=444;fake::error=333;}
-static void bringToFront(HWND,bool){fake::controls.push_back("bringToFront");if(fake::integrated)fake::check(focusPrepareSummonSession(),"ordinary focus preparation failed");if(fake::onBring)fake::onBring();fake::foregroundPid=9848;fake::error=444;}
+static void bringToFront(HWND,bool,std::optional<bool> outsideSteamFse=std::nullopt){fake::controls.push_back("bringToFront");if(fake::integrated)fake::check(focusPrepareSummonSession(nullptr,outsideSteamFse),"ordinary focus preparation failed");if(fake::onBring)fake::onBring();fake::foregroundPid=9848;fake::error=444;}
 static json nativeSummonCandidateSnapshot(const FocusTargetSnapshot& t,unsigned long long){return {{"valid",t.valid}};}
 static void ipc_emit(const char* name,const json& value){fake::controls.push_back("ipc_emit");fake::events.emplace_back(name,value);fake::error=555;}
 static void queueSummonGameRegistration(const FocusTargetSnapshot&,unsigned long long){++fake::registrationCalls;fake::controls.push_back("queue-registration");fake::error=666;}
@@ -561,6 +563,8 @@ struct OrdinaryOverlayPort {
 static OrdinaryOverlayPort g_gameOverlay;
 enum class GameOverlayAttempt {Ordinary,Begun,Refused};
 static GameOverlayAttempt gameOverlayTryBegin(const FocusTargetSnapshot&,bool){return GameOverlayAttempt::Ordinary;}
+static GameOverlayAttempt gameOverlayTryBegin(const FocusTargetSnapshot& target,bool maximize,bool& rogFse){rogFse=false;return gameOverlayTryBegin(target,maximize);}
+static bool focusSummonExcludesSteamLight(const FocusTargetSnapshot&,bool){return false;}
 static bool shortcutSummonRenderBusy(){return false;}
 static bool shortcutSummonWaitForRender(const FocusTargetSnapshot&,bool){return false;}
 static void shortcutSummonClearRenderWait(){}
@@ -590,7 +594,7 @@ static UINT keyboardSelfSendWithEvidence(ymcc::keyboardEvents::SourceId,UINT cou
 static std::atomic<unsigned long long>g_summonGeneration{0};
 static std::atomic<unsigned long long>g_summonRegistrationGeneration{0},g_gameRulesEpoch{1},g_inputHostEpochMirror{2},g_msiMainSourceRevision{3};
 static std::atomic<ULONGLONG>g_focusLightProofNotBefore{0};
-static std::atomic<bool>g_focusIsolationPrepared{false},g_focusIsolationGameOpen{false};
+static std::atomic<bool>g_focusIsolationPrepared{false},g_focusIsolationGameOpen{false},g_focusIsolationNonSteamFse{false};
 static std::atomic<unsigned>g_xinputTopologyEpoch{4};
 static std::atomic<bool>g_exitRequested{false};
 static std::atomic<bool>& g_controllerFrontendIsolationEnabled=fake::isolationSettingsOn;
@@ -646,7 +650,7 @@ static std::atomic<std::uint64_t>g_focusShortcutEvidenceFailures{0};
 static FocusTargetSnapshot g_pendingSummonTarget;
 static ymcc::idle::Accumulator g_inputIdleActivity;
 static void actualFocusBeginReturnToPreviousWindow(ULONGLONG);
-static void actualBringToFront(HWND,bool);
+static void actualBringToFront(HWND,bool,std::optional<bool>);
 static void focusClearSession(bool retainFloatingPresentation=false);
 static bool focusLightIsolationCurrent();
 static bool focusLightMayRefocus(ULONGLONG);
@@ -669,7 +673,7 @@ static bool controllerFrontendIsolationSetting(const json& input){return input.v
 static void msiForegroundIsolationSetUiOwned(bool enabled){if(!enabled)++fake::nativeSettingDrops;}
 static bool poolSubmit(std::function<void()> job){if(fake::throwHandoffQueue)throw std::runtime_error("queue allocation");if(!fake::acceptHandoff)return false;fake::handoffJobs.push_back(std::move(job));return true;}
 static void focusBeginReturnToPreviousWindow(ULONGLONG now){fake::controls.push_back("return-request");if(fake::integrated)actualFocusBeginReturnToPreviousWindow(now);fake::foregroundPid=444;fake::error=333;}
-static void bringToFront(HWND hwnd,bool maximize){fake::controls.push_back("bringToFront");if(fake::integrated)actualBringToFront(hwnd,maximize);fake::foregroundPid=9848;fake::error=444;}
+static void bringToFront(HWND hwnd,bool maximize,std::optional<bool> outsideSteamFse=std::nullopt){fake::controls.push_back("bringToFront");if(fake::integrated)actualBringToFront(hwnd,maximize,outsideSteamFse);fake::foregroundPid=9848;fake::error=444;}
 static void ipc_emit(const char* name,const json& value){fake::controls.push_back("ipc_emit");fake::events.emplace_back(name,value);fake::error=555;}
 static void queueSummonGameRegistration(const FocusTargetSnapshot&,unsigned long long){++fake::registrationCalls;fake::controls.push_back("queue-registration");fake::error=666;}
 static void appendNativeLifecycleLog(const char*,const json& detail){fake::controls.push_back("lifecycle-log");fake::error=999;fake::lifecycleRows.push_back(detail);}
@@ -1027,17 +1031,17 @@ static void legacyCases(unsigned& scenarios,unsigned& comparisons){
   if(!enabled||!valid)fake::check(fake::reads==0&&fake::rows.empty(),"closed/invalid gate queried or logged keyboard");
   if(enabled&&valid&&failure)fake::check(g_focusShortcutEvidenceFailures==2,"snapshot/sink failures escaped or not retained");
  }
- run(false,true,false,true);fake::check(fake::rows.size()==4&&fake::reads==2,"show boundary count");
- fake::check(fake::rows[0]==fake::rows[1]&&fake::rows[2]==fake::rows[3]&&fake::domains==std::vector<std::string>{"focus","virtual","focus","virtual"},"boundary mirror differs");
- fake::check(fake::rows[0]["phase"]=="before-decision"&&fake::rows[2]["phase"]=="show-returned"&&fake::rows[0]["summonGeneration"]==fake::rows[2]["summonGeneration"],"phase/generation correlation lost");
- fake::check(fake::rows[0]["keyboardModifiers"]["foregroundPidBefore"]==444&&fake::rows[2]["keyboardModifiers"]["foregroundPidBefore"]==9848,"sampled foreground order lost");
+ run(false,true,false,true);fake::check(fake::rows.size()==2&&fake::reads==2,"show boundary count");
+ fake::check(fake::domains==std::vector<std::string>{"focus","focus"},"write each boundary once to the focus log");
+ fake::check(fake::rows[0]["phase"]=="before-decision"&&fake::rows[1]["phase"]=="show-returned"&&fake::rows[0]["summonGeneration"]==fake::rows[1]["summonGeneration"],"phase/generation correlation lost");
+ fake::check(fake::rows[0]["keyboardModifiers"]["foregroundPidBefore"]==444&&fake::rows[1]["keyboardModifiers"]["foregroundPidBefore"]==9848,"sampled foreground order lost");
  const auto pad=fake::rows[0]["physicalAtBoundary"];
  fake::check(pad["leftShoulderInLastSample"]==true&&pad["rightShoulderInLastSample"]==true&&pad["sampleAgeMs"]==100&&pad["sampleIsLatestLiveObservation"]==true,"physical shoulder/sample freshness missing");
  fake::check(fake::rows[0]["crossSourceAtomic"]==false&&fake::rows[0]["keyboardProducerIdentified"]==false&&fake::rows[0]["keyReleaseProven"]==false,"boundary evidence overclaim");
- run(false,true,true,true);fake::check(fake::rows[2]["phase"]=="return-requested","hide boundary mislabeled focus completion");
+ run(false,true,true,true);fake::check(fake::rows.size()==2&&fake::rows[1]["phase"]=="return-requested","hide boundary mislabeled focus completion");
  reset();g_keyboardModifierEventGate=true;ymcc::idle::detail::AccumulatorTestAccess::lock(g_inputIdleActivity);
  focusShortcutInputEvidence("test",5,false);ymcc::idle::detail::AccumulatorTestAccess::unlock(g_inputIdleActivity);
- fake::check(fake::rows.size()==2&&fake::rows[0]["physicalAtBoundary"]["captured"]==false,"contended capture was not unknown");
+ fake::check(fake::rows.size()==1&&fake::rows[0]["physicalAtBoundary"]["captured"]==false,"contended capture was not unknown");
  fake::check(fake::error==12345,"diagnostic standalone call changed LastError");
  auto after=g_inputIdleActivity.take(1100);fake::check(after.physical.samples==1,"boundary peek consumed idle evidence");
 }

@@ -245,6 +245,60 @@ export interface MonitorOutputPreferences {
   ymccTemplateResets?: Partial<Record<HudTemplateId, number>>;
   ymcc: HudAppearance & { fields: HudMetricToggles; dataPresetVersion: 1; dataPreset: HudDataPresetId; dataPresetFields: Record<HudDataPresetId, HudMetricToggles>; fieldGroup: string }; rtssScale: number; rtssTemplate: RtssMonitorTemplate;
 }
+export type MonitorHudChoiceKey = keyof Pick<HudAppearance,
+  'visibility' | 'crosshair' | 'layout' | 'font' | 'fpsFont' | 'underlayPreset'>;
+export type MonitorHudChoice = { [K in MonitorHudChoiceKey]-?: { key: K; value: NonNullable<HudAppearance[K]> } }[MonitorHudChoiceKey]
+  | { key: 'underlayImage'; from: string; value: string }
+  | { key: 'dataPreset'; from: HudDataPresetId; value: HudDataPresetId };
+
+export function monitorHudChoiceContext(prefs: MonitorOutputPreferences) {
+  const bank = prefs.ymccTemplate ?? 'A';
+  return `${prefs.output}:${bank}:${prefs.ymccTemplateRevision ?? 0}:${prefs.ymccTemplateResets?.[bank] ?? 0}`;
+}
+export function monitorEditorContext(value: MonitorOutputPreferences) {
+  return `${monitorHudChoiceContext(value)}:${value.ymccCarrier}`;
+}
+
+export class MonitorUnderlayChanged extends Error {
+  constructor(readonly image: string) { super('监控背景图片已更改，请重新选择'); }
+}
+
+export function applyMonitorHudChoice(current: MonitorOutputPreferences, context: string, choice: MonitorHudChoice) {
+  if (current.output !== 'ymcc' || monitorHudChoiceContext(current) !== context ||
+      (choice.key === 'underlayImage' && current.ymcc.underlayPreset !== 'custom')) {
+    throw Error('监控模板或图片模式已更改，请重新选择');
+  }
+  if (choice.key === 'underlayImage' && ((current.ymcc.underlayImage ?? '') !== choice.from || choice.value === choice.from)) {
+    throw new MonitorUnderlayChanged(current.ymcc.underlayImage ?? '');
+  }
+  if (choice.key === 'dataPreset') {
+    const {ymcc} = current;
+    if (ymcc.dataPreset !== choice.from || choice.value === choice.from || !HUD_DATA_PRESETS.some(p => p.value === choice.value)) {
+      throw Error('监控数据预设已更改，请重新选择');
+    }
+    return normalizeMonitorOutput({...current, ymcc: {...ymcc, dataPreset: choice.value,
+      fields: {...ymcc.dataPresetFields[choice.value]},
+      dataPresetFields: {...ymcc.dataPresetFields, [choice.from]: {...ymcc.fields}},
+    }});
+  }
+  const ymcc = { ...current.ymcc, [choice.key]: choice.value };
+  if (choice.key === 'underlayPreset') {
+    ymcc.underlay = choice.value === 'custom' && !ymcc.underlayImage ? 'none' : choice.value;
+  } else if (choice.key === 'underlayImage') {
+    ymcc.underlay = 'custom';
+  }
+  return normalizeMonitorOutput({ ...current, ymcc });
+}
+
+export function matchesMonitorHudChoice(prefs: MonitorOutputPreferences, context: string, choice: MonitorHudChoice,
+  requested?: MonitorOutputPreferences) {
+  return monitorHudChoiceContext(prefs) === context && prefs.ymcc[choice.key] === choice.value &&
+    (choice.key !== 'dataPreset' || !requested || HUD_METRICS.every(({id}) =>
+      prefs.ymcc.fields[id] === requested.ymcc.fields[id] &&
+      prefs.ymcc.dataPresetFields[choice.from][id] === requested.ymcc.dataPresetFields[choice.from][id])) &&
+    (choice.key !== 'underlayPreset' || prefs.ymcc.underlay === (choice.value === 'custom' && !prefs.ymcc.underlayImage ? 'none' : choice.value)) &&
+    (choice.key !== 'underlayImage' || prefs.ymcc.underlayPreset === 'custom' && prefs.ymcc.underlay === 'custom');
+}
 export type HudDisplayAppearance = Omit<MonitorOutputPreferences['ymcc'], 'dataPresetFields'>;
 export type HudDisplayPreferences = Omit<MonitorOutputPreferences, 'ymcc' | 'ymccTemplates' | 'ymccTemplateResets'> & { ymcc: HudDisplayAppearance };
 export interface HudData {
@@ -430,7 +484,7 @@ export function hudFromUniformSnapshot(snapshot: MonitorSnapshotView | null, now
   const values: HudData['values'] = {};
   const top = snapshot?.top, fps = snapshot?.fps;
   const topFresh = monitorHardwareFresh(top, now, snapshot?.hwDown);
-  const fpsFresh = fpsDisplayFresh(fps, now, snapshot?.hwDown === true);
+  const fpsFresh = fps?.fpsSource !== 'rtss' && fpsDisplayFresh(fps, now, snapshot?.hwDown === true);
   // Windows-backed per-processor data may remain fresh while HWiNFO is down.
   // Only the sole publisher can provide this timestamp; never stamp missing data now.
   const coreFresh = monitorCoreFresh(top, now, topFresh);
@@ -465,7 +519,7 @@ export function hudFromUniformSnapshot(snapshot: MonitorSnapshotView | null, now
     // compatibility path; selected hardware data never needs this lookup.
     if (!selectedGpu) values.gpuUsage = hasExplicitFpsMetadata(fps) ? null : validNumber(fps!.gpu);
   }
-  const frame = gameFpsFresh ? presentedFrameTime(fps) : null;
+  const frame = gameFpsFresh && fps?.frameTimeSource !== 'rtss-current-frame' ? presentedFrameTime(fps) : null;
   const frameFresh = !!frame && now >= frame.frameTimeTs && now < (frame.frameTimeValidUntil ?? frame.frameTimeTs + MONITOR_MISSING_GRACE_MS) &&
     frame.frameTimeTs <= (frame.frameTimeSource === 'rtss-current-frame' ? snapshot!.collectedAt : fps!.ts);
   values.frametime = frameFresh ? frame!.frametime : null;

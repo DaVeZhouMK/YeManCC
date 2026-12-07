@@ -11,6 +11,21 @@ constexpr NativeLane nativeLane(bool baseEvent, bool streamingRecord, bool detai
     return detailedEnabled ? NativeLane::detail : NativeLane::suppressed;
 }
 
+template<class Json>
+bool uiAdmissionDropIsDetail(const Json& row) {
+    const auto repeat = row.find("repeat"), marker = row.find("uiAdmissionDropLaneV1");
+    return marker == row.end() || !marker->is_number_integer() || *marker != 1 ||
+        repeat == row.end() || !repeat->is_boolean() || *repeat != false;
+}
+
+template<class Json>
+bool win5MenuSourceIsDetail(const Json& row) {
+    const auto admitted=row.find("admitted"), kind=row.find("portKind"), readOnly=row.find("readOnly");
+    return admitted!=row.end() && admitted->is_boolean() && *admitted==true &&
+        kind!=row.end() && kind->is_number_integer() && *kind==0 &&
+        readOnly!=row.end() && readOnly->is_boolean() && *readOnly==true;
+}
+
 // The timer may repeat only the edge that actually published its cached state.
 struct ControllerConnectionEdge {
     unsigned long long sequence=0,tick=0,power=0;
@@ -102,6 +117,18 @@ bool sleepDeviceTreeSample(const Json& details) {
         sleepDeviceTreeSample(7, user->template get<bool>(), age->template get<bool>());
 }
 
+template<class Json>
+bool sleepDeviceTreeIdleDefaultsV1(const Json& detail) {
+    if (!sleepDeviceTreeSample(detail) || detail.size() != 7) return false;
+    const auto hasBool = [&](const char* name, bool expected) {
+        const auto field = detail.find(name);
+        return field != detail.end() && field->is_boolean() && field->template get<bool>() == expected;
+    };
+    const auto age = detail.find("standbyAgeMs");
+    return age != detail.end() && age->is_number_integer() && *age == 0 &&
+        hasBool("guardEnabled", true) && hasBool("resleepEnabled", false) && hasBool("retryCandidate", true);
+}
+
 // Markers are explicit opt-ins, not mere file existence. No locale/config side effects.
 constexpr bool explicitLogFlag(std::string_view value) noexcept {
     const auto space = [](char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\v' || c == '\f'; };
@@ -117,6 +144,11 @@ constexpr bool explicitLogFlag(std::string_view value) noexcept {
     return true;
 }
 
+constexpr bool virtualPeriodicSample(std::string_view event) noexcept {
+    return event == "input-idle-window" || event == "input-capture-tick-cost" ||
+           event == "input-capture-ui-cost" || event == "system-xinput-heartbeat";
+}
+
 constexpr bool detailNeedsImmediateFlush(std::string_view event, bool explicitFailure) noexcept {
     return explicitFailure || event.find("fault") != std::string_view::npos ||
         event.find("fail") != std::string_view::npos || event.find("error") != std::string_view::npos ||
@@ -128,20 +160,34 @@ struct BusRateLogState {
     static constexpr unsigned maxComparableWindowMs=2000;
     struct Window {
         const char* interruption=nullptr;
-        bool firstInterrupted=false;
+        bool interruptionBoundary=false;
+        const char* previousInterruption=nullptr;
         unsigned long long startReadyPower=0;
         bool transition=false;
     };
     unsigned flags = 0;
     unsigned long long startReadyPower=0;
-    bool interrupted=false;
+private:
+    enum class Interruption { none, powerContextChanged, windowTooLong };
+    Interruption interruption_=Interruption::none;
+    static const char* describe(Interruption reason) noexcept {
+        switch(reason) {
+            case Interruption::powerContextChanged: return "power-context-changed";
+            case Interruption::windowTooLong: return "window-too-long";
+            default: return nullptr;
+        }
+    }
+public:
     void beginWindow(unsigned long long readyPower) noexcept {startReadyPower=readyPower;}
     Window closeWindow(unsigned long long elapsedMs,unsigned long long readyPower,unsigned next) noexcept {
-        const char* reason=!startReadyPower||startReadyPower!=readyPower ? "power-context-changed" :
-            elapsedMs>maxComparableWindowMs ? "window-too-long" : nullptr;
-        const Window result{reason,reason&&!interrupted,startReadyPower,!reason&&observe(next)};
+        const auto reason=!startReadyPower||startReadyPower!=readyPower ? Interruption::powerContextChanged :
+            elapsedMs>maxComparableWindowMs ? Interruption::windowTooLong : Interruption::none;
+        const bool interrupted=reason!=Interruption::none;
+        const bool boundary=interrupted&&reason!=interruption_;
+        const Window result{describe(reason),boundary,boundary?describe(interruption_):nullptr,
+            startReadyPower,!interrupted&&observe(next)};
         startReadyPower=readyPower;
-        interrupted=reason!=nullptr;
+        interruption_=reason;
         if(interrupted)flags=0;
         return result;
     }

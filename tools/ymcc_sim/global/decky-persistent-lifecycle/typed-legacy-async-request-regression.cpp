@@ -5,16 +5,82 @@
 #include <windows.h>
 #include <winhttp.h>
 #include <atomic>
+#include <source_location>
+#include <string_view>
 namespace measure {
 struct Telemetry {
     LONG magic=0x594d4151;
     volatile LONG workerPid=0,stage=0,registrations=0,callbacks=0,closing=0,lateCallbacks=0,closeIssued=0;
+    volatile LONG closeRejected=0,firstCloseError=0;
     volatile LONG offStarted=0,weakCount=0,weakLive=0,returned=0,canceled=0,closed=0,unexpected=0,finishMs=0;
 };
 inline Telemetry* active=nullptr;
 inline std::atomic<WINHTTP_STATUS_CALLBACK> delegate{nullptr};
 inline SRWLOCK createLock=SRWLOCK_INIT;
 inline std::atomic<unsigned> creates{0},forceCalls{0};inline std::atomic<DWORD> targetWorker{0};
+enum EventSource : unsigned { productEvent, fixtureEvent, eventSourceCount };
+struct EventProbe {
+    static constexpr unsigned capacity=64;
+    struct Entry { HANDLE handle=nullptr; EventSource source=productEvent; };
+    Entry live[capacity]{};
+    unsigned created[eventSourceCount]{},dropped[eventSourceCount]{},
+        closed[eventSourceCount][eventSourceCount]{},failed[eventSourceCount][eventSourceCount]{};
+    static inline SRWLOCK lock=SRWLOCK_INIT;
+    static inline std::atomic<EventProbe*> active{nullptr};
+    EventProbe(){AcquireSRWLockExclusive(&lock);active.store(this);ReleaseSRWLockExclusive(&lock);}
+    EventProbe(const EventProbe&)=delete;
+    EventProbe& operator=(const EventProbe&)=delete;
+    ~EventProbe(){stop();}
+    void stop(){AcquireSRWLockExclusive(&lock);if(active.load()==this)active.store(nullptr);ReleaseSRWLockExclusive(&lock);}
+};
+// Serialize intercepted calls with ledger updates so a reused handle value
+// cannot overtake an intercepted close. The ledger does not own the handles.
+inline EventSource eventSource(std::source_location location){
+    std::string_view file=location.file_name();
+    file.remove_prefix(file.find_last_of("/\\")+1);
+    if(file=="decky_sidebar_async_http.h")return productEvent;
+    if(file=="typed-legacy-async-request-local-peer.inc")return fixtureEvent;
+    return eventSourceCount;
+}
+inline HANDLE WINAPI createOwnedEvent(LPSECURITY_ATTRIBUTES attributes,BOOL manual,BOOL initial,LPCWSTR name,
+    std::source_location location=std::source_location::current()){
+    if(name||!EventProbe::active.load())return ::CreateEventW(attributes,manual,initial,name);
+    const auto source=eventSource(location);
+    if(source==eventSourceCount)return ::CreateEventW(attributes,manual,initial,name);
+    const auto incoming=GetLastError();
+    AcquireSRWLockExclusive(&EventProbe::lock);
+    SetLastError(incoming);
+    const auto handle=::CreateEventW(attributes,manual,initial,name);
+    const auto error=GetLastError();
+    if(auto* probe=EventProbe::active.load();probe&&handle){
+        ++probe->created[source];
+        auto* slot=probe->live;
+        while(slot!=probe->live+EventProbe::capacity&&slot->handle)++slot;
+        if(slot!=probe->live+EventProbe::capacity)*slot={handle,source};
+        else ++probe->dropped[source];
+    }
+    ReleaseSRWLockExclusive(&EventProbe::lock);
+    SetLastError(error);
+    return handle;
+}
+inline BOOL WINAPI closeOwnedEvent(HANDLE handle,std::source_location location=std::source_location::current()){
+    if(!EventProbe::active.load())return ::CloseHandle(handle);
+    const auto source=eventSource(location);
+    if(source==eventSourceCount)return ::CloseHandle(handle);
+    const auto incoming=GetLastError();
+    AcquireSRWLockExclusive(&EventProbe::lock);
+    SetLastError(incoming);
+    const auto result=::CloseHandle(handle);
+    const auto error=GetLastError();
+    if(auto* probe=EventProbe::active.load();probe&&handle)for(auto& slot:probe->live)if(slot.handle==handle){
+        if(result){++probe->closed[slot.source][source];slot.handle=nullptr;}
+        else ++probe->failed[slot.source][source];
+        break;
+    }
+    ReleaseSRWLockExclusive(&EventProbe::lock);
+    SetLastError(error);
+    return result;
+}
 inline void CALLBACK callback(HINTERNET handle,DWORD_PTR context,DWORD status,void* info,DWORD bytes){
     auto* value=active;if(value){InterlockedIncrement(&value->callbacks);if(value->offStarted)InterlockedIncrement(&value->lateCallbacks);}
     const auto original=delegate.load();if(original)original(handle,context,status,info,bytes);
@@ -24,7 +90,18 @@ inline WINHTTP_STATUS_CALLBACK WINAPI setCallback(HINTERNET handle,WINHTTP_STATU
     if(original){delegate=original;if(active)InterlockedIncrement(&active->registrations);}
     return ::WinHttpSetStatusCallback(handle,original?callback:nullptr,flags,reserved);
 }
-inline BOOL WINAPI closeHttp(HINTERNET handle){if(active)InterlockedIncrement(&active->closeIssued);return ::WinHttpCloseHandle(handle);}
+inline BOOL WINAPI closeHttp(HINTERNET handle){
+    auto* telemetry=active;
+    if(telemetry)InterlockedIncrement(&telemetry->closeIssued);
+    const auto result=::WinHttpCloseHandle(handle);
+    if(telemetry&&!result){
+        const auto error=GetLastError();
+        InterlockedIncrement(&telemetry->closeRejected);
+        InterlockedCompareExchange(&telemetry->firstCloseError,static_cast<LONG>(error),0);
+        SetLastError(error);
+    }
+    return result;
+}
 inline BOOL WINAPI create(LPCWSTR a,LPWSTR b,LPSECURITY_ATTRIBUTES c,LPSECURITY_ATTRIBUTES d,BOOL e,DWORD f,LPVOID g,LPCWSTR h,LPSTARTUPINFOW i,LPPROCESS_INFORMATION j){AcquireSRWLockExclusive(&createLock);const auto result=::CreateProcessW(a,b,c,d,e,f,g,h,i,j);const auto error=GetLastError();ReleaseSRWLockExclusive(&createLock);if(result)++creates;SetLastError(error);return result;}
 inline BOOL WINAPI createToken(HANDLE a,DWORD b,LPCWSTR c,LPWSTR d,DWORD e,LPVOID f,LPCWSTR g,LPSTARTUPINFOW h,LPPROCESS_INFORMATION i){AcquireSRWLockExclusive(&createLock);const auto result=::CreateProcessWithTokenW(a,b,c,d,e,f,g,h,i);const auto error=GetLastError();ReleaseSRWLockExclusive(&createLock);if(result)++creates;SetLastError(error);return result;}
 inline BOOL WINAPI terminateJob(HANDLE job,UINT exitCode){
@@ -34,13 +111,19 @@ inline BOOL WINAPI terminateJob(HANDLE job,UINT exitCode){
     return ::TerminateJobObject(job,exitCode);
 }
 }
+using measure::createOwnedEvent;
+using measure::closeOwnedEvent;
 #define WinHttpSetStatusCallback measure::setCallback
 #define WinHttpCloseHandle measure::closeHttp
 #define CreateProcessW measure::create
 #define CreateProcessWithTokenW measure::createToken
 #define TerminateJobObject measure::terminateJob
+#define CreateEventW(...) createOwnedEvent(__VA_ARGS__)
+#define CloseHandle(...) closeOwnedEvent(__VA_ARGS__)
 #include "typed-legacy-async-request-helpers.inc"
 #include "typed-legacy-async-request-local-peer.inc"
+#undef CreateEventW
+#undef CloseHandle
 #undef WinHttpSetStatusCallback
 #undef WinHttpCloseHandle
 #undef CreateProcessW
@@ -135,16 +218,19 @@ inline Json typed(const std::filesystem::path& output,const std::string& kind,co
     setEnvironment(L"YMCC_TYPED_ASYNC_TELEMETRY",previousTelemetry);measure::targetWorker=0;std::cout<<result.dump()<<std::endl;return result;
 }
 
-inline Json directConsumer(const std::string& kind,bool renew,bool retain){
+inline Json directConsumerBody(const std::string& kind,bool renew,bool retain){
     LocalHttpFixture server(kind);CancelSignal cancellation;cancellation.renew();auto previous=cancellation.current();
+    const auto afterSetup=handles();
     measure::Telemetry telemetry;measure::active=&telemetry;WeakLedger pending;pending.retainFirst=retain;
     std::atomic<bool> accepted{false};const auto started=GetTickCount64();
     std::thread canceler([&]{if(WaitForSingleObject(server.accepted,2000)==WAIT_OBJECT_0){accepted=true;Sleep(40);InterlockedExchange(&telemetry.offStarted,1);if(renew)cancellation.renew();else cancellation.cancel();}});
     const auto failure=transport(kind,server.port,previous,pending);canceler.join();const auto elapsed=GetTickCount64()-started;
+    const auto afterTransportAndJoin=handles();
     const auto until=GetTickCount64()+1500;while(telemetry.closing<telemetry.registrations&&GetTickCount64()<until)Sleep(5);
     const bool retainedFailure=retain&&!closed(pending)&&pending.retained&&telemetry.closing==telemetry.registrations;
     const auto beforeRelease=counters(telemetry);pending.retained.reset();const auto closeDeadline=GetTickCount64()+1500;while(!closed(pending)&&GetTickCount64()<closeDeadline)Sleep(5);
     const bool ownersReleased=closed(pending)&&!pending.empty();
+    const auto afterOwnerRelease=handles();
     auto current=cancellation.current();const bool fresh=!renew||(previous->canceled()&&current!=previous&&!current->canceled());
     if(renew){previous->cancel();need(!current->canceled(),"previous-token-canceled-new-generation");}
     bool lateIsolation=true;
@@ -159,7 +245,123 @@ inline Json directConsumer(const std::string& kind,bool renew,bool retain){
     const bool passed=accepted&&failure=="mirror-bootstrap-canceled"&&elapsed<(renew?700u:1500u)&&ownersReleased&&fresh&&lateIsolation&&telemetry.closing==telemetry.registrations&&(!retain||retainedFailure);
     return {{"id",(retain?"negative.retained-callback-owner.":renew?"negative.old-cancel-and-late-callback-isolation.":"current.direct-real-async-cancel.")+kind},{"passed",passed},{"kind",kind},{"elapsedMs",elapsed},{"deadlineMs",renew?700:1500},{"callbackCloseDeadlineMs",1500},
         {"accepted",accepted.load()},{"reason",failure},{"callbackOwnersReleased",ownersReleased},{"retentionNegative",retain},{"originalClosedPredicateWhileRetained",retain?Json(!retainedFailure):Json(nullptr)},
-        {"freshUncanceledToken",fresh},{"lateOldCallbacksDidNotAffectActualNewRequest",lateIsolation},{"beforeRetainedRelease",beforeRelease},{"atExit",after}};
+        {"freshUncanceledToken",fresh},{"lateOldCallbacksDidNotAffectActualNewRequest",lateIsolation},{"beforeRetainedRelease",beforeRelease},{"atExit",after},
+        {"winHttpCloseOutcome",{{"issued",static_cast<LONG>(telemetry.closeIssued)},{"rejected",static_cast<LONG>(telemetry.closeRejected)},{"firstError",static_cast<LONG>(telemetry.firstCloseError)}}},
+        {"handleStages",{{"afterSetup",afterSetup},{"afterTransportAndJoin",afterTransportAndJoin},{"afterOwnerRelease",afterOwnerRelease},{"beforeLocalCleanup",handles()}}}};
+}
+inline Json directConsumer(const std::string& kind,bool renew,bool retain){
+    measure::EventProbe probe;
+    const auto beforeSetup=handles();
+    auto result=directConsumerBody(kind,renew,retain);
+    probe.stop(); // Include local destructors but not diagnostic formatting.
+    const auto afterLocalCleanup=handles();
+    result["handleStages"]["beforeSetup"]=beforeSetup;
+    result["handleStages"]["afterLocalCleanup"]=afterLocalCleanup;
+    Json events={{"capacity",measure::EventProbe::capacity},{"diagnosticOnly",true}};
+    const char* const sources[]={"productAsyncHttp","fixtureLocalPeer"};
+    for(unsigned source=0;source<measure::eventSourceCount;++source){
+        unsigned remaining=0;
+        for(const auto& slot:probe.live)if(slot.handle&&slot.source==source)++remaining;
+        events[sources[source]]={{"created",probe.created[source]},{"untrackedCapacityDrops",probe.dropped[source]},
+            {"unmatchedAtProbeEnd",remaining},
+            {"closedBy",{{sources[0],probe.closed[source][0]},{sources[1],probe.closed[source][1]}}},
+            {"failedCloseBy",{{sources[0],probe.failed[source][0]},{sources[1],probe.failed[source][1]}}}};
+    }
+    result["ownedEventCalls"]=std::move(events);
+    return result;
+}
+inline Json peerOnlyControl(){
+    const auto before=handles();
+    const auto beforeTable=handleTable();
+    bool accepted=false;
+    {
+        LocalHttpFixture peer("http-silent");
+        const auto client=socket(AF_INET,SOCK_STREAM,IPPROTO_TCP);
+        if(client!=INVALID_SOCKET){
+            sockaddr_in address{};address.sin_family=AF_INET;
+            address.sin_addr.s_addr=htonl(INADDR_LOOPBACK);address.sin_port=htons(peer.port);
+            DWORD timeout=500;
+            constexpr char request[]="GET /control HTTP/1.1\r\nHost: localhost\r\n\r\n";
+            if(setsockopt(client,SOL_SOCKET,SO_SNDTIMEO,reinterpret_cast<const char*>(&timeout),sizeof(timeout))==0&&
+                connect(client,reinterpret_cast<const sockaddr*>(&address),sizeof(address))==0&&
+                send(client,request,static_cast<int>(sizeof(request)-1),0)==static_cast<int>(sizeof(request)-1))
+                accepted=WaitForSingleObject(peer.accepted,500)==WAIT_OBJECT_0;
+            closesocket(client);
+        }
+    }
+    const auto after=handles();
+    return {{"accepted",accepted},{"before",before},{"after",after},{"beforeTable",beforeTable},{"afterTable",handleTable()}};
+}
+// One invocation per process; callback storage survives even on a diagnostic timeout.
+inline std::atomic<bool> rawSent{false},rawClosed{false};
+inline std::atomic<DWORD> rawMatchedFlags{0},rawOtherFlags{0};
+inline std::atomic<DWORD_PTR> rawAsyncOperation{0};
+inline std::atomic<DWORD> rawAsyncError{0};
+inline std::atomic<bool> rawHeaders{false},rawCloseStarted{false},rawErrorAfterCloseStarted{false};
+inline void CALLBACK rawCallback(HINTERNET,DWORD_PTR context,DWORD status,void* info,DWORD bytes){
+    (context==1?rawMatchedFlags:rawOtherFlags).fetch_or(status);
+    if(context!=1)return;
+    if(status==WINHTTP_CALLBACK_STATUS_REQUEST_ERROR&&info&&bytes>=sizeof(WINHTTP_ASYNC_RESULT)){
+        const auto& result=*static_cast<const WINHTTP_ASYNC_RESULT*>(info);
+        rawErrorAfterCloseStarted=rawCloseStarted.load();
+        rawAsyncOperation=result.dwResult;rawAsyncError=result.dwError;
+    }
+    if(status==WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE)rawSent=true;
+    if(status==WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE)rawHeaders=true;
+    if(status==WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING)rawClosed=true;
+}
+inline void waitRaw(const std::atomic<bool>& flag){
+    const auto until=GetTickCount64()+500;
+    while(!flag&&GetTickCount64()<until)Sleep(5);
+}
+inline Json rawWinHttpControl(bool positive){
+    const auto before=handles();const auto beforeTable=handleTable();
+    bool accepted=false,receiveIssued=false,closeAccepted=false;
+    bool receiveAttempted=false;
+    bool sendAttempted=false,sendAccepted=false;
+    DWORD sendError=0;
+    DWORD receiveError=0;
+    ULONGLONG receiveCallMs=0;
+    {
+        LocalHttpFixture peer(positive?"http-body":"http-silent");
+        ymcc::steamlive::HttpHandle session(WinHttpOpen(L"RuntimeCancelFixture/1",WINHTTP_ACCESS_TYPE_NO_PROXY,WINHTTP_NO_PROXY_NAME,WINHTTP_NO_PROXY_BYPASS,WINHTTP_FLAG_ASYNC));
+        ymcc::steamlive::HttpHandle connection(session.h?WinHttpConnect(session.h,L"127.0.0.1",peer.port,0):nullptr);
+        const auto request=connection.h?WinHttpOpenRequest(connection.h,L"GET",L"/runtime",nullptr,WINHTTP_NO_REFERER,WINHTTP_DEFAULT_ACCEPT_TYPES,0):nullptr;
+        if(request){
+            DWORD_PTR context=1;
+            DWORD flags=WINHTTP_DISABLE_REDIRECTS;
+            if(WinHttpSetOption(request,WINHTTP_OPTION_DISABLE_FEATURE,&flags,sizeof(flags))&&
+                WinHttpSetOption(request,WINHTTP_OPTION_CONTEXT_VALUE,&context,sizeof(context))&&
+                WinHttpSetStatusCallback(request,rawCallback,WINHTTP_CALLBACK_FLAG_ALL_COMPLETIONS|WINHTTP_CALLBACK_FLAG_HANDLES,0)!=WINHTTP_INVALID_STATUS_CALLBACK){
+                sendAttempted=true;
+                sendAccepted=WinHttpSendRequest(request,WINHTTP_NO_ADDITIONAL_HEADERS,0,WINHTTP_NO_REQUEST_DATA,0,0,context)!=FALSE;
+                sendError=sendAccepted?0:GetLastError();
+            }
+            if(sendAccepted){
+                waitRaw(rawSent);
+                accepted=WaitForSingleObject(peer.accepted,500)==WAIT_OBJECT_0;
+                if(rawSent&&accepted){
+                    receiveAttempted=true;
+                    const auto start=GetTickCount64();
+                    receiveIssued=WinHttpReceiveResponse(request,nullptr)!=FALSE;
+                    receiveError=receiveIssued?0:GetLastError();
+                    receiveCallMs=GetTickCount64()-start;
+                    if(positive&&receiveIssued)waitRaw(rawHeaders);
+                }
+            }
+            rawCloseStarted=true;
+            closeAccepted=WinHttpCloseHandle(request)!=FALSE;
+            if(closeAccepted&&sendAttempted)waitRaw(rawClosed);
+        }
+    }
+    const auto after=handles();
+    return {{"mode",positive?"http-body":"http-silent"},{"accepted",accepted},{"sendAttempted",sendAttempted},{"sendAccepted",sendAccepted},{"sendError",sendError},
+        {"matchedCallbackFlags",rawMatchedFlags.load()},{"otherContextCallbackFlags",rawOtherFlags.load()},
+        {"asyncErrorOperation",rawAsyncOperation.load()},{"asyncError",rawAsyncError.load()},
+        {"asyncErrorObservedAfterCloseStarted",rawErrorAfterCloseStarted.load()},{"headersAvailable",rawHeaders.load()},
+        {"sendComplete",rawSent.load()},{"receiveAttempted",receiveAttempted},
+        {"receiveIssued",receiveIssued},{"receiveError",receiveError},{"receiveCallMs",receiveCallMs},{"closeAccepted",closeAccepted},
+        {"closingCallback",rawClosed.load()},{"before",before},{"after",after},{"beforeTable",beforeTable},{"afterTable",handleTable()}};
 }
 }
 int main(int argc,char** argv){
@@ -194,13 +396,23 @@ int main(int argc,char** argv){
         for(unsigned i=0;i<2;++i){const auto before=handles();{Controls controls(L"success");Context context;}report["coldContextCalibration"].push_back({{"index",i},{"beforeHandles",before},{"afterHandles",handles()}});if(i==1)need(before==handles(),"cold-context-not-stable");}
         const auto handlesBefore=handles();const auto threadsBefore=threadCount();report["parentHandlesBefore"]=handlesBefore;report["parentThreadsBefore"]=threadsBefore;report["parentHandleSnapshotBefore"]=handleTable();
         observedHandlesAfterBaselineTable=handles();
+        const auto measureDirect=[&](const std::string& kind,bool renew,bool retain){
+            const auto before=handles();
+            auto result=directConsumer(kind,renew,retain);
+            const auto after=handles();
+            result["parentHandlesBeforeProbe"]=before;
+            result["parentHandlesAfterProbe"]=after;
+            return result;
+        };
         for(const auto& kind:{std::string("http-silent"),std::string("ws-silent")}){
-            direct.push_back(directConsumer(kind,false,false));negatives.push_back(directConsumer(kind,true,false));negatives.push_back(directConsumer(kind,false,true));
+            direct.push_back(measureDirect(kind,false,false));negatives.push_back(measureDirect(kind,true,false));negatives.push_back(measureDirect(kind,false,true));
         }
         observedHandlesAfterDirectAndNegatives=handles();
         unsigned serial=0;
         for(const auto& stop:{std::string("shutdown"),std::string("fatal"),std::string("client-harvest")})for(const auto& kind:{std::string("http-silent"),std::string("ws-silent")}){
+            std::cerr<<"typed-case begin "<<stop<<'.'<<kind<<std::endl;
             try{rows.push_back(typed(output/(stop+"-"+kind),kind,stop,++serial));}catch(const std::exception& error){rows.push_back({{"id",stop+"."+kind},{"kind",kind},{"stop",stop},{"passed",false},{"error",error.what()}});}
+            std::cerr<<"typed-case end "<<stop<<'.'<<kind<<std::endl;
         }
         observedHandlesAfterTypedGroup=handles();
         report["parentHandlesAfter"]=handles();report["parentThreadsAfter"]=threadCount();report["parentHandleSnapshotAfter"]=handleTable();
@@ -212,7 +424,29 @@ int main(int argc,char** argv){
     report["metadataParentHandlesAfterBaselineTable"]=std::move(observedHandlesAfterBaselineTable);
     report["metadataParentHandlesAfterDirectAndNegativeGroup"]=std::move(observedHandlesAfterDirectAndNegatives);
     report["metadataParentHandlesAfterTypedGroup"]=std::move(observedHandlesAfterTypedGroup);
-    std::ofstream(output.parent_path()/L"native-result.json")<<report.dump(2)<<"\n";std::cout<<report.dump()<<std::endl;WSACleanup();return okay?0:1;
+    if(environment(L"YMCC_SIM_DIAGNOSTIC_DECKY_PEER_ONLY")==L"1"){
+        try{report["peerOnlyControl"]=peerOnlyControl();}
+        catch(const std::exception& error){report["peerOnlyControl"]={{"error",error.what()}};}
+    }
+    const auto rawMode=environment(L"YMCC_SIM_DIAGNOSTIC_DECKY_RAW_WINHTTP");
+    if(rawMode==L"1"||rawMode==L"positive"){
+        try{report["rawWinHttpControl"]=rawWinHttpControl(rawMode==L"positive");}
+        catch(const std::exception& error){report["rawWinHttpControl"]={{"error",error.what()}};}
+    }
+    const bool observeCleanup=environment(L"YMCC_SIM_DIAGNOSTIC_DECKY_WSA_CLEANUP")==L"1";
+    if(observeCleanup){
+        const auto before=handleTable();
+        const auto cleanup=WSACleanup();
+        const auto cleanupError=cleanup==0?0:WSAGetLastError();
+        const auto immediate=handleTable();
+        const auto startedWait=GetTickCount64();
+        Sleep(1500);
+        report["wsaCleanupObservation"]={{"result",cleanup},{"error",cleanupError},{"afterWaitMs",GetTickCount64()-startedWait},
+            {"before",before},{"immediate",immediate},{"late",handleTable()}};
+    }
+    std::ofstream(output.parent_path()/L"native-result.json")<<report.dump(2)<<"\n";std::cout<<report.dump()<<std::endl;
+    if(!observeCleanup)WSACleanup();
+    return okay?0:1;
 }
 
 

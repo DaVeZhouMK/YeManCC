@@ -2,6 +2,7 @@
 #include "json.hpp"
 #include <cmath>
 #include <limits>
+#include <string_view>
 
 // Constants are checked against PowerControl/settings-baseline.json at build time.
 namespace ymcc::settingsBaseline {
@@ -64,6 +65,224 @@ inline Json parseReadSnapshotDocument(const std::string& raw) noexcept {
         if (Json::sax_parse(raw, &dom)) return result;
     } catch (...) {}
     return Json(Json::value_t::discarded);
+}
+inline const Json* quickAppList(const Json& document) {
+    if (!document.is_object()) return nullptr;
+    const auto section = document.find("quickApps");
+    if (section == document.end() || !section->is_object()) return nullptr;
+    const auto list = section->find("apps");
+    return list == section->end() ? nullptr : &*list;
+}
+// The caller holds the settings write lock. Start from the disk document so
+// neither a racing sibling nor another field in the submitted snapshot is replayed.
+inline bool mergeControllerLightingWrite(const Json& disk, const Json& baseline, Json& next, const char* field) {
+    const auto member = [](const Json& parent, const char* key) -> const Json& {
+        static const Json missing;
+        if (!parent.is_object()) return missing;
+        const auto found = parent.find(key);
+        return found == parent.end() ? missing : *found;
+    };
+    const auto lighting = [&](const Json& root) -> const Json& {
+        return member(member(member(root, "gamepad"), "feedback"), "lighting");
+    };
+    const auto& current = lighting(disk);
+    const auto& before = lighting(baseline);
+    const auto& proposed = member(lighting(next), field);
+    if (!current.is_object() || !before.is_object() || !integer(proposed) || proposed < 0 || proposed > 100 ||
+        member(current, "enabled") != true || member(before, "enabled") != true) return false;
+    const auto allowsYmcc = [&](const Json& light) {
+        const auto it = light.find("ownership");
+        return it == light.end() || *it == "ymcc";
+    };
+    if (!allowsYmcc(current) || !allowsYmcc(before)) return false;
+    const bool brightness = std::string_view(field) == "brightness";
+    if (brightness) {
+        const auto lit = [](const Json& light) {
+            const auto it = light.find("off");
+            return it == light.end() || *it == false;
+        };
+        if (!lit(current) || !lit(before)) return false;
+    } else {
+        if (std::string_view(field) != "speed") return false;
+        const auto& mode = member(current, "mode");
+        if (mode != member(before, "mode") || (mode != "breathing" && mode != "rainbow" && mode != "wheel" && mode != "gradient")) return false;
+    }
+    const Json fallback = brightness ? 65 : 55;
+    const auto live = current.find(field), expected = before.find(field);
+    if ((live == current.end() ? fallback : *live) != (expected == before.end() ? fallback : *expected)) return false;
+    auto value = proposed;
+    next = disk;
+    next["gamepad"]["feedback"]["lighting"][field] = std::move(value);
+    return true;
+}
+inline bool mergeMonitorUnderlayWrite(const Json& disk, const Json& baseline, Json& next) {
+    const auto field = [](const Json& parent, const char* key) -> const Json& {
+        static const Json missing;
+        if (!parent.is_object()) return missing;
+        const auto found = parent.find(key);
+        return found == parent.end() ? missing : *found;
+    };
+    const auto monitor = [&](const Json& root) -> const Json& { return field(field(root, "rtss"), "monitorOutput"); };
+    const auto bank = [&](const Json& output) { return field(output, "ymccTemplate") == "A" ? "A" : "B"; };
+    const auto active = [&](const Json& output) -> const Json& {
+        const auto& flat = field(output, "ymcc");
+        return flat.is_null() ? field(field(output, "ymccTemplates"), bank(output)) : flat;
+    };
+    const auto raster = [](const Json& image) {
+        if (!image.is_string()) return false;
+        const std::string_view url = image.get_ref<const std::string&>();
+        if (url.size() > 45000 || !(url.starts_with("data:image/webp;base64,") ||
+                url.starts_with("data:image/png;base64,") || url.starts_with("data:image/jpeg;base64,"))) return false;
+        const auto data = url.substr(url.find(',') + 1);
+        const auto end = data.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/");
+        return !data.empty() && (end == data.npos || (end != 0 && (data.substr(end) == "=" || data.substr(end) == "==")));
+    };
+    const auto custom = [&](const Json& appearance) {
+        const auto known = [](const Json& mode) {
+            return mode == "none" || mode == "tifa" || mode == "ac8-pink" || mode == "game-logo" || mode == "custom";
+        };
+        const auto& preset = field(appearance, "underlayPreset");
+        if (known(preset)) return preset == "custom";
+        const auto& legacy = field(appearance, "underlay");
+        return known(legacy) ? legacy == "custom" : raster(field(appearance, "underlayImage"));
+    };
+    const auto& live = monitor(disk);
+    const auto& prior = monitor(baseline);
+    const auto& proposed = monitor(next);
+    if (!live.is_object() || !prior.is_object() || field(live, "output") == "rtss" ||
+        field(proposed, "output") != "ymcc" || std::string_view(bank(live)) != bank(proposed)) return false;
+    for (const auto* key : {"output", "ymccCarrier", "ymccTemplate", "ymccTemplateRevision"})
+        if (field(live, key) != field(prior, key)) return false;
+    const auto* selected = bank(live);
+    if (field(field(live, "ymccTemplateResets"), selected) != field(field(prior, "ymccTemplateResets"), selected)) return false;
+    const auto& liveBanks = field(live, "ymccTemplates");
+    const auto& liveBank = field(liveBanks, selected);
+    if ((!liveBanks.is_null() && !liveBanks.is_object()) || (!liveBank.is_null() && !liveBank.is_object())) return false;
+    const auto& current = active(live);
+    const auto& incoming = active(proposed);
+    const auto& image = field(incoming, "underlayImage");
+    if (!current.is_object() || !custom(current) || field(incoming, "underlayPreset") != "custom" ||
+        field(incoming, "underlay") != "custom" || !raster(image) || image == field(current, "underlayImage")) return false;
+    for (const auto* key : {"underlayPreset", "underlay", "underlayImage"}) {
+        if (field(current, key) != field(active(prior), key) ||
+            field(liveBank, key) != field(field(field(prior, "ymccTemplates"), selected), key)) return false;
+    }
+    const auto replacement = image;
+    const auto apply = [&](Json& appearance) {
+        appearance["underlayPreset"] = "custom";
+        appearance["underlay"] = "custom";
+        appearance["underlayImage"] = replacement;
+    };
+    // Keep legacy documents in their existing shape. An absent flat appearance
+    // reads from the active bank; an absent bank reads from the flat appearance.
+    next = disk;
+    auto& target = next["rtss"]["monitorOutput"];
+    if (field(live, "ymcc").is_object()) apply(target["ymcc"]);
+    if (liveBank.is_object()) apply(target["ymccTemplates"][selected]);
+    return true;
+}
+// Compare only the preimages the regular recursive merge will publish. Missing
+// nodes are distinct from null, including an object first created by a peer.
+inline bool monitorEditDeltaMatches(const Json& live, const Json& before, const Json& next) {
+    if (before == next) return true;
+    if (!before.is_object() || !next.is_object() || !live.is_object()) return live == before;
+    for (auto it = before.cbegin(); it != before.cend(); ++it) {
+        const auto desired = next.find(it.key());
+        if (desired != next.end() && *desired == *it) continue;
+        const auto actual = live.find(it.key());
+        if (actual == live.end() || (desired == next.end() ? *actual != *it : !monitorEditDeltaMatches(*actual, *it, *desired))) return false;
+    }
+    for (auto it = next.cbegin(); it != next.cend(); ++it)
+        if (!before.contains(it.key()) && live.contains(it.key())) return false;
+    return true;
+}
+
+// Runs under SettingsFileGuard, before the existing boot guard and delta merge.
+inline bool monitorEditorWriteMatches(const Json& disk, const Json& baseline, const Json& proposed) {
+    const auto field = [](const Json& doc, const char* key) -> const Json& {
+        static const Json missing;
+        if (!doc.is_object()) return missing;
+        const auto it = doc.find(key);
+        return it == doc.end() ? missing : *it;
+    };
+    const auto monitor = [&](const Json& root) -> const Json& { return field(field(root, "rtss"), "monitorOutput"); };
+    const auto& live = monitor(disk);
+    const auto& before = monitor(baseline);
+    const auto& next = monitor(proposed);
+    if (!next.is_object() || before == next) return false;
+    for (const auto* key : {"output", "ymccCarrier", "ymccTemplate", "ymccTemplateRevision"})
+        if (field(live, key) != field(before, key)) return false;
+    // Switching/resetting consumes both banks, not just the changed leaves.
+    for (const auto* key : {"ymccTemplate", "ymccTemplateRevision", "ymccTemplateResets"})
+        if (field(before, key) != field(next, key)) return live == before;
+    const auto* bank = field(before, "ymccTemplate") == "A" ? "A" : "B";
+    if (field(field(live, "ymccTemplateResets"), bank) != field(field(before, "ymccTemplateResets"), bank)) return false;
+    const auto appearanceMatches = [&](const Json& actual, const Json& prior, const Json& desired) {
+        // A legacy flat/mirror materialization must not copy old defaults or
+        // an old image across a newer sibling in the source appearance.
+        if (actual.is_object() != prior.is_object() || desired.is_object() != prior.is_object()) return false;
+        const auto changed = [&](const char* key) { return field(prior, key) != field(desired, key); };
+        const auto current = [&](const char* key) { return field(prior, key) == field(actual, key); };
+        if (changed("fields") || changed("dataPresetFields") || changed("dataPreset") || changed("dataPresetVersion")) {
+            if (!current("dataPreset") || !current("dataPresetVersion")) return false;
+            if ((changed("dataPreset") || field(prior, "dataPresetVersion") != 1 || !field(prior, "dataPreset").is_string()) &&
+                (!current("fields") || !current("dataPresetFields"))) return false;
+        }
+        if ((changed("underlayPreset") || changed("underlay")) && !current("underlayImage")) return false;
+        if (changed("dragX") || changed("dragY") || changed("dragLocked") || changed("dragRevision")) {
+            if (field(live, "enabled") != field(before, "enabled")) return false;
+            for (const auto* key : {"dragX", "dragY", "dragLocked", "dragRevision", "position"})
+                if (!current(key)) return false;
+        }
+        return true;
+    };
+    const auto& priorFlat = field(before, "ymcc");
+    const auto& nextFlat = field(next, "ymcc");
+    const auto& priorBank = field(field(before, "ymccTemplates"), bank);
+    const auto& nextBank = field(field(next, "ymccTemplates"), bank);
+    if (priorFlat.is_object() != nextFlat.is_object() || priorBank.is_object() != nextBank.is_object()) return live == before;
+    return appearanceMatches(field(live, "ymcc"), priorFlat, nextFlat) &&
+        appearanceMatches(field(field(live, "ymccTemplates"), bank), priorBank, nextBank) &&
+        monitorEditDeltaMatches(live, before, next);
+}
+
+// A preset write may change the active pair and, for edits only, one curve.
+enum class FanPresetWrite { None, Select, Edit };
+inline bool mergeFanPresetWrite(const Json& old, const Json& baseline, Json& next, FanPresetWrite scope) {
+    const auto field = [](const Json& value, const std::string& key) -> const Json& {
+        static const Json missing;
+        if (!value.is_object()) return missing;
+        const auto it = value.find(key);
+        return it == value.end() ? missing : *it;
+    };
+    const auto known = [](const std::string& preset) { return preset == "soft" || preset == "balanced" || preset == "aggressive"; };
+    const auto active = [&](const Json& fan) -> std::string {
+        const auto& value = field(fan, "preset");
+        auto name = value.is_string() ? value.get<std::string>() : std::string{};
+        return known(name) ? name : "balanced";
+    };
+    const auto& proposed = field(next, "fan");
+    const auto& before = field(baseline, "fan");
+    const auto& current = field(old, "fan");
+    const auto preset = active(proposed), previous = active(current);
+    const auto& nodes = field(proposed, "nodes");
+    if (!old.is_object() || (!current.is_null() && !current.is_object()) ||
+        field(proposed, "preset") != preset || !nodes.is_array() || previous != active(before)) return false;
+    const auto& table = field(current, "presetCurves");
+    const auto& expected = field(before, "presetCurves");
+    if ((!table.is_null() && !table.is_object()) || field(table, preset) != field(expected, preset)) return false;
+    const auto& legacy = field(current, "nodes");
+    const auto& former = field(table, previous);
+    if ((previous == preset || former.is_null()) && legacy != field(before, "nodes")) return false;
+    Json merged = old;
+    auto& fan = merged["fan"];
+    if (previous != preset && former.is_null() && legacy.is_array())
+        fan["presetCurves"][previous] = legacy;
+    if (scope == FanPresetWrite::Edit) fan["presetCurves"][preset] = nodes;
+    fan["preset"] = preset;
+    fan["nodes"] = nodes;
+    next = std::move(merged);
+    return true;
 }
 inline bool supported(const Json& document) {
     if (!document.is_object()) return false;

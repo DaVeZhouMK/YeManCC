@@ -40,6 +40,76 @@ export async function runSharedPowerCases({root,build,test,selection='default',p
  if(selection==='notification-scope'){
   let cases=0;
   const notificationCase=async(name,fn)=>{await test(name,fn);++cases;};
+  await notificationCase('notification scope: a cold Fan-only retry must carry its own suspend serial',async()=>{
+   const ready=fact(8,'ready',10,{notificationPending:false,observedNotificationSequence:21,suspendSerial:3});
+   const wake={...ready,fanWakeOnly:true,fanWakeGeneration:9};
+   const f=fixture(),seen=[];
+   const off=f.source.onSharedPowerLifecycle(value=>{
+    if(value.fanWakeGeneration)seen.push(value.suspendSerial);
+   },{observeFanWakeGeneration:true});
+   try{
+    const {suspendSerial:_,...incomplete}=wake;
+    f.emit('power.lifecycleChanged',incomplete);
+    assert.deepEqual(seen,[],'a cold source cannot deliver a Fan retry without the original suspend scope');
+    f.emit('power.lifecycleChanged',wake);
+    assert.deepEqual(seen,[3],'a complete retry can dispatch before public readback');
+    await flush();await f.reply(ready);
+    f.emit('power.lifecycleChanged',incomplete);
+    assert.deepEqual(seen,[3],'cached scope cannot validate a partial retry');
+    assert.equal(f.state().fanWakeGeneration,undefined,'a Fan-only retry does not become cached authority');
+    assert.equal(f.calls,1);assert.equal(f.timers.size,0);
+   }finally{off();f.stop();}
+  });
+  await notificationCase('notification scope: partial Resuming cannot publish scoped recovery evidence',async()=>{
+   const asleep=fact(8,'suspended',11,{observedNotificationSequence:22,suspendSerial:4});
+   const recovery=fact(8,'resuming',12,{observedNotificationSequence:22,suspendSerial:4,resumeReady:true,
+    fanWakeGeneration:7,fanStartupWakeGeneration:8,fanStartupWakeBoundary:'current-boundary'});
+   for(const via of ['event','read'])for(const field of ['suspendSerial','publicationRevision']){
+    const f=await boot(asleep),partial={...recovery};delete partial[field];
+    try{
+     if(via==='event')f.emit('power.lifecycleChanged',partial);
+     else {await f.fire();await f.reply(partial);}
+     assert.equal(f.state().hardwareWritesAllowed,false);
+     assert.notEqual(f.state().resumeReady,true,`${via}/${field}: partial F5 must not be published`);
+     assert.equal(f.state().fanWakeGeneration,undefined);
+     assert.equal(f.state().fanStartupWakeGeneration,undefined);
+     assert.equal(f.state().fanStartupWakeBoundary,undefined);
+     f.emit('power.lifecycleChanged',recovery);
+     assert.equal(f.state().hardwareWritesAllowed,false);
+     assert.equal(f.state().resumeReady,true);
+     assert.equal(f.state().fanWakeGeneration,7);
+     assert.equal(f.state().fanStartupWakeBoundary,'current-boundary');
+    }finally{f.stop();}
+   }
+  });
+  await notificationCase('notification scope: incomplete Ready cannot reopen an ordered suspend',async()=>{
+   const ready=fact(8,'ready',10,{observedNotificationSequence:21,suspendSerial:3});
+   const asleep=fact(8,'suspended',11,{observedNotificationSequence:22,suspendSerial:4});
+   const resumed=fact(8,'ready',12,{observedNotificationSequence:22,suspendSerial:4});
+   for(const via of ['event','read'])for(const field of ['suspendSerial','publicationRevision']){
+    const f=await boot(ready),label=`${via}/${field}`;
+    let confirmed=0;
+    const cancel=f.source.requestSharedPowerLifecycleReadyConfirmation(()=>++confirmed);
+    try{
+     f.emit('power.lifecycleChanged',asleep);await flush();
+     const partial={...resumed};delete partial[field];
+     if(via==='event')f.emit('power.lifecycleChanged',partial);
+     else {
+      if(f.pending[0]?.signal.aborted)await f.reply(ready);
+      if(!f.pending.length)await f.fire();
+      await f.reply(partial);
+     }
+     assert.equal(module.exports.sharedPowerWriteScope(f.state()),null,`${label}: incomplete Ready cannot reopen writes`);
+     assert.equal(confirmed,0,`${label}: incomplete Ready cannot confirm recovery`);
+     f.emit('power.lifecycleChanged',resumed);await flush();
+     assert.deepEqual(Array.from(module.exports.sharedPowerWriteScope(f.state())),[8,4,22]);
+     while(f.pending[0]?.signal.aborted)await f.reply(ready);
+     if(!f.pending.length)await f.fire();
+     await f.reply(resumed);
+     assert.equal(confirmed,1);
+    }finally{cancel();f.stop();}
+   }
+  });
   await notificationCase('notification scope: AC/DC read during Ready fanout cannot return the previous cycle',async()=>{
    const prior=fact(8,'ready',10,{observedNotificationSequence:21,suspendSerial:3});
    const current=fact(8,'ready',11,{observedNotificationSequence:22,suspendSerial:4});
@@ -113,7 +183,7 @@ export async function runSharedPowerCases({root,build,test,selection='default',p
    }finally{stop();early();f.stop();}
   });
   await notificationCase('notification scope: Fan Close fanout retires when a newer Close or wake arrives',async()=>{
-   for(const change of ['close','wake']){
+   for(const change of ['close','wake','published-wake']){
     const ready=fact(8,'ready',10,{notificationPending:false,observedNotificationSequence:21,suspendSerial:3});
     const f=await boot(ready),seen=[];
     const close=(generation,resumeCatchup=false)=>f.emit('fan.suspending',{generation,scope:'fan-only',resumeCatchup});
@@ -121,21 +191,114 @@ export async function runSharedPowerCases({root,build,test,selection='default',p
      seen.push(['first',value.generation]);
      if(value.generation!==9)return;
      if(change==='close')close(10,true);
-     else f.emit('power.lifecycleChanged',{...ready,fanWakeOnly:true,fanWakeGeneration:10});
+     else if(change==='wake')f.emit('power.lifecycleChanged',{...ready,fanWakeOnly:true,fanWakeGeneration:10});
+     else f.emit('power.lifecycleChanged',{...ready,publicationRevision:11,fanWakeGeneration:10});
     },observeFanWakeGeneration:true});
     const second=f.source.onSharedPowerLifecycle(()=>{},{onFanSuspending:value=>seen.push(['second',value.generation,value.resumeCatchup])});
     try{
      f.emit('fan.suspending',{generation:9,scope:'global'});
      close(0);close(9);
      assert.deepEqual(seen,change==='close'?[['first',9],['first',10],['second',10,true]]:[['first',9]]);
+     if(change==='published-wake'){
+      const before=seen.length;
+      close(9,true);
+      assert.equal(seen.length,before,'independently delayed catchup Close cannot outvote the newer published wake');
+     }
      close(9);
      close(11);close(11);
      assert.deepEqual(seen.slice(change==='close'?3:1),[['first',11],['second',11,false]],'old and duplicate Close cannot retire the current request');
-     assert.deepEqual(wireState(f.state()),ready,'a Fan Close does not synthesize a system suspend');
+     assert.deepEqual(wireState(f.state()),change==='published-wake'?{...ready,publicationRevision:11}:ready,
+      'a Fan Close does not synthesize a system suspend');
      assert.equal(f.calls,1);assert.equal(f.timers.size,0);
      second();close(12);assert.deepEqual(seen.at(-1),['first',12],'released page receives no later Close');
     }finally{second();first();f.stop();}
    }
+  });
+  await notificationCase('notification scope: a newer Fan Close retires cached Fan authority before replay',async()=>{
+   const ready=fact(8,'ready',10,{notificationPending:false,observedNotificationSequence:21,suspendSerial:3,
+    fanWakeGeneration:9,fanStartupWakeGeneration:9,fanStartupWakeBoundary:'900'});
+   const f=await boot(ready),seen=[];
+   const close=generation=>f.emit('fan.suspending',{generation,scope:'fan-only',resumeCatchup:false});
+   let stop=()=>{};
+   try{
+    close(8);assert.equal(f.state().fanWakeGeneration,9,'older Close keeps the current Fan grant');
+    close(10);
+    stop=f.source.onSharedPowerLifecycle(value=>seen.push(value));
+    for(const value of [f.state(),seen[0]]){
+     assert.deepEqual(Array.from(f.source.sharedPowerWriteScope(value)),[8,3,21]);
+     assert.equal(value.fanWakeGeneration,undefined,'newer Fan Close retires the old Fan grant');
+     assert.equal(value.fanStartupWakeGeneration,undefined);
+     assert.equal(value.fanStartupWakeBoundary,undefined);
+    }
+    f.emit('power.lifecycleChanged',{...ready,publicationRevision:11});
+    assert.equal(f.state().fanWakeGeneration,undefined,'late cached projection must not restore the prior Fan generation');
+    f.emit('power.lifecycleChanged',fact(8,'ready',12,{notificationPending:false,observedNotificationSequence:21,
+     suspendSerial:3,fanWakeGeneration:10}));
+    assert.equal(f.state().fanWakeGeneration,10,'the current Fan grant may still arrive');
+    assert.equal(f.calls,1);assert.equal(f.timers.size,0);
+   }finally{stop();f.stop();}
+  });
+  await notificationCase('notification scope: current Fan-only retry drops a retired startup offer',async()=>{
+   const ready=fact(8,'ready',10,{notificationPending:false,observedNotificationSequence:21,suspendSerial:3});
+   const f=await boot(ready),seen=[];
+   const stop=f.source.onSharedPowerLifecycle(value=>{
+    if(value.fanWakeGeneration)seen.push(value);
+   },{observeFanWakeGeneration:true});
+   const wake=(offer,boundary)=>f.emit('power.lifecycleChanged',{
+    ...ready,fanWakeOnly:true,fanWakeGeneration:10,fanStartupWakeGeneration:offer,fanStartupWakeBoundary:boundary});
+   try{
+    f.emit('fan.suspending',{generation:10,scope:'fan-only',resumeCatchup:false});
+    wake(9,'900');
+    assert.equal(seen.length,1);
+    assert.equal(seen[0].fanWakeGeneration,10);
+    assert.equal(seen[0].fanStartupWakeGeneration,undefined,'a Fan-only retry cannot replay an older startup offer');
+    assert.equal(seen[0].fanStartupWakeBoundary,undefined);
+    assert.equal(f.source.sharedPowerWriteScope(seen[0]),null);
+    wake(10,'1000');
+    assert.equal(seen[1].fanStartupWakeGeneration,10);
+    assert.equal(seen[1].fanStartupWakeBoundary,'1000');
+    assert.deepEqual(wireState(f.state()),ready);
+   }finally{stop();f.stop();}
+  });
+  await notificationCase('notification scope: reentrant Fan Close retires a scoped hint before it is retained',async()=>{
+   const ready=fact(8,'ready',10,{notificationPending:false,observedNotificationSequence:21,suspendSerial:3});
+   const f=await boot(ready),seen=[];
+   const next={...ready,observedNotificationSequence:22};
+   const stop=f.source.onSharedPowerLifecycle(value=>{
+    if(value.scopeReadbackPending)f.emit('fan.suspending',{generation:10,scope:'fan-only',resumeCatchup:false});
+    if(value.fanWakeGeneration)seen.push(value.fanWakeGeneration);
+   },{observeFanWakeGeneration:true});
+   try{
+    f.emit('power.lifecycleChanged',{...next,publicationRevision:12,fanWakeOnly:true,fanWakeGeneration:9});
+    assert.deepEqual(seen,[]);
+    f.emit('power.lifecycleChanged',{...next,publicationRevision:11,fanWakeOnly:true,fanWakeGeneration:10});
+    assert.deepEqual(seen,[10],'the retired hint must not advance Fan retry ordering');
+    await flush();assert.equal(f.calls,2);
+    await f.reply({...next,publicationRevision:12});
+    assert.deepEqual(Array.from(f.source.sharedPowerWriteScope(f.state())),[8,3,22]);
+   }finally{stop();f.stop();}
+  });
+  await notificationCase('notification scope: a newer Fan Close retires the previously delivered retry watermark',async()=>{
+   const ready=fact(8,'ready',10,{notificationPending:false,observedNotificationSequence:21,suspendSerial:3});
+   const f=await boot(ready),seen=[];
+   const stop=f.source.onSharedPowerLifecycle(value=>{
+    if(value.fanWakeGeneration)seen.push(value.fanWakeGeneration);
+   },{observeFanWakeGeneration:true});
+   const wake=(generation,revision)=>f.emit('power.lifecycleChanged',{
+    ...ready,publicationRevision:revision,fanWakeOnly:true,fanWakeGeneration:generation});
+   try{
+    wake(9,12);
+    assert.deepEqual(seen,[9]);
+    f.emit('fan.suspending',{generation:10,scope:'fan-only',resumeCatchup:false});
+    assert.equal(f.source.isSharedFanSuspendSuperseded(9),false);
+    wake(9,13);
+    wake(10,9);
+    assert.deepEqual(seen,[9],'old Fan generation and stale public revision remain fenced');
+    wake(10,11);
+    assert.deepEqual(seen,[9,10],'the retired Fan retry must not obstruct the current generation');
+    assert.deepEqual(wireState(f.state()),ready);
+    assert.equal(f.calls,1);
+   }finally{stop();f.stop();}
   });
   await notificationCase('notification scope: legacy Fan wake only requests the public fact',async()=>{
    const base=fact(8,'ready',10,{notificationPending:false,observedNotificationSequence:21,suspendSerial:3});
@@ -152,14 +315,31 @@ export async function runSharedPowerCases({root,build,test,selection='default',p
     legacy(9);await flush();assert.equal(f.calls,2,'a confirmed wake needs no extra read');
     const next={...base,publicationRevision:11,observedNotificationSequence:22,suspendSerial:4};
     f.emit('power.lifecycleChanged',{...next,fanWakeOnly:true,fanWakeGeneration:10});
-    legacy(10);await flush();assert.equal(f.calls,2,'an already delivered scoped fact needs no extra read');
+    await flush();assert.equal(f.calls,3,'a newer public scope needs one shared read');
+    legacy(10);await flush();assert.equal(f.calls,3,'the compatibility hint must join the pending scope read');
     assert.deepEqual(seen,[9,10]);
-    f.emit('power.lifecycleChanged',next);
-    legacy(11);await flush();assert.equal(f.calls,3);
+    await f.reply(next);
+    legacy(11);await flush();assert.equal(f.calls,4);
     await f.reply(next);
     assert.deepEqual(seen,[9,10],'a current read without the Fan fact never forwards the hint');
     assert.equal(f.state().fanWakeGeneration,undefined);assert.equal(f.timers.size,0);
    }finally{off();f.stop();}
+  });
+  await notificationCase('notification scope: legacy Fan wake preserves public Ready confirmation',async()=>{
+   const base=fact(8,'ready',10,{notificationPending:false,observedNotificationSequence:21,suspendSerial:3});
+   const f=await boot(base),seen=[],confirmed=[];
+   const off=f.source.onSharedPowerLifecycle(value=>{if(value.fanWakeGeneration)seen.push(value.fanWakeGeneration);},{observeFanWakeGeneration:true});
+   const cancel=f.source.requestSharedPowerLifecycleReadyConfirmation(value=>confirmed.push(value.generation));
+   try{
+    await flush();assert.equal(f.calls,2);
+    for(let i=0;i<20;i++)f.emit('fan.resume-ready',{generation:9,scope:'fan-only'});
+    assert.deepEqual(seen,[]);
+    await f.reply(base);
+    assert.deepEqual(confirmed,[8],'Fan-only compatibility cannot discard a public Ready reply');
+    assert.equal(f.calls,3,'Fan-only demand coalesces into one follow-up');
+    await f.reply({...base,fanWakeGeneration:9});
+    assert.deepEqual(seen,[9]);assert.equal(f.calls,3);assert.equal(f.timers.size,0);
+   }finally{cancel();off();f.stop();}
   });
   const nativeReplay=process.env.YMCC_NATIVE_RECOVERY_REPLAY;
   if(nativeReplay)await notificationCase('notification scope: replay actual same-stamp Native F5 publications',async()=>{
@@ -317,6 +497,26 @@ export async function runSharedPowerCases({root,build,test,selection='default',p
     assert.equal(f.timers.size,0);
    }finally{off();f.stop();}
   });
+  await notificationCase('notification scope: game recovery waits for public admission',async()=>{
+   const ready=fact(8,'ready',11,{observedNotificationSequence:21,suspendSerial:3,gameWakeRecoveryRevision:1});
+   for(const via of ['event','read']){
+    const f=await boot(ready),seen=[];
+    const off=f.source.onSharedPowerLifecycle(value=>seen.push([value.hardwareWritesAllowed,value.gameWakeRecoveryRevision]),{observeGameWakeRecovery:true});
+    try{
+     const closed=fact(9,'resuming',12,{observedNotificationSequence:22,suspendSerial:4,gameWakeRecoveryRevision:2});
+     if(via==='event')f.emit('power.lifecycleChanged',closed);
+     else{f.source.requestSharedPowerLifecycleReconcile('game-recovery');await flush();await f.reply(closed);}
+     assert.equal(f.state().hardwareWritesAllowed,false);
+     assert.deepEqual(seen.at(-1),[false,1],via+': closed admission must not consume completion');
+     const reopened={...closed,phase:'ready',inputReady:true,hardwareWritesAllowed:true,publicationRevision:13};
+     f.emit('power.lifecycleChanged',reopened);
+     f.emit('power.lifecycleChanged',reopened);
+     f.emit('power.lifecycleChanged',{...closed,gameWakeRecoveryRevision:3});
+     assert.deepEqual(seen.filter(value=>value[1]===2),[[true,2]],via+': only current Ready delivers completion once');
+     assert.equal(f.state().gameWakeRecoveryRevision,2);
+    }finally{off();f.stop();}
+   }
+  });
   await notificationCase('notification scope: unstamped game recovery cannot borrow a cached suspend serial',async()=>{
    const ready=fact(8,'ready',11,{observedNotificationSequence:21,suspendSerial:3,gameWakeRecoveryRevision:1});
    for(const via of ['event','read']){
@@ -326,7 +526,11 @@ export async function runSharedPowerCases({root,build,test,selection='default',p
      const {suspendSerial:_,...unbound}={...ready,gameWakeRecoveryRevision:9};
      const send=async value=>{
       if(via==='event')f.emit('power.lifecycleChanged',value);
-      else{f.source.requestSharedPowerLifecycleReconcile('game-recovery');await flush();await f.reply(value);}
+      else{
+       f.source.requestSharedPowerLifecycleReconcile('game-recovery');await flush();
+       if(!f.pending.length)await f.fire();
+       await f.reply(value);
+      }
      };
      await send(unbound);
      assert.equal(f.state().suspendSerial,3,'compatibility may retain the visible serial');
@@ -414,10 +618,11 @@ export async function runSharedPowerCases({root,build,test,selection='default',p
     }finally{cancel();f.stop();}
    }
   });
-  await notificationCase('notification scope: a broadcast F5 withdrawal fences an older same-stamp broadcast',async()=>{
+  for(const partial of [false,true])await notificationCase(`notification scope: an F5 withdrawal fences an older same-stamp broadcast (${partial?'missing serial':'complete scope'})`,async()=>{
    for(const delivery of ['event','shared-read']){
    const before=fact(8,'resuming',11,{observedNotificationSequence:21,suspendSerial:3,resumeReady:true,notificationPending:false});
    const denied={...before,resumeReady:false};
+   if(partial)delete denied.suspendSerial;
    const f=await boot(before);
    try{
     await f.fire();
@@ -456,6 +661,58 @@ export async function runSharedPowerCases({root,build,test,selection='default',p
     assert.equal(f.calls,5,'a read started before the recovery push cannot settle its confirmation');
     f.emit('power.lifecycleChanged',ready);await f.reply(ready);
     assert.equal(f.state().resumeReady,true);assert.equal(f.calls,5);assert.equal(f.timers.size,0);
+   }finally{f.stop();}
+  });
+  await notificationCase('notification scope: first same-stamp renewal leaves saturated denial backoff once',async()=>{
+   const ready=fact(8,'ready',11,{observedNotificationSequence:21,suspendSerial:3,resumeReady:true});
+   const denied={...ready,hardwareWritesAllowed:false,resumeReady:false};
+   const f=await boot(ready),confirmed=[];
+   const cancel=f.source.requestSharedPowerLifecycleReadyConfirmation(value=>confirmed.push(value.observedNotificationSequence));
+   try{
+    f.emit('power.lifecycleChanged',denied);await flush();
+    for(const delay of [1000,2000,5000,15000]){await f.fail();assert.equal(await f.fire(),delay);}
+    await f.fail();
+    const oldTimer=[...f.timers.values()][0],calls=f.calls;
+    assert.equal(oldTimer?.ms,30000);
+    f.emit('power.lifecycleChanged',ready);await flush();
+    assert.equal(f.calls,calls+1,'first renewal must not wait for the saturated denial retry');
+    assert.equal(f.source.sharedPowerWriteScope(f.state()),null);assert.deepEqual(confirmed,[]);
+    oldTimer.fn();f.emit('power.lifecycleChanged',ready);await flush();
+    assert.equal(f.calls,calls+1);
+    await f.reply(denied);
+    for(const delay of [1000,2000,5000,15000]){assert.equal(await f.fire(),delay);await f.fail();}
+    f.emit('power.lifecycleChanged',ready);await flush();
+    assert.equal(f.calls,calls+5,'repeating a renewal after another denied read must not refund the same denial backoff');
+    assert.equal(await f.fire(),30000);await f.reply(ready);
+    assert.deepEqual(confirmed,[21]);assert.equal(f.timers.size,0);
+   }finally{cancel();f.stop();}
+  });
+  for(const transportFailure of [false,true])
+  await notificationCase(`notification scope: a scoped F5 renewal can release a saturated denial once (${transportFailure?'transport failure':'denied read'})`,async()=>{
+   const ready=fact(8,'ready',11,{observedNotificationSequence:21,suspendSerial:3,resumeReady:true});
+   const denied={...ready,hardwareWritesAllowed:false,resumeReady:false};
+   const f=await boot(ready);
+   const scope={generation:8,readbackScope:{suspendSerial:3,notificationSequence:21}};
+   const hint=()=>f.emit('power.resume-ready',scope);
+   const miss=()=>transportFailure?f.fail():f.reply(denied);
+   try{
+    f.emit('power.lifecycleChanged',denied);await flush();hint();await flush();
+    await f.reply(denied); // The pre-hint read was retired.
+    await miss();
+    for(const delay of [1000,2000,5000,15000]){assert.equal(await f.fire(),delay);await miss();}
+    const timer=[...f.timers.values()][0],before=f.calls;
+    assert.equal(timer?.ms,30000);hint();await flush();
+    assert.equal(f.calls,before+1,'a scoped F5 hint must share the same-stamp renewal budget');
+    const renewal=f.pending[0];
+    f.emit('power.ready',scope);f.emit('power.resumed',scope);await flush();
+    assert.equal(renewal.signal.aborted,false,'ordinary Ready copies must not abort the active renewal read');
+    timer.fn();hint();await flush();assert.equal(f.calls,before+1);
+    assert.equal(f.source.sharedPowerWriteScope(f.state()),null);
+    await miss();
+    for(const delay of [1000,2000,5000,15000]){assert.equal(await f.fire(),delay);await miss();}
+    hint();await flush();assert.equal(f.calls,before+5);
+    assert.equal(await f.fire(),30000);await f.reply(ready);
+    assert.deepEqual(wireState(f.state()),ready);assert.equal(f.timers.size,0);
    }finally{f.stop();}
   });
   await notificationCase('notification scope: pre-renewal read cannot restore same-stamp permission',async()=>{
@@ -521,6 +778,30 @@ export async function runSharedPowerCases({root,build,test,selection='default',p
     assert.deepEqual(tail,[],'a synchronous withdrawal stops the remaining stale Fan-only fanout');
     assert.equal(f.source.isSharedFanSuspendSuperseded(9),false);
    }finally{first();second();f.stop();}
+  });
+  await notificationCase('notification scope: partial Fan withdrawals fence cached wake and startup offers',async()=>{
+   for(const scopedOnly of [false,true]){
+    const startup={fanStartupWakeGeneration:9,fanStartupWakeBoundary:'test-startup-boundary'};
+    const current=fact(8,'resuming',11,{observedNotificationSequence:21,suspendSerial:3,
+     notificationPending:false,hardwareWritesAllowed:false,...startup});
+    const ready={...current,fanWakeGeneration:9};
+    const f=await boot(scopedOnly?current:ready);
+    try{
+     if(scopedOnly)f.emit('power.lifecycleChanged',{...ready,fanWakeOnly:true});
+     assert(f.source.isSharedFanSuspendSuperseded(9));
+     const denied={...current,fanWakeGeneration:0,fanStartupWakeGeneration:0};delete denied.suspendSerial;
+     f.emit('power.lifecycleChanged',denied);
+     assert.equal(f.source.isSharedFanSuspendSuperseded(9),false,'the explicit partial withdrawal retires scoped proof');
+     f.emit('power.lifecycleChanged',{...ready,fanWakeOnly:true});
+     f.emit('power.lifecycleChanged',ready);
+     assert.equal(f.state().fanWakeGeneration,undefined,'old notification cannot restore Fan wake');
+     assert.equal(f.state().fanStartupWakeGeneration,undefined,'old notification cannot restore a startup offer');
+     assert.equal(f.source.isSharedFanSuspendSuperseded(9),false);
+     await flush();await f.reply(ready);
+     assert.equal(f.state().fanWakeGeneration,9);
+     assert.equal(f.state().fanStartupWakeBoundary,startup.fanStartupWakeBoundary);
+    }finally{f.stop();}
+   }
   });
   await notificationCase('notification scope: same-stamp F5 denial does not grant an independently closed write gate',async()=>{
    const preparing=fact(8,'resuming',11,{observedNotificationSequence:21,suspendSerial:3,resumeReady:true,notificationPending:false});
@@ -593,6 +874,94 @@ export async function runSharedPowerCases({root,build,test,selection='default',p
     hint(prior);hint(current);await flush();assert.equal(f.calls,3);assert.equal(f.timers.size,0);
    }finally{f.stop();}
   });
+  await notificationCase('notification scope: same-scope F5 hint replaces a held pre-F5 read',async()=>{
+   const prior=fact(8,'resuming',11,{observedNotificationSequence:22,suspendSerial:4,resumeReady:false});
+   const ready=fact(8,'ready',12,{observedNotificationSequence:22,suspendSerial:4,resumeReady:true});
+   const f=await boot(prior),confirmed=[];
+   const hint=()=>f.emit('power.resume-ready',{generation:8,readbackScope:{suspendSerial:4,notificationSequence:22}});
+   const cancel=f.source.requestSharedPowerLifecycleReadyConfirmation(value=>confirmed.push(value.publicationRevision));
+   try{
+    await flush();assert.equal(await f.fire(),1000);
+    const old=f.pending.shift();assert(old);
+    const calls=f.calls;
+    hint();await flush();
+    assert.equal(f.calls,calls+1,'current F5 hint must start a read before the obsolete reply settles');
+    assert.equal(old.signal.aborted,true);
+    assert.equal(f.state().resumeReady,false,'the hint itself is not a receipt');
+    const current=f.pending[0];assert(current);
+    hint();old.resolve({...ready,publicationRevision:99});await flush();
+    assert.equal(f.calls,calls+1);assert.equal(current.signal.aborted,false);
+    assert.deepEqual(confirmed,[]);assert.equal(f.state().publicationRevision,11);
+    await f.reply(ready);assert.deepEqual(confirmed,[12]);
+    assert.deepEqual(wireState(f.state()),ready);assert.equal(f.timers.size,0);
+   }finally{cancel();f.stop();}
+  });
+  await notificationCase('notification scope: same-scope Ready aliases replace a held pre-Ready read once',async()=>{
+   for(const first of ['power.ready','power.resumed']){
+    const prior=fact(8,'resuming',11,{observedNotificationSequence:22,suspendSerial:4,resumeReady:false});
+    const ready=fact(8,'ready',12,{observedNotificationSequence:22,suspendSerial:4,resumeReady:true});
+    const f=await boot(prior), confirmed=[];
+    const cancel=f.source.requestSharedPowerLifecycleReadyConfirmation(value=>confirmed.push(value.publicationRevision));
+    const hint={generation:8,readbackScope:{suspendSerial:4,notificationSequence:22}};
+    try{
+     await flush();assert.equal(await f.fire(),1000);
+     const old=f.pending.shift();assert(old);
+     const calls=f.calls;
+     f.emit(first,{...hint,readbackScope:{...hint.readbackScope,notificationSequence:21}});await flush();
+     assert.equal(f.calls,calls);assert.equal(old.signal.aborted,false);
+     f.source.requestSharedPowerLifecycleScopedReadback([8,4,22]);await flush();
+     assert.equal(f.calls,calls,'a consumer scope observation cannot spend the Ready alias replacement');
+     assert.equal(old.signal.aborted,false);
+     f.emit(first,hint);await flush();
+     assert.equal(f.calls,calls+1,first+' must replace the held pre-Ready read');
+     assert.equal(old.signal.aborted,true);
+     assert.equal(f.state().hardwareWritesAllowed,false);
+     const current=f.pending[0];assert(current);
+     for(const alias of ['power.ready','power.resumed'])f.emit(alias,hint);
+     old.resolve({...ready,publicationRevision:99});await flush();
+     assert.equal(f.calls,calls+1);assert.equal(current.signal.aborted,false);
+     assert.deepEqual(confirmed,[]);assert.equal(f.state().publicationRevision,11);
+     await f.reply(ready);assert.deepEqual(confirmed,[12]);
+     assert.deepEqual(wireState(f.state()),ready);assert.equal(f.timers.size,0);
+    }finally{cancel();f.stop();}
+   }
+  });
+  for(const event of ['power.resume-ready','power.ready','power.resumed'])await notificationCase(`notification scope: current ${event} leaves saturated backoff once`,async()=>{
+   const scope={observedNotificationSequence:22,suspendSerial:4};
+   const prior=fact(8,'resuming',11,{...scope,resumeReady:false});
+   const ready=fact(8,'ready',12,{...scope,resumeReady:true});
+   const f=await boot(prior);
+   const hint=(sequence=22)=>f.emit(event,{generation:8,readbackScope:{suspendSerial:4,notificationSequence:sequence}});
+   try{
+    for(const delay of [1000,2000,5000,15000]){assert.equal(await f.fire(),delay);await f.fail();}
+    const oldTimer=[...f.timers.values()][0];assert.equal(oldTimer.ms,30000);
+    const calls=f.calls;
+    hint(21);await flush();assert.equal(f.calls,calls,'old hint must preserve the delay');
+    hint();await flush();assert.equal(f.calls,calls+1,'current hint must leave saturated backoff');
+    assert.equal(f.state().resumeReady,false);
+    oldTimer.fn();hint();await flush();assert.equal(f.calls,calls+1);
+    await f.fail();hint();await flush();assert.equal(f.calls,calls+1);
+    assert.equal(await f.fire(),1000,'only the first hint leaves backoff; failure retains bounded cadence');
+    await f.reply(ready);assert.deepEqual(wireState(f.state()),ready);assert.equal(f.timers.size,0);
+   }finally{f.stop();}
+  });
+  await notificationCase('notification scope: ordinary Ready copies do not displace a scoped F5 read',async()=>{
+   const receipt={generation:8,readbackScope:{suspendSerial:4,notificationSequence:22}};
+   const current=fact(8,'ready',12,{observedNotificationSequence:22,suspendSerial:4,resumeReady:true});
+   for(const alias of ['power.ready','power.resumed'])for(const f5First of [true,false]){
+    const f=fixture();
+    try{
+     f.emit(f5First?'power.resume-ready':alias,receipt);await flush();
+     assert.equal(f.calls,1);const first=f.pending[0];
+     f.emit(f5First?alias:'power.resume-ready',receipt);await flush();
+     assert.equal(first.signal.aborted,!f5First,alias+' must not abort a covering F5 read');
+     assert.equal(f.calls,f5First?1:2);assert.equal(f.state(),null);
+     if(!f5First){await f.reply({...current,resumeReady:false});assert.equal(f.state(),null);}
+     await f.reply(current);
+     assert.deepEqual(wireState(f.state()),current);assert.equal(f.timers.size,0);
+    }finally{f.stop();}
+   }
+  });
   await notificationCase('notification scope: a first scoped F5 hint cannot publish Ready',async()=>{
    const f=fixture();
    const current=fact(8,'ready',12,{observedNotificationSequence:22,suspendSerial:4,resumeReady:true});
@@ -602,6 +971,26 @@ export async function runSharedPowerCases({root,build,test,selection='default',p
     await flush();assert.equal(f.calls,1);await f.reply(current);
     assert.deepEqual(wireState(f.state()),current);
    }finally{f.stop();}
+  });
+  await notificationCase('notification scope: a cold scoped hint requires a complete authority receipt',async()=>{
+   const ready=fact(8,'ready',12,{observedNotificationSequence:22,suspendSerial:4,resumeReady:true,fanWakeGeneration:9});
+   const {publicationRevision:_,...partial}=ready;
+   for(const via of ['read','event']){
+    const f=fixture(),confirmed=[];
+    const off=f.source.requestSharedPowerLifecycleReadyConfirmation(value=>confirmed.push(value.publicationRevision));
+    try{
+     f.emit('power.ready',{generation:8,readbackScope:{suspendSerial:4,notificationSequence:22}});
+     await flush();
+     if(via==='event')f.emit('power.lifecycleChanged',partial);else await f.reply(partial);
+     assert.equal(module.exports.isSharedPowerLifecycleAdmitted(f.state()),false,via+' cannot open a scoped gate without a publication revision');
+     assert.notEqual(f.state()?.resumeReady,true);
+     assert.equal(f.state()?.fanWakeGeneration,undefined);
+     assert.deepEqual(confirmed,[]);
+     if(via==='read')assert.equal(await f.fire(),1000);
+     await f.reply(ready);
+     assert.deepEqual(confirmed,[12]);assert.deepEqual(wireState(f.state()),ready);assert.equal(f.timers.size,0);
+    }finally{off();f.stop();}
+   }
   });
   await notificationCase('notification scope: cached input and F5 are revoked independently of write admission',async()=>{
    const scope={notificationPending:false,observedNotificationSequence:21,suspendSerial:3};
@@ -726,6 +1115,57 @@ export async function runSharedPowerCases({root,build,test,selection='default',p
     assert.deepEqual(confirmed,[4]);assert.deepEqual(wireState(f.state()),current);assert.equal(f.timers.size,0);
    }finally{cancel();off();f.stop();}
   });
+  await notificationCase('notification scope: a Ready alias advancing ingress leaves saturated backoff',async()=>{
+   const waiting=fact(8,'resuming',10,{observedNotificationSequence:21,suspendSerial:3});
+   const ready=fact(8,'ready',11,{observedNotificationSequence:22,suspendSerial:3});
+   for(const alias of ['power.ready','power.resumed']){
+    const f=await boot(waiting),confirmed=[];
+    const off=f.source.requestSharedPowerLifecycleReadyConfirmation(value=>confirmed.push(value.observedNotificationSequence));
+    const hint={generation:8,readbackScope:{suspendSerial:3,notificationSequence:22}};
+    try{
+     for(const delay of [1000,2000,5000,15000]){assert.equal(await f.fire(),delay);await f.fail();}
+     const oldTimer=[...f.timers.values()][0],before=f.calls;
+     assert.equal(oldTimer?.ms,30000);
+     f.emit(alias,hint);await flush();
+     assert.equal(f.calls,before+1,'new Ready ingress must not wait behind the previous ingress retry');
+     assert.equal(f.state().hardwareWritesAllowed,false);
+     oldTimer.fn();
+     await f.reply({...ready,publicationRevision:10,observedNotificationSequence:21});
+     assert.equal(f.state().hardwareWritesAllowed,false,'a read that still predates the hint cannot admit work');
+     assert.deepEqual(confirmed,[]);
+     for(const name of ['power.ready','power.resumed'])f.emit(name,hint);
+     await flush();assert.equal(f.calls,before+1);
+     assert.equal(await f.fire(),1000);await f.reply(ready);
+     assert.deepEqual(confirmed,[22]);assert.equal(f.calls,before+2);assert.equal(f.timers.size,0);
+    }finally{off();f.stop();}
+   }
+  });
+  await notificationCase('notification scope: Ready aliases replace a held consumer floor read once',async()=>{
+   const prior=fact(8,'ready',10,{observedNotificationSequence:21,suspendSerial:3});
+   const ready=fact(8,'ready',11,{observedNotificationSequence:22,suspendSerial:4});
+   const hint={generation:8,readbackScope:{suspendSerial:4,notificationSequence:22}};
+   for(const first of ['power.ready','power.resumed'])for(const floor of ['consumer','pending']){
+    const f=await boot(prior),confirmed=[];
+    if(floor==='consumer')f.source.requestSharedPowerLifecycleScopedReadback([8,4,22]);
+    else f.emit('power.pending',hint);
+    const off=f.source.requestSharedPowerLifecycleReadyConfirmation(value=>confirmed.push(value.suspendSerial));
+    try{
+     await flush();assert.equal(f.calls,2);
+     const held=f.pending.shift();assert(held);
+     assert.equal(f.state().hardwareWritesAllowed,false);
+     f.emit(first,{...hint,readbackScope:{suspendSerial:3,notificationSequence:21}});
+     await flush();assert.equal(held.signal.aborted,false);assert.equal(f.calls,2);
+     f.emit(first,hint);await flush();
+     assert.equal(f.calls,3,first+' must replace the held '+floor+' floor read');
+     assert.equal(held.signal.aborted,true);
+     for(const alias of ['power.ready','power.resumed'])f.emit(alias,hint);
+     held.resolve(ready);await flush();
+     assert.equal(f.calls,3);assert.equal(f.pending[0]?.signal.aborted,false);
+     assert.equal(f.state().hardwareWritesAllowed,false);assert.deepEqual(confirmed,[]);
+     await f.reply(ready);assert.deepEqual(confirmed,[4]);assert.equal(f.timers.size,0);
+    }finally{off();f.stop();}
+   }
+  });
   await notificationCase('notification scope: a superseded read does not spend the newer floor retry delay',async()=>{
    const start=fact(8,'ready',10,{observedNotificationSequence:21,suspendSerial:3});
    const older={...start,publicationRevision:11,observedNotificationSequence:22,suspendSerial:4};
@@ -756,6 +1196,127 @@ export async function runSharedPowerCases({root,build,test,selection='default',p
      assert.deepEqual(confirmed,[5]);assert.deepEqual(wireState(f.state()),current);assert.equal(f.timers.size,0);
      assert.equal(f.calls,4);
     }finally{cancel();f.stop();}
+   }
+  });
+  await notificationCase('notification scope: a newer receipt leaves the preceding scoped readback delay',async()=>{
+   const stamp={observedNotificationSequence:21,suspendSerial:3};
+   for(const phase of ['ready','resuming']){
+    const base=fact(8,phase,10,stamp);
+    const current=fact(8,'ready',12,{...stamp,observedNotificationSequence:23});
+    const f=await boot(base);
+    const hint=sequence=>f.emit('power.resumed',{generation:8,readbackScope:{suspendSerial:3,notificationSequence:sequence}});
+    try{
+     if(phase==='resuming')assert.equal(await f.fire(),1000);
+     hint(22);await flush();
+     if(phase==='resuming'){
+      const retired=f.pending.shift();assert(retired?.signal.aborted);
+      retired.resolve(base);await flush();
+     }
+     for(const delay of (phase==='ready'?[1000,2000,5000,15000]:[2000,5000,15000])){await f.fail();assert.equal(await f.fire(),delay);}
+     await f.fail();
+     const oldTimer=[...f.timers.values()][0],calls=f.calls;
+     assert.equal(oldTimer.ms,30000);
+     hint(22);hint(21);await flush();assert.equal(f.calls,calls);
+     hint(23);await flush();
+     assert.equal(f.calls,calls+1,phase+': new scoped receipt must not wait behind the obsolete retry');
+     assert.equal(f.state().hardwareWritesAllowed,false,'the hint does not grant writes');
+     oldTimer.fn();await flush();assert.equal(f.calls,calls+1);
+     await f.fail();hint(23);hint(22);await flush();assert.equal(f.calls,calls+1);
+     assert.equal(await f.fire(),1000);await f.reply(current);
+     assert.deepEqual(wireState(f.state()),current);
+     assert.equal(f.timers.size,0);
+    }finally{f.stop();}
+   }
+  });
+  for(const route of ['consumer scope','direct Ready receipt','Fan-only receipt','pending alias'])await notificationCase(`notification scope: ${route} with newer native scope leaves stale blocked backoff once`,async()=>{
+   const stamp={observedNotificationSequence:21,suspendSerial:3};
+   const waiting=fact(8,'resuming',10,stamp);
+   const ready=fact(8,'ready',12,{...stamp,observedNotificationSequence:23});
+   const f=await boot(waiting),confirmed=[];
+   const cancel=f.source.requestSharedPowerLifecycleReadyConfirmation(value=>confirmed.push(value.observedNotificationSequence));
+   const hint=sequence=>{
+    if(route==='consumer scope')f.source.requestSharedPowerLifecycleScopedReadback([8,3,sequence]);
+    else if(route==='direct Ready receipt')f.source.beginSharedPowerLifecycleReadback({confirmReady:true})({...ready,observedNotificationSequence:sequence});
+    else if(route==='Fan-only receipt')f.emit('power.lifecycleChanged',{...ready,observedNotificationSequence:sequence,notificationPending:false,fanWakeOnly:true,fanWakeGeneration:9});
+    else f.emit('power.pending',{generation:8,eventType:'PowerPending',readbackScope:{suspendSerial:3,notificationSequence:sequence}});
+   };
+   try{
+    hint(22);
+    for(const delay of [1000,2000,5000,15000]){assert.equal(await f.fire(),delay);await f.fail();}
+    const oldTimer=[...f.timers.values()][0],before=f.calls;
+    assert.equal(oldTimer?.ms,30000);
+    hint(22);hint(21);await flush();assert.equal(f.calls,before);
+    hint(23);await flush();
+    assert.equal(f.calls,before+1,`${route}: newer native scope must release the stale saturated retry`);
+    assert.equal(f.state().hardwareWritesAllowed,false);assert.deepEqual(confirmed,[]);
+    oldTimer.fn();hint(23);await flush();
+    assert.equal(f.calls,before+1);assert.equal(f.pending[0]?.signal.aborted,false);
+    await f.fail();hint(23);await flush();assert.equal(f.calls,before+1);
+    assert.equal(await f.fire(),1000);await f.reply(ready);
+    assert.deepEqual(confirmed,[23]);assert.deepEqual(wireState(f.state()),ready);assert.equal(f.timers.size,0);
+   }finally{cancel();f.stop();}
+  });
+  await notificationCase('notification scope: a same-scope Fan hint releases blocked readback once',async()=>{
+   const scope={observedNotificationSequence:22,suspendSerial:4};
+   const waiting=fact(8,'resuming',11,{...scope,resumeReady:false});
+   const ready=fact(8,'ready',12,{...scope,resumeReady:true});
+   const f=await boot(waiting),seen=[],confirmed=[];
+   const stop=f.source.onSharedPowerLifecycle(value=>{if(value.fanWakeGeneration)seen.push(value);},{observeFanWakeGeneration:true});
+   const cancel=f.source.requestSharedPowerLifecycleReadyConfirmation(value=>confirmed.push(value.publicationRevision));
+   const hint=(sequence=22)=>f.emit('power.lifecycleChanged',{...ready,observedNotificationSequence:sequence,notificationPending:false,fanWakeOnly:true,fanWakeGeneration:9});
+   try{
+    for(const delay of [1000,2000,5000,15000]){assert.equal(await f.fire(),delay);await f.fail();}
+    const oldTimer=[...f.timers.values()][0],before=f.calls;
+    assert.equal(oldTimer?.ms,30000);
+    hint(21);await flush();assert.equal(f.calls,before);assert.deepEqual(seen,[]);
+    hint();await flush();
+    assert.equal(f.calls,before+1,'the sole current Fan hint must resume the saturated public read');
+    assert.equal(seen.length,1);assert.equal(f.source.sharedPowerWriteScope(seen[0]),null);
+    assert.equal(f.source.sharedPowerWriteScope(f.state()),null);assert.deepEqual(confirmed,[]);
+    oldTimer.fn();hint();await flush();assert.equal(f.calls,before+1);assert.equal(f.pending[0]?.signal.aborted,false);
+    await f.fail();hint();await flush();assert.equal(f.calls,before+1);
+    assert.equal(await f.fire(),1000);await f.reply(ready);
+    assert.deepEqual(confirmed,[12]);assert.deepEqual(wireState(f.state()),ready);assert.equal(f.timers.size,0);
+   }finally{cancel();stop();f.stop();}
+  });
+  for(const event of ['power.lifecycleChanged','power.ready','power.resumed','power.resume-ready','power.pending'])
+  await notificationCase(`notification scope: the first ${event} scope releases saturated startup readback`,async()=>{
+   const f=fixture(),confirmed=[];
+   const ready=fact(8,'ready',12,{suspendSerial:4,observedNotificationSequence:22,resumeReady:true});
+   const hint=()=>f.emit(event,event==='power.lifecycleChanged'?
+    {...ready,notificationPending:false,fanWakeOnly:true,fanWakeGeneration:9}:
+    {generation:8,readbackScope:{suspendSerial:4,notificationSequence:22}});
+   const cancel=f.source.requestSharedPowerLifecycleReadyConfirmation(value=>confirmed.push(value.publicationRevision));
+   try{
+    await flush();await f.fail();
+    for(const delay of [1000,2000,5000,15000]){assert.equal(await f.fire(),delay);await f.fail();}
+    const oldTimer=[...f.timers.values()][0],before=f.calls;
+    assert.equal(oldTimer?.ms,30000);assert.equal(f.state(),null);
+    hint();await flush();
+    assert.equal(f.calls,before+1,'the first trusted scope must release the saturated startup retry');
+    assert.equal(f.state(),null);assert.deepEqual(confirmed,[]);
+    oldTimer.fn();hint();await flush();assert.equal(f.calls,before+1);
+    await f.reply(ready);
+    assert.deepEqual(confirmed,[12]);assert.deepEqual(wireState(f.state()),ready);assert.equal(f.timers.size,0);
+   }finally{cancel();f.stop();}
+  });
+  await notificationCase('notification scope: late old suspend cannot invalidate read for the newer floor',async()=>{
+   for(const name of ['power.lifecycleChanged','power.suspending','power.resuming','power.pending']){
+   const base=fact(8,'ready',10,{suspendSerial:3,observedNotificationSequence:21});
+   const old=fact(8,'suspended',11,{suspendSerial:4,observedNotificationSequence:22});
+   const current=fact(8,'ready',12,{suspendSerial:5,observedNotificationSequence:23});
+   const f=await boot(base),confirmed=[];
+   f.source.requestSharedPowerLifecycleScopedReadback([8,5,23]);
+   const cancel=f.source.requestSharedPowerLifecycleReadyConfirmation(value=>confirmed.push(value.suspendSerial));
+   try{
+    await flush();assert.equal(f.calls,2);
+    f.emit(name,name==='power.lifecycleChanged'?old:{generation:8,readbackScope:{suspendSerial:4,notificationSequence:22}});
+    assert.equal(f.source.sharedPowerWriteScope(f.state()),null);
+    assert.deepEqual(confirmed,[]);
+    await f.reply(current);
+    assert.deepEqual(confirmed,[5],`${name}: the current authoritative read must survive a delayed suspend below its floor`);
+    assert.deepEqual(wireState(f.state()),current);assert.equal(f.calls,2);assert.equal(f.timers.size,0);
+   }finally{cancel();f.stop();}
    }
   });
   await notificationCase('notification scope: a newer authoritative suspend replaces unresolved readback',async()=>{
@@ -1002,7 +1563,7 @@ export async function runSharedPowerCases({root,build,test,selection='default',p
        denied.fanStartupWakeGeneration,denied.fanStartupWakeBoundary],['resuming',false,false,undefined,undefined,undefined],
        'an old non-Ready snapshot can retain the denial but cannot carry F5 or Fan recovery evidence');
        assert.deepEqual(seen.map(wireState),[start,fencedReady(start),wireState(denied)]);
-      if(route==='publication')await f.reply(old); // A publication retired the in-flight read.
+      if(route==='publication')await f.reply(old); // An old reply still cannot satisfy the newer floor.
       assert.equal(await f.fire(),1000);
       const current={...old,publicationRevision:12,observedNotificationSequence:22,suspendSerial:4};
       await f.reply(current);
@@ -1014,6 +1575,26 @@ export async function runSharedPowerCases({root,build,test,selection='default',p
       assert.deepEqual(wireState(f.state()),committed);assert.equal(f.timers.size,0);
      }finally{off();f.stop();}
     }
+   }
+  });
+  await notificationCase('notification scope: incomplete phase receipts cannot strand a fenced Ready',async()=>{
+   const prior=fact(8,'ready',10,{observedNotificationSequence:21,suspendSerial:3});
+   const ready=fact(8,'ready',12,{observedNotificationSequence:22,suspendSerial:4});
+   const incomplete=fact(8,'resuming',99,{observedNotificationSequence:22,resumeReady:true});
+   for(const via of ['read','event']){
+    const f=await boot(prior),confirmed=[];
+    const off=f.source.requestSharedPowerLifecycleReadyConfirmation(value=>confirmed.push(value.publicationRevision));
+    try{
+     f.emit('power.ready',{generation:8,readbackScope:{suspendSerial:4,notificationSequence:22}});
+     await flush();
+     if(via==='read'){await f.reply(incomplete);assert.equal(await f.fire(),1000);}
+     else f.emit('power.lifecycleChanged',incomplete);
+     assert.equal(f.state().hardwareWritesAllowed,false);
+     assert.notEqual(f.state().resumeReady,true);
+     await f.reply(ready);
+     assert.deepEqual(confirmed,[12],via+' must not make a complete current receipt look stale');
+     assert.deepEqual(wireState(f.state()),ready);assert.equal(f.timers.size,0);
+    }finally{off();f.stop();}
    }
   });
   await notificationCase('notification scope: only explicit authority covering the pending boundary can retire it',async()=>{
@@ -1148,6 +1729,83 @@ export async function runSharedPowerCases({root,build,test,selection='default',p
     }finally{off();}
    }
   });
+  await notificationCase('notification scope: duplicate non-Ready receipts do not start backoff during an owned read',async()=>{
+   const asleep=fact(8,'suspended',10,{observedNotificationSequence:21,suspendSerial:3,notificationPending:false});
+   const f=await boot(asleep);
+   try{
+    assert.equal(await f.fire(),1000);
+    assert.equal(f.pending.length,1);
+    for(let i=0;i<4;++i)f.emit('power.lifecycleChanged',asleep);
+    assert.equal(f.calls,2,'duplicate facts cannot start another read');
+    assert.equal(f.timers.size,0,'a pending read must finish before retry backoff starts');
+    await f.fail();
+    assert.equal(await f.fire(),2000,'backoff starts once, after the failed read');
+    await f.reply(fact(8,'ready',11,{observedNotificationSequence:21,suspendSerial:3,notificationPending:false}));
+    assert.equal(f.state().hardwareWritesAllowed,true);
+    assert.equal(f.timers.size,0);
+   }finally{f.stop();}
+  });
+  await notificationCase('notification scope: a non-Ready phase alone revokes a same-stamp queued Ready',async()=>{
+   const ready=fact(8,'ready',10,{observedNotificationSequence:21,suspendSerial:3,notificationPending:false});
+   const f=await boot(ready);
+   const admitted=()=>module.exports.isSharedPowerLifecycleAdmitted(f.state());
+   try{
+    assert(admitted());
+    f.emit('power.lifecycleChanged',{...ready,phase:'resuming'});
+    assert.equal(admitted(),false);
+    f.emit('power.lifecycleChanged',ready);
+    assert.equal(admitted(),false,'a queued Ready must not undo a same-stamp phase revocation');
+    await flush();await f.reply(ready);
+    assert(admitted(),'a fresh shared read can confirm the same scope');
+   }finally{f.stop();}
+  });
+  await notificationCase('notification scope: omitted write permission cannot be restored by a same-stamp push',async()=>{
+   const ready=fact(8,'ready',10,{observedNotificationSequence:21,suspendSerial:3,notificationPending:false});
+   const f=await boot(ready);
+   const admitted=()=>module.exports.isSharedPowerLifecycleAdmitted(f.state());
+   try{
+    assert(admitted());
+    const partial={...ready};delete partial.hardwareWritesAllowed;
+    f.emit('power.lifecycleChanged',partial);
+    assert.equal(admitted(),false);
+    f.emit('power.lifecycleChanged',ready);
+    assert.equal(admitted(),false,'a stale push cannot supply the missing grant');
+    await flush();await f.reply(ready);
+    assert(admitted(),'a fresh shared read can confirm the grant');
+   }finally{f.stop();}
+  });
+  await notificationCase('notification scope: an unscoped write denial cannot be undone by the cached Ready stamp',async()=>{
+   const ready=fact(8,'ready',10,{observedNotificationSequence:21,suspendSerial:3,notificationPending:false});
+   const f=await boot(ready);
+   const admitted=()=>module.exports.isSharedPowerLifecycleAdmitted(f.state());
+   try{
+    assert(admitted());
+    const partial={...ready,hardwareWritesAllowed:false};delete partial.suspendSerial;
+    f.emit('power.lifecycleChanged',partial);
+    assert.equal(admitted(),false);
+    f.emit('power.lifecycleChanged',ready);
+    assert.equal(admitted(),false,'the old Ready stamp must stay fenced');
+    await flush();await f.reply(ready);
+    assert(admitted());
+   }finally{f.stop();}
+  });
+  await notificationCase('notification scope: identical Native Ready cannot revive a retired renderer operation',async()=>{
+   const ready=fact(8,'ready',10,{observedNotificationSequence:21,suspendSerial:3});
+   const {sharedPowerOperationKey:key,sharedPowerWriteScope:wireScope}=module.exports;
+   const f=await boot(ready),oldKey=key(f.state()),oldScope=wireScope(f.state());
+   assert(oldKey);assert(oldScope);
+   f.stop();assert.equal(key(f.state()),undefined);
+   const off=f.source.onSharedPowerLifecycle(()=>{});
+   try{
+    await flush();await f.reply(ready);
+    const newKey=key(f.state());
+    assert(newKey);assert.deepEqual(wireScope(f.state()),oldScope,'Native write scope must not change');
+    assert.notEqual(newKey,oldKey,'only the current renderer lifetime can retain operation admission');
+    f.emit('power.lifecycleChanged',{...ready,publicationRevision:11});
+    assert.equal(key(f.state()),newKey,'metadata must not retire a healthy operation');
+    assert.equal(f.calls,2,'one read per lifetime');
+   }finally{off();}
+  });
   await notificationCase('notification scope: last unsubscribe cannot tear down a subscription started by abort',async()=>{
    const ready=fact(8,'ready',10,{observedNotificationSequence:21,suspendSerial:3});
    const f=await boot(ready),seen=[],confirmed=[];
@@ -1208,6 +1866,53 @@ export async function runSharedPowerCases({root,build,test,selection='default',p
    }
    finally{first();second();offLater();offSuspend();f.stop();}
   });
+  await notificationCase('notification scope: same-round Fan publication preserves remaining Ready confirmations',async()=>{
+   const ready=fact(8,'ready',10,{observedNotificationSequence:21,suspendSerial:3});
+   const f=await boot(ready),confirmed=[];
+   const offFirst=f.source.requestSharedPowerLifecycleReadyConfirmation(value=>{
+    confirmed.push(['first',value.publicationRevision]);
+    f.emit('power.lifecycleChanged',{...ready,publicationRevision:11,fanWakeGeneration:9});
+   });
+   const offSecond=f.source.requestSharedPowerLifecycleReadyConfirmation(value=>confirmed.push(['second',value.publicationRevision]));
+   try{
+    await flush();await f.reply(ready);
+    assert.equal(f.state().fanWakeGeneration,9,'the nested Fan-only change must reach the public cache');
+    assert.deepEqual(confirmed,[['first',10],['second',11]],'a Fan field update does not retire the same Ready confirmation');
+    assert.equal(f.calls,2);assert.equal(f.timers.size,0);
+    assert.equal(f.source.getSharedPowerLifecycleDiagnostics().read.pendingReadyConfirmations,0);
+   }finally{offFirst();offSecond();f.stop();}
+  });
+  await notificationCase('notification scope: reentrant confirmation needs a new read and stops with its owner',async()=>{
+   const ready=fact(8,'ready',10,{observedNotificationSequence:21,suspendSerial:3});
+   for(const end of ['reply','unsubscribe']){
+    const f=await boot(ready),confirmed=[];
+    let cancelNew=()=>{},cancelRemaining=()=>{};
+    const cancelFirst=f.source.requestSharedPowerLifecycleReadyConfirmation(value=>{
+     confirmed.push(['first',value.observedNotificationSequence]);
+     cancelRemaining();
+     cancelNew=f.source.requestSharedPowerLifecycleReadyConfirmation(next=>confirmed.push(['new',next.observedNotificationSequence]));
+    });
+    cancelRemaining=f.source.requestSharedPowerLifecycleReadyConfirmation(()=>confirmed.push(['cancelled']));
+    try{
+     await flush();await f.reply(ready);
+     assert.deepEqual(confirmed,[['first',21]],'cancelled and newly registered waiters cannot inherit the completed reply');
+     assert.equal(f.calls,3);assert.equal(f.timers.size,0);
+     assert.equal(f.source.getSharedPowerLifecycleDiagnostics().read.pendingReadyConfirmations,1);
+     if(end==='reply'){
+      await f.reply(ready);
+      assert.deepEqual(confirmed,[['first',21],['new',21]]);
+     }else{
+      const held=f.pending.shift();
+      f.stop();assert.equal(held.signal.aborted,true);
+      held.resolve(ready);await flush();
+      assert.deepEqual(confirmed,[['first',21]]);
+     }
+     const read=f.source.getSharedPowerLifecycleDiagnostics().read;
+     assert.equal(read.inFlight,false);assert.equal(read.demand,false);
+     assert.equal(read.pendingReadyConfirmations,0);assert.equal(f.timers.size,0);assert.equal(f.calls,3);
+    }finally{cancelFirst();cancelRemaining();cancelNew();f.stop();}
+   }
+  });
   await notificationCase('notification scope: a newer Ready notification cannot inherit the previous read confirmation',async()=>{
    const f=await boot(fact(8,'ready',10,{observedNotificationSequence:21})),confirmed=[];
    const offFirst=f.source.requestSharedPowerLifecycleReadyConfirmation(value=>{
@@ -1225,6 +1930,73 @@ export async function runSharedPowerCases({root,build,test,selection='default',p
     assert.equal(f.timers.size,0);
     assert.equal(f.source.getSharedPowerLifecycleDiagnostics().read.pendingReadyConfirmations,0);
    }finally{offFirst();offSecond();f.stop();}
+  });
+  await notificationCase('notification scope: reentrant suspend preserves unconfirmed consumers until the new Ready read',async()=>{
+   const prior=fact(8,'ready',10,{observedNotificationSequence:21,suspendSerial:3});
+   const suspended=fact(9,'suspended',11,{observedNotificationSequence:22,suspendSerial:4});
+   const resumed=fact(9,'ready',12,{observedNotificationSequence:23,suspendSerial:4});
+   const f=await boot(prior),confirmed=[];
+   const receipt=value=>[value.generation,value.suspendSerial,value.observedNotificationSequence];
+   const first=f.source.requestSharedPowerLifecycleReadyConfirmation(value=>{
+    confirmed.push(['first',...receipt(value)]);
+    f.emit('power.lifecycleChanged',suspended);
+   });
+   const second=f.source.requestSharedPowerLifecycleReadyConfirmation(value=>confirmed.push(['second',...receipt(value)]));
+   try{
+    await flush();await f.reply(prior);
+    assert.deepEqual(confirmed,[['first',8,3,21]],'the remaining consumer must not inherit the interrupted Ready');
+    assert.equal(f.state().hardwareWritesAllowed,false);
+    assert.equal(f.source.getSharedPowerLifecycleDiagnostics().read.pendingReadyConfirmations,1);
+    const retired=f.pending.shift();
+    assert(retired&&!retired.signal.aborted,'the new suspend must retain an active read');
+    f.emit('power.lifecycleChanged',resumed);
+    assert.equal(retired.signal.aborted,true,'the new Ready retires the suspended read');
+    retired.resolve(prior);await flush();
+    assert.deepEqual(confirmed,[['first',8,3,21]],'neither the event nor the abandoned IPC reply can confirm Ready');
+    await f.reply(resumed);
+    assert.deepEqual(confirmed,[['first',8,3,21],['second',9,4,23]]);
+    assert.equal(f.calls,4);assert.equal(f.timers.size,0);
+    assert.equal(f.source.getSharedPowerLifecycleDiagnostics().read.pendingReadyConfirmations,0);
+   }finally{first();second();f.stop();}
+  });
+  await notificationCase('notification scope: a same-scope admission withdrawal retires a settled confirmation fanout',async()=>{
+   const ready=fact(8,'ready',10,{observedNotificationSequence:21,suspendSerial:3});
+   const withdrawn={...ready,publicationRevision:11,hardwareWritesAllowed:false};
+   const renewed={...ready,publicationRevision:12};
+   const f=await boot(ready),confirmed=[];
+   let writesAfterWithdrawal;
+   const first=f.source.requestSharedPowerLifecycleReadyConfirmation(value=>{
+    confirmed.push(['first',value.publicationRevision]);
+    f.emit('power.lifecycleChanged',withdrawn);
+    writesAfterWithdrawal=f.state().hardwareWritesAllowed;
+    f.emit('power.lifecycleChanged',renewed);
+   });
+   const second=f.source.requestSharedPowerLifecycleReadyConfirmation(value=>confirmed.push(['second',value.publicationRevision]));
+   try{
+    await flush();await f.reply(ready);
+    assert.equal(writesAfterWithdrawal,false);
+    assert.equal(f.state().hardwareWritesAllowed,true);
+    assert.deepEqual(confirmed,[['first',10]],'a new grant in the same scope cannot reuse the pre-withdrawal confirmation');
+    assert.equal(f.pending.length,1);
+    await f.reply(renewed);
+    assert.deepEqual(confirmed,[['first',10],['second',12]]);
+    assert.equal(f.calls,3);assert.equal(f.timers.size,0);
+   }finally{first();second();f.stop();}
+  });
+  await notificationCase('notification scope: reentrant Fan metadata does not retire ordinary Ready confirmations',async()=>{
+   const ready=fact(8,'ready',10,{notificationPending:false,observedNotificationSequence:21,suspendSerial:3,fanWakeGeneration:9});
+   const fanUpdate={...ready,publicationRevision:11,fanWakeGeneration:10};
+   const f=await boot(ready),confirmed=[];
+   const first=f.source.requestSharedPowerLifecycleReadyConfirmation(value=>{
+    confirmed.push(['first',value.publicationRevision,value.fanWakeGeneration]);
+    f.emit('power.lifecycleChanged',fanUpdate);
+   });
+   const second=f.source.requestSharedPowerLifecycleReadyConfirmation(value=>confirmed.push(['second',value.publicationRevision,value.fanWakeGeneration]));
+   try{
+    await flush();await f.reply(ready);
+    assert.deepEqual(confirmed,[['first',10,9],['second',11,10]]);
+    assert.equal(f.calls,2);assert.equal(f.timers.size,0);
+   }finally{first();second();f.stop();}
   });
   await notificationCase('notification scope: authoritative Ready releases a held obsolete read',async()=>{
    for(const route of ['merged-event','admission-event','sequence-event','direct-readback','initial-event']){
@@ -1282,6 +2054,31 @@ export async function runSharedPowerCases({root,build,test,selection='default',p
     old.resolve(before);await flush();assert.equal(f.timers.size,0);assert.equal(cancelledCalls,0);
    }finally{cancel();f.stop();}
   });
+  await notificationCase('notification scope: two superseded reads cannot consume the current retry',async()=>{
+   const start=fact(8,'ready',10,{observedNotificationSequence:21,suspendSerial:3});
+   const middle={...start,publicationRevision:11,observedNotificationSequence:22,suspendSerial:4};
+   const latest={...middle,publicationRevision:12,observedNotificationSequence:24,suspendSerial:5};
+   const f=await boot(start),confirmed=[];
+   const cancel=f.source.requestSharedPowerLifecycleReadyConfirmation(value=>confirmed.push(value.suspendSerial));
+   try{
+    await flush();const first=f.pending.shift();assert(first);
+    f.emit('power.lifecycleChanged',middle);await flush();const second=f.pending.shift();assert(second);
+    f.emit('power.lifecycleChanged',latest);await flush();
+    assert(first.signal.aborted&&second.signal.aborted);
+    assert.equal(f.calls,4);assert.equal(f.pending.length,1);
+    await f.fail();
+    const [retry]=f.timers.values();assert.equal(retry?.ms,1000);
+    second.resolve({...middle,publicationRevision:100});
+    first.reject(Error('retired read failed after the current failure'));
+    await flush();
+    assert.equal(f.calls,4);assert.equal([...f.timers.values()][0],retry);
+    assert.deepEqual(wireState(f.state()),latest);assert.deepEqual(confirmed,[]);
+    assert.equal(await f.fire(),1000);await f.reply(latest);
+    assert.deepEqual(confirmed,[5]);assert.equal(f.calls,5);assert.equal(f.timers.size,0);
+    const read=f.source.getSharedPowerLifecycleDiagnostics().read;
+    assert.equal(read.inFlight,false);assert.equal(read.demand,false);assert.equal(read.pendingReadyConfirmations,0);
+   }finally{cancel();f.stop();}
+  });
   await notificationCase('notification scope: newer pending ingress releases a read without a new suspend serial',async()=>{
    const before=fact(8,'ready',10,{observedNotificationSequence:21,suspendSerial:3});
    const held=fact(8,'ready',11,{observedNotificationSequence:22,suspendSerial:3,notificationPending:true,hardwareWritesAllowed:false});
@@ -1328,6 +2125,34 @@ export async function runSharedPowerCases({root,build,test,selection='default',p
     await f.reply(ready);
     assert.deepEqual(confirmed,[22]);assert.equal(f.timers.size,0);
    }finally{cancel();f.stop();}
+  });
+  await notificationCase('notification scope: a fresh confirmation can leave the preceding sequence backoff',async()=>{
+   const before=fact(8,'ready',10,{observedNotificationSequence:21,suspendSerial:3});
+   const ready={...before,publicationRevision:12,observedNotificationSequence:22};
+   const f=await boot(before),confirmed=[];
+   const cancel=f.source.requestSharedPowerLifecycleReadyConfirmation(value=>confirmed.push(value.observedNotificationSequence));
+   let cancelSame=()=>{},cancelNext=()=>{};
+   try{
+    await flush();
+    for(const delay of [1000,2000,5000,15000]){await f.fail();assert.equal(await f.fire(),delay);}
+    await flush();await f.fail();
+    const retired=[...f.timers.values()][0],calls=f.calls;
+    assert.equal(retired.ms,30000);
+    f.emit('power.lifecycleChanged',{...before,publicationRevision:11});await flush();
+    assert.equal(f.calls,calls);assert.equal([...f.timers.values()][0],retired);
+    cancelSame=f.source.requestSharedPowerLifecycleReadyConfirmation(()=>assert.fail('canceled confirmation ran'));
+    await flush();assert.equal(f.calls,calls,'same-sequence confirmation must retain the backoff');
+    assert.equal([...f.timers.values()][0],retired);cancelSame();
+    f.emit('power.lifecycleChanged',ready);await flush();
+    assert.equal(f.calls,calls,'an event alone preserves the current suspend backoff');
+    cancelNext=f.source.requestSharedPowerLifecycleReadyConfirmation(value=>confirmed.push(value.observedNotificationSequence));
+    await flush();
+    assert.equal(f.calls,calls+1,'a new confirmation must not inherit an earlier Ready sequence backoff');
+    assert.deepEqual(confirmed,[],'new Ready event cannot itself confirm the request');
+    retired.fn();await flush();assert.equal(f.calls,calls+1);
+    await f.reply(ready);
+    assert.deepEqual(confirmed,[22,22]);assert.equal(f.timers.size,0);
+   }finally{cancelNext();cancelSame();cancel();f.stop();}
   });
   await notificationCase('notification scope: a directly observed pending ingress retires the old wait',async()=>{
    const before=fact(8,'ready',10,{observedNotificationSequence:21,suspendSerial:3});
@@ -1454,6 +2279,29 @@ export async function runSharedPowerCases({root,build,test,selection='default',p
     }finally{cancel();f.stop();}
    }
   });
+  await notificationCase('notification scope: current media cancellation leaves saturated backoff once',async()=>{
+   const waiting=fact(8,'resuming',10,{observedNotificationSequence:21,suspendSerial:3});
+   const ready=fact(8,'ready',11,{observedNotificationSequence:21,suspendSerial:3});
+   const f=await boot(waiting),confirmed=[];
+   const cancel=f.source.requestSharedPowerLifecycleReadyConfirmation(value=>confirmed.push(value.generation));
+   const hint={generation:8,source:'sleep-intent-canceled',readbackScope:{suspendSerial:3,notificationSequence:21}};
+   try{
+    for(const delay of [1000,2000,5000,15000]){assert.equal(await f.fire(),delay);await f.fail();}
+    const before=f.calls;
+    const oldTimer=[...f.timers.values()][0];
+    assert.equal(oldTimer?.ms,30000);
+    for(const old of [{...hint,generation:7},{...hint,readbackScope:{suspendSerial:2,notificationSequence:21}},
+     {...hint,readbackScope:{suspendSerial:3,notificationSequence:20}}])f.emit('gameMedia.resume-ready',old);
+    await flush();assert.equal(f.calls,before);assert.equal(f.timers.size,1);
+    f.emit('gameMedia.resume-ready',hint);await flush();
+    assert.equal(f.calls,before+1,'the cancellation receipt must not wait for the saturated pre-cancellation retry');
+    assert.equal(f.state().hardwareWritesAllowed,false);assert.deepEqual(confirmed,[]);
+    oldTimer.fn();f.emit('gameMedia.resume-ready',hint);await flush();
+    assert.equal(f.calls,before+1);assert.equal(f.pending[0]?.signal.aborted,false);
+    await f.reply(ready);
+    assert.deepEqual(confirmed,[8]);assert.equal(f.calls,before+1);assert.equal(f.timers.size,0);
+   }finally{cancel();f.stop();}
+  });
   await notificationCase('notification scope: obsolete compatibility hints cannot retire a current Ready read',async()=>{
    const ready=fact(8,'ready',10,{observedNotificationSequence:21,suspendSerial:3});
    const newer=fact(9,'ready',11,{observedNotificationSequence:22,suspendSerial:4});
@@ -1475,6 +2323,146 @@ export async function runSharedPowerCases({root,build,test,selection='default',p
      await f.reply(answer);
      assert.deepEqual(confirmed,[answer.generation],name+': obsolete hint must leave the current reply usable');
      assert.deepEqual(wireState(f.state()),answer);
+     assert.equal(f.calls,2);assert.equal(f.timers.size,0);
+    }finally{cancel();f.stop();}
+   }
+  });
+  await notificationCase('notification scope: a delayed stamped Ready alias preserves the covering confirmation read',async()=>{
+   const ready=fact(8,'ready',10,{observedNotificationSequence:21,suspendSerial:3});
+   const f=await boot(ready),confirmed=[];
+   const cancel=f.source.requestSharedPowerLifecycleReadyConfirmation(value=>confirmed.push(value.observedNotificationSequence));
+   try{
+    await flush();assert.equal(f.calls,2);
+    const hint={generation:8,readbackScope:{suspendSerial:3,notificationSequence:21}};
+    f.emit('power.resumed',hint);f.emit('power.ready',hint);
+    await f.reply(ready);
+    assert.deepEqual(confirmed,[21],'same-scope Ready alias must not obsolete the covering read');
+    assert.equal(f.calls,2);assert.equal(f.timers.size,0);
+   }finally{cancel();f.stop();}
+  });
+  await notificationCase('notification scope: delayed unstamped Ready preserves confirmation and coalesces one follow-up',async()=>{
+   const ready=fact(8,'ready',10,{observedNotificationSequence:21,suspendSerial:3});
+   for(const hint of [{generation:8},{}]){
+    const f=await boot(ready),confirmed=[];
+    const cancel=f.source.requestSharedPowerLifecycleReadyConfirmation(value=>confirmed.push(value.publicationRevision));
+    try{
+     await flush();assert.equal(f.calls,2);
+     for(let i=0;i<20;i++)f.emit('power.resumed',hint);
+     assert.equal(f.pending[0].signal.aborted,false);
+     await f.reply(ready);
+     assert.deepEqual(confirmed,[10],'an unstamped Ready must not invalidate the covering reply');
+     assert.equal(f.calls,3,'retain one read after the compatibility hint');
+     await f.reply(ready);
+     assert.equal(f.calls,3);assert.equal(f.timers.size,0);
+    }finally{cancel();f.stop();}
+   }
+  });
+  await notificationCase('notification scope: unstamped resume does not delay the first confirmed Ready',async()=>{
+   const stamp={observedNotificationSequence:21,suspendSerial:3};
+   const ready=fact(8,'ready',11,stamp);
+   for(const hint of [{generation:8},{}]){
+    const f=await boot(fact(8,'resuming',10,stamp)),confirmed=[];
+    const cancel=f.source.requestSharedPowerLifecycleReadyConfirmation(value=>confirmed.push(value.publicationRevision));
+    try{
+     assert.equal(await f.fire(),1000);assert.equal(f.calls,2);
+     for(let i=0;i<20;i++)f.emit('power.resumed',hint);
+     assert.equal(f.state().hardwareWritesAllowed,false,'the hint cannot open the gate');
+     await f.reply(ready);
+     assert.deepEqual(confirmed,[11],'the first scoped Ready must reach waiting consumers');
+     assert.equal(f.state().hardwareWritesAllowed,true);
+     assert.equal(f.calls,3,'duplicate hints coalesce into one follow-up');
+     await f.reply(ready);
+     assert.equal(f.calls,3);assert.equal(f.timers.size,0);
+    }finally{cancel();f.stop();}
+   }
+  });
+  await notificationCase('notification scope: a newer generation hint releases a held older read',async()=>{
+   const blocked=fact(8,'resuming',10,{observedNotificationSequence:21,suspendSerial:3,resumeReady:false});
+   const ready=fact(9,'ready',11,{observedNotificationSequence:23,suspendSerial:4,resumeReady:true});
+   for(const name of ['power.resumed','power.resume-ready']){
+    const f=await boot(blocked),confirmed=[];
+    const cancel=f.source.requestSharedPowerLifecycleReadyConfirmation(value=>confirmed.push(value.generation));
+    try{
+     assert.equal(await f.fire(),1000);
+     assert.equal(f.calls,2);
+     const old=f.pending.shift();
+     const hint=generation=>name==='power.resume-ready'?{generation,readbackScope:generation===7?
+       {suspendSerial:3,notificationSequence:21}:{suspendSerial:4,notificationSequence:23}}:{generation};
+     f.emit(name,hint(7));await flush();
+     assert(!old.signal.aborted,'an older hint must leave the read intact');
+     f.emit(name,hint(9));await flush();
+     assert.equal(f.state().hardwareWritesAllowed,false,'a generation hint cannot grant writes');
+     assert(old.signal.aborted,`${name}: the newer hint must release the old transport`);
+     assert.equal(f.calls,3,'the replacement read must start before the old reply');
+     for(const duplicate of ['power.resumed','power.ready','power.resume-ready'])f.emit(duplicate,hint(9));
+     await flush();
+     assert(!f.pending[0].signal.aborted,'a duplicate must preserve the replacement');
+     old.resolve(blocked);await flush();
+     f.emit('power.lifecycleChanged',{...blocked,phase:'ready',hardwareWritesAllowed:true,publicationRevision:11});
+     assert.equal(f.state().hardwareWritesAllowed,false,'an authoritative Ready below the new generation is still too old');
+     assert.deepEqual(confirmed,[]);
+     await f.reply(ready);
+     assert.deepEqual(confirmed,[9]);
+     assert.equal(f.calls,3);assert.equal(f.timers.size,0);
+    }finally{cancel();f.stop();}
+   }
+  });
+  await notificationCase('notification scope: unstamped pending replaces a generation-only Ready read once',async()=>{
+   const blocked=fact(8,'resuming',10,{observedNotificationSequence:21,suspendSerial:3});
+   const ready=fact(9,'ready',11,{observedNotificationSequence:23,suspendSerial:4});
+   const aliases=['power.suspending','power.resuming','power.pending'];
+   for(const first of aliases){
+    const f=await boot(blocked),confirmed=[];
+    const cancel=f.source.requestSharedPowerLifecycleReadyConfirmation(value=>confirmed.push(value.generation));
+    try{
+     f.emit('power.resumed',{generation:9});await flush();
+     assert.equal(f.calls,2);
+     const held=f.pending.shift();
+     f.emit(first,{generation:9,publicationRevision:9});await flush();
+     assert.equal(held.signal.aborted,false,'a known older revision must not consume the replacement');
+     f.emit(first,{generation:9});await flush();
+     assert(held.signal.aborted,`${first}: pending must release a read started before the denial hint`);
+     assert.equal(f.calls,3,'the replacement must not wait for the old transport');
+     for(const alias of aliases)f.emit(alias,{generation:9});
+     held.resolve(ready);await flush();
+     assert.deepEqual(confirmed,[]);
+     assert.equal(f.state().hardwareWritesAllowed,false);
+     assert.equal(f.pending[0].signal.aborted,false,'duplicate pending cannot retire the replacement');
+     await f.reply(ready);
+     assert.deepEqual(confirmed,[9]);assert.equal(f.calls,3);assert.equal(f.timers.size,0);
+    }finally{cancel();f.stop();}
+   }
+  });
+  await notificationCase('notification scope: unstamped F5 cannot invalidate current Ready confirmation',async()=>{
+   const ready=fact(8,'ready',10,{observedNotificationSequence:21,suspendSerial:3,resumeReady:false});
+   for(const hint of [{generation:8},{generation:200},{}]){
+    const f=await boot(ready),confirmed=[];
+    const cancel=f.source.requestSharedPowerLifecycleReadyConfirmation(value=>confirmed.push(value.publicationRevision));
+    try{
+     await flush();assert.equal(f.calls,2);
+     f.emit('power.resume-ready',{generation:7});
+     for(let i=0;i<20;i++)f.emit('power.resume-ready',hint);
+     assert.notEqual(f.state().resumeReady,true);
+     await f.reply(ready);
+     assert.deepEqual(confirmed,[10],'an unstamped F5 hint must preserve the covering Ready read');
+     assert.equal(f.calls,3,'retain one follow-up for F5');
+     await f.reply({...ready,resumeReady:true,publicationRevision:11});
+     assert.equal(f.state().resumeReady,true);
+     assert.equal(f.calls,3);assert.equal(f.timers.size,0);
+    }finally{cancel();f.stop();}
+   }
+  });
+  await notificationCase('notification scope: delayed stamped pending aliases preserve a covering Ready read',async()=>{
+   const ready=fact(8,'ready',10,{observedNotificationSequence:21,suspendSerial:3});
+   for(const name of ['power.suspending','power.resuming']){
+    const f=await boot(ready),confirmed=[];
+    const cancel=f.source.requestSharedPowerLifecycleReadyConfirmation(value=>confirmed.push(value.observedNotificationSequence));
+    try{
+     await flush();assert.equal(f.calls,2);
+     const hint={generation:8,readbackScope:{suspendSerial:3,notificationSequence:21}};
+     f.emit(name,hint);f.emit('power.pending',hint);
+     await f.reply(ready);
+     assert.deepEqual(confirmed,[21],name+' must not obsolete a covering admitted read');
      assert.equal(f.calls,2);assert.equal(f.timers.size,0);
     }finally{cancel();f.stop();}
    }
@@ -1502,6 +2490,84 @@ export async function runSharedPowerCases({root,build,test,selection='default',p
      assert.deepEqual(confirmed,[11],mode+': the actual shared read must confirm exactly once');
      assert.equal(f.timers.size,0);
     }finally{cancel();f.stop();}
+   }
+  });
+  await notificationCase('notification scope: newer direct confirmation requests one shared revision read',async()=>{
+   const ready=fact(8,'ready',10,{observedNotificationSequence:21,suspendSerial:3});
+   const newer={...ready,publicationRevision:11};
+   for(const held of [false,true]){
+    const f=await boot(ready),rechecks=[];
+    const off=f.source.onSharedPowerLifecycle(()=>{}, {onReadyRecheck:value=>rechecks.push(value.publicationRevision)});
+    try{
+     if(held)f.source.requestSharedPowerLifecycleReconcile('before-direct-confirmation');
+     await flush();
+     const pending=f.pending[0];
+     for(let i=0;i<10;i++)f.source.beginSharedPowerLifecycleReadback({confirmReady:true})(newer);
+     await flush();
+     assert.equal(f.state().publicationRevision,10,'direct confirmation does not publish the new revision');
+     assert.equal(f.calls,2,'new direct revision needs one shared read');
+     if(held){
+      assert.equal(pending.signal.aborted,false,'metadata-only demand cannot cancel an existing read');
+      await f.reply(ready);
+      assert.equal(f.calls,3,'an older in-flight reply does not consume the newer demand');
+     }
+     await f.reply(newer);
+     assert.equal(f.state().publicationRevision,11);
+     assert.equal(rechecks.filter(revision=>revision===11).length,1);
+     assert.equal(f.calls,held?3:2);
+     assert.equal(f.timers.size,0);
+    }finally{off();f.stop();}
+   }
+  });
+  await notificationCase('notification scope: an older shared reply retains one bounded revision retry',async()=>{
+   const ready=fact(8,'ready',10,{observedNotificationSequence:21,suspendSerial:3});
+   const newer={...ready,publicationRevision:11};
+   const f=await boot(ready);
+   const hint=()=>f.source.beginSharedPowerLifecycleReadback({confirmReady:true})(newer);
+   try{
+    hint();await flush();await f.reply(ready);
+    assert.equal(f.state().publicationRevision,10);
+    assert.equal(f.calls,2);
+    for(let i=0;i<10;i++)hint();
+    await flush();
+    assert.equal(f.calls,2,'duplicate hints cannot bypass the shared revision retry');
+    assert.equal(await f.fire(),1000,'the old reply must leave one retry on the existing clock');
+    await f.reply(ready);
+    assert.equal(f.calls,3);
+    assert.equal(f.timers.size,0,'an unchanged Ready cannot keep a revision-only retry alive');
+    hint();await flush();
+    await f.reply(newer);
+    assert.equal(f.state().publicationRevision,11);
+    hint();await flush();
+    assert.equal(f.calls,4,'a covered hint cannot request another read');
+    assert.equal(f.timers.size,0);
+   }finally{f.stop();}
+  });
+  await notificationCase('notification scope: a revision retry recovers a missed publication or yields to suspend',async()=>{
+   const ready=fact(8,'ready',10,{observedNotificationSequence:21,suspendSerial:3});
+   const newer={...ready,publicationRevision:11};
+   for(const suspend of [false,true]){
+    const f=await boot(ready),confirmed=[];
+    const off=f.source.onSharedPowerLifecycle(()=>{}, {onReadyRecheck:value=>confirmed.push(value.publicationRevision)});
+    try{
+     f.source.beginSharedPowerLifecycleReadback({confirmReady:true})(newer);
+     await flush();await f.reply(ready);
+     if(suspend){
+      const oldTimer=[...f.timers.values()][0];
+      const next=fact(9,'suspended',12,{observedNotificationSequence:22,suspendSerial:4});
+      f.emit('power.lifecycleChanged',next);await flush();
+      assert.equal(f.state().hardwareWritesAllowed,false);
+      const calls=f.calls;
+      oldTimer.fn();await flush();
+      assert.equal(f.calls,calls,'a retired retry cannot run under the next suspend');
+      assert.equal(confirmed.includes(11),false);
+     }else{
+      await f.fire();await f.reply(newer);
+      assert.equal(f.state().publicationRevision,11);
+      assert.equal(confirmed.filter(revision=>revision===11).length,1);
+      assert.equal(f.timers.size,0);
+     }
+    }finally{off();f.stop();}
    }
   });
   await notificationCase('notification scope: Ready recheck requires an accepted read and returns with its subscription',async()=>{
@@ -1540,13 +2606,17 @@ export async function runSharedPowerCases({root,build,test,selection='default',p
    }finally{basic();scoped();f.stop();}
   });
   await notificationCase('notification scope: reentrant Ready recheck survives same-scope publication but not a new boundary',async()=>{
-   for(const change of ['revision','notification','suspend']){
+   for(const change of ['revision','cancel-demand','notification','suspend']){
     const ready=fact(8,'ready',10,{observedNotificationSequence:21,suspendSerial:3}),f=await boot(ready);
-    const rechecks=[],ordinary=[];let inject=true;
+    const rechecks=[],ordinary=[];let inject=true,cancelledCallbacks=0;
     const first=f.source.onSharedPowerLifecycle(()=>{},{observeSuspendSerial:true,observeNotificationSequence:true,onReadyRecheck:value=>{
      rechecks.push(['first',value.publicationRevision,value.observedNotificationSequence,value.suspendSerial]);
      if(!inject)return;
      inject=false;
+     if(change==='cancel-demand'){
+      f.source.requestSharedPowerLifecycleReadyConfirmation(()=>{++cancelledCallbacks;})();
+      return;
+     }
      const next=change==='suspend'?fact(9,'suspended',11,{observedNotificationSequence:22,suspendSerial:4}):
       {...ready,publicationRevision:11,observedNotificationSequence:change==='notification'?22:21};
      f.emit('power.lifecycleChanged',next);
@@ -1557,9 +2627,9 @@ export async function runSharedPowerCases({root,build,test,selection='default',p
     try{
      ordinary.length=0;
      f.source.requestSharedPowerLifecycleReconcile('original-read');await flush();await f.reply(ready);
-     if(change==='revision'){
-      assert.deepEqual(rechecks,[['first',10,21,3],['second',11,21,3]],'a same-scope publication must not consume the remaining Ready recheck');
-      assert.equal(ordinary.length,0);assert.equal(f.calls,2);assert.equal(f.timers.size,0);
+     if(change==='revision'||change==='cancel-demand'){
+      assert.deepEqual(rechecks,[['first',10,21,3],['second',change==='revision'?11:10,21,3]],'same-scope metadata or cancellation must not consume the remaining Ready recheck');
+      assert.equal(cancelledCallbacks,0);assert.equal(ordinary.length,0);assert.equal(f.calls,2);assert.equal(f.timers.size,0);
      }else{
       assert.deepEqual(rechecks,[['first',10,21,3]],'a newer boundary must stop the retired Ready recheck');
       assert.equal(ordinary.length,1);assert.equal(ordinary[0].observedNotificationSequence,22);
@@ -1614,6 +2684,11 @@ export async function runSharedPowerCases({root,build,test,selection='default',p
       assert.deepEqual(seen,[['first',21],['first',sequence],['second',sequence]],'the current Fan fact must still reach both listeners');
       assert.equal(f.state().observedNotificationSequence,sequence);
       assert.equal(f.state().suspendSerial,next.suspendSerial);
+     }else{
+      f.emit('power.lifecycleChanged',wake);
+      assert.deepEqual(seen,[['first',21],['second',21]],'an independently delayed old revision is not a new retry');
+      f.emit('power.lifecycleChanged',{...next,fanWakeOnly:true,fanWakeGeneration:9});
+      assert.deepEqual(seen,[['first',21],['second',21],['first',21],['second',21]],'an explicit current retry still reaches both listeners');
      }
      assert.equal(f.state().fanWakeGeneration,undefined,'Fan-only delivery must not update public authority');
      assert.equal(f.calls,1);assert.equal(f.timers.size,0);
@@ -1648,6 +2723,33 @@ export async function runSharedPowerCases({root,build,test,selection='default',p
     }finally{first();second();f.stop();}
    }
   });
+  await notificationCase('notification scope: explicit public zero retires an uncached scoped Fan wake',async()=>{
+   const ready=fact(8,'ready',10,{notificationPending:false,observedNotificationSequence:21,suspendSerial:3,fanWakeGeneration:0});
+   const hint={...ready,fanWakeOnly:true,fanWakeGeneration:9};
+   const denial={...ready,publicationRevision:11};
+   const f=await boot(ready),seen=[];
+   let inject=true;
+   const first=f.source.onSharedPowerLifecycle(value=>{
+    if(!value.fanWakeGeneration)return;
+    seen.push(['first',value.fanWakeGeneration]);
+    if(inject){inject=false;f.emit('power.lifecycleChanged',denial);}
+   },{observeFanWakeGeneration:true});
+   const second=f.source.onSharedPowerLifecycle(value=>{
+    if(value.fanWakeGeneration)seen.push(['second',value.fanWakeGeneration]);
+   },{observeFanWakeGeneration:true});
+   try{
+    f.emit('power.lifecycleChanged',hint);
+    assert.deepEqual(seen,[['first',9]],'a newer explicit zero must retire the in-flight scoped hint');
+    assert.equal(f.source.isSharedFanSuspendSuperseded(9),false);
+    f.emit('power.lifecycleChanged',hint);
+    f.emit('power.lifecycleChanged',{...hint,publicationRevision:11});
+    assert.deepEqual(seen,[['first',9]],'a queued hint cannot retire the Close notice again');
+    f.emit('power.lifecycleChanged',{...hint,publicationRevision:12,fanWakeGeneration:10});
+    assert.deepEqual(seen,[['first',9],['first',10],['second',10]]);
+    assert.equal(f.source.isSharedFanSuspendSuperseded(10),true);
+    assert.equal(f.state().fanWakeGeneration,undefined,'a Fan-only hint never changes cached public admission');
+   }finally{first();second();f.stop();}
+  });
   await notificationCase('notification scope: a newer Fan-only hint retires earlier hints without changing public authority',async()=>{
    const ready=fact(8,'ready',10,{notificationPending:false,observedNotificationSequence:21,suspendSerial:3});
    for(const order of ['late','reentrant']){
@@ -1678,6 +2780,88 @@ export async function runSharedPowerCases({root,build,test,selection='default',p
      assert.equal(f.seen.length,1);assert.equal(f.calls,1);assert.equal(f.timers.size,0);
     }finally{first();second();f.stop();}
    }
+  });
+  await notificationCase('notification scope: an older published Fan field cannot follow a newer scoped wake',async()=>{
+   const ready=fact(8,'ready',10,{notificationPending:false,observedNotificationSequence:21,suspendSerial:3});
+   const f=await boot(ready),seen=[];
+   const off=f.source.onSharedPowerLifecycle(value=>{if(value.fanWakeGeneration)seen.push(value.fanWakeGeneration);},{observeFanWakeGeneration:true});
+   try{
+    f.emit('power.lifecycleChanged',{...ready,fanWakeOnly:true,fanWakeGeneration:10});
+    f.emit('power.lifecycleChanged',{...ready,fanWakeGeneration:9});
+    assert.deepEqual(seen,[10],'a delayed full snapshot must not dispatch its older Fan grant');
+    assert.equal(f.state().fanWakeGeneration,undefined,'the getter must not replay the obsolete Fan grant');
+    assert.equal(f.source.isSharedFanSuspendSuperseded(10),true);
+    f.emit('power.lifecycleChanged',{...ready,fanWakeGeneration:10});
+    assert.deepEqual(seen,[10,10],'a matching authoritative publication still arrives');
+    f.emit('power.lifecycleChanged',{...ready,publicationRevision:11,fanWakeGeneration:11});
+    assert.deepEqual(seen,[10,10,11]);
+    assert.equal(f.calls,1);assert.equal(f.timers.size,0);
+   }finally{off();f.stop();}
+  });
+  await notificationCase('notification scope: a newer scoped wake hides an older cached Fan grant during readback',async()=>{
+   const ready=fact(8,'ready',10,{notificationPending:false,observedNotificationSequence:21,suspendSerial:3,fanWakeGeneration:9});
+   const f=await boot(ready),seen=[],replayed=[];
+   const off=f.source.onSharedPowerLifecycle(value=>seen.push(value.fanWakeGeneration),{observeFanWakeGeneration:true});
+   let offReplay=()=>{};
+   try{
+    f.source.requestSharedPowerLifecycleReconcile('held-old-fan-read');await flush();
+    f.emit('power.lifecycleChanged',{...ready,fanWakeOnly:true,fanWakeGeneration:10});
+    assert.equal(f.state().fanWakeGeneration,undefined,'the getter must hide the older cached Fan grant');
+    assert.equal(f.state().hardwareWritesAllowed,true,'the independent public gate is unchanged');
+    offReplay=f.source.onSharedPowerLifecycle(value=>replayed.push(value.fanWakeGeneration),{observeFanWakeGeneration:true});
+    assert.deepEqual(replayed,[undefined],'a new subscriber must not replay the older Fan grant');
+    await f.reply(ready);
+    f.emit('power.lifecycleChanged',ready);
+    assert.equal(f.state().fanWakeGeneration,undefined,'late readback and publication must not revive Fan 9');
+    assert.equal(f.source.isSharedFanSuspendSuperseded(10),true,'discarding an older grant must retain the newer Close proof');
+    assert.deepEqual(seen,[9,10]);
+    f.emit('power.lifecycleChanged',{...ready,fanWakeGeneration:10});
+    assert.deepEqual(seen,[9,10,10]);
+    assert.deepEqual(replayed,[undefined,10]);
+    assert.equal(f.calls,2);assert.equal(f.timers.size,0);
+   }finally{offReplay();off();f.stop();}
+  });
+  await notificationCase('notification scope: a newer scoped Fan wake retires an older startup candidate',async()=>{
+   for(const hintRevision of [10,11]){
+   const old=fact(8,'ready',10,{notificationPending:false,observedNotificationSequence:21,suspendSerial:3,
+    fanStartupWakeGeneration:9,fanStartupWakeBoundary:'900'});
+   const f=await boot(old),replayed=[];
+   let off=()=>{};
+   const candidate=value=>[value.fanStartupWakeGeneration,value.fanStartupWakeBoundary];
+   try{
+    f.source.requestSharedPowerLifecycleReconcile('held-old-startup-read');await flush();
+    const {fanStartupWakeGeneration,fanStartupWakeBoundary,...wake}=old;
+    f.emit('power.lifecycleChanged',{...wake,publicationRevision:hintRevision,fanWakeOnly:true,fanWakeGeneration:10});
+    assert.deepEqual(candidate(f.state()),[undefined,undefined],`hint revision ${hintRevision}: getter must drop the old candidate and its boundary together`);
+    off=f.source.onSharedPowerLifecycle(value=>replayed.push(candidate(value)),{observeFanWakeGeneration:true});
+    assert.deepEqual(replayed,[[undefined,undefined]]);
+    await f.reply(old);
+    f.emit('power.lifecycleChanged',old);
+    assert.deepEqual(candidate(f.state()),[undefined,undefined],'late readback and broadcast must not restore the old offer');
+    assert.equal(f.state().hardwareWritesAllowed,true);
+    assert.equal(f.source.isSharedFanSuspendSuperseded(10),true);
+    f.emit('power.lifecycleChanged',{...old,publicationRevision:12,observedNotificationSequence:22,
+     suspendSerial:4,fanStartupWakeGeneration:11,fanStartupWakeBoundary:'1100'});
+    assert.deepEqual(replayed,[[undefined,undefined],[11,'1100']]);
+    assert.equal(f.calls,2);assert.equal(f.timers.size,0);
+   }finally{off();f.stop();}
+   }
+  });
+  await notificationCase('notification scope: a published Fan wake rejects a delayed older scoped retry',async()=>{
+   const ready=fact(8,'ready',10,{notificationPending:false,observedNotificationSequence:21,suspendSerial:3,fanWakeGeneration:10});
+   const f=await boot(ready),seen=[];
+   const off=f.source.onSharedPowerLifecycle(value=>seen.push(value.fanWakeGeneration),{observeFanWakeGeneration:true});
+   try{
+    f.emit('power.lifecycleChanged',{...ready,fanWakeOnly:true,fanWakeGeneration:9});
+    assert.deepEqual(seen,[10],'an old Fan retry must not follow the newer committed wake');
+    assert.equal(f.source.isSharedFanSuspendSuperseded(9),false,'the stale retry cannot create a Close veto');
+    f.emit('power.lifecycleChanged',{...ready,fanWakeOnly:true});
+    f.emit('power.lifecycleChanged',{...ready,fanWakeOnly:true,fanWakeGeneration:11});
+    assert.deepEqual(seen,[10,10,11],'same and newer scoped retries still arrive');
+    const {fanWakeGeneration:_,...publicReady}=ready;
+    assert.deepEqual(wireState(f.state()),publicReady,'only the superseded Fan field is removed from the cache');
+    assert.equal(f.calls,1);assert.equal(f.timers.size,0);
+   }finally{off();f.stop();}
   });
   await notificationCase('notification scope: a newer scoped hint retires Fan-only delivery before readback',async()=>{
    const ready=fact(8,'ready',10,{notificationPending:false,observedNotificationSequence:21,suspendSerial:3});
@@ -1711,6 +2895,27 @@ export async function runSharedPowerCases({root,build,test,selection='default',p
      assert.deepEqual(wireState(f.state()),next);assert.equal(f.calls,2);assert.equal(f.timers.size,0);
     }finally{first();second();f.stop();}
    }
+  });
+  await notificationCase('notification scope: a Fan-only hint from a newer suspend fences the previous Ready',async()=>{
+   const old=fact(8,'ready',10,{notificationPending:false,observedNotificationSequence:21,suspendSerial:3});
+   const next={...old,publicationRevision:11,observedNotificationSequence:22,suspendSerial:4};
+   const f=await boot(old),seen=[];
+   const off=f.source.onSharedPowerLifecycle(value=>{if(value.fanWakeGeneration)seen.push(value);},{observeFanWakeGeneration:true});
+   try{
+    f.source.requestSharedPowerLifecycleReconcile('held-old-ready');await flush();
+    const held=f.pending.shift();assert(held);
+    f.emit('power.lifecycleChanged',{...next,fanWakeOnly:true,fanWakeGeneration:10});
+    assert.equal(f.source.sharedPowerWriteScope(f.state()),null,'a newer Native scope must retire the old Ready before Fan delivery');
+    assert.equal(held.signal.aborted,true);
+    assert.equal(seen.length,1);assert.equal(f.source.sharedPowerWriteScope(seen[0]),null);
+    held.resolve(old);f.emit('power.lifecycleChanged',old);await flush();
+    assert.equal(f.source.sharedPowerWriteScope(f.state()),null);
+    assert.equal(f.calls,3,'one replacement public read owns the new scope');
+    await f.reply(next);
+    assert.deepEqual(Array.from(f.source.sharedPowerWriteScope(f.state())??[]),[8,4,22]);
+    assert.equal(f.state().fanWakeGeneration,undefined);
+    assert.equal(f.timers.size,0);
+   }finally{off();f.stop();}
   });
   await notificationCase('notification scope: reentrant scoped hints withdraw old F5 and Fan fields from delivery and replay',async()=>{
    const ready=fact(8,'ready',10,{notificationPending:false,observedNotificationSequence:21,suspendSerial:3});
@@ -1814,6 +3019,25 @@ export async function runSharedPowerCases({root,build,test,selection='default',p
     assert.deepEqual({...late.at(-1)}, {...wake,admissionRevision:1});
    }finally{offLate();off();f.stop();}
   });
+  await notificationCase('notification scope: Fan-only delivery cannot admit public work',async()=>{
+   const denied=fact(8,'ready',10,{notificationPending:false,observedNotificationSequence:21,suspendSerial:3,
+    hardwareWritesAllowed:false,inputReady:false,resumeReady:false});
+   const ready={...denied,publicationRevision:11,hardwareWritesAllowed:true,inputReady:true,resumeReady:true,gamepadUiRestart:true};
+   const f=await boot(denied),scoped=[],ordinary=[];
+   const off=f.source.onSharedPowerLifecycle(value=>{if(value.fanWakeGeneration)scoped.push(value);},{observeFanWakeGeneration:true});
+   const stopOrdinary=f.source.onSharedPowerLifecycle(value=>ordinary.push(value));
+   try{
+    f.emit('power.lifecycleChanged',{...ready,fanWakeOnly:true,fanWakeGeneration:9});
+    assert.equal(scoped.length,1,'Fan still receives the current scoped hint');
+    assert.equal(f.source.sharedPowerWriteScope(scoped[0]),null,'Fan-only delivery cannot carry a public write scope');
+    for(const field of ['inputReady','resumeReady','gamepadUiRestart'])assert.notEqual(scoped[0][field],true,field);
+    assert.equal(ordinary.length,1,'Fan-only delivery does not replay ordinary observers');
+    assert.equal(f.source.sharedPowerWriteScope(f.state()),null,'Fan-only delivery leaves cached admission closed');
+    f.emit('power.lifecycleChanged',{...ready,fanWakeGeneration:9});
+    assert.deepEqual(Array.from(f.source.sharedPowerWriteScope(ordinary.at(-1))??[]),[8,3,21]);
+    assert.equal(scoped.at(-1).resumeReady,true,'ordinary publication retains its original recovery receipt');
+   }finally{off();stopOrdinary();f.stop();}
+  });
   await notificationCase('notification scope: same-stamp Fan-only wake cannot bypass a public denial',async()=>{
    const ready=fact(8,'ready',10,{notificationPending:false,observedNotificationSequence:21,suspendSerial:3});
    const hint={...ready,fanWakeOnly:true,fanWakeGeneration:9};
@@ -1887,6 +3111,60 @@ export async function runSharedPowerCases({root,build,test,selection='default',p
      assert.equal(f.calls,1);assert.equal(f.timers.size,0);
     }finally{first();second();f.stop();}
    }
+  });
+  await notificationCase('notification scope: same-scope game metadata preserves remaining Fan republish delivery',async()=>{
+   const wake=fact(8,'ready',10,{notificationPending:false,observedNotificationSequence:21,suspendSerial:3,fanWakeGeneration:9,gameWakeRecoveryRevision:1});
+   const f=await boot(wake),seen=[],game=[];
+   const first=f.source.onSharedPowerLifecycle(()=>{},{onFanWakeRepublished:value=>{
+    seen.push(['first',value.publicationRevision]);
+    if(value.publicationRevision===11)f.emit('power.lifecycleChanged',{...wake,publicationRevision:12,gameWakeRecoveryRevision:2});
+   }});
+   const second=f.source.onSharedPowerLifecycle(()=>{},{onFanWakeRepublished:value=>seen.push(['second',value.publicationRevision])});
+   const offGame=f.source.onSharedPowerLifecycle(value=>game.push(value.gameWakeRecoveryRevision),{observeGameWakeRecovery:true});
+   try{
+    f.emit('power.lifecycleChanged',{...wake,publicationRevision:11});
+    assert.deepEqual(game,[1,2]);
+    assert.deepEqual(seen,[['first',11],['second',12]],'same-scope metadata must not strand the remaining Fan subscriber');
+    f.emit('power.lifecycleChanged',{...wake,publicationRevision:12,gameWakeRecoveryRevision:2});
+    assert.equal(seen.length,2,'duplicate authority cannot refund the delivery');
+    assert.equal(f.calls,1);assert.equal(f.timers.size,0);
+   }finally{first();second();offGame();f.stop();}
+  });
+  await notificationCase('notification scope: coalesced game progress cannot swallow a later Fan publication',async()=>{
+   const wake=fact(8,'ready',10,{notificationPending:false,observedNotificationSequence:21,suspendSerial:3,fanWakeGeneration:9,gameWakeRecoveryRevision:1});
+   const f=await boot(wake),fan=[],game=[],ordinary=[];
+   const offFan=f.source.onSharedPowerLifecycle(value=>ordinary.push(value.publicationRevision),{
+    onFanWakeRepublished:value=>fan.push(value.publicationRevision)});
+   const offGame=f.source.onSharedPowerLifecycle(value=>game.push(value.gameWakeRecoveryRevision),{observeGameWakeRecovery:true});
+   try{
+    f.emit('power.lifecycleChanged',{...wake,gameWakeRecoveryRevision:2});
+    assert.deepEqual(fan,[],'game progress at the same publication is not a Fan retry');
+    const combined={...wake,publicationRevision:11,gameWakeRecoveryRevision:3};
+    f.emit('power.lifecycleChanged',combined);
+    f.emit('power.lifecycleChanged',combined);
+    assert.deepEqual(game,[1,2,3]);
+    assert.deepEqual(fan,[11],'the newer publication owes one Fan retry even when it carries game progress');
+    assert.deepEqual(ordinary,[10]);
+    assert.equal(f.calls,1);assert.equal(f.timers.size,0);
+   }finally{offFan();offGame();f.stop();}
+  });
+  await notificationCase('notification scope: a newer suspend during game delivery retires its coalesced Fan retry',async()=>{
+   const wake=fact(8,'ready',10,{notificationPending:false,observedNotificationSequence:21,suspendSerial:3,fanWakeGeneration:9,gameWakeRecoveryRevision:1});
+   const f=await boot(wake),fan=[];
+   const offFan=f.source.onSharedPowerLifecycle(()=>{},{onFanWakeRepublished:value=>fan.push(value.publicationRevision)});
+   const offGame=f.source.onSharedPowerLifecycle(value=>{
+    if(value.publicationRevision===11)f.emit('power.lifecycleChanged',fact(9,'suspended',12,{
+     observedNotificationSequence:22,suspendSerial:4,gameWakeRecoveryRevision:2}));
+   },{observeGameWakeRecovery:true});
+   try{
+    f.emit('power.lifecycleChanged',{...wake,publicationRevision:11,gameWakeRecoveryRevision:2});
+    assert.equal(f.state().phase,'suspended');
+    assert.deepEqual(fan,[],'the replaced Fan retry cannot survive the nested suspend');
+    const current=fact(9,'ready',13,{notificationPending:false,observedNotificationSequence:23,suspendSerial:4,fanWakeGeneration:10,gameWakeRecoveryRevision:2});
+    f.emit('power.lifecycleChanged',current);
+    f.emit('power.lifecycleChanged',{...current,publicationRevision:14,gameWakeRecoveryRevision:3});
+    assert.deepEqual(fan,[14]);
+   }finally{offFan();offGame();f.stop();}
   });
   await notificationCase('notification scope: cancelling the last confirmation retires only its read demand',async()=>{
    for(const when of ['queued','in-flight','replacement','backoff','shared-suspend','another-confirmation','explicit-reconcile','ordinary-read-in-flight']){
@@ -2132,18 +3410,22 @@ export async function runSharedPowerCases({root,build,test,selection='default',p
   await test('diagnostics: actual Settings export passes cached schema through its one existing invoke',async()=>{
    const settings=fs.readFileSync(path.join(root,'src/views/SettingsView.vue'),'utf8');
    assert.match(settings,/import \{ getSharedPowerLifecycleDiagnostics \} from '@\/bridge\/powerLifecycleState'/);
-   const body=settings.match(/^async function exportAllLogs\(\): Promise<void> \{[\s\S]*?^\}/m)?.[0];assert(body,'actual Settings export function');
+   const body=settings.match(/^async function exportAllLogs\(event: MouseEvent\): Promise<void> \{[\s\S]*?^\}/m)?.[0];assert(body,'actual Settings export function');
    const compiled=await build({stdin:{contents:body+'\nexport {exportAllLogs};',loader:'ts'},write:false,platform:'node',format:'cjs'});
-   const calls=[],replies=[],m={exports:{}},reply={ok:true,path:'R:/inert.zip',count:1};
-   const context={module:m,exports:m.exports,detailLogBusy:{value:false},detailLogStatus:{value:''},performance:{now:()=>100},
+   const calls=[],replies=[],feedback=[],m={exports:{}},reply={ok:true,path:'R:/inert.zip',count:1};
+   const target={},event={currentTarget:target},origin={};
+   const context={module:m,exports:m.exports,detailLogBusy:{value:false},detailMaintenanceBusy:{value:false},detailLogStatus:{value:''},performance:{now:()=>100},
+    settingsActive:{value:true},settingsSection:{value:'diagnostics'},settingsFeedbackEpoch:1,
+    captureKeyFeedbackPopupActivation:actual=>{assert.equal(actual,event);return origin;},sendKeyFeedback:(...args)=>feedback.push(args),
     tdpDiagnosticDeliveryFailures:()=>0,frontendDiagnosticDeliveryFailures:()=>0,
     tdpDiagnosticDeliveryEvidence:()=>null,frontendDiagnosticDeliveryEvidence:()=>null,takeOrdinaryExportReplyEvidence:()=>null,
     rememberOrdinaryExportReply:(...args)=>replies.push(args),
     getSharedPowerLifecycleDiagnostics:module.exports.getSharedPowerLifecycleDiagnostics,invoke:async(...args)=>{calls.push(args);assert.equal(args[0],'logs.exportAll');return reply;}};
-   vm.runInNewContext(compiled.outputFiles[0].text,context);await m.exports.exportAllLogs();
+   vm.runInNewContext(compiled.outputFiles[0].text,context);await m.exports.exportAllLogs(event);
    assert.equal(calls.length,1,context.detailLogStatus.value);
    assert.equal(calls[0][1].sharedPowerLifecycleDiagnostics.schemaVersion,1);assert.equal(calls[0][1].sharedPowerLifecycleDiagnostics.active,false);assert.equal(calls[0][1].sharedPowerLifecycleDiagnostics.counters.readStarted,0);
-   assert.deepEqual(replies,[[reply,0]]);assert(context.detailLogStatus.value.includes(reply.path));assert.equal(context.detailLogBusy.value,false);
+   assert.deepEqual(replies,[[reply,0]]);assert.deepEqual(feedback,[['DefaultOk',target,origin]]);
+   assert(context.detailLogStatus.value.includes(reply.path));assert.equal(context.detailLogBusy.value,false);
   });
   return {source:input,sha256:before,actualFactory:true,selection,cases:2,oldCasesExecuted:0};
  }

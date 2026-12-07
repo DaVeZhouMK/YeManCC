@@ -263,6 +263,16 @@ async function executeTerminal29LifecycleBatch(options){
  return state;
 }
 
+export function verifyNativeNodeIdentity(actualTools){
+ const executable=path.resolve(process.execPath);
+ const rows=(actualTools??[]).filter(row=>path.isAbsolute(row.path)&&path.resolve(row.path).toLowerCase()===executable.toLowerCase());
+ assert.equal(rows.length,1,'exact Managed Node executable pin required');
+ const bytes=fs.readFileSync(executable);
+ const observed={path:executable,sha256:createHash('sha256').update(bytes).digest('hex'),bytes:bytes.length};
+ assert.equal(observed.sha256,rows[0].sha256,'Managed Node executable hash changed');
+ assert.equal(observed.bytes,rows[0].bytes,'Managed Node executable size changed');
+ return observed;
+}
 async function executeNativeRole(options,batch){
 const nativeSourceProfile=options['--native-source-profile'];terminal26NativeSourceProfileFiles(nativeSourceProfile);
 const role=options['--role']??'positive';assert(Object.hasOwn(roles,role),'unknown original native polarity');
@@ -300,16 +310,22 @@ if(contract.steamDeckPadDecoder)assert.equal(preparation.managedInputContract,co
 assert(within(layout.authorizedBuildRoot,out)&&!fs.existsSync(out),'fresh owned native preparation required');
 const runtimeRoot=path.join(out,'qualification-runtime');
 const lifecycleReuseLayout=runtimeReusePolicy===TERMINAL29_LIFECYCLE_RUNTIME_POLICY?terminal29LifecycleRuntimeLayout(runtimeRoot,roles[role]):undefined;
+if(lifecycleReuseLayout){
+ // Estimate with a representative PID, tick count and sequence, not a hard limit.
+ const tail=path.join('0000000000000000','target-return-private','case-999','record.json.tmp.56816.123456789.99');
+ const longest=Math.max(...lifecycleReuseLayout.lifecycle.map(row=>path.join(row.path,tail).length));
+ if(longest>=260)console.warn('TERMINAL29_RUNTIME_PATH_RISK: estimated '+longest+' characters including temporary suffix; choose a shorter --out before running the lifecycle modes');
+}
 const requireCurrentSource=lifecycleReuseLayout!==undefined&&preparation.frozenSourceOnly!==true;
  if(batch)assert(requireCurrentSource&&contract.sharedInputPower,'strict Terminal29 required for shared authority');
 if(requireCurrentSource)assert(preparation.managedBuiltThisRun===true&&preparation.managedMemberCount===contract.count&&
  preparation.batchAfter?.status==='AUTHORITY_STABLE'&&preparation.batchAfter.source?.isCurrent===true&&
  preparation.batchAfter.fullSourceVerificationCalls===2,'current completed Managed29 receipt required');
 for(let parent=path.dirname(out);within(layout.authorizedBuildRoot,parent);parent=path.dirname(parent))if(fs.existsSync(parent))assert(!fs.lstatSync(parent).isSymbolicLink(),'redirected output parent');
-fs.mkdirSync(out,{recursive:true});
 const state={schemaVersion:1,status:'PREPARING',...(nativeSourceProfile===undefined?{}:{nativeSourceProfile}),managedInputContract:contract.id,role,mutation:roles[role],sourceRoot:layout.sourceRoot,preparation:pin(preparationFile),
  toolchainManifest:pin(toolchainFile),runner:pin(fileURLToPath(import.meta.url)),sourceApprovalGranted:false,
  publicRuntimeAccepted:false,nativeExecuted:false,normalProductMainExecuted:false,realSdkLoaded:false,deviceIo:false,errors:[]};
+fs.mkdirSync(out,{recursive:true});
  const phaseTiming=createNativePreparationPhaseTiming();
  const resultFile=path.join(out,'NATIVE-PREPARATION.json'),save=()=>{state.phaseTiming=phaseTiming.snapshot();fs.writeFileSync(resultFile,JSON.stringify(state,null,2)+'\n');};
 const say=message=>{console.log(message);save();};
@@ -328,11 +344,14 @@ try{
    assert.equal(hash(row.original),row.sha256,'native original member changed: '+row.original);
    const key=path.resolve(row.original).toLowerCase(),old=nativeTools.get(key);assert(!old||old.sha256===row.sha256,'native tool pin conflict');nativeTools.set(key,{path:row.original,sha256:row.sha256});
   }
-  return {nativeTools,files:declared.files.length,tools:declared.tools.length};
+  return {nativeTools,files:declared.files.length,tools:declared.tools.length,offlineX64:declared.offlineX64};
  };
- const {nativeTools,files,tools}=batch?batch.verifyNativeToolchain(state.toolchainManifest,verifyOriginal):verifyOriginal();
+ const {nativeTools,files,tools,offlineX64}=batch?batch.verifyNativeToolchain(state.toolchainManifest,verifyOriginal):verifyOriginal();
+ const offlineToolchain=offlineX64===undefined?undefined:{selection:offlineX64,workspaceRoot:path.resolve(layout.primaryRoot,'../../..'),toolFiles:[...nativeTools.values()].map(row=>row.path)};
+ if(offlineToolchain)assert(requireCurrentSource&&contract.sharedInputPower,'offline toolchain requires strict current Terminal29');
  state.nativeToolchain={files,tools,allOriginalMembersVerified:true,...(batch?{verificationScope:'shared-batch-wave'}:{})};
   phaseTiming.enter('load-fixture-tools');
+ state.nodeExecutable=verifyNativeNodeIdentity(preparation.batchAfter.actualTools);
  const implementationRoot=terminalNativeImplementationRoot(layout);
  const moduleRoot=path.join(implementationRoot,'tools/ymcc_sim/global/controller-coordinator-pipe');
  authority=await import(pathToFileURL(path.join(moduleRoot,'r3-current-compile-batch.mjs')).href);
@@ -356,7 +375,15 @@ try{
  state.status='COMPILING_NATIVE';say('Compile the actual full native coordinator; no fixture or product is executed');
   phaseTiming.enter('generate-and-compile-native');
    state.checkProgress=checkProgress;state.finalStages=finalStages;state.runtimeParameterLayout=runtimeParameterLayout;state.runtimeReusePolicy=runtimeReusePolicy;state.nativeOptimization=nativeOptimization;
-   const compileOptions={argv,batchAuthority:token,runtimeRoot,checkProgress,finalStages,nativeOptimization,productSourceSuccessor,productHeaderSuccessor,productPolicySuccessor,fixtureInputSuccessor,runtimeParameterLayout,runtimeReusePolicy,nativeSourceProfile};
+   const shellPins=[...nativeTools.values()].filter(row=>path.basename(row.path).toLowerCase()==='cmd.exe');
+   assert.equal(shellPins.length,1,'exact Native compiler shell pin required');
+   state.compilerShell=shellPins[0];
+   const compilerToolPins=Object.fromEntries(['cl.exe','link.exe'].map(name=>{
+    const matches=[...nativeTools.values()].filter(row=>path.basename(row.path).toLowerCase()===name);
+    assert.equal(matches.length,1,'exact Native compiler tool pin required: '+name);
+    return [name,matches[0]];
+   }));
+   const compileOptions={argv,batchAuthority:token,runtimeRoot,checkProgress,finalStages,nativeOptimization,productSourceSuccessor,productHeaderSuccessor,productPolicySuccessor,fixtureInputSuccessor,runtimeParameterLayout,runtimeReusePolicy,nativeSourceProfile,shellPin:state.compilerShell,compilerToolPins,offlineToolchain};
    state.native=batch?await buildCurrentCompileOnlyInWorker(compileOptions):buildCurrentCompileOnly(compileOptions);
  assert.equal(state.native.status,'COMPILED_NOT_EXECUTED');assert.equal(state.native.compileOnly,true);assert.equal(state.native.runBranchReached,false);
   phaseTiming.enter('collect-compiler-inputs');

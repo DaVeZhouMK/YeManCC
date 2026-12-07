@@ -23,7 +23,7 @@ static OemVendorTaskDiscovery oemVendorTaskDiscover(const std::vector<std::wstri
     });
 }
 static bool oemVendorTaskQuery(const std::wstring& name,OemVendorTaskFacts& facts){++taskQueries;facts={};auto port=taskXmlPorts.find(name);if(port!=taskXmlPorts.end()&&((port->second.removed&&port->second.queryDeniedAfterRemove)||(port->second.imported&&port->second.queryDeniedAfterImport))){SetLastError(ERROR_ACCESS_DENIED);return false;}auto it=tasks.find(name);if(it==tasks.end())return true;if(it->second.deny){SetLastError(ERROR_ACCESS_DENIED);return false;}facts={true,it->second.enabled,it->second.running};return true;}
-static bool oemVendorTaskSet(const std::wstring& name,bool enabled,bool stop,bool run){auto it=tasks.find(name);if(it==tasks.end()){SetLastError(ERROR_FILE_NOT_FOUND);return false;}auto& t=it->second;++t.setCalls;if(t.setFail||(t.failSetCall&&t.setCalls==t.failSetCall)){SetLastError(ERROR_ACCESS_DENIED);return false;}t.enabled=enabled;++taskMutations;if(stop&&!t.stuck)t.running=false;if(run){if(t.runFail){SetLastError(ERROR_ACCESS_DENIED);return false;}t.running=true;++taskStarts;}return true;}
+static bool oemVendorTaskSet(const std::wstring& name,bool enabled,bool stop,bool run,const std::function<bool()>& current){if(current&&!current())return false;auto it=tasks.find(name);if(it==tasks.end()){SetLastError(ERROR_FILE_NOT_FOUND);return false;}auto& t=it->second;++t.setCalls;if(t.setFail||(t.failSetCall&&t.setCalls==t.failSetCall)){SetLastError(ERROR_ACCESS_DENIED);return false;}t.enabled=enabled;++taskMutations;if(stop&&!t.stuck)t.running=false;if(run){if(t.runFail){SetLastError(ERROR_ACCESS_DENIED);return false;}t.running=true;++taskStarts;}return true;}
 static bool fixtureTaskJournalFlag(const std::wstring& name,const char* field) {
     const auto doc=json::parse(journal,nullptr,false);
     if(doc.is_discarded()||!doc.is_object()||!doc.contains("tasks")||!doc["tasks"].is_array())return false;
@@ -38,7 +38,8 @@ static bool oemVendorTaskRemovalReady(const std::wstring& name) {
     if(!ok)SetLastError(port.readyDenied?ERROR_ACCESS_DENIED:ERROR_FILE_NOT_FOUND);
     return ok;
 }
-static bool oemVendorTaskRemove(const std::wstring& name) {
+static bool oemVendorTaskRemove(const std::wstring& name, const std::function<bool()>& current) {
+    if (!current()) return false;
     ++taskRemovalCalls;auto& port=taskXmlPorts[name];const auto found=tasks.find(name);
     taskXmlTrace.push_back({{"op","remove"},{"task",W2U(name)},
         {"removePrepared",fixtureTaskJournalFlag(name,"removePrepared")},{"journalWrites",journalWrites},
@@ -62,11 +63,11 @@ static bool oemVendorTaskImport(const std::wstring& name) {
     tasks.emplace(name,port.importedTask);++taskMutations;++taskImports;port.imported=true;
     return true;
 }
-static bool oemVendorProcessesStop(const std::vector<std::wstring>& names,unsigned long long epoch,OemVendorWakeReadback* wake){
+static bool oemVendorProcessesStop(const std::vector<std::wstring>& names,unsigned long long epoch,OemVendorWakeReadback* wake,const std::function<bool()>& current){
  ++processCalls;
  if(wake)wake->noProcessMatches=!processFail&&!names.empty()&&std::none_of(names.begin(),names.end(),[](const auto& n){return std::find(processes.begin(),processes.end(),n)!=processes.end();});
  if(processFail)return false;
- for(const auto& n:names)if(oemVendorStackIntentCurrent(epoch)&&std::find(processes.begin(),processes.end(),n)!=processes.end())stoppedProcesses.push_back(n);
+ for(const auto& n:names)if(oemVendorStackIntentCurrent(epoch,current)&&std::find(processes.begin(),processes.end(),n)!=processes.end())stoppedProcesses.push_back(n);
  return true;
 }
 #endif
@@ -421,6 +422,23 @@ static int queueLifecycleCases(const std::string& selected) {
 }
 
 int main(int argc,char** argv){
+#ifdef YMCC_VENDOR_R15
+ if(argc==2 && std::string(argv[1])=="--apply-power") {
+  reset();g_machineIdentity.family=YmccFamily::MsiClaw;seed();
+  tasks[L"MSI_Center_M_Server"]={};tasks[L"MSI_Center_M_Updater"]={};
+  g_powerLifecycle=PowerLifecycle::Suspended;oemVendorStackShieldRequest(true);
+  check(jobs.empty()&&taskMutations==0,"MSI pending preference does not queue without admission");
+  g_powerLifecycle=PowerLifecycle::Ready;oemVendorStackSchedule();check(jobs.size()==1,"Ready queues one MSI application");
+  ++fixturePowerRevision;drain();
+  check(taskMutations==0&&processCalls==0&&g_oemVendorStackAttempts==0&&state("worker-power-retired"),"same-scope regrant does not revive queued application");
+  oemVendorStackSchedule();onTaskRemoved=[] { ++fixturePowerSequence; };
+  drain();
+  check(taskRemovals==1&&processCalls==0&&g_oemVendorStackAttempts==0&&!g_oemVendorStackLastOutcomeKnown,"mid-apply notification stops later work without spending retry or confirming success");
+  g_powerLifecycle=PowerLifecycle::Suspended;oemVendorStackRestore("power-fixture-exit");
+  check(taskImports==1&&tasks.size()==2,"exit settles actual debt while power is closed");
+  return failed?1:0;
+ }
+#endif
  if(argc>1 && std::string(argv[1])=="--queue-lifecycle") return queueLifecycleCases(argc>2?argv[2]:"");
  // Recording is a third, temporary owner of the existing reversible lease.
  for (const auto family : {YmccFamily::AsusRogAlly, YmccFamily::AsusRogAllyX, YmccFamily::AsusRogAllyClassic,
@@ -639,7 +657,7 @@ reset();g_machineIdentity.family=YmccFamily::MsiClaw;seed();tasks[L"MSI_Center_M
  check(defaultApplied["enabled"] == true && defaultApplied["applied"] == true &&
        services[L"MSI Foundation Service"].state == SERVICE_RUNNING && mutationCount == 0,
        "default startup applies only the admitted MSI task/process policy and preserves Foundation");
- const auto disabled = g_shieldIpc["msiControllerShield.set"]({{"enabled", false}}); drain();
+ const auto disabled = shieldFixtureSet(false); drain();
  check(disabled["ok"] == true && ymSettingsSection("input")["msiControllerShieldEnabled"] == false &&
        ymSettingsSection("input")["revision"] == 1, "manual off is persisted by the real CAS path");
  oemVendorStackShieldRequest(msiControllerShieldRequested(ymSettingsSection("input"))); drain();
@@ -650,7 +668,7 @@ reset();g_machineIdentity.family=YmccFamily::MsiClaw;seed();tasks[L"MSI_Center_M
  oemVendorStackShieldRequest(msiControllerShieldRequested(ymSettingsSection("input"))); drain();
  check(taskMutations == 0 && processCalls == 0 && !oemVendorStackShieldIsWanted(),
        "persisted off survives a new runtime rather than becoming default on");
- const auto enabledAgain = g_shieldIpc["msiControllerShield.set"]({{"enabled", true}}); drain();
+ const auto enabledAgain = shieldFixtureSet(true); drain();
  check(enabledAgain["ok"] == true && ymSettingsSection("input")["revision"] == 2 &&
        g_shieldIpc["msiControllerShield.get"](json::object())["applied"] == true,
        "manual re-enable after explicit off still applies");
@@ -685,42 +703,42 @@ reset();g_machineIdentity.family=YmccFamily::MsiClaw;seed();tasks[L"MSI_Center_M
  }
  for (const auto& input : json::array({json::object(), json{{"msiControllerShieldEnabled", false}}, json{{"msiControllerShieldEnabled", true}}})) {
      prepareShield(input); g_shieldWriteFails = true;
-     const auto result = g_shieldIpc["msiControllerShield.set"]({{"enabled", false}});
+     const auto result = shieldFixtureSet(false);
      check(result["ok"] == false && result["enabled"] == msiControllerShieldRequested(input) &&
            ymSettingsSection("input") == input && jobs.empty(),
            "storage failure reports the current saved or default preference and does not apply");
  }
  prepareShield({{"revision", 7}, {"msiControllerShieldEnabled", false}, {"outputTarget", {{"persona", "steamdeck"}}}});
  g_shieldWriteConflict = true;
- const auto conflicted = g_shieldIpc["msiControllerShield.set"]({{"enabled", true}});
+ const auto conflicted = shieldFixtureSet(true);
  check(conflicted["ok"] == false && conflicted["reason"] == "settings-revision-conflict" &&
        conflicted["enabled"] == false && ymSettingsSection("input")["revision"] == 7 && jobs.empty(),
        "revision conflict preserves saved off and does not apply an uncommitted request");
  g_shieldWriteConflict = false;
- const auto committed = g_shieldIpc["msiControllerShield.set"]({{"enabled", true}});
+ const auto committed = shieldFixtureSet(true);
  check(committed["ok"] == true && ymSettingsSection("input")["revision"] == 8 &&
        ymSettingsSection("input")["outputTarget"]["persona"] == "steamdeck",
        "successful boolean CAS preserves unrelated controller configuration");
  for (const auto& revision : json::array({nullptr, true, "0", -1, 0.5,
           json((std::numeric_limits<long long>::max)()), json((std::numeric_limits<unsigned long long>::max)())})) {
      prepareShield({{"revision", revision}});
-     const auto result = g_shieldIpc["msiControllerShield.set"]({{"enabled", false}});
+     const auto result = shieldFixtureSet(false);
      check(result["ok"] == false && result["enabled"] == true &&
            ymSettingsSection("input")["revision"] == revision && g_shieldWrites == 0 && jobs.empty(),
            "invalid or overflowing revision is rejected without exception or mutation");
  }
  prepareShield({{"revision", (std::numeric_limits<long long>::max)() - 1}});
- check(g_shieldIpc["msiControllerShield.set"]({{"enabled", false}})["ok"] == true &&
+ check(shieldFixtureSet(false)["ok"] == true &&
        ymSettingsSection("input")["revision"] == (std::numeric_limits<long long>::max)(),
        "highest incrementable native revision does not overflow");
  prepareShield(json::object());
  oemVendorStackShieldRequest(msiControllerShieldRequested(ymSettingsSection("input")));
- g_shieldIpc["msiControllerShield.set"]({{"enabled", false}}); drain();
+ shieldFixtureSet(false); drain();
  check(taskMutations == 0 && processCalls == 0 && !oemVendorStackShieldIsWanted(),
        "manual off wins over a queued default startup before any stop is issued");
 
  prepareShield(json::object());
- onPersist = [] { g_shieldIpc["msiControllerShield.set"]({{"enabled", false}}); };
+ onPersist = [] { shieldFixtureSet(false); };
  oemVendorStackShieldRequest(msiControllerShieldRequested(ymSettingsSection("input"))); drain();
  check(taskMutations == 0 && stoppedProcesses.empty() && g_oemVendorTaskLeases.empty() &&
        !msiControllerShieldRequested(ymSettingsSection("input")),
@@ -735,13 +753,13 @@ reset();g_machineIdentity.family=YmccFamily::MsiClaw;seed();tasks[L"MSI_Center_M
  oemVendorStackShieldRequest(msiControllerShieldRequested(ymSettingsSection("input"))); drain();
  g_shieldIpc["msiControllerShield.get"](json::object());
  check(processCalls == completedCalls && jobs.empty(), "unchanged default and status reads do not create endless retries");
- g_shieldIpc["msiControllerShield.set"]({{"enabled", false}}); drain(); processFail = false;
- g_shieldIpc["msiControllerShield.set"]({{"enabled", true}}); drain();
+ shieldFixtureSet(false); drain(); processFail = false;
+ shieldFixtureSet(true); drain();
  check(g_shieldIpc["msiControllerShield.get"](json::object())["applied"] == true,
        "explicit off-on permits a fresh successful attempt after a failed default startup");
  prepareShield(json::object());
  oemVendorStackShieldRequest(true); drain(); oemVendorStackRequest(true); drain();
- g_shieldIpc["msiControllerShield.set"]({{"enabled", false}}); drain();
+ shieldFixtureSet(false); drain();
  const auto otherOwner = g_shieldIpc["msiControllerShield.get"](json::object());
  check(otherOwner["enabled"] == false && otherOwner["applied"] == false &&
        otherOwner["shortcutOwnerActive"] == true && otherOwner["isolationOwnerActive"] == true &&

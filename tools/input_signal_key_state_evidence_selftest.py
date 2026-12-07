@@ -22,7 +22,8 @@ VCVARS = Path('C:/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools/VC
 HEADER = 'native/input_signal_key_state_evidence.h'
 FIXTURE = 'tools/input_signal_key_state_evidence_selftest.cpp'
 RUNNER = 'tools/input_signal_key_state_evidence_selftest.py'
-INPUTS = [HEADER,'native/input_signal_activity_evidence.h','native/input_edge_evidence.h',FIXTURE,RUNNER,'deps/json/json.hpp']
+INPUTS = [HEADER,'native/input_signal_activity_evidence.h','native/input_signal_activity_log_scope.h',
+          'native/input_edge_evidence.h',FIXTURE,RUNNER,'deps/json/json.hpp']
 PROFILES = [('Release',['/O2','/DNDEBUG','/MT']),('Checked',['/Od','/RTC1','/D_DEBUG','/MTd'])]
 FORBIDDEN_IMPORTS = ['user32.dll','win32u.dll','ole32.dll','oleaut32.dll','combase.dll','shell32.dll',
     'sendinput','getasynckeystate','getkeyboardstate','getforegroundwindow','getwindowthreadprocessid',

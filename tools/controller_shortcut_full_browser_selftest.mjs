@@ -5,13 +5,170 @@ import fs from 'node:fs';import path from 'node:path';import assert from 'node:a
 const root=process.cwd(),out=path.resolve(process.argv[2]||'G:/YeManCC-Work/Build/Tasks/ControllerShortcutFullAudit-20261031/ui');fs.mkdirSync(out,{recursive:true});
 
 const selectedCase=process.argv.includes('--case')?process.argv[process.argv.indexOf('--case')+1]:'';
-assert(!selectedCase||['aya-editor-actions','onex-editor-actions'].includes(selectedCase),'Unknown editor selection');
+assert(!selectedCase||['aya-editor-actions','onex-editor-actions','recording-start-feedback'].includes(selectedCase),'Unknown editor selection');
 const durableEndpoint=process.env.YMCC_OEM_DURABLE_ENDPOINT,durableDirectory=process.env.YMCC_OEM_DURABLE_DIRECTORY;
 assert(!!durableEndpoint===!!durableDirectory,'Both explicit durable storage fields are required');
 assert(!durableEndpoint||selectedCase==='aya-editor-actions','Durable storage belongs to the existing AYA editor selection');
 const durableSettings=durableEndpoint?{endpoint:durableEndpoint,directory:durableDirectory}:null;
 const durableRpc=async(command,args={})=>{assert(durableSettings,'Owned durable settings adapter required');const r=await fetch(durableSettings.endpoint,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({command,args})});const reply=await r.json();assert(reply.ok,reply.error);return reply.result;};
-if(selectedCase==='aya-editor-actions'||selectedCase==='onex-editor-actions'){
+if(selectedCase==='recording-start-feedback'){
+ assert(!fs.existsSync(path.join(out,'ACCEPTANCE.json'))&&!fs.existsSync(path.join(out,'FAILURE.json')),'Use a fresh evidence directory');
+ const settingsPath=path.join(out,'memory-settings.json');
+ const rule={id:'recording-fixture-rule',origin:'custom',enabled:true,actionId:'window.summon',inputs:[{source:'controller',code:'y'}],trigger:'press',params:{}};
+ fs.writeFileSync(settingsPath,JSON.stringify({input:{buttonMapping:{rules:{schemaVersion:2,shortcutRules:[rule],shortcutRulesInitialized:true}}},gamepad:{},quickApps:{apps:[]}}));
+ const previewOut=path.join(out,'actual-editor');
+ await buildEditorPreview({root,settingsPath,out:previewOut,withGamepadEngine:true,recordingFeedback:true});
+ const runtime=process.env.YMCC_UI_BROWSER_MODULE_DIR||'C:/Users/DaVe/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules';
+ const {chromium}=createRequire(path.join(runtime,'_recording-feedback.cjs'))('playwright');
+ const browser=await chromium.launch({channel:'msedge',headless:true}),checks=[],errors=[];
+ let scenario;
+ try{
+  const page=await browser.newPage({viewport:{width:1280,height:720},hasTouch:true});
+  page.setDefaultTimeout(5000);page.on('pageerror',error=>errors.push(String(error)));
+  const snapshot=()=>page.evaluate(()=>{const p=window.__editorPreview;return {cues:p.recordingCues,requests:p.recordingRequests,recording:p.recording,writes:p.writes,nativeWrites:p.nativeWrites};});
+  const settle=()=>page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
+  const controllerAction=action=>page.evaluate(action=>window.__editorPreview.controllerAction(action),action);
+  const expectedCue={cue:'DefaultOk',document:'controller-recording-fixture',power:[7,2,10]};
+  const ensureUiRecording=active=>page.locator(`.combo-input-editor[data-recording="${active}"]`).waitFor();
+  async function exercise(selector,input,outcome){
+   scenario=`${page.viewportSize().height} ${selector} ${input} ${outcome}`;
+   await page.goto(pathToFileURL(path.join(previewOut,'editor.html')).href);
+   await page.locator('.rule-row').first().waitFor();
+   if(selector==='.creation-record-entry')await page.locator('.new-action').click();
+   else{await page.locator('.rule-row').first().click();await page.locator('.action-manage-cancel').click();}
+   const entry=page.locator(selector);
+   await entry.waitFor();await ensureUiRecording(false);
+   await page.evaluate(outcome=>{
+    const p=window.__editorPreview;p.recordingCues=[];p.recordingRequests=[];
+    p.recordingPort=async active=>{
+     p.recordingRequests.push(active);
+     if(active){
+      await new Promise(resolve=>p.releaseRecording=resolve);
+      if(outcome==='throw')throw Error('fixture recording start rejected');
+      if(outcome==='refused')return {ok:false,active:false,reason:'fixture recorder busy'};
+     }
+     p.recording=active;
+     return {ok:true,active,reason:'fixture accepted',suppression:{requested:false,pending:false,applied:false,failed:true}};
+    };
+   },outcome);
+   await entry.evaluate(el=>el.addEventListener('click',event=>{window.__editorPreview.startClickTrusted=event.isTrusted;},{once:true}));
+   if(input==='A'){await entry.focus();await controllerAction('confirm');}else await entry.click();
+   await page.waitForFunction(()=>typeof window.__editorPreview.releaseRecording==='function');
+   assert.equal(await page.evaluate(()=>window.__editorPreview.startClickTrusted),input==='click');
+   assert.equal(await entry.isDisabled(),true);
+   await ensureUiRecording(false);
+   assert.deepEqual(await snapshot(),{cues:[],requests:[true],recording:false,writes:0,nativeWrites:0},'no generic A or recording before the reply');
+   // Try the other real start control too when the creation guide is present.
+   const retry=selector==='.creation-record-entry'?page.locator('.record-action'):entry;
+   assert.equal(await retry.isDisabled(),true);
+   await retry.click({force:true});
+   assert.deepEqual(await snapshot(),{cues:[],requests:[true],recording:false,writes:0,nativeWrites:0},'no second start while arming');
+   if(outcome==='old-power')await page.evaluate(()=>{window.__editorPreview.recordingFeedbackPower=[8,2,11];});
+   if(outcome==='old-presentation')await page.evaluate(()=>window.dispatchEvent(new CustomEvent('ipc:window.keyFeedbackEpoch',{detail:{epoch:'8'}})));
+   await page.evaluate(()=>window.__editorPreview.releaseRecording());
+   const active=outcome!=='refused'&&outcome!=='throw';
+   if(!active){
+    const message=outcome==='refused'?'fixture recorder busy':'fixture recording start rejected';
+    await page.locator('.capture-status').filter({hasText:message}).waitFor();
+    assert.equal(await entry.isEnabled(),true,'failed to start, retry stays available');
+   }
+   await ensureUiRecording(active);await settle();
+   assert.deepEqual(await snapshot(),{cues:outcome==='accepted'?[expectedCue]:[],requests:[true],recording:active,writes:0,nativeWrites:0});
+   if(outcome==='accepted'){
+    const cancel=page.locator('.record-action.recording');
+    if(input==='A'){await cancel.focus();await controllerAction('confirm');}else await cancel.tap();
+    await ensureUiRecording(false);
+    await page.waitForFunction(()=>!window.__editorPreview.recording);
+    await page.locator('.capture-status').filter({hasText:'已取消录制'}).waitFor();await settle();
+    assert.deepEqual(await snapshot(),{cues:[expectedCue,expectedCue],requests:[true,false],recording:false,writes:0,nativeWrites:0},'explicit cancellation confirms exactly once and stops once');
+   }
+   assert.deepEqual(errors,[]);checks.push(scenario);console.log('PASS '+scenario);
+  }
+  async function exercisePicker(input,height){
+   scenario=`${height} OEM input with ${input}`;
+   await page.goto(pathToFileURL(path.join(previewOut,'editor.html')).href);
+   await page.locator('.rule-row').first().waitFor();
+   await page.evaluate(()=>window.__editorPreview.setCatalog('rog'));
+   await page.locator('.rule-row').first().click();
+   await page.locator('.action-manage-cancel').click();
+   await page.evaluate(()=>{
+    const p=window.__editorPreview;
+    p.recordingRequests=[];
+    p.recordingPort=async active=>{p.recordingRequests.push(active);throw Error('Picker must not call the native recorder');};
+   });
+   const method=page.locator('.input-methods button'), key=id=>page.locator(`[data-oem-picker] [data-oem-key="${id}"]`);
+   const clear=page.locator('[data-oem-picker]').getByRole('button',{name:'清空',exact:true});
+   const cancel=page.getByRole('button',{name:'取消选择',exact:true});
+   const apply=page.locator('[data-editor-action=apply]');
+   const accept=page.locator('.confirm-oem-input');
+   const chips=()=>page.locator('.combo-chip').count();
+   const resetCues=()=>page.evaluate(()=>{window.__editorPreview.recordingCues=[];});
+   const state=expected=>snapshot().then(s=>assert.deepEqual(s,{cues:expected,requests:[],recording:false,writes:0,nativeWrites:0},scenario));
+   const navCue={...expectedCue,cue:'BasicNav'};
+   async function step(control,expected=expectedCue,{from,direction,label}={}){
+    scenario=`${height} ${input}: ${label||await control.innerText()}`;
+    await resetCues();
+    if(input==='A'){
+     await (from||control).focus();
+     if(from){
+      await controllerAction(direction);
+      assert(await control.evaluate(el=>el===document.activeElement),scenario+' direction target');
+      await state([navCue]);
+      await resetCues();
+     }
+     await controllerAction('confirm');
+    }else await control.tap();
+    await settle();
+    await state(expected?[expected]:[]);
+    checks.push(scenario);
+   }
+   await step(method.nth(1),expectedCue,{from:method.nth(0),direction:'nav-right',label:'switch to manual'});
+   await step(method.nth(1),null,{label:'same method is silent'});
+   await step(key('ac'),expectedCue,{from:key('lib'),direction:'nav-left',label:'select OEM key'});
+   await step(key('ac'),expectedCue,{label:'remove OEM key from candidate'});
+   assert.equal(await chips(),0);
+   assert(await accept.isDisabled());
+   await step(cancel,expectedCue,{label:'cancel empty candidate'});
+   assert.equal(await chips(),1,'cancel restores the original chord');
+   for(const id of ['ac','cc','lib','m1'])await step(key(id));
+   await step(key('m2'),null,{label:'reject the fifth key'});
+   assert.equal(await chips(),4);
+   await step(clear,expectedCue,{label:'clear candidate only'});
+   assert.equal(await chips(),0);
+   assert(await clear.isDisabled());
+   await step(cancel,expectedCue,{label:'restore original chord'});
+   assert.equal(await chips(),1);
+   assert(await apply.isDisabled(),'candidate actions never dirty the rule');
+   await resetCues();
+   await key('m1').evaluate(el=>el.click());
+   await state([]);
+   await step(accept,expectedCue,{label:'accept candidate into the draft'});
+   assert(await apply.isEnabled());
+   assert.equal(await page.locator('.combo-chip').getAttribute('data-input-source'),'oem');
+   await step(key('m1'),expectedCue,{label:'unselect the current chord'});
+   await step(key('m1'),expectedCue,{label:'reselect the same chord'});
+   await step(accept,null,{label:'equivalent chord is silent'});
+   await step(method.nth(0),expectedCue,{from:method.nth(1),direction:'nav-left',label:'return to recording method'});
+   await step(page.locator('.clear-combination'),expectedCue,{from:page.locator('.record-action'),direction:'nav-right',label:'clear draft chord'});
+   assert.equal(await chips(),0);
+   assert(await page.locator('.clear-combination').isDisabled());
+   assert(await apply.isEnabled());
+   assert.deepEqual(errors,[]);
+   console.log(`PASS ${height} OEM input with ${input}`);
+  }
+  for(const height of [720,800]){
+   await page.setViewportSize({width:1280,height});
+   for(const selector of ['.record-action','.creation-record-entry']){
+    for(const input of ['A','click'])await exercise(selector,input,'accepted');
+    for(const [input,outcome] of [['A','refused'],['click','throw'],['A','old-power'],['click','old-presentation']])await exercise(selector,input,outcome);
+   }
+   for(const input of ['A','touch'])await exercisePicker(input,height);
+  }
+  fs.writeFileSync(path.join(out,'ACCEPTANCE.json'),JSON.stringify({pass:true,selectedCase,checks,errors,resolutions:[720,800],recordingIo:'memory only',physicalInput:false},null,2));
+ }catch(error){
+  fs.writeFileSync(path.join(out,'FAILURE.json'),JSON.stringify({pass:false,selectedCase,scenario,checks,errors,error:String(error)},null,2));throw error;
+ }finally{await browser.close();}
+}else if(selectedCase==='aya-editor-actions'||selectedCase==='onex-editor-actions'){
  assert(!fs.existsSync(path.join(out,'ACCEPTANCE.json')),'Existing editor evidence is immutable');
  const catalogPath=process.argv[process.argv.indexOf('--native-catalog-report')+1];
  assert(process.argv.includes('--native-catalog-report')&&catalogPath,'Actual native catalog report is required');

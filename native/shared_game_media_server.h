@@ -1,6 +1,7 @@
 #pragma once
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <deque>
@@ -42,17 +43,22 @@ class Server {
                 current->second=revision;
             }else if(revision)bindingRevisions_.emplace(key,revision);
         }
-        const auto prefix=key+":";std::set<std::string> valid,eligibleSources;
+        const auto prefix=key+":";
+        struct Slot {std::string id;bool eligibleSource;};
+        std::array<Slot,2> valid{};
+        std::size_t count=0;
         if(entry.contains("assets")&&!entry.value("deleted",false))for(const auto* slot:{"static","dynamic"})if(entry["assets"].contains(slot)&&(!entry.contains("deletedSlots")||!entry["deletedSlots"].value(slot,false))){
             const auto& asset=entry["assets"][slot];if(entry.contains("invalidSlots")&&entry["invalidSlots"].value(slot,std::string{})==asset.value("id",std::string{}))continue;
-            const auto id=asset.value("id",std::string{})+"."+asset.value("extension",std::string{});
-            valid.insert(id);
-            if(asset.value("playback30RejectedPolicy",0)!=playback30Policy)eligibleSources.insert(id);
+            valid[count++]={asset.value("id",std::string{})+"."+asset.value("extension",std::string{}),
+                           asset.value("playback30RejectedPolicy",0)!=playback30Policy};
         }
         // A read started before publication can have the same binding revision
         // and no derivative metadata. Its original is still current.
-        for(auto it=assets_.begin();it!=assets_.end();)if(it->second.key.rfind(prefix,0)==0&&
-            !valid.count(it->first)&&!eligibleSources.count(it->second.fallback))it=assets_.erase(it);else ++it;
+        for(auto it=assets_.begin();it!=assets_.end();){
+            const auto kept=[&](const Slot& slot){return slot.id==it->first||(slot.eligibleSource&&slot.id==it->second.fallback);};
+            if(it->second.key.rfind(prefix,0)==0&&!std::any_of(valid.begin(),valid.begin()+count,kept))it=assets_.erase(it);
+            else ++it;
+        }
         return true;
     }
     static bool sendAll(SOCKET s,const char* p,size_t n){while(n){int sent=send(s,p,static_cast<int>(std::min<size_t>(n,65536)),0);if(sent<=0)return false;p+=sent;n-=sent;}return true;}
@@ -130,6 +136,9 @@ public:
     std::string expose(const Store& store,const Json& entry,const Json* playback30=nullptr,fs::path* checkedPath=nullptr){
         return exposeImpl(store,entry,playback30,checkedPath,nullptr);
     }
+    std::string exposeSlot(const Store& store,const Json& entry,const char* slot,fs::path* checkedPath=nullptr){
+        return exposeImpl(store,entry,nullptr,checkedPath,nullptr,&entry.at("assets").at(slot));
+    }
     template<class PrepareLocal>
     std::string exposeSelectedWithLocalPath(const Store& store,const Json& entry,PrepareLocal&& prepareLocal){
         auto path=store.assetPath(entry.at("asset"));
@@ -138,10 +147,10 @@ public:
         return exposeImpl(store,entry,nullptr,nullptr,&path);
     }
 private:
-    std::string exposeImpl(const Store& store,const Json& entry,const Json* playback30,fs::path* checkedPath,fs::path* selectedPath){
+    std::string exposeImpl(const Store& store,const Json& entry,const Json* playback30,fs::path* checkedPath,fs::path* selectedPath,const Json* slotAsset=nullptr){
         if(checkedPath)checkedPath->clear();
-        if(!entry.contains("asset")||entry.value("deleted",false)){reconcile(entry);return {};}
-        const auto& original=entry["asset"];
+        if((!slotAsset&&!entry.contains("asset"))||entry.value("deleted",false)){reconcile(entry);return {};}
+        const auto& original=slotAsset?*slotAsset:entry["asset"];
         const auto slot=original.value("kind",std::string{})=="video"?"dynamic":"static";
         if(entry.contains("invalidSlots")&&entry["invalidSlots"].value(slot,std::string{})==original.value("id",std::string{})){reconcile(entry);return {};}
         if(playback30){const auto* match=Store::playback30Asset(original);if(!match||*match!=*playback30)return {};}

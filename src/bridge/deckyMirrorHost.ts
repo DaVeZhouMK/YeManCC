@@ -32,7 +32,7 @@ import {retainLosslessObservation,readLosslessProgram} from './losslessRuntimeSt
 import { getPolicyGame, gamePolicyKey, subscribePolicyGameStatus, refreshPolicyGameStrict } from './gamePolicyTarget';
 import { getGameCustomConfig, gameCustomDisplayMatches, loadGameCustomConfig, saveGameCustomConfig, loadPerformanceSchedule, onGameCustomConfigChanged, onPerformanceScheduleChanged,
   getContinuousPerformanceSnapshot, updateContinuousPerformanceControls, importGameCustomProfile, removeGameCustomProfile, restorePerformanceScheduleIfConfigured, type PerformanceScheduleConfig } from './performanceSchedule';
-import { fanFeatureEnabled, fanControlActive, getFanSelectedPreset, getFanPresetCurve, saveFanCurve,
+import { fanFeatureEnabled, fanControlActive, getFanSelectedPreset, getFanPresetCurve, saveFanPresetSelection,
   setFanControlActive, setFanNavigationDuty, recordFanHandshake, FAN_IMPORT_ENABLED, FAN_FORCE_PREVIEW } from './fanFeature';
 import { createFanMirrorActions } from './deckyFanActions';
 import { makeGameMirrorAdmission, gameMirrorIdentity } from './deckyGameActions';
@@ -96,7 +96,7 @@ export function startDeckyMirrorHost(): { startupPhase: (phase: DeckyStartupPhas
   let steam:SteamRunningObservation = {availability:'unavailable'};
   const fanActions = createFanMirrorActions({
     owner:fanHostLifecycle,enabled:() => fanControlActive.value,currentPreset:getFanSelectedPreset,
-    curve:getFanPresetCurve,save:saveFanCurve,updateActive:setFanControlActive,updateDuty:setFanNavigationDuty,
+    curve:getFanPresetCurve,select:saveFanPresetSelection,updateActive:setFanControlActive,updateDuty:setFanNavigationDuty,
     power:signal => powerLifecycle.get(undefined,signal),featureAllowed:() => hostReady && !ended && FAN_IMPORT_ENABLED && !FAN_FORCE_PREVIEW,
     uiBusy:isFanMirrorUiBusy,display:observeFanMirrorDisplay,observeCapability:allowed => recordFanHandshake(allowed),
   });
@@ -285,8 +285,12 @@ export function startDeckyMirrorHost(): { startupPhase: (phase: DeckyStartupPhas
   const relay = new ReadOnlyMirrorRelay({
     async readMutationPower(load){
       const receipt=await readObservedPower(load),current=getSharedPowerLifecycle();
-      if(!isSharedPowerLifecycleAdmitted(receipt)||current&&(publicPowerAhead(current,receipt)||
-        receipt.observedNotificationSequence!==undefined&&!isSharedPowerLifecycleAdmitted(current)))throw Error('MIRROR_POWER_SCOPE_CHANGED');
+      const ordered=current?.observedNotificationSequence!==undefined||receipt.observedNotificationSequence!==undefined;
+      if(!current||!isSharedPowerLifecycleAdmitted(receipt)||!isSharedPowerLifecycleAdmitted(current)||
+        publicPowerAhead(current,receipt)||mirrorPowerScope(current)!==mirrorPowerScope(receipt)||
+        (ordered&&(receipt.known!==true||current.known!==true||receipt.suspendSerial===undefined||
+          receipt.observedNotificationSequence===undefined||receipt.publicationRevision===undefined||
+          receipt.publicationRevision!==current.publicationRevision)))throw Error('MIRROR_POWER_SCOPE_CHANGED');
       return receipt;
     },
     diagnostic:(event,detail)=>{void invoke<boolean>('deckySidebar.mirrorDiagnostic',{event,...detail},{timeoutMs:1000}).catch(()=>{});},

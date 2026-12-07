@@ -64,7 +64,7 @@ for(const scenario of ['failed','timeout','cached-failure','identity-drift','all
      const nested=path.join(evidenceDir,'nested-proof.json'),body='inert nested proof';fs.writeFileSync(nested,body);
      fs.writeFileSync(path.join(evidenceDir,adapter.cacheOutputManifest),JSON.stringify({sourceHashes:[{path:nested,sha256:crypto.createHash('sha256').update(body).digest('hex')}]}));
     }
-    const result={id:adapter.id,status,pid:10000+calls.length,evidenceDir};fs.writeFileSync(path.join(evidenceDir,'result.json'),JSON.stringify(result));return result;
+    const result={id:adapter.id,status,pid:10000+calls.length,evidenceDir,...(first&&scenario==='ordinary-diagnostic'?{reason:'SYNTHETIC_CASE_FAILURE'}:{})};fs.writeFileSync(path.join(evidenceDir,'result.json'),JSON.stringify(result));return result;
    };
    const fingerprintCase=({adapter})=>{
     const count=(fingerprints.get(adapter.id)??0)+1;fingerprints.set(adapter.id,count);
@@ -90,7 +90,7 @@ for(const scenario of ['failed','timeout','cached-failure','identity-drift','all
    const bindings={
     'node:fs':{default:controlledFs},'node:path':{default:path},'node:crypto':{default:crypto},'node:url':{fileURLToPath},
     '../global/adapters.mjs':{getAdapters:()=>adapters},'../global/sleep.mjs':{getSleepAdapters:()=>[]},
-    '../global/runner.mjs':{executeAdapter,validateAdapters:()=>{},sha256File:hash,makeRunDirectory:unused},
+    '../global/runner.mjs':{executeAdapter,validateAdapters:()=>{},sha256File:hash,makeRunDirectory:unused,orderDeckyOwnedAfterParent:rows=>rows,deckyOwnedExecutionOptions:(_adapter,_rows,options)=>options,deckyOwnedParentNotRun:()=>null},
     '../global/candidate-options.mjs':{configureCandidateAdapters:a=>a,validateCommonHidSelection:()=>{},validateInputResumeSelection:()=>{}},
     '../global/input-resume-options.mjs':{INPUT_RESUME_ID:'controller.unselected-resume'},
     '../global/bundled-node-tool-authority.mjs':{BUNDLED_AUTHORITY_SOURCES:[],lockBundledNodeTools:unused},
@@ -107,6 +107,7 @@ for(const scenario of ['failed','timeout','cached-failure','identity-drift','all
    await module.link(specifier=>{assert(Object.hasOwn(bindings,specifier),'Unreviewed dependency '+specifier);const values=bindings[specifier];return new vm.SyntheticModule(Object.keys(values),function(){for(const[key,value]of Object.entries(values))this.setExport(key,value);},{context,identifier:specifier});});
    await module.evaluate();
    const exit=await Promise.race([finished,new Promise((_,reject)=>{timer=setTimeout(()=>reject(new Error('Original optimizer worker did not terminate')),5000);})]);
+   assert(fs.existsSync(path.join(runDir,'result.json')),logs.join('\n'));
    const result=JSON.parse(fs.readFileSync(path.join(runDir,'result.json'),'utf8'));
    const preparedPlan=JSON.parse(fs.readFileSync(path.join(runDir,'plan.json'),'utf8'));
    const ownedOpenFdsAtWorkerReturn=heldLocks.size,lockExistsAtWorkerReturn=fs.existsSync(firstLock);
@@ -136,6 +137,7 @@ for(const scenario of ['failed','timeout','cached-failure','identity-drift','all
    assert.equal(exit,uncacheable||['all-pass','rerun-preparation'].includes(scenario)?0:scenario==='identity-drift'?10:2);
    assert.equal(result.rows.length,2);assert.deepEqual(result.rows.map(r=>r.id),ids);
    const first=result.rows[0],second=result.rows[1];
+   if(ordinary){assert.equal(first.reason,'SYNTHETIC_CASE_FAILURE');assert.equal(Object.hasOwn(second,'reason'),false);}
    if(stop){
     assert.deepEqual(calls,scenario==='cached-failure'?[]:[ids[0]]);
     assert.equal(second.status,'NOT_RUN_AFTER_FAILURE');assert.equal(second.blockedBy,ids[0]);assert.equal(second.blockingStatus,first.status);
@@ -145,6 +147,7 @@ for(const scenario of ['failed','timeout','cached-failure','identity-drift','all
     assert.deepEqual(calls,ids);assert.equal(second.status,'PASS');assert.equal(second.actualPassedThisRun,true);
    }
    assert.equal(first.status,scenario==='failed'||ordinary||scenario==='rerun-preparation-stops'?'FAIL':scenario==='timeout'?'TIMEOUT':scenario==='cached-failure'?'UNCHANGED_FAILURE_REFERENCE':scenario==='identity-drift'?'INCOMPLETE_IDENTITY_DRIFT':'PASS');
+   if(scenario==='identity-drift')assert.deepEqual(first.identityDriftDetails,{changedPins:[{role:'source',path:'inert-0.mjs',beforeSha256:'1'.repeat(64),afterSha256:'2'.repeat(64)}],changedContracts:[]});
    if(uncacheable){
     const outputs=id=>cacheOutputReads.filter(file=>path.dirname(file)===path.join(runDir,'cases',id)).map(file=>path.basename(file));
     assert.deepEqual(outputs(ids[0]),scenario==='uncacheable-required-manifest'?['nested-proof.json','stdout.log','stderr.log','nested-proof.json']:[]);

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { captureKeyFeedbackGamepadPower, feedbackOnChange, sendKeyFeedback } from '@/bridge/keyFeedback';
+import { captureKeyFeedbackAction, captureKeyFeedbackActivationPower, captureKeyFeedbackGamepadPower, captureKeyFeedbackPopupActivation, createPopupKeyFeedback, feedbackOnChange, sendKeyFeedback, type KeyFeedbackScope } from '@/bridge/keyFeedback';
 import { equalSettingsDocuments } from '../bridge/settingsBaseline';
 import BootModePreview from './BootModePreview.vue';
 import '@/styles/bootModeGlow.css';
@@ -9,6 +9,7 @@ import BootModeFields from './BootModeFields.vue';
 import { windowApi } from '@/bridge/api';
 import { isNativeRuntime } from '@/bridge/ipc';
 import { focusGamepadElement } from '@/gamepad/focus';
+import { isControlAvailable, isGamepadFocusCandidate, openGamepadDropdown, topGamepadModal } from '@/gamepad/controlScope';
 import { BOOT_MODE_IDS, BOOT_MODE_LABELS, BOOT_MODE_CATEGORIES, cloneBootValue, previewBootMode, bootGlobalModuleUnresolved, adoptBootGlobalModule, setBootModeModuleScope, sameBootModeEditableContent, type BootModeDocument, type BootModeSnapshot, type BootModeId, type BootModeCategory, type BootModeModule, type BootConfig } from '@/bridge/bootModeModel';
 import type { BootDeviceCapabilities } from '@/bridge/bootModeModel';
 
@@ -16,13 +17,14 @@ const props = withDefaults(defineProps<{
   document: BootModeDocument; initialMode: BootModeId; baseline?: BootModeSnapshot;
   support: BootDeviceCapabilities; apps: Array<{ name: string; path: string }>;
   active?: boolean; saving?: boolean; saveReceipt?: number; error?: string; externalModal?: boolean; returnFocus?: HTMLElement | null;
+  openFeedback?: KeyFeedbackScope | null;
 }>(), { active: true, saving: false, saveReceipt: 0, error: '', externalModal: false });
 const emit = defineEmits<{
   (event: 'save', document: BootModeDocument, origin: BootModeDocument): void;
   (event: 'category-change', category: BootModeCategory): void;
   (event: 'close'): void;
   (event: 'minimize', draft: BootModeDocument): void;
-  (event: 'shared-apps'): void;
+  (event: 'shared-apps', activation: MouseEvent): void;
 }>();
 const draft = ref(cloneBootValue(props.document));
 const selected = ref(props.initialMode), category = ref<BootModeCategory>('performance');
@@ -37,6 +39,9 @@ const currentCategory = computed(() => BOOT_MODE_CATEGORIES.find(item => item.id
 const dirty = computed(() => !equalSettingsDocuments(draft.value, props.document));
 const blocked = computed(() => props.saving || props.externalModal);
 const localModal = computed(() => !!supportDialog.value || !!confirmation.value);
+const workbenchFeedback = createPopupKeyFeedback(), dialogFeedback = createPopupKeyFeedback();
+let dialogOrigin: KeyFeedbackScope | null = null;
+let dialogOpener: HTMLElement | null = null;
 const own = (module: BootModeModule) => selected.value === 'global' || !!draft.value.scenes[selected.value].overrides[module];
 const readOnly = (module: BootModeModule) => !own(module) || selected.value === 'global' && bootGlobalModuleUnresolved(draft.value, module);
 const presetOptions = computed(() => Object.keys(draft.value.presets[selected.value] || {}).map(value => ({ value, label: value })));
@@ -59,9 +64,18 @@ function update(module: BootModeModule, value: BootConfig) {
 function scope(module: BootModeModule, value: boolean) {
   if (!blocked.value) setBootModeModuleScope(draft.value, selected.value, module, value, props.baseline);
 }
-function adoptGlobal(module: BootModeModule) {
-  if (blocked.value || selected.value !== 'global') return;
-  adoptBootGlobalModule(draft.value, module, snapshot.value[module]);
+function changeScope(event: MouseEvent, module: BootModeModule, value: boolean) {
+  return feedbackOnChange(event, 'switch', value, () => own(module), () => scope(module, value));
+}
+function adoptGlobal(module: BootModeModule, event: MouseEvent) {
+  const host = root.value, target = event.currentTarget;
+  if (!host || !props.active || disposed || blocked.value || localModal.value || selected.value !== 'global' ||
+      !bootGlobalModuleUnresolved(draft.value, module) || topGamepadModal(document) !== host || openGamepadDropdown(host) ||
+      !(target instanceof HTMLElement) || !host.contains(target) || !isControlAvailable(target)) return;
+  const confirm = captureKeyFeedbackAction(event);
+  try { adoptBootGlobalModule(draft.value, module, snapshot.value[module]); }
+  catch (e) { notice.value = e instanceof Error ? e.message : String(e); return; }
+  if (!bootGlobalModuleUnresolved(draft.value, module)) confirm?.();
   notice.value = names[module] + '已确认为全局草稿，请保存更改。';
   void nextTick(() => {
     const article = root.value?.querySelector<HTMLElement>('[data-boot-module="' + module + '"]');
@@ -79,6 +93,7 @@ watch(selected, () => { scenePreset.value = ''; sceneName.value = ''; notice.val
 // A successful save supplies the normalized document and its new revision.
 // Replacing the draft here makes the next save use that revision as well.
 let saveRequested = false, observedSaveReceipt = props.saveReceipt, draftSource = cloneBootValue(props.document);
+let saveOrigin: KeyFeedbackScope | null = null;
 watch(() => props.document, (value, previous) => {
   const savedByThisEditor = saveRequested && props.saveReceipt !== observedSaveReceipt;
   observedSaveReceipt = props.saveReceipt;
@@ -89,7 +104,13 @@ watch(() => props.document, (value, previous) => {
       notice.value = draft.value.unresolvedGlobal?.length
         ? '预设已保存；待确认的全局栏目没有被当前模式值覆盖。'
         : '预设已保存，重启后生效；开机模式可在主面板选择。';
+      const origin = saveOrigin;
+      saveOrigin = null;
       saveRequested = false;
+      const target = root.value;
+      if (origin && props.active && !blocked.value && !localModal.value && target?.getClientRects().length && getComputedStyle(target).visibility === 'visible') {
+        sendKeyFeedback('DefaultOk', target, origin);
+      }
     }
     return;
   }
@@ -103,16 +124,44 @@ watch(() => props.document, (value, previous) => {
     draftSource = cloneBootValue(value);
   } else notice.value = '配置已在外部更新，草稿已保留；保存冲突时请收回并重新载入。';
 });
-watch(() => props.saving, value => { if (!value && props.error) saveRequested = false; });
-function save() {
+watch(() => props.saving, value => { if (!value && props.error) { saveRequested = false; saveOrigin = null; } });
+function save(event: MouseEvent) {
   if (blocked.value || !dirty.value) return;
   saveRequested = true;
+  saveOrigin = captureKeyFeedbackPopupActivation(event);
   emit('save', cloneBootValue(draft.value), cloneBootValue(draftSource));
 }
-function requestClose() {
+function requestClose(origin: KeyFeedbackScope | null, opener: HTMLElement | null) {
   if (blocked.value) return;
-  if (dirty.value) confirmation.value = 'discard';
-  else emit('close');
+  if (dirty.value) {
+    dialogOrigin = origin; dialogOpener = opener;
+    confirmation.value = 'discard';
+  } else {
+    workbenchFeedback.close(true, origin);
+    emit('close');
+  }
+}
+function clickClose(event: MouseEvent) {
+  requestClose(captureKeyFeedbackPopupActivation(event), event.currentTarget as HTMLElement);
+}
+function minimize(event: MouseEvent) {
+  if (blocked.value) return;
+  workbenchFeedback.close(true, captureKeyFeedbackPopupActivation(event));
+  emit('minimize', cloneBootValue(draft.value));
+}
+function showLocal(event: MouseEvent, kind: 'support' | 'baseline', reason = '') {
+  if (blocked.value || localModal.value) return;
+  dialogOrigin = captureKeyFeedbackPopupActivation(event);
+  dialogOpener = event.currentTarget as HTMLElement;
+  if (kind === 'support') supportDialog.value = reason;
+  else confirmation.value = 'baseline';
+}
+function cancelLocal(origin: KeyFeedbackScope | null) {
+  dialogFeedback.close(true, origin);
+  supportDialog.value = ''; confirmation.value = '';
+}
+function clickCancel(event: MouseEvent) {
+  cancelLocal(captureKeyFeedbackPopupActivation(event));
 }
 function saveScene() {
   const name = sceneName.value.trim();
@@ -153,6 +202,15 @@ function confirm() {
   if (action === 'replace') saveScene();
   confirmation.value = '';
 }
+function confirmLocal(event: MouseEvent) {
+  if (blocked.value || !confirmation.value) return;
+  const origin = captureKeyFeedbackPopupActivation(event);
+  const discardsWorkbench = confirmation.value === 'discard';
+  dialogFeedback.close(false);
+  if (discardsWorkbench) workbenchFeedback.close(false);
+  sendKeyFeedback('DefaultOk', event.currentTarget as HTMLElement, origin);
+  confirm();
+}
 let originalFocus: HTMLElement | null = null, modalFocus: HTMLElement | null = null, disposed = false;
 let widthHeld = false, widthQueue: Promise<void> = Promise.resolve();
 const widthOwner = 'boot-mode-editor-' + Date.now() + '-' + Math.random().toString(36).slice(2);
@@ -172,23 +230,38 @@ function restoreFocus(target: HTMLElement | null) {
 }
 watch(() => props.active, async value => {
   setWidth(value);
-  if (value) { originalFocus = props.returnFocus || document.activeElement as HTMLElement; await nextTick(); focusGamepadElement(root.value?.querySelector('[data-boot-close]') || null); }
-  else restoreFocus(originalFocus);
+  if (value) {
+    const origin = props.openFeedback ?? null;
+    originalFocus = props.returnFocus || document.activeElement as HTMLElement;
+    await nextTick();
+    if (!props.active || disposed) return;
+    workbenchFeedback.show(root.value, origin);
+    focusGamepadElement(root.value?.querySelector('[data-boot-close]') || null);
+  } else {
+    workbenchFeedback.close(false); dialogFeedback.close(false);
+    restoreFocus(originalFocus);
+  }
 }, { immediate: true });
 watch([localModal, () => props.externalModal], async ([local, external], previous) => {
   const wasBlocked = previous?.some(Boolean);
   if (local || external) {
-    if (!wasBlocked) modalFocus = document.activeElement as HTMLElement;
-    if (local) { await nextTick(); focusGamepadElement(dialog.value?.querySelector(focusable) || null); }
-  } else if (props.active) restoreFocus(modalFocus);
+    if (!wasBlocked) modalFocus = (local ? dialogOpener : null) ?? document.activeElement as HTMLElement;
+    if (local) {
+      const origin = dialogOrigin;
+      await nextTick();
+      if (!props.active || disposed || !localModal.value || props.externalModal) return;
+      dialogFeedback.show(dialog.value, origin);
+      focusGamepadElement(dialog.value?.querySelector(focusable) || null);
+    }
+  } else if (props.active && previous?.[0]) restoreFocus(modalFocus);
 });
 function back(event: Event) {
   if (!props.active || props.externalModal || event.defaultPrevented) return;
   if (root.value?.querySelector('[aria-expanded="true"][aria-haspopup="listbox"]')) return;
   event.preventDefault();
-  if (supportDialog.value) supportDialog.value = '';
-  else if (confirmation.value) confirmation.value = '';
-  else requestClose();
+  const origin = event instanceof KeyboardEvent ? captureKeyFeedbackActivationPower(event) : captureKeyFeedbackGamepadPower();
+  if (localModal.value) cancelLocal(origin);
+  else requestClose(origin, document.activeElement as HTMLElement);
 }
 function keydown(event: KeyboardEvent) {
   if (!props.active || props.externalModal || event.defaultPrevented) return;
@@ -208,10 +281,7 @@ function keydown(event: KeyboardEvent) {
 const rememberedFields = new Map<string, HTMLElement>();
 const fieldMemoryKey = () => selected.value + ':' + category.value;
 function admittedControl(el: HTMLElement): boolean {
-  const style = getComputedStyle(el);
-  return !el.matches(':disabled,[aria-disabled="true"],[tabindex="-1"],[data-gp-ignore]') &&
-    !el.closest('[inert],[hidden],[aria-hidden="true"]') && !!el.getClientRects().length &&
-    style.display !== 'none' && style.visibility !== 'hidden';
+  return !el.matches('[tabindex="-1"]') && isGamepadFocusCandidate(el);
 }
 function fieldRows() {
   const items = Array.from(scroll.value?.querySelectorAll<HTMLElement>(focusable) || [])
@@ -238,19 +308,22 @@ function enterCategoryFields() {
     ? remembered : fieldRows()[0]?.[0]?.el;
   if (target) focusGamepadElement(target);
 }
+function ownsCategoryNavigation(host: HTMLElement): boolean {
+  return !disposed && props.active && !blocked.value && !localModal.value && root.value === host &&
+    topGamepadModal(document) === host && !openGamepadDropdown(host);
+}
 function categoryNavigation(event: Event) {
-  if (event.defaultPrevented || !props.active || blocked.value || localModal.value) return;
+  if (event.defaultPrevented) return;
   const action = (event as CustomEvent<{ action?: string }>).detail?.action;
   if (!action || !['nav-left', 'nav-right', 'nav-up', 'nav-down'].includes(action)) return;
   const host = root.value, active = document.activeElement;
-  if (!host || !(active instanceof HTMLElement) || !host.contains(active) || active.closest('[inert]')) return;
-  const modals = Array.from(document.querySelectorAll<HTMLElement>('[data-gp-modal]')).filter(admittedControl);
-  if (modals[modals.length - 1] !== host || host.querySelector('[aria-expanded="true"][aria-haspopup="listbox"]')) return;
+  if (!host || !(active instanceof HTMLElement) || !host.contains(active) || !admittedControl(active) || !ownsCategoryNavigation(host)) return;
   if (active.matches('input[type="range"][data-boot-slider-editing]')) return;
   const rail = active.closest<HTMLElement>('[data-boot-category]');
   if (rail) {
     const buttons = Array.from(host.querySelectorAll<HTMLElement>('[data-boot-category]')).filter(admittedControl);
     const index = buttons.indexOf(rail);
+    if (index < 0) return;
     if (action === 'nav-up' && index === 0) return; // Keep the header reachable.
     event.preventDefault();
     if (action === 'nav-right') {
@@ -258,9 +331,14 @@ function categoryNavigation(event: Event) {
       if (id === category.value) enterCategoryFields();
       else {
         const power = captureKeyFeedbackGamepadPower();
+        const mode = selected.value;
         changeCategory(id);
         if (power && category.value === id) sendKeyFeedback('InnerTabs', rail, power);
-        void nextTick(() => { if (!disposed && props.active && !localModal.value && !props.externalModal) enterCategoryFields(); });
+        // The category change owns the cue, not the deferred focus placement.
+        void nextTick(() => {
+          if (document.activeElement === active && selected.value === mode && category.value === id &&
+              ownsCategoryNavigation(host) && admittedControl(rail)) enterCategoryFields();
+        });
       }
     } else if (action === 'nav-up' || action === 'nav-down') {
       const next = buttons[index + (action === 'nav-up' ? -1 : 1)];
@@ -292,6 +370,7 @@ window.addEventListener('ipc:gamepad-back', back);
 window.addEventListener('keydown', keydown);
 onBeforeUnmount(() => {
   disposed = true; rememberedFields.clear(); window.removeEventListener('gp:page-command', categoryNavigation); window.removeEventListener('ipc:gamepad-back', back); window.removeEventListener('keydown', keydown);
+  workbenchFeedback.close(false); dialogFeedback.close(false);
   setWidth(false); if (props.active) restoreFocus(originalFocus);
 });
 </script>
@@ -308,7 +387,7 @@ onBeforeUnmount(() => {
     <strong><span>{{ ({global:'全局',xbox:'Xbox',steam:'Steam','xbox-steam':'Steam'})[id] }}</span><em v-if="id === 'steam'">Windows</em><em v-else-if="id === 'xbox-steam'">Xbox全屏</em></strong>
   </button>
 </div>
-    <div class="preview-editor-actions"><button v-if="selected === 'global'" :disabled="blocked" @click="confirmation = 'baseline'">恢复预设</button><button :disabled="blocked" @click="emit('minimize', cloneBootValue(draft))">收回</button><button data-boot-close :disabled="blocked" @click="requestClose">返回</button><button class="primary" :disabled="blocked || !dirty" @click="save">保存预设</button></div>
+    <div class="preview-editor-actions"><button v-if="selected === 'global'" :disabled="blocked" data-key-feedback-own-cue @click="showLocal($event, 'baseline')">恢复预设</button><button :disabled="blocked" data-key-feedback-own-cue @click="minimize">收回</button><button data-boot-close :disabled="blocked" data-key-feedback-own-cue @click="clickClose">返回</button><button class="primary" :disabled="blocked || !dirty" data-key-feedback-own-cue @click="save">保存预设</button></div>
   </header>
   
         <div class="boot-workbench-columns">
@@ -321,15 +400,15 @@ onBeforeUnmount(() => {
             <div class="boot-category-heading"><h3>{{ currentCategory.label }}</h3><p>跟随全局；只有单独设置的栏目在此模式优先。</p></div>
             <div ref="scroll" class="boot-config-scroll" :class="{ 'optimization-grid': category === 'optimization' }" data-gp-pane="boot-mode-fields" @focusin="rememberField">
               <article v-for="module in currentCategory.modules" :key="selected + module" class="boot-module" :data-boot-module="module">
-                <header><h3>{{ names[module] }}</h3><button v-if="warning(module)" class="boot-support" :disabled="blocked" @click="supportDialog = warning(module)!.reason"><i>!</i>{{ warning(module)!.label }}</button><small>{{ selected === 'global' ? '全局配置' : own(module) ? '当前模式优先' : '共用全局' }}</small></header>
-                <div v-if="selected !== 'global'" class="boot-scope"><button :aria-pressed="!own(module)" :disabled="blocked" @click="scope(module, false)">跟随全局</button><button :aria-pressed="own(module)" :disabled="blocked" @click="scope(module, true)">模式单独设置</button></div>
+                <header><h3>{{ names[module] }}</h3><button v-if="warning(module)" class="boot-support" :disabled="blocked" data-key-feedback-own-cue @click="showLocal($event, 'support', warning(module)!.reason)"><i>!</i>{{ warning(module)!.label }}</button><small>{{ selected === 'global' ? '全局配置' : own(module) ? '当前模式优先' : '共用全局' }}</small></header>
+                <div v-if="selected !== 'global'" class="boot-scope"><button :aria-pressed="!own(module)" :disabled="blocked" data-key-feedback-own-cue @click="changeScope($event, module, false)">跟随全局</button><button :aria-pressed="own(module)" :disabled="blocked" data-key-feedback-own-cue @click="changeScope($event, module, true)">模式单独设置</button></div>
                 <p v-if="module === 'touch'" class="boot-touch-note">此处为屏幕触摸按钮；实体按键与校准请在全局「控制器」页面设置。</p>
-                <div v-if="module === 'performance' && support.hybridCores?.state !== 'supported'" class="boot-core-notice"><span>大小核调度</span><button class="boot-support" :disabled="blocked" @click="supportDialog = support.hybridCores?.reason || 'CPU 架构尚未确认'"><i>!</i>{{ support.hybridCores?.state === 'unsupported' ? '不支持' : '支持待确认' }}</button></div>
+                <div v-if="module === 'performance' && support.hybridCores?.state !== 'supported'" class="boot-core-notice"><span>大小核调度</span><button class="boot-support" :disabled="blocked" data-key-feedback-own-cue @click="showLocal($event, 'support', support.hybridCores?.reason || 'CPU 架构尚未确认')"><i>!</i>{{ support.hybridCores?.state === 'unsupported' ? '不支持' : '支持待确认' }}</button></div>
                 <div v-if="bootGlobalModuleUnresolved(draft, module)" class="boot-origin-warning" :data-boot-unresolved="module">
                   <span>{{ selected === 'global' ? '旧配置缺少此栏目的全局数据。当前显示值仅供参考，尚未保存为全局。' : '全局数据待确认；单独设置以当前显示值为起点，不会改写全局。' }}</span>
-                  <button v-if="selected === 'global'" type="button" :data-boot-adopt-global="module" :disabled="blocked" @click="adoptGlobal(module)">采用当前显示值</button>
+                  <button v-if="selected === 'global'" type="button" :data-boot-adopt-global="module" data-key-feedback-own-cue :disabled="blocked" @click="adoptGlobal(module, $event)">采用当前显示值</button>
                 </div>
-                <BootModeFields :module="module" :value="snapshot[module]" :disabled="readOnly(module) || blocked" :persona="String(snapshot.input.persona)" :support="support" :apps="apps" @change="update(module, $event)" @shared-apps="emit('shared-apps')"/>
+                <BootModeFields :scene="selected !== 'global'" :module="module" :value="snapshot[module]" :disabled="readOnly(module) || blocked" :persona="String(snapshot.input.persona)" :support="support" :apps="apps" @change="update(module, $event)" @shared-apps="emit('shared-apps', $event)"/>
               </article>
             </div>
           </main>
@@ -337,8 +416,8 @@ onBeforeUnmount(() => {
         <footer><p v-if="error" class="boot-editor-error" role="alert">{{ error }}</p><p v-else role="status">{{ notice || '编辑只修改预设草稿；保存后需重启生效。' }}</p><span>游戏专属配置优先</span></footer>
       </section>
       <div v-if="localModal" ref="dialog" class="boot-support-overlay" role="dialog" aria-modal="true" :aria-label="supportDialog ? '设备兼容性' : '确认更改'" data-gp-modal="boot-mode-confirm" data-gp-scope="boot-mode-confirm" data-gp-spatial="nearest">
-        <div v-if="supportDialog"><h3><i>!</i>设备兼容性</h3><p>{{ supportDialog }}</p><p>仍可编辑此项目。实际应用结果以设备接口回执为准。</p><button @click="supportDialog = ''">继续设置</button></div>
-        <div v-else><h3>{{ confirmation === 'discard' ? '放弃未保存的修改？' : confirmation === 'baseline' ? '恢复本次载入的全局配置？' : confirmation === 'replace' ? '覆盖同名场景预设？' : '恢复选中的场景预设？' }}</h3><p>{{ confirmation === 'discard' ? '返回会丢弃草稿；使用「收回」可保留修改。' : confirmation === 'baseline' ? '使用打开此面板时捕获的全局配置，修改先写入草稿。' : '此操作修改所选开机预设，保存后重启生效。' }}</p><div class="boot-dialog-actions"><button @click="confirmation = ''">继续编辑</button><button class="primary" @click="confirm">{{ confirmation === 'discard' ? '放弃并返回' : '确认' }}</button></div></div>
+        <div v-if="supportDialog"><h3><i>!</i>设备兼容性</h3><p>{{ supportDialog }}</p><p>仍可编辑此项目。实际应用结果以设备接口回执为准。</p><button data-key-feedback-own-cue @click="clickCancel">继续设置</button></div>
+        <div v-else><h3>{{ confirmation === 'discard' ? '放弃未保存的修改？' : confirmation === 'baseline' ? '恢复本次载入的全局配置？' : confirmation === 'replace' ? '覆盖同名场景预设？' : '恢复选中的场景预设？' }}</h3><p>{{ confirmation === 'discard' ? '返回会丢弃草稿；使用「收回」可保留修改。' : confirmation === 'baseline' ? '使用打开此面板时捕获的全局配置，修改先写入草稿。' : '此操作修改所选开机预设，保存后重启生效。' }}</p><div class="boot-dialog-actions"><button data-key-feedback-own-cue @click="clickCancel">继续编辑</button><button class="primary" data-key-feedback-own-cue @click="confirmLocal">{{ confirmation === 'discard' ? '放弃并返回' : '确认' }}</button></div></div>
       </div>
     </div>
   </Teleport>

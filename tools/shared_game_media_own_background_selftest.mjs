@@ -24,7 +24,7 @@ if(dcPower||process.argv.includes('--app-player')){
  const windowFocusGate=tree.statements.some(n=>ts.isFunctionDeclaration(n)&&n.name?.text==='onBackgroundFocusChanged');
  if(windowFocusGate)names.add('onBackgroundFocusChanged');
  if(editorCover)for(const name of ['acquireControllerEditorBackgroundHold','resumeAfterBackgroundHold','onBackgroundVideoPause','onBackgroundVideoCanPlay'])names.add(name);
- if(dcPower)for(const name of ['destroyHls','invalidateBackgroundMedia','isHlsUrl','isVideoPlaybackBlockedByPower','setupBackgroundVideo','shouldSuspendBackgroundVideo','reconcileBackgroundLifecycle','resumeBackgroundVideo','onBackgroundVideoPause','onBackgroundVideoCanPlay'])names.add(name);
+ if(dcPower)for(const name of ['destroyHls','invalidateBackgroundMedia','isHlsUrl','isVideoPlaybackBlockedByPower','setupBackgroundVideo','shouldSuspendBackgroundVideo','reconcileBackgroundLifecycle','resumeBackgroundVideo','onBackgroundWindowShown','scheduleBackgroundVideoResume','onBackgroundVideoPause','onBackgroundVideoCanPlay'])names.add(name);
  for(const name of names)assert.ok(tree.statements.some(n=>ts.isFunctionDeclaration(n)&&n.name?.text===name),'production App function missing: '+name);
  const bodies=tree.statements.filter(n=>ts.isFunctionDeclaration(n)&&names.has(n.name?.text)).map(n=>n.getText(tree)).join('\n');
  const binding=app.match(/@error="([^"]+)"/)?.[1];assert.ok(binding,'real video error binding missing');
@@ -38,7 +38,7 @@ if(dcPower||process.argv.includes('--app-player')){
   ts.forEachChild(node,find);
  });
  const activationApi=(factoryGate?',activation:onBackgroundWindowActivation':'')+(windowFocusGate?',focus:onBackgroundFocusChanged':'')+(startupForeground?',seedForeground:(initialWindowState)=>{'+startupForeground+'}':'');
- const make=new Function('env',ts.transpileModule('with(env){'+bodies+';return {error:(event)=>('+binding+')(event),play:reconcileBackgroundVideo,playing:onBackgroundVideoPlaying,clear:clearBackgroundRetry,suspend:suspendBackgroundVideo,allowed:dynamicBackgroundAllowed'+(editorCover?',hold:acquireControllerEditorBackgroundHold,pause:onBackgroundVideoPause,canPlay:onBackgroundVideoCanPlay':'')+(dcPower?',setup:setupBackgroundVideo,lifecycle:reconcileBackgroundLifecycle,resume:resumeBackgroundVideo,pause:onBackgroundVideoPause,canPlay:onBackgroundVideoCanPlay,retry:scheduleSharedBackgroundRetry,epoch:()=>backgroundMediaEpoch,hls:()=>hlsInstance':'')+visibilityApi+activationApi+'};}',{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.None}}).outputText);
+ const make=new Function('env',ts.transpileModule('with(env){'+bodies+';return {error:(event)=>('+binding+')(event),play:reconcileBackgroundVideo,playing:onBackgroundVideoPlaying,clear:clearBackgroundRetry,suspend:suspendBackgroundVideo,allowed:dynamicBackgroundAllowed'+(editorCover?',hold:acquireControllerEditorBackgroundHold,pause:onBackgroundVideoPause,canPlay:onBackgroundVideoCanPlay':'')+(dcPower?',setup:setupBackgroundVideo,lifecycle:reconcileBackgroundLifecycle,resume:resumeBackgroundVideo,shown:onBackgroundWindowShown,scheduleResume:scheduleBackgroundVideoResume,pause:onBackgroundVideoPause,canPlay:onBackgroundVideoCanPlay,retry:scheduleSharedBackgroundRetry,epoch:()=>backgroundMediaEpoch,hls:()=>hlsInstance':'')+visibilityApi+activationApi+'};}',{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.None}}).outputText);
  const captured={key:'steam-1361510',assetId:'3b507d102803210fd2601475605a7275',bindingRevision:6,kind:'video'};
  const reports=[],tests=[];const dcRuntime=dcPower?await createDcPowerRuntime(out):null;let checks=0;const same=(a,b,m)=>{checks++;assert.deepEqual(a,b,m);};
  function fixture(options={}){let id=0;const timers=new Map(),reports=[],events=[],calls=[],ticks=[],hls=[];const ref=value=>({value});
@@ -47,7 +47,7 @@ if(dcPower||process.argv.includes('--app-player')){
   const env={backgroundEditorPaused:ref(false),backgroundEditorHolds:new Set(),backgroundEditorPauseRevision:0,backgroundPresentationDisposed:false,wallpaperPowerPaused:ref(false),backgroundVideo:ref(video),backgroundKind:ref('video'),backgroundSource:ref('dynamic'),backgroundUrl:ref(video.src),backgroundVideoSuspended:ref(false),documentVisible:ref(true),nativeWindowVisible:ref(true),lowBatteryStatic:ref(false),videoDesired:ref(false),backgroundVideoGeneration:ref(1),backgroundMediaEpoch:1,backgroundRetryTimer:null,backgroundRetryUntil:0,sharedBackgroundRetryIdentity:'',sharedBackgroundRetryAttempts:0,activeDynamicMediaAsset:{...captured},backgroundFallbackUrls:ref([]),backgroundFallbackIndex:ref(0),dynamicBackgroundActive:ref(true),enabled:true,powerBlocked:false,sharedGameMedia:{playbackFailed(e){reports.push({...e});return Promise.resolve();}},getDynamicBackgroundConfig:()=>({enabled:env.enabled}),isVideoPlaybackBlockedByPower:()=>env.powerBlocked,invalidateBackgroundMedia:()=>++env.backgroundMediaEpoch,shouldSkipVideoReconcile:(a,b,playing)=>a===b&&(b?playing:!playing),isHlsUrl:()=>false,nextTick:async fn=>fn?.(),setupBackgroundVideo:async()=>{calls.push('setup');env.backgroundVideo.value.src=env.backgroundUrl.value;env.backgroundVideo.value.readyState=4;},scheduleBackgroundRetry:()=>calls.push('fixed-retry'),window:{setTimeout(fn,ms){timers.set(++id,{fn,ms});return id;},clearTimeout(n){timers.delete(n);},dispatchEvent(e){events.push(e);}},console:{warn(){}},CustomEvent:globalThis.CustomEvent};
   if(dcPower){
    Object.defineProperty(env.wallpaperPowerPaused,'value',{get:()=>dcRuntime.api.wallpaperPowerBlocked()});
-   Object.assign(env,{backgroundVideoAutoPause:ref(false),videoPowerState:ref('desktop'),hlsInstance:null,shouldSkipVideoReconcile:dcRuntime.api.shouldSkipVideoReconcile,getSharedPowerLifecycle:dcRuntime.api.getSharedPowerLifecycle});
+   Object.assign(env,{backgroundVideoAutoPause:ref(false),videoPowerState:ref('desktop'),hlsInstance:null,resumeVideoTimer:null,isUiPowerReady:dcRuntime.api.isUiPowerReady,shouldSkipVideoReconcile:dcRuntime.api.shouldSkipVideoReconcile,getSharedPowerLifecycle:dcRuntime.api.getSharedPowerLifecycle});
    if(options.hls){env.backgroundUrl.value='https://fixture/TMNT.m3u8';video.src=env.backgroundUrl.value;}
    video.canPlayType=()=>'';
    class MediaHls {
@@ -295,7 +295,7 @@ if(dcPower||process.argv.includes('--app-player')){
 
 fs.mkdirSync(out,{recursive:true});
 const mocks={
- './ipc':`export class IpcRemoteError extends Error{};export const invoke=(...args)=>args[0]==='power.lifecycle'?Promise.resolve({known:true,phase:'ready',generation:1,hardwareWritesAllowed:true,notificationPending:false,publicationRevision:1,observedNotificationSequence:0}):globalThis.__OWN_BACKGROUND_FIXTURE__.invoke(...args);export const on=()=>()=>{};`,
+ './ipc':`export class IpcRemoteError extends Error{};export const invoke=(...args)=>args[0]==='power.lifecycle'?Promise.resolve({known:true,phase:'ready',generation:1,suspendSerial:0,hardwareWritesAllowed:true,notificationPending:false,publicationRevision:1,observedNotificationSequence:0}):globalThis.__OWN_BACKGROUND_FIXTURE__.invoke(...args);export const on=()=>()=>{};`,
  './powerSource':`export const powerSourceMode={value:'ac'};`,
  './uiSettings':`export const getUiSetting=()=>false;`,
  './sharedGameMedia':bindingMock+`export const sharedGameMedia={lookup:(...args)=>globalThis.__OWN_BACKGROUND_FIXTURE__.lookup(...args),ensure:(...args)=>globalThis.__OWN_BACKGROUND_FIXTURE__.ensure(...args)};`,
@@ -356,7 +356,8 @@ await run('complete current-game wall media skips the redundant preparation look
 });
 await run('disabled own background does no media work',async()=>{const f=fixture();f.state.enabled=false;same(await api.refreshDynamicBackground(game),null,'own switch respected');same(f.calls.length,0,'disabled has no cache/network/identity IPC');same(await api.getDynamicBackgroundState(),{enabled:false,url:''},'read state respects switch');});
 await run('missing cache joins owner and retains exact original PID',async()=>{const f=fixture({cached:{key:'exe-fixture',ready:false}});const value=await api.refreshDynamicBackground(game);same(f.calls.filter(c=>c.command==='identify').length,1,'one owner identity lookup');same(f.calls.filter(c=>c.command==='ensure').length,1,'one paired preparation');same(value.state.pid,game.pid,'original target PID');same(value.state.processCreated,game.processCreated,'original target birth');same(f.calls.find(c=>c.command==='ensure').args,['ymcc',true,true],'own background joins same paired queue');});
-await run('an exact current-game legacy hit is shown before complement work',async()=>{const f=fixture({cached:{key:'exe-fixture',ready:false},legacy:{...cached,url:undefined}});const value=await api.refreshDynamicBackground(game);same(value.state.mediaKey,cached.key,'migrated asset reused');same(value.state.url,cached.localUrl,'legacy local URL needs no loopback');const calls=f.calls.filter(c=>c.command==='gameMedia.legacy');same(calls.length,1,'single native guarded migration request');same(calls[0].args.localWallpaperDelivery,true,'legacy migration explicitly selects local delivery');});
+await run('an exact current-game legacy hit is shown before complement work',async()=>{const f=fixture({cached:{key:'exe-fixture',ready:false},legacy:{...cached,url:undefined}});const value=await api.refreshDynamicBackground(game);same(value.state.mediaKey,cached.key,'migrated asset reused');same(value.state.url,cached.localUrl,'legacy local URL needs no loopback');const calls=f.calls.filter(c=>c.command==='gameMedia.legacy');same(calls.length,1,'single native guarded migration request');same(calls[0].args.localWallpaperDelivery,true,'legacy migration explicitly selects local delivery');same(calls[0].args.powerScope,[1,0,0],'background migration carries the original scope');same('powerPublicationRevision' in calls[0].args,false,'metadata-only republish does not retire an automatic request');});
+await run('manual enable migration keeps the original publication on the wire',async()=>{const f=fixture({cached:{key:'exe-fixture',ready:false},legacy:{...cached,url:undefined}});await api.refreshDynamicBackground(game,undefined,()=>true);const calls=f.calls.filter(c=>c.command==='gameMedia.legacy');same(calls.length,1,'one manual migration');same(calls[0].args.powerScope,[1,0,0],'manual migration carries scope');same(calls[0].args.powerPublicationRevision,1,'manual migration binds publication');});
 await run('manual local cache stays usable when optional identity lookup is offline',async()=>{const f=fixture({cached:{...cached,appId:0},identityFailure:true});const value=await api.refreshDynamicBackground(game);same(value.state.mediaAssetId,'asset','local manual video still displayed');same(f.events.length,1,'cache output delivered despite metadata outage');});
 await run('snapshot returns the same shared file for the exact current game',async()=>{fixture();const value=await api.getDynamicBackgroundState();same(value.mediaKey,cached.key,'canonical identity');same(value.url,cached.localUrl,'same native mapping');same(value.pid,game.pid,'original process identity retained');});
 await run('snapshot without a current admitted game releases dynamic output',async()=>{const f=fixture({detect:null});same(await api.getDynamicBackgroundState(),{enabled:false,url:''},'no game no output');same(f.calls.filter(c=>c.command==='lookup').length,0,'no cache lookup for absent game');});
@@ -418,7 +419,7 @@ const summary={ok:true,cases,checks,reports,scope:'production dynamicBackground.
 // Only settings storage, IPC/identity/media and visibility are boundary ports.
 async function createDcPowerRuntime(directory,{withoutPowerKey=false}={}) {
  const crypto=require('node:crypto'),{pathToFileURL}=require('node:url');
- const state={enabled:true,pauseOnBattery:true,transport:null,nativeListeners:new Map(),power:{known:true,phase:'ready',generation:1,hardwareWritesAllowed:true,notificationPending:false,publicationRevision:1,observedNotificationSequence:1}};
+ const state={enabled:true,pauseOnBattery:true,transport:null,nativeListeners:new Map(),power:{known:true,phase:'ready',generation:1,suspendSerial:0,hardwareWritesAllowed:true,notificationPending:false,publicationRevision:1,observedNotificationSequence:1}};
  globalThis.__OWN_BACKGROUND_DC__=state;
  globalThis.window=new EventTarget();
  const port='globalThis.__OWN_BACKGROUND_DC__';
@@ -434,7 +435,7 @@ async function createDcPowerRuntime(directory,{withoutPowerKey=false}={}) {
  const input=fs.readFileSync(sourcePath,'utf8');
  const keyAnchor='JSON.stringify([acdc,sleep.generation,sleep.suspendSerial,sleep.observedNotificationSequence,game.pid';
  if(withoutPowerKey)assert.equal(input.split(keyAnchor).length,2,'power-key negative requires exactly one production key');
- const result=await build({absWorkingDir:project,stdin:{contents:`export {refreshDynamicBackground,getDynamicBackgroundState} from './src/bridge/dynamicBackground';export * from './src/bridge/wallpaperPowerPolicy';export {onPowerSourceNotification,powerSourceMode,powerSourceBatteryPresent,readPowerSourceMode,startForegroundPowerSourceRefresh} from './src/bridge/powerSource';export {watch} from 'vue';export {onSharedPowerLifecycle,getSharedPowerLifecycle,isSharedPowerLifecycleAdmitted,requestSharedPowerLifecycleReconcile} from './src/bridge/powerLifecycleState';export {tdpRuntimeStore} from './src/bridge/tdpRuntimeState';export {shouldSkipVideoReconcile} from './src/bridge/backgroundPolicy';`,resolveDir:project,sourcefile:'own-background-dc-entry.ts'},bundle:true,platform:'node',format:'esm',write:false,metafile:true,plugins:[{name:'dc-boundary-ports',setup(builder){
+ const result=await build({absWorkingDir:project,stdin:{contents:`export {refreshDynamicBackground,getDynamicBackgroundState} from './src/bridge/dynamicBackground';export * from './src/bridge/wallpaperPowerPolicy';export {onPowerSourceNotification,powerSourceMode,powerSourceBatteryPresent,readPowerSourceMode,startForegroundPowerSourceRefresh} from './src/bridge/powerSource';export {watch} from 'vue';export {onSharedPowerLifecycle,getSharedPowerLifecycle,isUiPowerReady,isSharedPowerLifecycleAdmitted,requestSharedPowerLifecycleReconcile} from './src/bridge/powerLifecycleState';export {tdpRuntimeStore} from './src/bridge/tdpRuntimeState';export {shouldSkipVideoReconcile} from './src/bridge/backgroundPolicy';`,resolveDir:project,sourcefile:'own-background-dc-entry.ts'},bundle:true,platform:'node',format:'esm',write:false,metafile:true,plugins:[{name:'dc-boundary-ports',setup(builder){
   builder.onResolve({filter:/^\.\/(?:bridge\/)?(ipc|sharedGameMedia|steamMediaSource|uiSettings|yeman|uiLifecycle)$/},args=>({path:'./'+args.path.split('/').at(-1),namespace:'dc-port'}));
   builder.onLoad({filter:/.*/,namespace:'dc-port'},args=>({contents:mocks[args.path],loader:'js'}));
   if(withoutPowerKey)builder.onLoad({filter:/[\\/]dynamicBackground\.ts$/},()=>({contents:input.replace(keyAnchor,keyAnchor.replace('[acdc,','[')),loader:'ts',resolveDir:path.dirname(sourcePath)}));
@@ -589,6 +590,64 @@ async function registerDcPowerCases({run,fixture,same,runtime,out}) {
   await pending;await f.drain();same(f.video.paused,true,'late promise leaves decoder paused');same(f.video.src,'','late promise cannot reattach src');same(f.timers.size,0,'late promise cannot queue recovery');same(f.reports,[],'late promise cannot quarantine cache');
  });
 
+ for(const denial of [
+  {phase:'suspending'}, {phase:'suspended'}, {phase:'resuming',resumeReady:true},
+  {known:false}, {notificationPending:true}, {scopeReadbackPending:true},
+ ])await run('DC: window show waits for shared presentation Ready: '+JSON.stringify(denial),async()=>{
+  const f=fixture({hls:true,deferTicks:true});
+  const ready={known:true,phase:'ready',generation:1,hardwareWritesAllowed:false};
+  let shared={...ready,...denial};f.env.getSharedPowerLifecycle=()=>shared;
+  // Drive the actual media release used by the App shared-lifecycle consumer.
+  f.api.suspend();f.calls.length=0;f.env.nativeWindowVisible.value=false;
+  f.api.shown();await f.drain();
+  same(f.calls,[],'a window show must neither load nor play before shared Ready');
+  same(f.env.backgroundVideoSuspended.value,true,'no visible-window bypass');
+  shared=ready;f.api.scheduleResume();
+  same([...f.timers.values()].map(t=>t.ms),[250],'one existing media resume timer');
+  await f.fire();await f.drain();
+  same(f.hls.length,1,'presentation Ready may reattach without hardware-write permission');
+  same(f.calls.filter(c=>c==='play').length,1,'current Ready plays once');
+  same(f.timers.size,0,'no additional timers');
+ });
+
+ await run('DC: revoked presentation Ready fences an already queued video nextTick',async()=>{
+  const f=fixture({hls:true,deferTicks:true});
+  let shared={known:true,phase:'ready',generation:1,hardwareWritesAllowed:false};
+  f.env.getSharedPowerLifecycle=()=>shared;f.api.suspend();f.calls.length=0;
+  f.api.shown();same(f.ticks.length,1,'real show handler queued a resume');
+  shared={...shared,notificationPending:true};
+  await f.drain();
+  same(f.hls.length,0,'late nextTick does not attach after synchronous shared revocation');
+  same(f.calls,[],'late nextTick neither loads nor plays before the subscriber runs');
+ });
+
+ for(const hls of [false,true])await run('DC: prior wallpaper resume cannot consume a later shared Ready ('+(hls?'HLS':'MP4')+')',async()=>{
+  const f=fixture({hls,deferTicks:true});
+  const ready=generation=>({known:true,phase:'ready',generation,hardwareWritesAllowed:false});
+  let shared=ready(1);f.env.getSharedPowerLifecycle=()=>shared;
+  f.api.suspend();f.api.shown();
+  same(f.ticks.length,1,'prior show queued a video resume');
+  const oldTick=f.ticks.shift();
+  shared={...ready(2),phase:'suspending'};f.api.suspend();
+  shared=ready(2);f.api.shown();
+  same(f.ticks.length,1,'the new scope queued its own video resume');
+  const currentTick=f.ticks.shift(),epoch=f.api.epoch();
+  f.calls.length=0;oldTick();await microtasks();
+  same(f.calls,[],'only the later resume may load the current media element');
+  same(f.api.epoch(),epoch,'the retired callback cannot start a competing setup');
+  same(f.ticks.length,0,'the retired callback queues no further work');
+  currentTick();await f.drain();
+  same(f.calls.filter(c=>c===(hls?'hls:loadSource':'load')).length,1,'the current callback loads the current source once');
+  same(f.calls.filter(c=>c==='play').length,1,'current background video plays once');
+ });
+
+ await run('DC: cold app media remains eligible before the first shared snapshot',async()=>{
+  const f=fixture({hls:true});f.env.getSharedPowerLifecycle=()=>null;
+  await f.api.setup();await f.api.play();await f.drain();
+  same(f.hls.length,1,'no snapshot at cold startup does not represent suspend');
+  same(f.calls.filter(c=>c==='play').length,1,'first shared snapshot is not required for startup media');
+ });
+
  await run('DC: restored AC resumes real HLS playback only with the original switch ON',async()=>{
   const f=fixture({hls:true,deferTicks:true});f.source('dc');f.api.lifecycle();f.source('ac');f.api.lifecycle();await f.drain();
   same(f.api.allowed(),true,'real effective helper reopens on AC');same(f.env.backgroundVideoSuspended.value,false,'real resume clears suspension');
@@ -694,7 +753,7 @@ async function registerDcPowerCases({run,fixture,same,runtime,out}) {
  await run('DC: same-scope Ready readback repairs a missed foreground source receipt',async()=>{
   const priorPower=state.power,priorTransport=state.transport;
   let generation=priorPower.generation;
-  for(const outcome of ['failed','in-flight','confirmed','stopped','suspended']){
+  for(const outcome of ['failed','in-flight','confirmed','stopped','suspended','recheck-in-flight']){
    ++generation;
    state.power={...priorPower,generation,suspendSerial:20,publicationRevision:50,observedNotificationSequence:50};
    const reads=[],published=[];
@@ -718,11 +777,19 @@ async function registerDcPowerCases({run,fixture,same,runtime,out}) {
     }
     if(outcome!=='failed')reads[0].resolve(outcome==='confirmed'?dc:unknown);
     await microtasks();
-    const repair=outcome==='failed'||outcome==='in-flight';
+    const repair=outcome==='failed'||outcome==='in-flight'||outcome==='recheck-in-flight';
     same(reads.length,repair?2:1,`one read after the confirmed public recheck: ${outcome}`);
-    if(repair)reads[1].resolve(dc);
+    if(outcome==='recheck-in-flight'){
+     api.requestSharedPowerLifecycleReconcile('dc-repair-in-flight');await microtasks();
+     reads[1].resolve(unknown);await microtasks();
+     same(reads.length,2,'confirmation during a repair cannot chain another repair');
+     same(published,[],'a failed repair publishes no power source');
+     api.requestSharedPowerLifecycleReconcile('dc-repair-after-settlement');await microtasks();
+     same(reads.length,3,'a separate Ready confirmation after settlement can repair the unknown source');
+     reads[2].resolve(dc);
+    }else if(repair)reads[1].resolve(dc);
     await microtasks();same(published,repair||outcome==='confirmed'?['dc']:[],'only the current source publishes');
-    if(repair){api.requestSharedPowerLifecycleReconcile('dc-known-fixture');await microtasks();same(reads.length,2,'known source does not read again');}
+    if(repair){api.requestSharedPowerLifecycleReconcile('dc-known-fixture');await microtasks();same(reads.length,outcome==='recheck-in-flight'?3:2,'known source does not read again');}
    }finally{
     stop();for(const read of reads)read.resolve({});await microtasks();
     state.power=priorPower;state.transport=priorTransport;same(state.nativeListeners.size,0,'all subscriptions returned');
@@ -734,7 +801,7 @@ async function registerDcPowerCases({run,fixture,same,runtime,out}) {
   state.power={...priorPower,suspendSerial:7};
   const old=deferred(),fresh=deferred(),reads=[],published=[];
   state.transport={invoke(command,args,options){
-   assert.equal(command,'power.sourceSnapshot');reads.push({args,timeout:options.timeoutMs});
+   assert.equal(command,'power.sourceSnapshot');reads.push({args,timeout:options.timeoutMs,signal:options.signal});
    return reads.length===1?old.promise:fresh.promise;
   }};
   const stop=api.startForegroundPowerSourceRefresh(mode=>published.push(mode));
@@ -742,12 +809,14 @@ async function registerDcPowerCases({run,fixture,same,runtime,out}) {
   try{
    await microtasks();assert.equal(reads.length,1,'first public Ready requests the initial foreground snapshot');
    send({publicationRevision:2,suspendSerial:8});await microtasks();
-   assert.equal(reads.length,1,'recovery waits for the existing bounded request to settle');
-   old.resolve({known:true,acLine:1,generation:1,revision:100,batteryKnown:true,hasBattery:true});await microtasks();
-   assert.deepEqual(published,[],'pre-suspend AC reply must not publish after coalesced Ready');
-   assert.deepEqual(reads,[{args:{refresh:true},timeout:2000},{args:{refresh:true},timeout:2000}]);
+   assert.equal(reads.length,2,'coalesced Ready starts one new read while the old transport is still held');
+   assert.equal(reads[0].signal.aborted,true,'coalesced Ready cancels the old read');
+   assert.equal(reads[1].signal.aborted,false,'the new read remains live');
+   assert.deepEqual(reads.map(({args,timeout})=>({args,timeout})),[{args:{refresh:true},timeout:2000},{args:{refresh:true},timeout:2000}]);
    fresh.resolve({known:true,acLine:0,generation:1,revision:101,batteryKnown:true,hasBattery:true});await microtasks();
    assert.equal(api.powerSourceMode.value,'dc');assert.deepEqual(published,['dc']);
+   old.resolve({known:true,acLine:1,generation:1,revision:102,batteryKnown:true,hasBattery:true});await microtasks();
+   assert.equal(api.powerSourceMode.value,'dc');assert.deepEqual(published,['dc'],'late pre-suspend AC cannot replace current DC even with a higher source revision');
    send({publicationRevision:3,inputReady:true});send({publicationRevision:4,suspendSerial:7});await microtasks();
    assert.equal(reads.length,2,'duplicate and stale Ready do not request another sample');
   }finally{

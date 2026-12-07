@@ -12,7 +12,7 @@ export function specAt(root){
  const baselineFile=sourcePath(root,MODULE+'/spec.json'),baseline=JSON.parse(fs.readFileSync(baselineFile,'utf8')),currentFile=sourcePath(root,MODULE+'/current-source-contract.json');
  const current=JSON.parse(fs.readFileSync(currentFile,'utf8'));
  need(current.schemaVersion===1&&current.kind==='reviewed-current-gyro-preview-source-contract'&&current.baselineSpecSha256===hash(baselineFile),'CURRENT_REVIEW_BASELINE_MISMATCH');
- return {...baseline,sources:current.sources,authoritySources:current.authoritySources,moduleFiles:current.moduleFiles,sourceReview:{path:MODULE+'/current-source-contract.json',sha256:hash(currentFile),baselineSpecSha256:current.baselineSpecSha256,removedHistoricalSource:current.removedHistoricalSource,replacement:current.replacement,lifecycleReview:current.lifecycleReview}};
+ return {...baseline,caseOrder:[...baseline.caseOrder,'same-scope-late-pulse'],sources:current.sources,authoritySources:current.authoritySources,moduleFiles:current.moduleFiles,sourceReview:{path:MODULE+'/current-source-contract.json',sha256:hash(currentFile),baselineSpecSha256:current.baselineSpecSha256,removedHistoricalSource:current.removedHistoricalSource,replacement:current.replacement,lifecycleReview:current.lifecycleReview}};
 }
 export function sourcePins(root){
  const target=fs.realpathSync(root),baseline=specAt(target),manifestFile=path.join(target,'.ymcc-source-snapshot/manifest.json');
@@ -31,10 +31,22 @@ export function sourcePins(root){
  for(const r of [...spec.sources,...spec.authoritySources])need(/^[a-f0-9]{64}$/.test(r.sha256)&&hash(sourcePath(target,r.path))===r.sha256,'SELECTED_SOURCE_CHANGED:'+r.path);
  return spec;
 }
-export function lockTools(root){
+export function lockTools(root,local){
+ if(local){
+  const workspace=fs.realpathSync('G:/YeManCC-Work'),within=p=>{const actual=fs.realpathSync(p);need(key(actual).startsWith(key(workspace)+path.sep),'LOCAL_TOOL_OUTSIDE_WORKSPACE');return actual;};
+  within(root);const browser=within(local.browser),modules=within(local.modules);
+  need(path.basename(browser)==='chrome-headless-shell.exe','LOCAL_HEADLESS_SHELL_REQUIRED');
+  verifyBundledImplementation(root);const authority=lockBundledNodeTools(root),all=new Map();
+  const add=row=>{const p=within(row.path);need(all.size<3072&&hash(p)===row.sha256,'LOCAL_TOOL_BUDGET_OR_DIGEST');all.set(key(p),{path:p,sha256:row.sha256});};
+  for(const row of authority.tools)add(row);
+  const walk=dir=>{for(const e of fs.readdirSync(dir,{withFileTypes:true})){const p=path.join(dir,e.name);need(!e.isSymbolicLink(),'LOCAL_TOOL_REPARSE_POINT');if(e.isDirectory())walk(p);else if(e.isFile())add({path:p,sha256:hash(within(p))});}};
+  walk(path.dirname(browser));for(const pkg of ['playwright','playwright-core'])walk(within(path.join(modules,pkg)));
+  const ui={manifest:{playwrightCreateRequireAnchor:path.join(modules,'_gyro.cjs')},executables:{edge:browser},files:[...all.values()]};
+  return {local:true,authority,ui,uiContext:{browser,modules},uiProof:{kind:'explicit-workspace-browser',files:ui.files.length},artifacts:ui.files,byReal:all};
+ }
  verifyBundledImplementation(root);const authority=lockBundledNodeTools(root),uiContext=resolveUiToolContext(root,authority),ui=loadUiToolDeclaration(uiContext),uiProof=verifyUiToolDeclaration(ui),all=new Map();
  for(const r of [...authority.tools,...ui.files]){const p=fs.realpathSync(r.path),old=all.get(key(p));need(!old||old.sha256===r.sha256,'TOOL_PIN_CONFLICT');all.set(key(p),{path:p,sha256:r.sha256,status:'OK'});}
  need(all.size<=3072,'TOOL_BUDGET_EXCEEDED');return{authority,uiContext,ui,uiProof,artifacts:[...all.values()],byReal:all};
 }
-export function verifyTools(root,t){verifyBundledImplementation(root);verifyBundledToolScope(t.authority,root);verifyUiToolDeclaration(t.ui);for(const r of t.artifacts)need(hash(r.path)===r.sha256,'TOOL_CHANGED:'+r.path);}
+export function verifyTools(root,t){verifyBundledImplementation(root);verifyBundledToolScope(t.authority,root);if(!t.local)verifyUiToolDeclaration(t.ui);for(const r of t.artifacts)need(hash(r.path)===r.sha256,'TOOL_CHANGED:'+r.path);}
 export const classify=(root,p,b,t)=>classifyFixed(root,p,b,t);

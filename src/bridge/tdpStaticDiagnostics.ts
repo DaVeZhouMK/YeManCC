@@ -75,6 +75,10 @@ export function beginTdpObservation(detail: Omit<TdpObservationContext, 'operati
   return { context, state, emit, emitLifecycle };
 }
 export function tdpDiagnosticDeliveryFailures(): number { return failedLogDeliveries; }
+export function observePerformanceReceipt(event: 'performance.wake-restore' | 'performance.auto-cpu' | 'performance.float-cpu', detail: Record<string, unknown>): void {
+  try { sendDiagnostic([{ event, detail }]); }
+  catch { delivery.senderExceptionRows = add(delivery.senderExceptionRows, 1); failedRows(1); }
+}
 // Operator annotation is a marker, not an OEM mode request or a hardware fact.
 export function markTdpOperatorMode(marker: 'MSI Center M 智能模式' | 'YMCC 自动优化'): void {
   try { sendDiagnostic([{ event: 'tdp.operator-marker', detail: { marker, source: 'ui' } }]); }

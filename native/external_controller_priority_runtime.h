@@ -230,6 +230,16 @@ static bool externalPriorityPublishSource(const ymcc::externalpad::Candidate& c,
 static bool externalPriorityNativeInputOnly(){
     return inputHostConfiguredPersona()=="disabled";
 }
+static void externalPriorityRetireReadOnlyNativeSource(){
+    const auto& r=g_externalPriority;
+    if(!r.enabled || !r.loaded || r.storeInvalid || r.active || r.returning || r.takingOver ||
+        r.releasePending || r.builtinHidden || r.cycleProcess || externalPriorityHasDebt(r.debt) ||
+        g_externalPriorityVirtualSuspended.load(std::memory_order_acquire) || !externalPriorityNativeInputOnly())return;
+    if(!g_externalPrioritySourceMask.exchange(0,std::memory_order_acq_rel))return;
+    g_externalPrioritySourceDeadline.store(0,std::memory_order_release);
+    gamepadResetNativeState(true);
+    msiNativeForegroundUiEvent(true);
+}
 static bool externalPrioritySelectSource(DWORD connectedExternalMask){
     return g_externalPriorityVirtualSuspended.load(std::memory_order_acquire) ||
         (connectedExternalMask && g_externalPriorityPolicyEnabled.load(std::memory_order_acquire) &&
@@ -541,6 +551,11 @@ static void externalControllerPriorityMaintenanceImpl(){
     }
     if(r.takingOver && now-r.takeoverSince>=8000){externalPriorityEnd("builtin-return-source-timeout");return;}
     if(!decision.available){
+        if(preferNativeExternal && g_externalPrioritySourceMask.load(std::memory_order_acquire) &&
+            (GetTickCount64()>g_externalPrioritySourceDeadline.load(std::memory_order_acquire) ||
+             g_xinputTopologyEpoch.load(std::memory_order_acquire)!=g_externalPrioritySourceTopology.load(std::memory_order_acquire) ||
+             currentPowerGeneration()!=g_externalPrioritySourcePower.load(std::memory_order_acquire)))
+            externalPriorityRetireReadOnlyNativeSource();
         if(r.active)externalPriorityStatus("holding","external-source-grace");
         else if(!r.takingOver)externalPriorityStatus("waiting",externals.empty()?"waiting-verified-external-xinput":"confirming-external-controller");
         return;
@@ -646,7 +661,10 @@ static void externalControllerPriorityMaintenance() noexcept {
             if(r.takingOver){
                 g_externalPriorityVirtualSuspended=true;
                 externalPriorityEnd("maintenance-provider-fault-owned-return-required");
-            } else externalPriorityStatus("degraded","maintenance-provider-fault-state-retained");
+            } else {
+                externalPriorityRetireReadOnlyNativeSource();
+                externalPriorityStatus("degraded","maintenance-provider-fault-state-retained");
+            }
         } catch (...) { /* diagnostic failures cannot terminate common capture */ }
     }
 }

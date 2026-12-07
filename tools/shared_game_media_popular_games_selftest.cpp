@@ -114,7 +114,7 @@ static Json prepareLegacySelection(const fs::path& root,const Json& profile,
   evidence["unrelatedBefore"]=queue.document()["jobs"]["steam-570"];
   auto catalog=custom_steam_library::video_catalog::candidates(app,item["sourceDocument"][std::to_string(app)]["data"]);
   catalog["entryKey"]=entry["key"];catalog["bindingRevision"]=entry["bindingRevision"];
-  catalog["createdAt"]=now();catalog["searchToken"]=randomId();
+  catalog["createdAt"]=now();catalog["searchToken"]=randomId();catalog["nativePowerPublication"]="fixture-ready";
   if(catalog["candidates"].empty())throw std::runtime_error("Nobu official catalog is empty");
   Json request={{"key",entry["key"]},{"appId",app},{"executable",exe},
       {"bindingRevision",entry["bindingRevision"]},{"searchToken",catalog["searchToken"]},
@@ -124,7 +124,7 @@ static Json prepareLegacySelection(const fs::path& root,const Json& profile,
   if(mode=="legacy-nobu-cross-game-url")catalog["candidates"][0]["url"]="https://video.steamstatic.com/store_trailers/570/cross-game/master.m3u8";
   atomicWrite(root/L"cache"/L"jobs"/L"media-video-search"/wide(entry["key"].get<std::string>()+".json"),catalog);
   evidence["catalog"]=catalog;evidence["request"]=request;evidence["accepted"]=false;
-  try{evidence["selectedEntry"]=ymcc::media::selectVideoForDownload(root,request);evidence["accepted"]=true;}
+  try{evidence["selectedEntry"]=ymcc::media::selectVideoForDownload(root,request,{},[]{return true;},"fixture-ready");evidence["accepted"]=true;}
   catch(const std::exception& error){evidence["selectionError"]=error.what();}
   evidence["queueBeforeWorker"]=queue.document();return evidence;
 }

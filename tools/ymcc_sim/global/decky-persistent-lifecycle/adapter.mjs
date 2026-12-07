@@ -20,6 +20,8 @@ export function readDeckyPersistentDeclarationInputs(repoRoot){
    'tools/ymcc_sim/global/capability-lifecycle/index.mjs',
    'tools/ymcc_sim/global/decky-persistent-lifecycle/adapter.mjs','tools/ymcc_sim/global/decky-persistent-lifecycle/contract.mjs','tools/ymcc_sim/global/decky-persistent-lifecycle/run.mjs','tools/ymcc_sim/global/decky-persistent-lifecycle/consumer-selftest.mjs','tools/ymcc_sim/global/decky-persistent-lifecycle/native-fixture.cpp','tools/ymcc_sim/global/decky-persistent-lifecycle/typed-binding-gate.mjs',
    'native/steam_ui_mode_observer.h','native/steam_account_facts.h','native/decky_frontend_state.h',
+   'src/bridge/deckySidebar.ts','src/bridge/api.ts','src/bridge/steamInstallationFacts.ts','src/bridge/sleepRecovery.ts',
+   'src/bridge/bootModeGlobalPreferences.ts','src/bridge/inputConfigHash.ts','src/bridge/settingsBaseline.ts','PowerControl/settings-baseline.json',
    'tools/decky_binding_runtime_selftest.cpp','tools/decky_binding_runtime_selftest.mjs','tools/decky_binding_client_selftest.cpp','tools/decky_binding_client_selftest.mjs','native/decky_binding_client.h','native/decky_binding_process_owner.h','native/decky_binding_worker.h','native/decky_binding_worker_entry.h',
    'tools/fixtures/decky_mirror_host_fixture.mjs','tools/fixtures/decky_game_memory_store.mjs',
    ...lifecycleContract.features[0].sourceInputs,
@@ -41,6 +43,7 @@ export function getDeckyPersistentLifecycleAdapters(repoRoot=path.resolve(import
  const {legacy,current,blockedReason}=currentParentRegistration(repoRoot);
  const base={...legacy,path:'tools/ymcc_sim/global/decky-persistent-lifecycle/current-parent-global.mjs',args:['--mode','run','--evidence-dir','{outDir}/decky-persistent-lifecycle'],timeoutMs:480000,blockedExitCodes:[2],
   title:'Decky persistent lifecycle: current typed owners plus all original update and compatibility regressions',
+  inheritExecutionDeadline:true,
   resultFiles:['result.json','SOURCE-PINS.json','TOOL-PINS.json','REGRESSION-COVERAGE.json','LEGACY-TYPED-MIGRATION.json','RAW-EVIDENCE.json','HISTORY.json'].map(file=>'decky-persistent-lifecycle/'+file),
   evidenceInputs:[...new Set([...legacy.evidenceInputs,'tools/ymcc_sim/global/decky-persistent-lifecycle/current-parent-global.mjs','tools/ymcc_sim/global/decky-persistent-lifecycle/current-parent-native.mjs','tools/ymcc_sim/global/decky-persistent-lifecycle/current-parent-native.cpp','decky-plugin/vendor/decky-loader.lock.json'])],
   boundary:'Runs the actual current25 typed/native/TS lifecycle consumers and the unchanged original240s update baseline, official identity and compatibility regressions under one cumulative480s deadline. Current seven requirements never replace outstanding legacy-to-typed invariant migrations or the required owned runtime component. Historical FAILs and all raw failures remain. Memory OS/power and owned source-built inert peers only; no installed Steam/Loader, physical sleep, devices or deployment.'};

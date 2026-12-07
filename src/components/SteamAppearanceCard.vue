@@ -9,12 +9,15 @@ import type { SteamUiState } from '@/bridge/steamUi';
 import { getUiVisibilityState, isUiPowerReady, isUiVisible, onUiVisibilityChange } from '@/bridge/uiLifecycle';
 import { onSharedPowerLifecycle } from '@/bridge/powerLifecycleState';
 import { focusGamepadElement } from '@/gamepad/focus';
+import { gamepadTargetInCurrentLayer, isControlAvailable } from '@/gamepad/controlScope';
+import { captureKeyFeedbackControlChange, captureKeyFeedbackPopupActivation, type KeyFeedbackScope } from '@/bridge/keyFeedback';
 const props = defineProps<{ steamState: SteamUiState | null; steamStateStale: boolean; sectionVisible: boolean }>();
 // The draft owner publishes a stable confirmed snapshot and separate pending choices.
 const draft = shallowRef(steamAppearanceDraft.getViewState());
 const snapshot = computed(() => draft.value.snapshot);
 // Slow writes never disable switches. Only an explicitly confirmed preset reset locks them.
 const busy = computed(() => draft.value.locked), reading = ref(false), editorOpen = ref(false);
+const editorOrigin = shallowRef<KeyFeedbackScope | null>(null);
 const observationBlocked = computed(() => busy.value || draft.value.saving || draft.value.pendingCount > 0);
 const notice = computed(() => draft.value.message), editButton = ref<HTMLButtonElement | null>(null);
 const appearanceReadBudget = createSteamReadBudget();
@@ -26,11 +29,12 @@ let deferredObservationUntil = 0;
 let earlyResume: { generation: number; until: number } | null = null;
 let observationEpoch = 0;
 let backendCompletionEpoch = 0;
-type ActiveRead = { completion: number; dispatched: boolean; deferredCompletion: boolean; retire(): void };
+type ActiveRead = { completion: number; dispatched: boolean; deferredCompletion: boolean; readyRechecked: boolean; retire(): void };
 let activeRead: ActiveRead | undefined;
 let stopVisibility: (() => void) | null = null;
 let stopPower: (() => void) | null = null;
 let powerScopePending = false;
+let readyRepairSpent = false;
 type StatusSession = Pick<AppearanceSnapshot, 'steamRunning' | 'steamPid' | 'steamBirth'>;
 let observedSession: (StatusSession & { afterSteamEpoch: number }) | undefined;
 let lastKnownSteam: SteamUiState | null = null;
@@ -166,7 +170,7 @@ async function read(automatic = false) {
   const epoch = observationEpoch;
   let retire!: () => void;
   const retired = new Promise<undefined>(resolve => { retire = () => resolve(undefined); });
-  const observation: ActiveRead = { completion: backendCompletionEpoch, dispatched: false, deferredCompletion: false, retire };
+  const observation: ActiveRead = { completion: backendCompletionEpoch, dispatched: false, deferredCompletion: false, readyRechecked: false, retire };
   activeRead = observation;
   const current = () => epoch === observationEpoch && alive && active && readVisible();
   let coveredCompletion = false;
@@ -191,6 +195,7 @@ async function read(automatic = false) {
       const steam = steamWhileReading;
       steamWhileReading = null;
       reading.value = false;
+      if (observation.readyRechecked && current()) retryAfterReady();
       if (observation.deferredCompletion && !coveredCompletion && current()) queueObservation();
       if (steam && !coveredByStatus(steam)) queueObservation();
       scheduleObservation();
@@ -199,13 +204,34 @@ async function read(automatic = false) {
 }
 function setOne(name: AppearanceThemeName, value: boolean) { steamAppearanceDraft.set({ [name]: value }); }
 function setAll(value: boolean) { steamAppearanceDraft.set(Object.fromEntries(STEAM_APPEARANCE_THEMES.map(row => [row.name, value]))); }
-function refresh() { void steamAppearanceDraft.flush(); }
-function reset(mode: 'preset' | 'previous') { void steamAppearanceDraft.reset(mode); }
-async function openEditor() { returnFocus = document.activeElement as HTMLElement; editorOpen.value = true; if (!snapshot.value) await read(); }
+function refresh(accepted?: () => void) { void steamAppearanceDraft.flush(true, accepted); }
+function cardActionCurrent() { return alive && active && readVisible() && !editorOpen.value; }
+function refreshFromCard(event: MouseEvent) {
+  if (!cardActionCurrent() || busy.value) return;
+  const accepted = captureKeyFeedbackControlChange(event);
+  if (!accepted) return;
+  const epoch = observationEpoch;
+  refresh(() => {
+    if (epoch === observationEpoch && cardActionCurrent()) accepted('DefaultOk');
+  });
+}
+async function reset(mode: 'preset' | 'previous', accepted?: () => void) { if (await steamAppearanceDraft.reset(mode)) accepted?.(); }
+async function openEditor(event: MouseEvent) {
+  const target = event.currentTarget;
+  if (!cardActionCurrent() || !(target instanceof HTMLElement) ||
+      !isControlAvailable(target) || !gamepadTargetInCurrentLayer(target)) return;
+  editorOrigin.value = captureKeyFeedbackPopupActivation(event);
+  returnFocus = target;
+  editorOpen.value = true;
+  if (!snapshot.value) await read();
+}
 async function closeEditor() {
-  editorOpen.value = false; await nextTick();
+  const epoch = observationEpoch;
   const target = returnFocus?.isConnected ? returnFocus : editButton.value;
-  if (target) focusGamepadElement(target);
+  returnFocus = null;
+  editorOpen.value = false; editorOrigin.value = null; await nextTick();
+  if (epoch === observationEpoch && cardActionCurrent() && document.activeElement === document.body &&
+      target && isControlAvailable(target) && gamepadTargetInCurrentLayer(target)) focusGamepadElement(target);
 }
 function scheduleObservation() {
   if (!appearanceReadQueued || !alive || !active || !readVisible() || reading.value || observationBlocked.value || appearanceReadTimer) return;
@@ -221,6 +247,11 @@ function queueObservation(kind: 'normal' | 'power-return' = 'normal') {
   if (deferredObservationUntil) { deferredObservationUntil = 0; clearReadTimer(); kind = 'normal'; }
   if (!appearanceReadQueued || kind === 'normal') appearanceReadQueued = kind;
   scheduleObservation();
+}
+function retryAfterReady() {
+  if (readyRepairSpent || !alive || !active || !readVisible() || !appearanceReadBudget.allowOneRetry()) return;
+  readyRepairSpent = true;
+  queueObservation();
 }
 function canDeferResumeObservation() {
   return (!appearanceReadQueued || appearanceReadQueued === 'power-return') && !reading.value &&
@@ -320,6 +351,7 @@ onMounted(() => {
     const revision = state.admissionRevision ?? 0;
     const mergedSuspend = ready && powerReady && (serial !== suspendSerial ||
       (admissionRevision !== undefined && revision !== admissionRevision));
+    if (lostReady || mergedSuspend) readyRepairSpent = false;
     const newerObservation = ready && powerReady && sequence !== undefined &&
       notificationSequence !== undefined && sequence > notificationSequence;
     powerReady = ready;
@@ -333,12 +365,25 @@ onMounted(() => {
     }
     if (mergedSuspend && !wasPending) retireObservation(true);
     if (ready && (mergedSuspend || wasPending)) visibilityChanged(state.generation);
-    else if (newerObservation && activeRead) {
-      // Replace only an in-flight observation and keep its existing read budget.
-      retireObservation(true);
-      queueObservation();
+    else if (newerObservation) {
+      if (activeRead) {
+        // Replace the in-flight observation and keep its existing read budget.
+        retireObservation(true);
+        queueObservation();
+      } else retryAfterReady();
     }
-  }, { observeSuspendSerial: true, observeNotificationSequence: true });
+  }, {
+    observeSuspendSerial: true,
+    observeNotificationSequence: true,
+    onReadyRecheck(state) {
+      if (readyRepairSpent || !powerReady || !isUiPowerReady(state) || !alive || !active || !readVisible()) return;
+      if (activeRead) {
+        activeRead.readyRechecked = true;
+        return;
+      }
+      retryAfterReady();
+    },
+  });
   void read(true);
   window.addEventListener('global:refresh', explicitRefresh); window.addEventListener('ipc:steamAppearance.backendChanged', backendChanged);
 });
@@ -357,12 +402,12 @@ onBeforeUnmount(() => { alive = false; retireObservation(); stopPower?.(); stopV
       </div>
     </div>
     <div class="appearance-card-controls">
-      <button ref="editButton" class="appearance-edit" data-gp-row="2" data-gp-col="0" @click="openEditor">编辑外观 <span>›</span></button>
-      <button class="appearance-refresh" :disabled="busy" data-gp-row="2" data-gp-col="1" @click="refresh">{{ busy ? '处理中…' : '重新应用' }}</button>
+      <button ref="editButton" class="appearance-edit" data-gp-row="2" data-gp-col="0" data-key-feedback-own-cue @click="openEditor">编辑外观 <span>›</span></button>
+      <button class="appearance-refresh" :disabled="busy" data-gp-row="2" data-gp-col="1" data-key-feedback-own-cue @click="refreshFromCard">{{ busy ? '处理中…' : '重新应用' }}</button>
     </div>
     <div class="appearance-status-line"><span class="appearance-status-dot" :class="{ ready }"></span><span>{{ status }}</span><span v-if="reading"> · 检测中</span></div>
     <p v-if="notice" class="appearance-notice" role="status">{{ notice }}</p>
-    <SteamAppearanceEditor v-if="editorOpen" :snapshot="snapshot" :changes="draft.changes" :busy="busy" :notice="notice" :pending="draft.pendingCount > 0" :saving="draft.saving" @close="closeEditor" @change="setOne" @refresh="refresh" @reset="reset" />
+    <SteamAppearanceEditor v-if="editorOpen" :snapshot="snapshot" :changes="draft.changes" :busy="busy" :notice="notice" :pending="draft.pendingCount > 0" :saving="draft.saving" :feedback-origin="editorOrigin" @close="closeEditor" @change="setOne" @refresh="refresh" @reset="reset" />
   </section>
 </template>
 

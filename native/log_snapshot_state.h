@@ -5,13 +5,263 @@
 #include <charconv>
 #include <cmath>
 #include <mutex>
+#include <limits>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <vector>
 #include "json.hpp"
+#include "log_frequency_policy.h"
 
 namespace ymcc::logging {
 using SnapshotJson = nlohmann::json;
+inline constexpr const char* xinputAnalogFields[]{"leftTrigger","rightTrigger","leftX","leftY","rightX","rightY"};
+inline void compactXinputAnalogZeros(std::string_view event,SnapshotJson& row) {
+    constexpr auto marker="xinputAnalogZeroMaskV1";
+    if(event!="gamepad-xinput-input"||!row.is_object()||row.contains(marker))return;
+    unsigned mask=0, zeros=0;
+    for(std::size_t i=0;i<6;++i) {
+        const auto value=row.find(xinputAnalogFields[i]);
+        if(value==row.end()||!value->is_number_integer())return;
+        if(*value==0){mask|=1u<<i;++zeros;}
+    }
+    if(zeros<3)return; // Keep short sparse records inline when the marker would cost more.
+    try {row.emplace(marker,mask);}
+    catch(const std::bad_alloc&){return;}
+    for(std::size_t i=0;i<6;++i)if(mask&(1u<<i))row.erase(xinputAnalogFields[i]);
+}
+inline void compactXinputDefaultSlotContext(std::string_view event,SnapshotJson& row) {
+    constexpr auto marker="xinputDefaultSlotContextV3";
+    if(event!="gamepad-xinput-input"||!row.is_object()||row.contains(marker)||row.contains("xinputDefaultSlotContextV1")||
+        row.contains("xinputDefaultSlotContextV2"))return;
+    const auto matches=[&](const char* key, auto value) {
+        const auto it=row.find(key);
+        if(it==row.end())return false;
+        if constexpr(std::is_same_v<decltype(value),bool>)return it->is_boolean()&&*it==value;
+        else if constexpr(std::is_integral_v<decltype(value)>)return it->is_number_integer()&&*it==value;
+        else return it->is_string()&&*it==value;
+    };
+    if(!matches("inputSlotPolicy","single-lowest-connected-slot")||!matches("primarySlot",0)||
+       !matches("multipleActive",false)||!matches("specialXbox",false)||!matches("rogRawInputSubstitution",false))return;
+    const bool live=matches("connected",true)&&matches("source","xinput")&&
+        matches("admittedMask",1)&&matches("connectedMask",1);
+    const bool absent=matches("connected",false)&&matches("source","none")&&
+        matches("admittedMask",0)&&matches("connectedMask",0);
+    if(!live&&!absent)return;
+    try {row.emplace(marker,1);}
+    catch(const std::bad_alloc&){return;}
+    for(const auto* field:{"connectedMask","primarySlot","multipleActive","specialXbox","rogRawInputSubstitution","inputSlotPolicy",
+            "admittedMask","source"})
+        row.erase(field);
+}
+
+inline void appendXinputSlotContext(SnapshotJson& row, bool connected, unsigned connectedMask,
+        unsigned admittedMask, unsigned primarySlot, std::string_view policy, bool multipleActive,
+        bool specialXbox, bool rogSubstitution, std::string_view source) {
+    const unsigned defaultMask = connected ? 1u : 0u;
+    if (policy == "single-lowest-connected-slot" && !primarySlot && !multipleActive && !specialXbox &&
+        !rogSubstitution && connectedMask == defaultMask && admittedMask == defaultMask &&
+        source == (connected ? "xinput" : "none")) {
+        row["xinputDefaultSlotContextV3"] = 1;
+        return;
+    }
+    row.update({{"connectedMask", connectedMask}, {"admittedMask", admittedMask}, {"primarySlot", primarySlot},
+        {"inputSlotPolicy", policy}, {"multipleActive", multipleActive}, {"specialXbox", specialXbox},
+        {"rogRawInputSubstitution", rogSubstitution}, {"source", source}});
+}
+inline SnapshotJson makeHealthyBusRateSample(unsigned long long ticks, long long windowMs,
+        unsigned long long busySkips, unsigned flags, unsigned long long publishHz, bool interrupted) {
+    if (!ticks || ticks > static_cast<unsigned long long>((std::numeric_limits<long long>::max)()) ||
+        windowMs < 1000 || windowMs > static_cast<long long>(BusRateLogState::maxComparableWindowMs) ||
+        busySkips || flags || publishHz != 125 || interrupted) return nullptr;
+    return {{"busRateSampleScope", 5}, {"tickCount", ticks}, {"windowMs", windowMs}};
+}
+
+inline void compactBusRateSampleDerived(SnapshotJson& row) {
+    constexpr auto field="busRateSampleScope";
+    if(!row.is_object())return;
+    const auto version=row.find(field),count=row.find("tickCount"),window=row.find("windowMs"),
+        flags=row.find("rateFlags"),mean=row.find("meanIntervalUs"),excessive=row.find("excessiveCallbackRate");
+    const auto valid=[&](const auto& it, unsigned long long cap){
+        return it!=row.end()&&(it->is_number_unsigned()||(it->is_number_integer()&&it->template get<long long>()>=0)) &&
+            it->template get<unsigned long long>()<=cap;
+    };
+    constexpr auto maxSigned=(std::numeric_limits<long long>::max)();
+    if(!valid(version,1)||*version!=1||!valid(count,maxSigned)||!valid(window,maxSigned/1000)||*window==0||
+        !valid(flags,7)||!valid(mean,maxSigned)||excessive==row.end()||!excessive->is_boolean())return;
+    const auto ticks=count->get<unsigned long long>();
+    const auto interval=ticks>1 ? window->get<unsigned long long>()*1000/(ticks-1) : 0;
+    const bool high=(flags->get<unsigned>() & 4u)!=0;
+    if(*mean!=interval||*excessive!=high)return;
+    const auto busy=row.find("busySkips");
+    const bool comparableZeroBusy=ticks>0&&*flags==0&&*window>=1000&&
+        *window<=BusRateLogState::maxComparableWindowMs&&!row.contains("windowInterruption")&&
+        valid(busy,0);
+    const auto publishHz=row.find("expectedPublishHz");
+    const bool defaultPublishHz=comparableZeroBusy&&valid(publishHz,125)&&*publishHz==125;
+    *version=defaultPublishHz?5:comparableZeroBusy?3:2;
+    row.erase("meanIntervalUs");
+    row.erase("excessiveCallbackRate");
+    if(comparableZeroBusy)row.erase("busySkips");
+    if(defaultPublishHz){
+        row.erase("expectedPublishHz");
+        row.erase("rateFlags");
+    }
+}
+inline void compactWin5GuideSlotDefaults(SnapshotJson& row) {
+    constexpr auto marker="slotDefaultsV1";
+    static constexpr const char* nullFields[]={"canonicalPacket","canonicalRc","ordinalEventCount",
+        "ordinalGuideDown","ordinalRc","sampledBitEdge","slotPhysicalPath"};
+    static constexpr const char* falseFields[]={"admitted","classifiedVirtual","identityUnknown"};
+    constexpr auto epoch="slotIdentityResolvedEpoch";
+    if(!row.is_object()||row.contains(marker))return;
+    const auto schema=row.find("schema"),slots=row.find("slots");
+    if(schema==row.end()||!schema->is_number_integer()||*schema!=1||
+        slots==row.end()||!slots->is_array()||slots->size()!=4)return;
+    auto zero=[](const auto& value){return value.is_number_integer()&&value==0;};
+    auto isFalse=[](const auto& value){return value.is_boolean()&&value==false;};
+    bool compact=false;
+    for(std::size_t i=0;i<slots->size();++i){
+        const auto& slot=(*slots)[i];
+        if(!slot.is_object())return;
+        const auto index=slot.find("slot"),resolved=slot.find(epoch);
+        if(index==slot.end()||!index->is_number_integer()||*index!=i||resolved==slot.end())return;
+        compact|=zero(*resolved);
+        for(const auto* key:nullFields){const auto v=slot.find(key);if(v==slot.end())return;compact|=v->is_null();}
+        for(const auto* key:falseFields){const auto v=slot.find(key);if(v==slot.end())return;compact|=isFalse(*v);}
+    }
+    if(!compact)return;
+    try {row.emplace(marker,1);}
+    catch(const std::bad_alloc&){return;}
+    for(auto& slot:*slots){
+        if(zero(slot.at(epoch)))slot.erase(epoch);
+        for(const auto* key:nullFields)if(slot.at(key).is_null())slot.erase(key);
+        for(const auto* key:falseFields)if(isFalse(slot.at(key)))slot.erase(key);
+    }
+}
+// The cache is in the same row; no previous observation is needed to decode.
+inline void compactWin5GuideSlotPaths(SnapshotJson& row) {
+    constexpr auto marker="slotPathFromCacheV1";
+    if(!row.is_object()||row.contains(marker))return;
+    const auto schema=row.find("schema"),defaults=row.find("slotDefaultsV1"),
+        slots=row.find("slots"),cache=row.find("selectedPhysicalCache");
+    if(schema==row.end()||!schema->is_number_integer()||*schema!=1||
+        defaults==row.end()||!defaults->is_number_integer()||*defaults!=1||
+        slots==row.end()||!slots->is_array()||slots->size()!=4||cache==row.end()||!cache->is_object())return;
+    const auto source=cache->find("xusbPath");
+    if(source==cache->end()||!source->is_string()||source->get_ref<const std::string&>().empty())return;
+    unsigned mask=0;
+    for(std::size_t i=0;i<slots->size();++i){
+        const auto& slot=(*slots)[i];
+        if(!slot.is_object())return;
+        const auto index=slot.find("slot"),path=slot.find("slotPhysicalPath");
+        if(index==slot.end()||!index->is_number_integer()||*index!=i)return;
+        if(path!=slot.end()&&path->is_string()&&*path==*source)mask|=1u<<i;
+    }
+    if(!mask)return;
+    try {row.emplace(marker,mask);}
+    catch(const std::bad_alloc&){return;}
+    for(std::size_t i=0;i<slots->size();++i)
+        if(mask&(1u<<i))(*slots)[i].erase("slotPhysicalPath");
+}
+// Only the exact post-defaults, not-polled slot is recoverable without a prior row.
+inline void compactWin5GuideIdleSlots(SnapshotJson& row) {
+    constexpr auto marker="idleSlotMaskV1";
+    if(!row.is_object()||row.contains(marker))return;
+    const auto schema=row.find("schema"),defaults=row.find("slotDefaultsV1"),slots=row.find("slots");
+    if(schema==row.end()||!schema->is_number_integer()||*schema!=1||
+        defaults==row.end()||!defaults->is_number_integer()||*defaults!=1||
+        slots==row.end()||!slots->is_array()||slots->size()!=4)return;
+    const auto paths=row.find("slotPathFromCacheV1");
+    if(paths!=row.end()&&(!paths->is_number_integer()||*paths<1||*paths>15))return;
+    const unsigned pathMask=paths==row.end()?0:paths->get<unsigned>();
+    unsigned mask=0;
+    for(std::size_t i=0;i<slots->size();++i){
+        const auto& slot=(*slots)[i];
+        if(!slot.is_object())return;
+        const auto index=slot.find("slot"),status=slot.find("status"),episode=slot.find("slotEpisode");
+        if(index==slot.end()||!index->is_number_integer()||*index!=i)return;
+        if(!(pathMask&(1u<<i))&&slot.size()==3&&status!=slot.end()&&status->is_string()&&*status=="not-polled"&&
+            episode!=slot.end()&&episode->is_number_integer()&&*episode==0)mask|=1u<<i;
+    }
+    if(!mask)return;
+    try {row.emplace(marker,mask);}
+    catch(const std::bad_alloc&){return;}
+    for(std::size_t i=0;i<slots->size();++i)if(mask&(1u<<i)){
+        (*slots)[i].erase("status");
+        (*slots)[i].erase("slotEpisode");
+    }
+}
+inline void compactWin5GuideDisconnectedSlots(SnapshotJson& row) {
+    constexpr auto marker="canonicalDisconnectedMaskV1";
+    if(!row.is_object()||row.contains(marker))return;
+    const auto schema=row.find("schema"),defaults=row.find("slotDefaultsV1"),slots=row.find("slots");
+    if(schema==row.end()||!schema->is_number_integer()||*schema!=1||
+        defaults==row.end()||!defaults->is_number_integer()||*defaults!=1||
+        slots==row.end()||!slots->is_array()||slots->size()!=4)return;
+    const auto idle=row.find("idleSlotMaskV1");
+    if(idle!=row.end()&&(!idle->is_number_integer()||*idle<1||*idle>15))return;
+    const unsigned idleMask=idle==row.end()?0:idle->get<unsigned>();
+    unsigned mask=0;
+    for(std::size_t i=0;i<slots->size();++i){
+        const auto& slot=(*slots)[i];
+        if(!slot.is_object())return;
+        const auto index=slot.find("slot"),status=slot.find("status"),rc=slot.find("canonicalRc");
+        if(index==slot.end()||!index->is_number_integer()||*index!=i)return;
+        if(!(idleMask&(1u<<i))&&status!=slot.end()&&*status=="canonical-failed"&&
+            rc!=slot.end()&&rc->is_number_integer()&&*rc==1167)mask|=1u<<i;
+    }
+    if(!mask)return;
+    try {row.emplace(marker,mask);}
+    catch(const std::bad_alloc&){return;}
+    for(std::size_t i=0;i<slots->size();++i)if(mask&(1u<<i)){
+        (*slots)[i].erase("status");
+        (*slots)[i].erase("canonicalRc");
+    }
+}
+inline void compactWin5GuideKnownSlots(SnapshotJson& row) {
+    constexpr auto marker="knownSlotMaskV1";
+    if(!row.is_object()||row.contains(marker))return;
+    const auto schema=row.find("schema"),defaults=row.find("slotDefaultsV1"),slots=row.find("slots");
+    if(schema==row.end()||!schema->is_number_integer()||*schema!=1||
+        defaults==row.end()||!defaults->is_number_integer()||*defaults!=1||
+        slots==row.end()||!slots->is_array()||slots->size()!=4)return;
+    const auto zero=[](const SnapshotJson& slot,const char* name){
+        const auto value=slot.find(name);
+        return value!=slot.end()&&value->is_number_integer()&&*value==0;
+    };
+    unsigned mask=0;
+    for(std::size_t i=0;i<slots->size();++i){
+        const auto& slot=(*slots)[i];
+        if(!slot.is_object())return;
+        const auto index=slot.find("slot"),status=slot.find("status"),down=slot.find("ordinalGuideDown");
+        if(index==slot.end()||!index->is_number_integer()||*index!=i)return;
+        if(status!=slot.end()&&(*status=="up"||*status=="down")&&down!=slot.end()&&down->is_boolean()&&
+            down->get<bool>()==(*status=="down")&&zero(slot,"canonicalRc")&&zero(slot,"ordinalRc"))mask|=1u<<i;
+    }
+    if(!mask)return;
+    try {row.emplace(marker,mask);}
+    catch(const std::bad_alloc&){return;}
+    for(std::size_t i=0;i<slots->size();++i)if(mask&(1u<<i))
+        for(const auto* key:{"canonicalRc","ordinalRc","ordinalGuideDown"})(*slots)[i].erase(key);
+}
+inline void compactWin5GuideReadWindow(SnapshotJson& row) {
+    constexpr auto marker="readWindowDerivedV1";
+    if(!row.is_object()||row.contains(marker))return;
+    const auto schema=row.find("schema"),start=row.find("readStartedTick"),end=row.find("observedTick"),
+        window=row.find("readWindowMs"),verified=row.find("embeddedMenuVerified");
+    const auto uint64=[&](const auto& it){
+        return it!=row.end()&&(it->is_number_unsigned()||(it->is_number_integer()&&it->template get<long long>()>=0));
+    };
+    if(schema==row.end()||!schema->is_number_integer()||*schema!=1||!uint64(start)||!uint64(end)||!uint64(window)||
+        verified==row.end()||!verified->is_boolean()||*verified!=false)return;
+    const auto started=start->get<unsigned long long>(), observed=end->get<unsigned long long>();
+    if(observed<started||window->get<unsigned long long>()!=observed-started)return;
+    try {row.emplace(marker,1);}
+    catch(const std::bad_alloc&){return;}
+    row.erase("readWindowMs");
+    row.erase("embeddedMenuVerified");
+}
 inline constexpr char commonFrameCopiesField[]="frameCopiesV1";
 inline constexpr unsigned commonFrameEqualReadTicks=1, commonFrameEqualReceiptSequence=2;
 
@@ -680,6 +930,23 @@ inline void markScreenTouchpadReadLane(const char* event, SnapshotJson& detail, 
         detail[streaming ? "screenReadRepeat" : "screenReadResidentV1"] = true;
 }
 
+inline void compactMonitorInventoryProcessBirth(const char* event, SnapshotJson& detail) {
+    constexpr auto marker="birthFromWriterV1";
+    if (!event || event[0]!='m' || std::string_view(event)!="monitor-inventory-detail-fallback" ||
+        !detail.is_object() || detail.contains(marker) || detail.contains("producerWriterProcessCreation100ns")) return;
+    const auto birth=detail.find("processBirth"), writer=detail.find("writerProcessCreation100ns");
+    if (birth==detail.end() || writer==detail.end() || !writer->is_string() || *birth!=*writer) return;
+    const auto& text=writer->get_ref<const std::string&>();
+    if (text.empty() || text.front()=='0') return;
+    unsigned long long number=0;
+    const auto end=text.data()+text.size();
+    const auto parsed=std::from_chars(text.data(),end,number);
+    if (parsed.ec!=std::errc{} || parsed.ptr!=end || !number) return;
+    try {detail.emplace(marker,1);}
+    catch (const std::bad_alloc&) {return;}
+    detail.erase("processBirth");
+}
+
 inline void compactHidHideCliReceipt(const char* event, SnapshotJson& detail) {
     if (!event || event[0] != 'h' || std::string_view(event) != "hidhide-cli-writer" || !detail.is_object() ||
         detail.contains("writerReceiptDefaultsV1") || detail.contains("writerReceiptDefaultsV2")) return;
@@ -715,6 +982,27 @@ inline void compactHidHideCliReceipt(const char* event, SnapshotJson& detail) {
         detail.erase("parentPid");
         detail.erase("parentBirth");
     }
+}
+inline void compactSystemXInputDisconnectedSlots(SnapshotJson& row) {
+    constexpr auto marker="disconnectedSlotZerosV1";
+    constexpr const char* packets[]={"packets0","packets1","packets2","packets3"};
+    constexpr const char* buttons[]={"buttons0","buttons1","buttons2","buttons3"};
+    if(!row.is_object()||row.contains(marker)||row.contains("observerScope")||row.contains("available"))return;
+    const auto mask=row.find("connectedMask"),scope=row.find("observerScopeSchema");
+    const auto reason=row.find("reason"),source=row.find("source");
+    if(reason==row.end()||*reason!="buttons-change"||source==row.end()||*source!="system32-xinput1_4"||
+        scope==row.end()||!scope->is_number_integer()||*scope!=1||
+        mask==row.end()||!mask->is_number_integer()||(!mask->is_number_unsigned()&&mask->get<long long>()<0))return;
+    const auto connected=mask->get<unsigned long long>();
+    if(connected>=15)return;
+    for(unsigned i=0;i<4;++i) {
+        const auto packet=row.find(packets[i]),button=row.find(buttons[i]);
+        if(packet==row.end()||!packet->is_number_integer()||button==row.end()||!button->is_number_integer())return;
+        if(!(connected&(1ull<<i))&&(*packet!=0||*button!=0))return;
+    }
+    try {row.emplace(marker,1);}
+    catch(const std::bad_alloc&){return;}
+    for(unsigned i=0;i<4;++i)if(!(connected&(1ull<<i))){row.erase(packets[i]);row.erase(buttons[i]);}
 }
 inline void compactGameOverlayFrameBounds(const char* event, SnapshotJson& detail) {
     if (!event || event[0] != 'g' || std::string_view(event) != "game-overlay-surface") return;
@@ -1417,6 +1705,7 @@ struct ForegroundWaitLogState {
     std::array<Context,2> contexts;
     std::array<JsonSnapshotLogState,4> slots;
     std::array<BoundaryClock,4> lastBoundary{};
+    std::array<unsigned long long,4> residentTick{}, lastOfferTick{};
     unsigned long long deliveryEpoch=0;
     static int eventIndex(const char* event) noexcept {
         if(!event)return -1;const std::string_view name(event);
@@ -1488,8 +1777,25 @@ struct ForegroundWaitLogState {
             } catch (const std::bad_alloc&) { /* Preserve the original diagnostic if marker allocation fails. */ }
         }
     }
+    static void compactIdleRetryDefaults(const char* event,SnapshotJson& detail) {
+        constexpr auto marker="foregroundIdleRetryDefaultsV1";
+        if(eventIndex(event)<0||!detail.is_object()||detail.contains(marker))return;
+        struct Default { const char* key; int value; };
+        static constexpr Default defaults[]={
+            {"selfHealMaxAttempts",5},{"selfHealMaxMs",30000},{"selfHealAttempts",0},
+            {"selfHealDueTick",0},{"desktopReturnRetryAttempts",0},{"desktopReturnRetryDueTick",0},
+        };
+        for(const auto& [key,value]:defaults){
+            const auto it=detail.find(key);
+            if(it==detail.end()||!it->is_number_integer()||*it!=value)return;
+        }
+        try {detail.emplace(marker,1);}
+        catch(const std::bad_alloc&){return;}
+        for(const auto& entry:defaults)detail.erase(detail.find(entry.key));
+    }
     static void compactReceiptScopes(const char* event,SnapshotJson& detail) {
         if(!event||(event[0]!='n'&&event[0]!='m')||eventIndex(event)<0||!detail.is_object())return;
+        compactIdleRetryDefaults(event,detail);
         compactRefreshWriterJobName(detail);
         compactSuccessfulExitQuerySnapshot(detail);
         compactHelperEmptyStdout(detail);
@@ -1587,6 +1893,7 @@ struct ForegroundWaitLogState {
         }
         compactInputBoundaryClocks(detail);
         compactInputBoundaryZeroFields(detail);
+        compactInputBoundaryReadDefaults(detail);
         compactConfigurationLimits(detail);
         compactConfigurationBypassUnknown(detail);
         constexpr auto proofMarker = "foregroundProofLimitsV1";
@@ -1643,6 +1950,20 @@ struct ForegroundWaitLogState {
         try { writer->emplace(marker, 1); }
         catch (const std::bad_alloc&) { return; }
         writer->erase(job);
+    }
+    static void compactInputBoundaryReadDefaults(SnapshotJson& detail,const char* field="inputBoundary") {
+        const auto boundary=detail.find(field);
+        constexpr auto marker="cacheReadDefaultsV1";
+        if(boundary==detail.end()||!boundary->is_object()||boundary->contains(marker))return;
+        for(const auto* key:{"captured","live","readContextStable","readWindowCurrent"}){
+            const auto flag=boundary->find(key);
+            if(flag==boundary->end()||!flag->is_boolean()||!*flag)return;
+        }
+        const auto age=boundary->find("readAgeMs");
+        if(age==boundary->end()||!age->is_number_integer()||*age!=0)return;
+        try {boundary->emplace(marker,1);}
+        catch(const std::bad_alloc&){return;}
+        for(const auto* key:{"live","readContextStable","readWindowCurrent","readAgeMs"})boundary->erase(key);
     }
     static void compactInputBoundaryZeroFields(SnapshotJson& detail, const char* field = "inputBoundary") {
         const auto boundary = detail.find(field);
@@ -1795,7 +2116,7 @@ struct ForegroundWaitLogState {
         return true;
     }
     bool repeated(size_t event,const SnapshotJson& detail,unsigned long long generation,
-            unsigned long long currentPid,const NativeLogFailureEvidence& failures) {
+            unsigned long long currentPid,unsigned long long now,const NativeLogFailureEvidence& failures) {
         if(event>=contexts.size())return false;std::lock_guard<std::mutex> lock(mutex);
         const auto view=[](const SnapshotJson& object,const char* key)->std::string_view {
             const auto value=object.find(key);return value!=object.end()&&value->is_string()?std::string_view(value->get_ref<const std::string&>()):std::string_view{};
@@ -1839,14 +2160,17 @@ struct ForegroundWaitLogState {
             auto& slot=slots[index];
             auto& last=lastBoundary[index];
             const auto current=boundaryClock(detail);
-            if(slot.known&&slot.generation==generation){
-                if(current.end>=last.end&&snapshotEqual(slot.value,detail,SnapshotKind::full))return true;
+            const auto previousOffer=lastOfferTick[index];
+            lastOfferTick[index]=now;
+            if(slot.known&&slot.generation==generation&&now>=previousOffer&&now>=residentTick[index]&&
+                    now-residentTick[index]<MaxBoundaryRepeatMs){
+                if(current.end>=last.end&&snapshotEqual(slot.value,detail,SnapshotKind::full)){last=current;return true;}
                 // Keep a resident anchor while fresh cache timing alone advances.
                 if(current.end&&boundaryProgressOnly(slot.value,detail,boundaryClock(slot.value),last,current)){
                     last=current;return true;
                 }
             }
-            slot.value=detail;slot.generation=generation;slot.known=true;last=current;
+            slot.value=detail;slot.generation=generation;slot.known=true;last=current;residentTick[index]=now;
             return false;
         } catch(...){forget(event);throw;}
     }
@@ -1854,9 +2178,52 @@ struct ForegroundWaitLogState {
 
 
 // One failed quarantine visibility snapshot, separate from actual restore receipts.
+inline void compactMouseBackendDefaults(SnapshotJson& row) {
+    constexpr auto marker = "mouseBackendDefaultsV1";
+    if (!row.is_object() || row.contains(marker) || row.contains("cachedWindowSample")) return;
+    const auto backend = row.find("backend"), verification = row.find("verification"), grace = row.find("foregroundTransientGraceMs");
+    if (backend == row.end() || *backend != "ymcc" || verification == row.end() || *verification != "backend-state" ||
+        grace == row.end() || !grace->is_number_integer() || *grace != 250) return;
+    static constexpr std::pair<const char*,bool> flags[] = {
+        {"ymccAvailable",true}, {"joyxoffAvailable",true}, {"joyxoffOn",false},
+        {"desktopVirtualBlocked",false}, {"mappingVerified",false},
+    };
+    for (const auto& [key, expected] : flags) {
+        const auto value = row.find(key);
+        if (value == row.end() || !value->is_boolean() || *value != expected) return;
+    }
+    try { row.emplace(marker, 1); }
+    catch (const std::bad_alloc&) { return; }
+    for (const auto& flag : flags) row.erase(flag.first);
+    row.erase("foregroundTransientGraceMs");
+}
+
+inline void compactMouseEmptyForeground(SnapshotJson& row) {
+    constexpr auto marker="mouseEmptyForegroundV1";
+    constexpr const char* emptyFields[]{"foregroundImage","foregroundClass","foregroundCategory","gameObservation"};
+    if(!row.is_object()||row.contains(marker)||row.contains("cachedWindowSample"))return;
+    const auto fresh=row.find("backendReadbackFresh"),created=row.find("foregroundCreated");
+    if(fresh==row.end()||!fresh->is_boolean()||*fresh!=false||created==row.end()||
+       !created->is_string()||*created!="0")return;
+    for(const auto* field:emptyFields){
+        const auto value=row.find(field);
+        if(value==row.end()||!value->is_string()||*value!="")return;
+    }
+    try {row.emplace(marker,1);}
+    catch(const std::bad_alloc&){return;}
+    for(const auto* field:emptyFields)row.erase(field);
+    row.erase("foregroundCreated");
+}
+
 struct MouseCachedWindowLogState {
+    struct IsolationState {
+        bool supported=false, requestPresent=false;
+        int input=0;
+        bool operator==(const IsolationState&) const = default;
+    };
     SnapshotJson baseline;
-    unsigned long long sequence=0, window=0, power=0, delivery=0;
+    IsolationState isolation;
+    unsigned long long sequence=0, power=0, delivery=0;
     bool known=false;
 
     static unsigned long long positive(const SnapshotJson& row,const char* key,bool decimal=false) {
@@ -1892,21 +2259,24 @@ struct MouseCachedWindowLogState {
         }
         return true;
     }
-    bool observe(const SnapshotJson& row,unsigned long long generation,const NativeLogFailureEvidence& failures) {
-        if(!candidate(row)){known=false;return false;}
-        const auto nextSequence=positive(row,"sequence"),nextWindow=positive(row,"foregroundWindow",true);
+    bool observe(const SnapshotJson& row,unsigned long long generation,IsolationState nextIsolation,
+                 const NativeLogFailureEvidence& failures) {
+        const auto waiting=row.find("pending"),superseded=row.find("superseded");
+        if(!candidate(row)||waiting==row.end()||!waiting->is_boolean()||*waiting!=false||
+                (superseded!=row.end()&&(!superseded->is_boolean()||*superseded!=false))){known=false;return false;}
+        const auto nextSequence=positive(row,"sequence");
         const auto epoch=failures.recoveryEpoch();
         const bool pending=failures.eventFailurePending.load(std::memory_order_acquire)||
             failures.residentRecordPreparationFailurePending.load(std::memory_order_acquire)||
             failures.residentPathPreparationFailurePending.load(std::memory_order_acquire);
         if(!pending&&known&&power==generation&&delivery==epoch&&nextSequence>sequence&&nextSequence-sequence==1&&
-                nextWindow!=window&&sameDecision(baseline,row)){
-            sequence=nextSequence;window=nextWindow;
+                isolation==nextIsolation&&sameDecision(baseline,row)){
+            sequence=nextSequence;
             return true;
         }
         known=false;
         if(!ForegroundWaitLogState::bounded(row))return false;
-        baseline=row;sequence=nextSequence;window=nextWindow;power=generation;delivery=epoch;known=true;
+        baseline=row;sequence=nextSequence;power=generation;delivery=epoch;isolation=nextIsolation;known=true;
         return false;
     }
 };

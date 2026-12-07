@@ -1,8 +1,8 @@
 ﻿candidateOnly: true
 releaseApproved: false
 installed: false
-sourceBatch: candidate-gpd-winmax3-20261127
-sourceSnapshotManifestSha256: 7ae28da84eef7d86696ff7328dd4862541b4817240b90c4cae5d062319650867
+sourceBatch: candidate-win5-lease-20261202
+sourceSnapshotManifestSha256: 0359465e1362569235fe10ea7b1349bd9007d91c216aac2ae79c0ab02330a9f1
 
 # YeManFanHost 正式授权记录
 
@@ -13,7 +13,7 @@ hardwareWritesAuthorized: true
 allMappedFanRoutesAuthorized: true
 authorizationMode: production-gated
 approvedHostExeSha256: 5E628D76AC13DD47FF846C4888322339DD15CA2D6F4A17491185B1F49EE21AE6
-approvedHostDllSha256: D212346352F64CF29E7D5E5DBF912E39B1766A4C503CDC7E5D6DCF2AA140922C
+approvedHostDllSha256: 5A4CD0AB0E34DED4254C67708A417A5BC1BEB336567314A0CFB4A97B3284384E
 approvedHcSha256: 08A386607A0E5E72C5FCAA98D3A6C0B3B256EB0FCA7D6547F6F124C1F1F33583
 baselineId: YMCC-DEVICECORE-20261018-v1
 previousBaseline: FAN-V6-mainline
@@ -102,3 +102,5 @@ fanColdWakePreparedCandidate: candidate-onex-f1-fan-aliases-20261124; fan-only i
 fanColdWakePreparedCandidate: candidate-fan-public-wake-r35-20261125; fan-only initialization and authenticated on-demand handshake; staged-not-promoted
 
 fanColdWakePreparedCandidate: candidate-gpd-winmax3-20261127; fan-only initialization and authenticated on-demand handshake; staged-not-promoted
+
+fanColdWakePreparedCandidate: candidate-win5-lease-20261202; fan-only initialization and authenticated on-demand handshake; staged-not-promoted

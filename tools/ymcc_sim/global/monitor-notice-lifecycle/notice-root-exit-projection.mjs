@@ -22,17 +22,23 @@ export function projectExitReceiver(mainText){
   omissions.push({label,sha256});
   receiver=receiver.replace(omitted,()=>typeof replacement==='function'?replacement(sha256):replacement);
  };
- omit('unrelated renderer events','        if (req.value("event", std::string{}) == "gyro.telemetry.interest") {',
+ const feedbackStart='        using KeyFeedbackEvent=ymcc::keyfeedback::Event;';
+ const gyroStart='        if (req.value("event", std::string{}) == "gyro.telemetry.interest") {';
+ if(original.includes(feedbackStart))omit('unrelated key feedback events',feedbackStart,gyroStart,
+  '2d96af72aee61aa04c793446b06fe9d6a0dea06ec3e766063e45a82d734c4fc0','');
+ omit('unrelated renderer events',gyroStart,
   '        const auto generation = fromChild ? 0 :','a285835ff5b91d7bd886b0a56408b985414d6a22b80c8ac25471f3480db6fb24','');
  const libraryPreparation='bd31d1310fd7e0b48422a711c62bf4e3c8860c9806142ad08078b5d9ffb31ee0';
+ const currentLibraryPreparation='00919181bf40724e7684c3b2738723e4ea264658de724e336b293d41369bcc69';
  omit('unrelated command preparation','        // ── 异步路径：白名单命令 offload 到 worker',
   '        if (ipc_cmd_async(cmd)) {',[
    'ad7a323a076181cc3deaa7035f2b42b07905a533601e5dce30cbfc64771b35a7',
    // Adds power binding and a deadline for game.suspend, not app.exit.
    'd65d057f69765731d268658476aafc21e0d70c5db2739ff5a954d30b5a316bb9',
    libraryPreparation,
+   currentLibraryPreparation,
   ],sha=>{
-   if(sha!==libraryPreparation)return '';
+   if(sha!==libraryPreparation&&sha!==currentLibraryPreparation)return '';
    // These unconditionally called classifiers must reject app.exit before any work.
    assert.equal(reviewedHash(definition('static void captureLosslessControlAdmission(const std::string& cmd, json& args) {')),
     '1ee49aaf2ba02cb121e79af67b37c8d5e5129fc45243f97ff85acc7f775ef9f9','REVIEW_CHANGED_LOSSLESS_EXIT_CLASSIFICATION');
@@ -44,6 +50,9 @@ export function projectExitReceiver(mainText){
   '        // ── 同步路径（原行为）──',[
    '7e55ec20ae5169575b0cae3d09ea8b1a65be3bc43428d12022718c1cd8b74b3e',
    '5c11ac04a50739fddb05f55e6f9f51d9470ee4d97497be6e376eaddd607c1230',
+   'd0b16119cac9dcbab510125ccb4aff3664fab63154c0bcb60a2c53c4a9d8bfcd',
+   // Linked Steam edit receipts are confined to the asynchronous path.
+   '219a2530d9c3fb41016946561dabb27fae33391b43f40c3732d3c0dda2c7e14e',
   ],
   '            (void)generation;\n            unexpectedAsyncDispatch = true;\n            return;\n        }\n\n');
  return {text:[definition('static std::string W2U(const wchar_t* w, int len = -1) {'),
@@ -62,8 +71,10 @@ export function projectNoticeRootExit(mainText,{dispatch=false,intent=false}={})
  assert(startProc>=0&&startProc<begin&&endCase>last,'REVIEWED_ROOT_WNDPROC_REQUIRED');
  const rawCase=mainText.slice(begin,endCase).replace(/\r?\n$/,'');
  const reviewedSha=reviewedHash(rawCase);
- // The temporary Shell notification is adjacent to, not part of, the notice Carrier.
- assert.equal(reviewedSha,'f643555f769354c71db6b3f15fedf9641d8e613553a3034bc05533d90860e9d8','REVIEW_CHANGED_ROOT_DESTROY_BRANCH_BEFORE_EXECUTION');
+ // Adjacent Shell, dialog and input-feedback owners are fixture substitutes.
+ assert.equal(reviewedSha,'73f85accf2a0fd1cdc1090f898ce080a1da7f3ab646114656c643ea3d3459077','REVIEW_CHANGED_ROOT_DESTROY_BRANCH_BEFORE_EXECUTION');
+ const quitHelper='static thread_local bool g_nativeQuitPosted=false;\nstatic void postNativeQuit(int code) {\n    g_nativeQuitPosted=true;\n    PostQuitMessage(code);\n}';
+ assert.equal(mainText.replace(/\r\n/g,'\n').split(quitHelper).length,2,'REVIEW_CHANGED_NATIVE_QUIT_HELPER');
  assert.equal(rawCase.split(call).length,2);
  Object.assign(result,{destroy:rawCase+'\n',omittedDestroy:rawCase.replace(call,'(void)g_monitorNoticeCarrier;')+'\n',reviewedSha});
  if(!intent)return result;
@@ -72,7 +83,7 @@ export function projectNoticeRootExit(mainText,{dispatch=false,intent=false}={})
  const parts=[
   ['WM_APP_EXIT','WM_RECOVERY_WEBVIEW_PING','201d5327dcbc4c86c19ed7d83d13cf3c8bd5208e24b8142c43920d129312faa2'],
   ['WM_APP_EXIT_READY','WM_POWER_RESUME_READY','50b81c491573503db9d35fbdbfa7a08420455fbd70ada6a9642a36f4b9ef31f1'],
-  ['WM_CLOSE','kMsiNativeForegroundObserverMessage','532c28049d69bc013f366d5f02326173d61111dd0ebb60357fb499619bca1505'],
+  ['WM_CLOSE','kMsiNativeForegroundObserverMessage','79f6412218afe6a541e676811ad00b0d071b4a50cc923f86e01052ddf31a2600'],
  ];
  const cases=parts.map(([name,next,expected])=>{
   const offset=mainText.lastIndexOf(`    case ${name}:`,begin),limit=mainText.indexOf(`    case ${next}:`,offset);
@@ -84,7 +95,7 @@ export function projectNoticeRootExit(mainText,{dispatch=false,intent=false}={})
  const ipcMarker='    ipc_on("app.exit",',ipcStart=mainText.indexOf(ipcMarker),ipcEnd=mainText.indexOf('    ipc_on("app.dataDir",',ipcStart);
  assert(ipcStart>=0&&ipcStart===mainText.lastIndexOf(ipcMarker)&&ipcStart<ipcEnd&&ipcEnd<startProc,'EXPECTED_UNIQUE_APP_EXIT_HANDLER');
  const ipc=mainText.slice(ipcStart,ipcEnd),reviewedIpcSha=reviewedHash(ipc);
- assert.equal(reviewedIpcSha,'efb52435ef5d0103a8101c1461c7475a1d3495553fe3fd3c96c9054f124f2ebc','REVIEW_CHANGED_APP_EXIT_HANDLER_BEFORE_EXECUTION');
+ assert.equal(reviewedIpcSha,'daa2926efd235116394ec07401ca85da6cc2a3b1c20e4cbe4a141aec16975001','REVIEW_CHANGED_APP_EXIT_HANDLER_BEFORE_EXECUTION');
  const receiver=projectExitReceiver(mainText);
  const registrations=[...mainText.matchAll(/^    g_view->add_WebMessageReceived\(\r?\n        Callback<ICoreWebView2WebMessageReceivedEventHandler>\(\r?\n(        \[\]\(ICoreWebView2\* sender, ICoreWebView2WebMessageReceivedEventArgs\* a\) -> HRESULT \{[\s\S]*?^        \})\)\.Get\(\), nullptr\);/gm)];
  assert.equal(registrations.length,1,'EXPECTED_UNIQUE_MAIN_WEBVIEW_MESSAGE_CALLBACK');

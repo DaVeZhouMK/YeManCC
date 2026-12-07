@@ -25,6 +25,32 @@ static int monitorWriteSharedFixture(int argc,char**argv){
     const auto noFile=[&]{need(writes==0&&backups==0,"live-or-unknown-never-patches-Steam-owned-file");};
     const auto noPrivate=[&]{need(registryReads==0&&privateConfigReads==0&&presenceReads==0,"live-consumer-uses-only-public-identity");};
     const auto awaited=[&]{auto r=steamMonitorSet({{"position",4}},true);(*active)["receipt"]=r;return r;};
+    const auto newPower=[] {++monitorPowerEpoch;};
+    run("power-queued-old-intent-not-replayed",[&]{
+        steamMonitorSet({{"position",4}});newPower();g_sdmEventPending=true;flush();
+        need(liveSetCalls==0&&writes==0&&backups==0&&mouseWrites==1,"old monitor cannot use new Ready; mouse lane still drains");
+        const auto old=steamMonitorGet();need(!old.value("pending",true)&&old.value("position",0)==1,"retired document cannot surface as active intent");
+        steamMonitorSet({{"opacity",0.7}});flush();
+        need(writes==1&&backups==1&&ymcc::steamsettings::read(disk).value("position",0)==1,"fresh patch does not merge retired position");
+    });
+    run("power-revoked-before-intent-commit",[&]{
+        beforeSectionPrepareHook=newPower;
+        const auto r=steamMonitorSet({{"position",4}});
+        need(r.value("reason",std::string{})=="steam-monitor-power-expired"&&storeWrites==0,"revocation at intent commit prevents persistence");noFile();
+    });
+    run("power-revoked-at-live-discovery",[&]{
+        live();beforeSetPureOwnerHook=newPower;const auto r=awaited();
+        need(r.value("reason",std::string{})=="steam-monitor-power-expired"&&liveSetCalls==0,"old power stops live SET before send");noFile();
+    });
+    run("power-revoked-after-live-submit",[&]{
+        live();liveHook=newPower;const auto r=awaited();
+        need(r.value("reason",std::string{})=="steam-monitor-power-expired"&&!r.value("applicationConfirmed",true),"old completion cannot confirm submitted SET");
+        steamSettingsQueue("steam-session");flush();need(liveSetCalls==1,"uncertain submitted SET never repeats on current Ready");noFile();
+    });
+    run("power-revoked-during-offline-backup",[&]{
+        steamMonitorSet({{"position",4}});copyHook=newPower;flush();
+        need(backups==1&&writes==0&&liveSetCalls==0,"old generation cannot replace localconfig after backup");
+    });
     run("finish-live-epoch-invalidated-under-settings-lock",[&]{live();liveHook=[]{beforeSectionPrepareHook=[]{++writeBirth;publishWriteIdentity();};};const auto r=awaited();need(!r.value("applicationConfirmed",true)&&liveSetCalls==1,"final-lock-epoch-loss-not-acknowledged");need(prefs["steamMonitor"].value("via",std::string{})!="live"&&!prefs["steamMonitor"].value("pending",true),"final-live-receipt-cannot-commit-after-epoch-change");noFile();});
     run("finish-defer-epoch-invalidated-under-settings-lock",[&]{live();liveMode="live-debug-unavailable";storeHook=[](const char*,const json&){if(storeWrites==2)beforeSectionPrepareHook=[]{++writeBirth;publishWriteIdentity();};};const auto r=awaited();need(!r.value("applicationConfirmed",true)&&!prefs["steamMonitor"].value("pending",true),"final-lock-epoch-loss-cannot-rearm-pending");liveMode="ok";steamSettingsQueue("steam-session");flush();need(liveSetCalls==1,"later-epoch-cannot-replay-old-deferred-command");noFile();});
     run("await-birth-before-pure-owner-discovery",[&]{live();beforeSetPureOwnerHook=[]{++writeBirth;publishWriteIdentity();};const auto r=awaited();need(!r.value("applicationConfirmed",true)&&liveSetCalls==0,"stale-output-identity-never-sends-set");need(setControlledDiscovery==0&&setPureOwnerSupplied,"stale-output-identity-zero-controlled-discovery");need(!prefs["steamMonitor"].value("pending",true),"early-rejection-keeps-original-durable-consumption");noFile();});
@@ -39,7 +65,7 @@ static int monitorWriteSharedFixture(int argc,char**argv){
     run("await-intent-persistence-fails",[&]{live();storeOk=false;const auto r=awaited();need(!r.value("ok",true)&&r.value("reason",std::string{})=="settings-write-failed"&&liveSetCalls==0,"failed-intent-write-stops-application");noFile();});
     run("live-submitted-epoch-change-terminal-save-fails",[&]{live();liveHook=[]{storeOk=false;++writeBirth;publishWriteIdentity();};const auto r=awaited();need(!r.value("applicationConfirmed",true)&&liveSetCalls==1,"submitted-old-epoch-is-not-signed");need(!prefs["steamMonitor"].value("pending",true),"durable-preconsume-survives-terminal-write-failure");storeOk=true;g_steamSettingsObserver.stop();publishWriteIdentity();steamSettingsQueue("steam-session");flush();need(liveSetCalls==1,"later-session-queue-cannot-replay-consumed-command");noFile();});
     run("preconsume-persistence-fails-before-send",[&]{live();storeHook=[](const char*,const json&){if(storeWrites==1)storeOk=false;};const auto r=awaited();need(!r.value("applicationConfirmed",true)&&liveSetCalls==0,"failed-durable-consumption-never-sends");noFile();});
-    run("terminal-cas-preserves-successor-intent",[&]{live();liveHook=[]{prefs["steamMonitor"]={{"pending",true},{"account","42"},{"path",W2U(path)},{"desired",{{"position",5}}},{"reason",""},{"restartRequired",false}};};const auto r=awaited();need(!r.value("applicationConfirmed",true)&&prefs["steamMonitor"]["desired"]["position"]==5&&prefs["steamMonitor"].value("pending",false),"old-completion-cannot-overwrite-new-intent");steamSettingsQueue("successor-user");flush();need(liveSetCalls==2&&client["overlay_fps_counter_corner"]==5,"only-successor-user-intent-may-apply-next");noFile();});
+    run("terminal-cas-preserves-successor-intent",[&]{live();liveHook=[]{prefs["steamMonitor"]={{"pending",true},{"account","42"},{"path",W2U(path)},{"desired",{{"position",5}}},{"reason",""},{"restartRequired",false}};};const auto r=awaited();need(!r.value("applicationConfirmed",true)&&prefs["steamMonitor"]["desired"]["position"]==5&&prefs["steamMonitor"].value("pending",false),"old-completion-cannot-overwrite-new-intent");steamSettingsQueue("steam-session");flush();need(liveSetCalls==1,"replaced disk document cannot supply execution authority");steamMonitorSet({{"position",5}});flush();need(liveSetCalls==2&&client["overlay_fps_counter_corner"]==5,"fresh explicit successor applies exactly once");noFile();});
     run("unknown-account-read-fails-no-directory-fallback",[&]{writePresence=-1;writeAccountError=ERROR_ACCESS_DENIED;publishWriteIdentity();const auto r=steamMonitorSet({{"position",4}},true);need(!r.value("ok",true)&&storeWrites==0&&liveSetCalls==0,"unknown-account-cannot-establish-intent");noPrivate();noFile();});
     run("unknown-missing-account-target-rejects-foreign-file",[&]{writePresence=-1;publishWriteIdentity();sharedConfigForeign=true;const auto r=steamMonitorSet({{"position",4}},true);need(!r.value("ok",true)&&storeWrites==0&&liveSetCalls==0,"directory-fallback-cannot-substitute-another-account");noPrivate();noFile();});
     run("valid-nonzero-registered-pid-may-differ",[&]{live();writeRegistered=888;publishWriteIdentity();const auto r=awaited();need(r.value("applicationConfirmed",false)&&liveSetCalls==1,"no-new-registered-equals-verified-pid-restriction");noPrivate();noFile();});

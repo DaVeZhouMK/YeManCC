@@ -217,7 +217,7 @@ function Run-Helper([string]$caseRoot,[string]$install,[string]$template,[string
     $config=[ordered]@{zip=$retainedPackage;install=$install;staging=$stage;script=$helper;progress=(Join-Path $data 'update-progress.json');recoveryJournal=(Join-Path $data 'install-journal.json');hookToolPaths=$hookPaths;version=$version;parentPid=$parent.Id;parentCreationFileTime=$parent.StartTime.ToUniversalTime().ToFileTimeUtc().ToString()}
     # Native admission creates a protected journal in production. Only privileged
     # ACL IO is replaced for this non-admin isolated fixture.
-    @{schema=1;owner='YMCC.FullInstall';phase='authorized';operationId='fixture-operation';version=$version;sha256=('0'*64);exePath=$exe;powerControl=(Join-Path $install 'PowerControl')}|ConvertTo-Json|Set-Content -LiteralPath $config.recoveryJournal -Encoding UTF8
+    @{schema=1;owner='YMCC.FullInstall';phase='authorized';operationId='fixture-operation';version=$version;sha256=('0'*64);exePath=$exe;powerControl=(Join-Path $install 'PowerControl');authorizedAt=[DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()}|ConvertTo-Json|Set-Content -LiteralPath $config.recoveryJournal -Encoding UTF8
     $configPath=Join-Path $data 'config.json';$config|ConvertTo-Json|Set-Content -LiteralPath $configPath -Encoding UTF8
     & node (Join-Path $repo 'tools/updater_helper_extract.mjs') $emitter $configPath | Out-Null
     if($LASTEXITCODE){throw 'PRODUCTION_HELPER_EXTRACTION_FAILED'}
@@ -286,8 +286,9 @@ function Get-Process {
     $text=$text.Replace('Stop-YmccUpdaterParent $parentPid $exePath $parentCreationFileTime','Stop-YmccUpdaterParent $parentPid $exePath $parentCreationFileTime 300 2000')
     $exitReceipt=Join-Path $data 'parent-exit-mode.txt'
     if(!$legacy){
-      $exitLine='  $parentExitMode = Stop-YmccUpdaterParent $parentPid $exePath $parentCreationFileTime 300 2000'
-      $text=$text.Replace($exitLine,$exitLine+"`n"+'  [IO.File]::WriteAllText('+("'"+$exitReceipt.Replace("'","''")+"'")+', [string]$parentExitMode)')
+      $exitLine="  Set-YmccInstallCheckpoint 'verify-layout'"
+      Need ([regex]::Matches($text,[regex]::Escape($exitLine)).Count -eq 1) 'parent exit confirmation checkpoint changed'
+      $text=$text.Replace($exitLine,'  [IO.File]::WriteAllText('+ ("'"+$exitReceipt.Replace("'","''")+"'") +', [string]$parentExitMode)'+"`n"+$exitLine)
     }
 
     $text=$text.Replace("(Join-Path `$rollbackRoot 'DeckySnapshot')", "(Join-Path `$rollbackRoot 'DeckySnapshot') -BackendPort 0").Replace('Restore-YmccDeckyPackage $deckyTransaction','Restore-YmccDeckyPackage $deckyTransaction -BackendPort 0')

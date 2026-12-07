@@ -1,0 +1,9 @@
+{
+  "scope": "existing actual isolated mainline Release build; no rebuild or runtime execution",
+  "artifactRoot": "G:\\YeManCC-Work\\Testing\\YMCC\\Evidence\\Fan-Win5-Lease-20261202\\HostBuild\\bin\\YeManFanHost\\release_win-x64",
+  "buildEvidenceRoot": "G:\\YeManCC-Work\\Testing\\YMCC\\Evidence\\Fan-Win5-Lease-20261202\\HostBuild",
+  "metadataToolSha256": "878ca5f194eb021e9a9d90f4f62b5a90d6042307644115bc3fe970551416ccdf",
+  "preparationToolSha256": "9812cfa34a1485f46ae837cd3b223d92506c2d0526dd613a6d48cbb706f7cef5",
+  "isolatedBuildTargetsSha256": "91a34e78fc404785a373488b3f561eb716312beadef2aad933ff192243737e5d",
+  "projectSourceRebuildReproducibilityProven": false
+}

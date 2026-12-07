@@ -1260,6 +1260,35 @@ static void runtimeHandoff(Checks& c) {
         g_realStickTest.virtualTargetEnabled=true;g_exitFence=true;
         c.require(!inputHostRuntimeMsiReturnProofCurrentLocked(),"exit still vetoes publication of the live proof");
     });
+    c.run("runtime-handoff/late-physical-source-reopens-one-read-window",[&] {
+        std::lock_guard<InputHostMutex> lock(g_inputHostMx);
+        capture();
+        for(ULONGLONG now=10000;now<30000;now+=1000)(void)prepare(now);
+        g_tick=30000;
+        c.require(!inputHostRuntimeMsiReturnProbeDueLocked(),"exhaustion without new physical evidence stays dormant");
+        ++g_msiOwnedReturnSourceEvent;
+        physical();sample(801,30000);
+        g_powerNotificationPending=true;
+        c.require(!inputHostRuntimeMsiReturnProbeDueLocked() && !prepare(30000),"pending public notification cannot spend the late window");
+        g_powerNotificationPending=false;
+        const bool due=inputHostRuntimeMsiReturnProbeDueLocked();
+        const bool first=prepare(30000);
+        c.require(due && !first && !g_count.durableDischarges,"late physical source opens read-only observation, first read cannot settle");
+        sample(802,31000);
+        c.require(prepare(31000) && g_count.durableDischarges==1 && !g_count.writes,
+            "two current reads settle the original debt without a mode write");
+    });
+    c.run("runtime-handoff/repeated-source-edges-do-not-renew-late-window",[&] {
+        std::lock_guard<InputHostMutex> lock(g_inputHostMx);
+        capture();
+        for(ULONGLONG now=10000;now<30000;now+=1000)(void)prepare(now);
+        ++g_msiOwnedReturnSourceEvent;
+        for(ULONGLONG now=30000;now<50000;now+=1000)(void)prepare(now);
+        ++g_msiOwnedReturnSourceEvent;
+        g_tick=50000;
+        c.require(!inputHostRuntimeMsiReturnProbeDueLocked() && !prepare(50000) &&
+            !g_count.durableDischarges && !g_count.writes,"repeated events cannot reopen the spent window or settle unproven return");
+    });
     c.run("runtime-handoff/retirement-during-query-and-real-record-shape",[&] {
         std::lock_guard<InputHostMutex> lock(g_inputHostMx);
         g_msiCrashRecord.modeAttemptOwner=std::to_string(g_msiCrashRecord.ownerPid)+":"+g_msiCrashRecord.ownerCreationTime;

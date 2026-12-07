@@ -41,6 +41,31 @@ await test('unverified-native-receipt-is-rejected-and-next-write-recovers',async
  await assert.rejects(f.repo.saveSettingsSection('ui',{stormCounter:42}));f.afterWrite=null;
  await f.repo.saveSettingsSection('ui',{stormCounter:43});assert.equal(f.document().ui.stormCounter,43);assert.equal((await f.repo.loadSettings()).ui.stormCounter,43);
 });
+await test('retired-runtime-section-write-does-not-escape-the-settings-queue',async f=>{
+ const entered=deferred(),release=deferred();let current=true;
+ f.beforeWrite=async()=>{entered.resolve();await release.promise;};
+ const first=f.repo.saveSettingsSection('ui',{stormCounter:1});
+ await entered.promise;
+ const old=f.repo.saveSettingsSection('rtss',{runtimeProbe:1},f.repo.getSettingsGeneration(),{origin:'runtime'},()=>{
+  if(!current)throw Error('retired runtime write');
+ });
+ const refused=assert.rejects(old,/retired runtime write/);
+ current=false;release.resolve();await first;await refused;
+ assert.equal(f.writeAttempts.length,1);
+ await f.repo.saveSettingsSection('rtss',{runtimeProbe:2});
+ assert.equal(f.document().rtss.runtimeProbe,2);assert.equal(f.writeAttempts.length,2);
+});
+await test('runtime-section-write-rechecks-admission-after-reading-settings',async f=>{
+ let current=true;
+ const old=f.repo.saveSettingsSection('rtss',{runtimeProbe:1},f.repo.getSettingsGeneration(),{origin:'runtime'},()=>{
+  if(!current)throw Error('retired during settings read');
+  queueMicrotask(()=>{current=false;});
+ });
+ await assert.rejects(old,/retired during settings read/);
+ assert.equal(f.writeAttempts.length,0);
+ await f.repo.saveSettingsSection('rtss',{runtimeProbe:2});
+ assert.equal(f.document().rtss.runtimeProbe,2);
+});
 const sourceDrift=compiled.sources.filter(s=>fileHash(s.path)!==s.sha256).map(s=>s.path);
 const report={status:results.every(r=>r.pass)&&!sourceDrift.length?'PASS':'FAIL',scope:'actual frontend settings repository/API/IPC; native explicit memory port; no installed file or hardware writes',compiledSha256:compiled.sha256,inputs:compiled.sources,sourceDrift,results};
 fs.writeFileSync(path.join(out,'REPORT.json'),JSON.stringify(report,null,2));console.log(JSON.stringify({status:report.status,results,sourceDrift,out}));process.exitCode=report.status==='PASS'?0:1;

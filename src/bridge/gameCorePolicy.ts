@@ -1,5 +1,5 @@
 import { invoke } from './ipc';
-import type { SharedPowerWriteScope } from './powerLifecycleState';
+import { getSharedPowerLifecycle, sharedPowerOperationKey, type SharedPowerWriteScope } from './powerLifecycleState';
 
 /**
  * Per-process CPU policy.  This is deliberately separate from the global
@@ -31,6 +31,8 @@ export interface GameCorePolicyCapabilities {
 export interface GameCorePolicyTarget {
   pid: number;
   processCreated: string;
+  path?: string;
+  identityGeneration?: number;
 }
 
 export interface AppliedGameCorePolicy {
@@ -75,6 +77,13 @@ export async function detectGameCorePolicy(signal?: AbortSignal): Promise<GameCo
 let writePending = false;
 let uncertainIntent: string | undefined;
 const CORE_POLICY_RECEIPT_TIMEOUT_MS = 10_000;
+type ForegroundSmtListener = (target: GameCorePolicyTarget, scope: SharedPowerWriteScope) => void;
+const foregroundSmtListeners = new Set<ForegroundSmtListener>();
+
+export function onForegroundSmtApplied(listener: ForegroundSmtListener): () => void {
+  foregroundSmtListeners.add(listener);
+  return () => { foregroundSmtListeners.delete(listener); };
+}
 
 async function writeCorePolicy<T>(command: string, args: object, intent: string, automatic: boolean, busy: T): Promise<T> {
   if (writePending) return busy;
@@ -98,13 +107,19 @@ export async function applyGameCorePolicy(
   powerScope: SharedPowerWriteScope,
   automatic = false,
 ): Promise<AppliedGameCorePolicy> {
-  return writeCorePolicy<AppliedGameCorePolicy>('game.corePolicy.apply', {
+  const foregroundSmt = !automatic && mode === 'default' && hyperThreadMode === 'off';
+  const origin = foregroundSmt ? sharedPowerOperationKey(getSharedPowerLifecycle()) : undefined;
+  const result = await writeCorePolicy<AppliedGameCorePolicy>('game.corePolicy.apply', {
     ...target,
     mode,
     hyperThreadMode,
     powerScope,
   }, JSON.stringify([target.pid, target.processCreated, mode, hyperThreadMode]), automatic,
   { ok: false, applied: false, mode, hyperThreadMode, cpuSetCount: 0, affinityMask: '', efficiencyClasses: [] });
+  if (origin !== undefined && origin === sharedPowerOperationKey(getSharedPowerLifecycle()) && result?.ok && result.applied) {
+    for (const listener of foregroundSmtListeners) listener(target, powerScope);
+  }
+  return result;
 }
 
 export async function clearGameCorePolicy(powerScope: SharedPowerWriteScope, target?: GameCorePolicyTarget, automatic = false): Promise<boolean> {

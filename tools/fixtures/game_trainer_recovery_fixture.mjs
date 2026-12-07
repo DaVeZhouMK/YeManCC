@@ -15,7 +15,7 @@ const mocks={
  'frontendDiagnostics.ts': `export const reportFrontendError=(where,error)=>globalThis.fx.errors.push({where,error:String(error)});`,
  'uiSettings.ts': `const f=globalThis.fx;export const getUiSetting=()=>f.autoEnabled;export const uiSettingsLoaded=()=>f.trainerPreferencesLoaded===true;export const loadUiSettings=async()=>{await f.trainerPreferencesHook?.();f.trainerPreferencesLoaded=true;};`,
 };
-export async function createTrainerRecoveryFixture({ownerSource=null,recoverySource=null,powerSource=null,lifecycleSource=null,realGameDetection=false,separatePowerClock=false,storage=new Map()}={}) {
+export async function createTrainerRecoveryFixture({ownerSource=null,autoSource=null,recoverySource=null,powerSource=null,lifecycleSource=null,realGameDetection=false,separatePowerClock=false,storage=new Map()}={}) {
  const bundle=await build({stdin:{contents:`export * as trainer from './src/bridge/gameTrainer';export * as recovery from './src/bridge/gameTrainerRecovery';export * as lifecycle from './src/bridge/trainerLifecycle';export * as auto from './src/bridge/gameTrainerAuto';export * as sharedPower from './src/bridge/powerLifecycleState';${realGameDetection?"export * as detector from './src/bridge/gamedetect';export * as policy from './src/bridge/gamePolicyTarget';":''}`,resolveDir:root,loader:'ts'},bundle:true,format:'cjs',platform:'node',write:false,metafile:true,plugins:[{name:'inert-trainer-recovery',setup(b){b.onLoad({filter:/[\\/](api|gamedetect|gamePolicyTarget|settingsRepository|frontendDiagnostics|uiSettings)\.ts$/},a=>{const name=path.basename(a.path);if(realGameDetection&&(name==='gamedetect.ts'||name==='gamePolicyTarget.ts'))return;return {contents:mocks[name],loader:'ts'};});
  b.onLoad({filter:/[\\/]ipc\.ts$/},()=>({contents:'export class IpcRemoteError extends Error {}\nexport const invoke=(...args)=>globalThis.fx.invoke(...args);export const on=(name,listener)=>{const f=globalThis.fx,key="ipc:"+name,fn=e=>listener(e.detail);if(!f.events.has(key))f.events.set(key,new Set());f.events.get(key).add(fn);return()=>f.events.get(key)?.delete(fn);};',loader:'ts'}));
  b.onLoad({filter:/[\\/]powerLifecycleState\.ts$/},args=>{
@@ -26,11 +26,12 @@ export async function createTrainerRecoveryFixture({ownerSource=null,recoverySou
  });
  b.onLoad({filter:/[\\/]trainerLifecycle\.ts$/},()=>lifecycleSource===null?undefined:{contents:lifecycleSource,loader:'ts'});
  b.onResolve({filter:/^@\/scheduler$/},()=>({path:'trainer-wire-scheduler',namespace:'trainer-wire'}));
- b.onLoad({filter:/.*/,namespace:'trainer-wire'},()=>({contents:'export const registerScheduledTask=(...args)=>globalThis.fx.registerTask(...args);',loader:'ts'}));b.onLoad({filter:/[\\/]gameTrainer\.ts$/},a=>ownerSource===null?undefined:{contents:ownerSource,loader:'ts'});b.onLoad({filter:/[\\/]gameTrainerRecovery\.ts$/},a=>recoverySource===null?undefined:{contents:recoverySource,loader:'ts'});}}]});
+ b.onLoad({filter:/.*/,namespace:'trainer-wire'},()=>({contents:'export const registerScheduledTask=(...args)=>globalThis.fx.registerTask(...args);',loader:'ts'}));b.onLoad({filter:/[\\/]gameTrainer\.ts$/},a=>ownerSource===null?undefined:{contents:ownerSource,loader:'ts'});b.onLoad({filter:/[\\/]gameTrainerAuto\.ts$/},()=>autoSource===null?undefined:{contents:autoSource,loader:'ts'});b.onLoad({filter:/[\\/]gameTrainerRecovery\.ts$/},a=>recoverySource===null?undefined:{contents:recoverySource,loader:'ts'});}}]});
  if(process.env.YMCC_TRAINER_RECOVERY_GRAPH_DIR){const directory=process.env.YMCC_TRAINER_RECOVERY_GRAPH_DIR;fs.mkdirSync(directory,{recursive:true});const stem=path.join(directory,String(++graphSerial).padStart(4,'0'));fs.writeFileSync(stem+'.cjs',bundle.outputFiles[0].text,{flag:'wx'});fs.writeFileSync(stem+'.metafile.json',JSON.stringify(bundle.metafile,null,2),{flag:'wx'});fs.writeFileSync(stem+'.ports.json',JSON.stringify({root,mocks,ownerSource,recoverySource,powerSource,lifecycleSource,realGameDetection,separatePowerClock},null,2),{flag:'wx'});}
  const timerFixture=++timerFixtureSerial,timerTrace=[];const traceTimers=!!process.env.YMCC_TRAINER_TIMER_OWNER_DIR;
  const fx={norm:p=>p.replaceAll('/','\\').toLowerCase(),files:new Map(),hashValues:new Map(),reads:[],hashes:[],writes:[],workers:[],launches:[],listeners:new Set(),readinessListeners:new Set(),events:new Map(),timers:new Map(),sharedTimers:new Map(),scheduled:new Map(),nativeReads:[],nativeSnapshot:null,disposed:false,power:{phase:'ready',generation:1,hardwareWritesAllowed:true,inputReady:true},gameCurrent:true,game:null,generation:0,now:1792661610000,nextTimer:0,powerDir:'D:\\YMCC\\PowerControl',dataDir:'D:\\YMCC\\Data',appDir:'D:\\YMCC',readHook:null,hashHook:null,workerHook:null,appDirectoryHook:null,metadataTimeouts:[],dispatchTimeouts:[],errors:[],autoEnabled:false};
  // The same virtual time/id order drives both owners;the public dependency clock
+ Object.assign(fx.power,{known:true,suspendSerial:0,observedNotificationSequence:0,publicationRevision:0});
  // records observer ownership without changing source facts or business timers.
  fx.sharedPowerClock={setTimeout(fn,ms){const id=++fx.nextTimer;fx.sharedTimers.set(id,{fn,at:fx.now+ms});if(traceTimers)timerTrace.push({operation:'create',owner:'public-observer',id,ms,at:fx.now+ms,stack:new Error().stack,callback:String(fn)});return id;},clearTimeout(id){if(traceTimers)timerTrace.push({operation:'clear',owner:'public-observer',id,existed:fx.sharedTimers.has(id)});fx.sharedTimers.delete(id);}};
  fx.put=(p,s)=>fx.files.set(fx.norm(p),s);
@@ -77,7 +78,7 @@ export async function createTrainerRecoveryFixture({ownerSource=null,recoverySou
 
 // Original trainer consumer composition: same-generation public notification scope.
 export async function runTrainerNotificationSequenceCases({test,caseOnly=null}) {
- const kinds=['scope','read-newer','read-missing','read-suspended','read-merged-ready','held-launch','held-recovery','cycles','reentrant'];
+ const kinds=['scope','read-newer','read-missing','read-unordered-ready','read-suspended','read-merged-ready','held-launch','held-recovery','cycles','reentrant','hidden-document','cached-document-owner-replaced'];
  assert(caseOnly===null||kinds.includes(caseOnly),'Unknown trainer notification case');
  for(const kind of caseOnly?[caseOnly]:kinds)await test('trainer notification: '+kind,async()=>{
   const f=await createTrainerRecoveryFixture(),events=[];
@@ -112,6 +113,16 @@ export async function runTrainerNotificationSequenceCases({test,caseOnly=null}) 
     await emit({...mergedReady,publicationRevision:14,suspendSerial:4});
     assert.equal(f.sharedPower.getSharedPowerLifecycle().suspendSerial,5);
     assert.equal(f.lifecycle.getTrainerLifecycleEpoch(),current,'a late old suspend scope cannot retire the current ticket');
+   }else if(kind==='read-unordered-ready'){
+    for(const field of ['known','publicationRevision','suspendSerial','observedNotificationSequence']){
+     f.fx.power={...ready};delete f.fx.power[field];
+     await assert.rejects(f.lifecycle.assertTrainerPowerReady(initial,8),/电源|取消/,`incomplete direct Ready cannot admit Trainer: ${field}`);
+    }
+    f.fx.power={...ready,publicationRevision:9};
+    await assert.rejects(f.lifecycle.assertTrainerPowerReady(initial,8),/电源|取消/,'older direct Ready cannot admit Trainer');
+    assert.equal(f.lifecycle.getTrainerLifecycleEpoch(),initial,'incomplete or stale Ready cannot retire the public scope');
+    f.fx.power={...ready};
+    assert.equal(await f.lifecycle.assertTrainerPowerReady(initial,8),8);
    }else if(kind==='read-newer'||kind==='read-missing'){
     const read={...ready,publicationRevision:11,observedNotificationSequence:22};if(kind==='read-missing')delete read.observedNotificationSequence;
     const reads=f.fx.nativeReads.length;
@@ -205,6 +216,54 @@ export async function runTrainerNotificationSequenceCases({test,caseOnly=null}) 
     await emit({...ready,publicationRevision:11,observedNotificationSequence:22});assert(f.lifecycle.getTrainerLifecycleEpoch()>initial,'notification did not retire actual Recovery work');
     release();await flush();f.fx.readHook=null;await f.fx.advance(5000);await flush();
     assert(f.trainer.getReadyGameTrainer(game.title,game.path,game),'original bounded Recovery did not heal after the retired local read returned');assert.equal(f.fx.workers.length,0);
+   }else if(kind==='hidden-document'){
+    const windowEvent=(type,fields={})=>{
+     for(const cb of [...(f.fx.events.get(type)||[])])cb({type,...fields});
+    };
+    let resumes=0;
+    const releaseObserver=f.lifecycle.subscribeTrainerLifecycle(()=>{},()=>resumes++);
+    try{
+     await flush();const initialResumes=resumes;
+     windowEvent('pagehide',{persisted:true});
+     await emit({...ready,publicationRevision:11,observedNotificationSequence:22});
+     assert.equal(resumes,initialResumes,'Ready cannot resume an inactive document');
+     await assert.rejects(f.lifecycle.assertTrainerPowerReady(f.lifecycle.getTrainerLifecycleEpoch(),8),/电源|取消/);
+     windowEvent('pageshow',{persisted:false});await flush();
+     assert.equal(resumes,initialResumes,'initial pageshow is not a cache restoration');
+     let entered;
+     f.fx.powerReadHook=()=>new Promise(resolve=>entered=resolve);
+     windowEvent('pageshow',{persisted:true});await flush();
+     assert.equal(typeof entered,'function','cached document must request fresh shared Ready');
+     assert.equal(resumes,initialResumes,'restoration cannot use cached Ready');
+     f.fx.powerReadHook=null;entered(f.fx.power);await flush();
+     assert.equal(resumes,initialResumes+1);
+     windowEvent('pagehide',{persisted:false});
+     windowEvent('ipc:webview.recovering');windowEvent('pageshow',{persisted:true});
+     await emit({...ready,publicationRevision:12,observedNotificationSequence:23});
+     assert.equal(resumes,initialResumes+1,'a retired document cannot reopen');
+    }finally{releaseObserver();}
+   }else if(kind==='cached-document-owner-replaced'){
+    const stopShared=f.sharedPower.onSharedPowerLifecycle(()=>{});
+    const windowEvent=type=>{for(const cb of [...(f.fx.events.get(type)||[])])cb({type,persisted:true});};
+    try{
+     windowEvent('pagehide');stop();
+     windowEvent('pageshow');
+     let resumes=0;
+     f.fx.powerReadHook=()=>new Promise(resolve=>release=resolve);
+     stopReplacement=f.lifecycle.subscribeTrainerLifecycle(()=>{},()=>resumes++);
+     await flush();
+     assert.equal(resumes,0,'replacement owner must not use a cached Ready after pageshow');
+     assert.equal(typeof release,'function','replacement owner must request fresh shared Ready');
+     await assert.rejects(f.lifecycle.assertTrainerPowerReady(f.lifecycle.getTrainerLifecycleEpoch(),8),/电源|取消/);
+     stopReplacement();
+     stopReplacement=f.lifecycle.subscribeTrainerLifecycle(()=>{},()=>resumes++);
+     await flush();
+     assert.equal(resumes,0,'owner turnover must retain the unconfirmed recovery barrier');
+     f.fx.powerReadHook=null;release(f.fx.power);await flush();
+     assert.equal(resumes,1,'fresh Ready must resume the replacement owner once');
+     assert.equal(await f.lifecycle.assertTrainerPowerReady(f.lifecycle.getTrainerLifecycleEpoch(),8),8);
+     assert.equal(f.fx.workers.length+f.fx.launches.length+f.fx.writes.length,0);
+    }finally{stopShared();}
    }else if(kind==='reentrant'){
     let trigger=null;const after=[];
     const suspend={...ready,generation:9,phase:'suspending',hardwareWritesAllowed:false,publicationRevision:12,observedNotificationSequence:23,suspendSerial:5};
@@ -390,7 +449,7 @@ export async function runTrainerPowerHardeningCases({test,lifecycleSource=null})
 export async function runTrainerReadyAdmissionCase({test,powerSource=null}) {
  await test('ready admission trainer: actual Auto and Recovery wait for public gates, independently of inputReady',async()=>{
   const f=await createTrainerRecoveryFixture({powerSource}),pending=[];
-  const ready={known:true,phase:'ready',generation:8,publicationRevision:10,inputReady:false,hardwareWritesAllowed:true,notificationPending:false};
+  const ready={known:true,phase:'ready',generation:8,suspendSerial:3,observedNotificationSequence:21,publicationRevision:10,inputReady:false,hardwareWritesAllowed:true,notificationPending:false};
   f.fx.power={...ready};f.fx.autoEnabled=true;
   f.fx.game=structuredClone(field.game);
   f.fx.powerReadHook=()=>new Promise(resolve=>pending.push(resolve));
@@ -416,7 +475,9 @@ export async function runTrainerReadyAdmissionCase({test,powerSource=null}) {
     assert.equal([...f.fx.timers.values()][0].at-f.fx.now,delay);
     await f.fx.advance(delay);await reply(blocked);assert.equal(f.fx.reads.length,0);
    }
-   await f.fx.advance(30000);await reply({...ready,publicationRevision:12});
+   await f.fx.advance(30000);
+   f.fx.power={...ready,publicationRevision:12};
+   await reply(f.fx.power);
    assert.equal(await f.lifecycle.assertTrainerPowerReady(f.lifecycle.getTrainerLifecycleEpoch(),8),8,
      'the shared confirmation reopens the same manual admission path');
    assert([...f.fx.timers.values()].some(t=>t.at===Math.max(catalogDueAt,f.fx.now)),

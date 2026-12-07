@@ -68,6 +68,7 @@ const bundle=await build({stdin:{resolveDir:root,loader:'ts',contents:`
  import {ref,computed,watchEffect} from 'vue';
  import {powerSourceMode,startForegroundPowerSourceRefresh} from './src/bridge/powerSource';
  import {startUiPowerReconciliation} from './src/bridge/uiLifecycle';
+ import {requestSharedPowerLifecycleReadyConfirmation} from './src/bridge/powerLifecycleState';
  import {topMonitorData,setTopMonitorData,readTopMonitor} from './src/bridge/topmon';
  type PowerSide='ac'|'dc';
  const onAcPower=ref(true);
@@ -82,6 +83,7 @@ const bundle=await build({stdin:{resolveDir:root,loader:'ts',contents:`
  window.__stop=startForegroundPowerSourceRefresh((mode)=>{${callback}});
  window.__start=()=>{window.__stop=startForegroundPowerSourceRefresh((mode)=>{${callback}})};
  window.__readMonitor=async()=>setTopMonitorData(await readTopMonitor());
+ window.__confirmPower=(beforeReadyRechecks?)=>new Promise(resolve=>requestSharedPowerLifecycleReadyConfirmation(state=>{beforeReadyRechecks?.();resolve(state)}));
  watchEffect(()=>{document.querySelector('#schedule').textContent=schedule.value;document.querySelector('#dedicated').textContent=dedicated.value;document.querySelector('#topmon').textContent=topMonitorData.value?.ac===undefined?'none':String(topMonitorData.value.ac)});
  window.__source=()=>powerSourceMode.value;
  window.__ready=true;
@@ -153,7 +155,36 @@ try{
  await page.evaluate(()=>{const f=window.__fixture;f.nativeMode='dc';f.hold=false;window.__release();});
  await side('dc');assert.equal(await reads(),beforeStaleScope+1);
  cases.push('A reply with the current IPC request ID cannot publish a previous suspend scope');
- await page.evaluate(()=>window.__fixture.unknown=true);const beforeUnknown=await reads();await sends(['window.maximized']);await page.waitForFunction(expected=>window.__fixture.reads===expected,beforeUnknown+1);await page.waitForTimeout(120);await side(null);assert.equal(await reads(),beforeUnknown+1);assert.equal(await page.evaluate(()=>window.__fixture.fallbacks),0);cases.push('Unknown=255 invalidates reliable AC/DC across both panels with one shared query; no guessed source, fallback poll or retry');
+ const beforeHeldFailure=await reads();
+ await page.evaluate(()=>{
+  const f=window.__fixture;f.fail=true;f.hold=true;
+  window.dispatchEvent(new Event('focus'));
+ });
+ await page.waitForFunction(()=>window.__fixture.held.length===1);
+ await side('dc');
+ await page.evaluate(()=>window.__confirmPower());
+ await page.evaluate(()=>window.__confirmPower());
+ assert.equal(await reads(),beforeHeldFailure+1,'confirmation must join the current read');
+ await page.evaluate(()=>{
+  const f=window.__fixture;f.fail=false;f.hold=false;f.nativeMode='ac';window.__release();
+ });
+ await page.waitForFunction(expected=>window.__fixture.reads===expected,beforeHeldFailure+2);
+ await side('ac');
+ cases.push('Ready confirmation during a refresh of known AC/DC backs up a subsequent transport failure');
+ const beforeQueuedFailure=await reads();
+ await page.evaluate(()=>window.__confirmPower(()=>{
+  const f=window.__fixture;f.fail=true;f.hold=true;
+  window.dispatchEvent(new Event('focus'));
+ }));
+ await page.waitForFunction(()=>window.__fixture.held.length===1);
+ assert.equal(await reads(),beforeQueuedFailure+1);
+ await page.evaluate(()=>{
+  const f=window.__fixture;f.fail=false;f.hold=false;f.nativeMode='dc';window.__release();
+ });
+ await page.waitForFunction(expected=>window.__fixture.reads===expected,beforeQueuedFailure+2);
+ await side('dc');
+ cases.push('Ready confirmation while a known-source refresh is queued repairs its failed first read');
+ await page.evaluate(()=>window.__fixture.unknown=true);const beforeUnknown=await reads();await page.evaluate(()=>window.dispatchEvent(new Event('focus')));await page.waitForFunction(expected=>window.__fixture.reads===expected,beforeUnknown+1);await page.waitForTimeout(120);await side(null);assert.equal(await reads(),beforeUnknown+1);assert.equal(await page.evaluate(()=>window.__fixture.fallbacks),0);cases.push('Unknown=255 invalidates reliable AC/DC across both panels with one shared query; without a Ready confirmation there is no guessed source, fallback poll or retry');
  await page.evaluate(()=>{window.__fixture.unknown=false;window.__fixture.fail=true;window.__fixture.failFallback=true});
  const beforeFailure=await reads();
  await page.evaluate(()=>window.dispatchEvent(new Event('focus')));

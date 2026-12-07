@@ -1,16 +1,31 @@
 <script setup lang="ts">
-import { computed, defineAsyncComponent, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref } from 'vue';
+import { computed, defineAsyncComponent, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref } from 'vue';
 import { on } from '@/bridge/ipc';
-import { onInputSettingsChanged, readSettingsSection, type InputSettingsSnapshot } from '@/bridge/settingsRepository';
+import { captureKeyFeedbackControlChange, captureKeyFeedbackPopupActivation, type KeyFeedbackScope } from '@/bridge/keyFeedback';
+import { getSettingsRecoveryState, onInputSettingsChanged, readSettingsSection, type InputSettingsSnapshot } from '@/bridge/settingsRepository';
 import { CONTROLLER_TRIGGER_OPTIONS, formatControllerShortcutInputs, readControllerShortcutRules } from '@/bridge/controllerShortcutRules';
+import { gamepadTargetInCurrentLayer, isControlAvailable } from '@/gamepad/controlScope';
+import { focusGamepadElement } from '@/gamepad/focus';
+import { isUiVisible } from '@/bridge/uiLifecycle';
 
 const ShortcutEditor = defineAsyncComponent(() => import('@/views/ControllerShortcutEditorView.vue').then(module => module.default));
 const props = defineProps<{ enabled: boolean }>();
 const rules = ref<ReturnType<typeof readControllerShortcutRules>>([]);
 const state = ref<'loading' | 'ready' | 'failed'>('loading');
+const reading = ref(false);
 const receipt = ref('');
 const editorOpen = ref(false);
-let active = false, epoch = 0, reading = false, dirty = false;
+let editorOrigin: KeyFeedbackScope | null = null;
+let editorEntry: HTMLButtonElement | null = null;
+function openEditor(event: MouseEvent) {
+  const target = event.currentTarget;
+  if (!active || !isUiVisible() || editorOpen.value || !(target instanceof HTMLButtonElement) ||
+      !isControlAvailable(target) || !gamepadTargetInCurrentLayer(target)) return;
+  editorEntry = target;
+  editorOrigin = captureKeyFeedbackPopupActivation(event);
+  editorOpen.value = true;
+}
+let active = false, epoch = 0, dirty = false;
 let unsubscribeInput: (() => void) | null = null;
 let unsubscribeReceipt: (() => void) | null = null;
 const mappedRules = computed(() => rules.value.filter(rule => rule.enabled && rule.inputs.length > 0));
@@ -29,23 +44,37 @@ const mappingText = computed(() => {
 function refreshMapping() {
   if (!active) return;
   dirty = true;
-  if (!reading) void readMapping();
+  if (!reading.value) void readMapping();
 }
-async function readMapping() {
-  if (!active || reading || !dirty) return;
+function retryMapping(event: MouseEvent) {
+  if (!active || !isUiVisible() || reading.value || state.value !== 'failed' || editorOpen.value) return;
+  const confirm = captureKeyFeedbackControlChange(event);
+  if (!confirm) return;
+  dirty = true;
+  void readMapping(() => confirm('DefaultOk'));
+}
+async function readMapping(confirm?: () => void) {
+  if (!active || reading.value || !dirty) return;
   const generation = epoch;
-  reading = true;
+  reading.value = true;
   dirty = false;
   try {
     const input = await readSettingsSection<InputSettingsSnapshot>('input');
     if (!active || generation !== epoch) return;
+    const recovery = getSettingsRecoveryState();
+    if (recovery.status !== 'ready' || !recovery.persisted) {
+      state.value = 'failed';
+      return;
+    }
     rules.value = readControllerShortcutRules(input.buttonMapping?.rules)
       .filter(rule => rule.actionId === 'input.frontendButton' && rule.params.button === 'steamQuickAccess');
+    // A queued settings change owns the next snapshot; it cannot inherit the retry cue.
+    if (!dirty && !editorOpen.value) confirm?.();
     state.value = 'ready';
   } catch {
     if (active && generation === epoch) state.value = 'failed';
   } finally {
-    reading = false;
+    reading.value = false;
     if (active && dirty) void readMapping();
   }
 }
@@ -65,9 +94,15 @@ function acceptReceipt(raw: unknown) {
   };
   receipt.value = value.ok ? '已发送 Steam 三点键指令' : `三点键未完成：${typeof value.reason === 'string' ? reasons[value.reason] || '请检查 Steam 和输入状态' : '请检查 Steam 和输入状态'}`;
 }
-function closeEditor() {
+function closeEditor(restoreFocus: boolean) {
+  const entry = editorEntry, generation = epoch;
+  editorEntry = editorOrigin = null;
   editorOpen.value = false;
   refreshMapping();
+  if (restoreFocus && entry) void nextTick(() => {
+    if (active && epoch === generation && isUiVisible() && !editorOpen.value && document.activeElement === document.body &&
+        isControlAvailable(entry) && gamepadTargetInCurrentLayer(entry)) focusGamepadElement(entry);
+  });
 }
 function start() {
   if (active) return;
@@ -84,6 +119,7 @@ function stop() {
   ++epoch;
   dirty = false;
   editorOpen.value = false;
+  editorEntry = editorOrigin = null;
   receipt.value = '';
   unsubscribeInput?.(); unsubscribeInput = null;
   unsubscribeReceipt?.(); unsubscribeReceipt = null;
@@ -101,12 +137,12 @@ onBeforeUnmount(stop);
     <div class="mapping-row">
       <span class="mapping-label">Steam 三点键</span>
       <span class="mapping-value" :class="{ mapped: state === 'ready' && mappedRules.length > 0 }" role="status" aria-live="polite">{{ mappingText }}</span>
-      <button v-if="state === 'failed'" type="button" class="mapping-button" data-gp-row="0" data-gp-col="3" @click="refreshMapping">重试</button>
-      <button type="button" class="mapping-button" data-gp-row="0" data-gp-col="4" @click="editorOpen = true">设置映射</button>
+      <button v-if="state === 'failed'" type="button" class="mapping-button" data-gp-row="0" data-gp-col="3" :disabled="reading" data-key-feedback-own-cue @click="retryMapping">重试</button>
+      <button type="button" class="mapping-button" data-gp-row="0" data-gp-col="4" data-key-feedback-own-cue @click="openEditor">设置映射</button>
     </div>
     <p class="mapping-hint">在“前端呼出按钮”中选择“Steam 三点键”，用于呼出大屏快捷菜单和插件入口。{{ props.enabled ? '' : '插件商店已关闭，按键映射仍保留。' }}</p>
     <p v-if="receipt" class="mapping-receipt" role="status" aria-live="polite">{{ receipt }}</p>
-    <ShortcutEditor v-if="editorOpen" @close="closeEditor" />
+    <ShortcutEditor v-if="editorOpen" :feedback-origin="editorOrigin" @close="closeEditor" />
   </div>
 </template>
 

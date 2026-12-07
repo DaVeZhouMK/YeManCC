@@ -28,7 +28,13 @@ onMounted(async () => {
   }
 });
 
-function onLibraryClosed() {
+function onLibraryClosed(event: Event) {
+  const startupError = (event as CustomEvent<{ startupError?: string }>).detail?.startupError;
+  if (startupError) {
+    status.value = '启动失败';
+    error.value = startupError;
+    return;
+  }
   status.value = `${CUSTOM_STEAM_LIBRARY_TITLE} 已返回，正在恢复主程序焦点`;
   void router.replace('/schedule');
 }

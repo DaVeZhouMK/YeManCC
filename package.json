@@ -1,7 +1,7 @@
 {
   "name": "yemancc",
   "private": true,
-  "version": "0.0.45",
+  "version": "0.0.46",
   "packageManager": "pnpm@11.16.0",
   "type": "module",
   "description": "YeManCC — 野蛮系统控制中心 (Vue3 + QiangQiang WebView2 shell)",
@@ -57,7 +57,7 @@
     "test:gamepad-presentation": "esbuild tools/gamepad_presentation_selftest.ts --bundle --platform=node --format=esm --outfile=../../Build/Validation/SelfTests/gamepad_presentation_selftest.mjs --alias:@=./src && node ../../Build/Validation/SelfTests/gamepad_presentation_selftest.mjs",
     "test:speedhack": "esbuild tools/speedhack_selftest.ts --bundle --platform=node --format=cjs --outfile=../../Build/Validation/SelfTests/speedhack_selftest.cjs --alias:@=./src && node ../../Build/Validation/SelfTests/speedhack_selftest.cjs",
     "test:power-resume": "node tools/ymcc_sim/global/sleep-fixtures/power-resume-entry.mjs",
-    "test:sleep-task": "esbuild tools/sleep_task_policy_selftest.ts --bundle --platform=node --format=cjs --outfile=../../Build/Validation/SelfTests/sleep_task_policy_selftest.cjs && node ../../Build/Validation/SelfTests/sleep_task_policy_selftest.cjs",
+    "test:sleep-task": "node -e \"eval(require('esbuild').buildSync({entryPoints:['tools/sleep_task_policy_selftest.ts'],bundle:true,platform:'node',format:'cjs',write:false}).outputFiles[0].text)\"",
     "test:sleep-non-user-wake": "python tools/sleep_non_user_wake_selftest.py",
     "test:sleep-wake-resume": "python tools/sleep_wake_resume_selftest.py",
     "test:t0-sleep-hang": "esbuild tools/t0_sleep_hang_recovery_selftest.ts --bundle --platform=node --format=cjs --outfile=../../Build/Validation/SelfTests/t0_sleep_hang_recovery_selftest.cjs && node ../../Build/Validation/SelfTests/t0_sleep_hang_recovery_selftest.cjs",

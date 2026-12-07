@@ -57,8 +57,8 @@
   outline-offset: -2px;
 }
 
-/* Paint inside the control so scroll containers cannot clip the fallback. */
-.BasicUI .gamepaddialog_Field.gpfocus:not(:focus) {
+/* Keep the selected setting edge inside the scroll clip during focus handoff. */
+.BasicUI .gamepaddialog_Field.gpfocus {
   outline: 2px solid rgba(255, 255, 255, 0.85);
   outline-offset: -2px;
 }
@@ -86,4 +86,4 @@
 /* YMCC file receipt: current option presence; no visual rule. */
 :root { --ymcc-file-07e34e96ff7b3743: 1; }
 /* YMCC content receipt: exact bundled file revision. */
-:root { --ymcc-content-2d1b1fdf989fd8fb: 1; }
+:root { --ymcc-content-9b7cf28bbbc5e67d: 1; }

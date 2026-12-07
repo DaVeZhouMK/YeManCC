@@ -23,7 +23,12 @@ export function verifyWebViewSourcePins(pins,{readHash=rel=>sha(path.join(REPO,r
  need(pins&&typeof pins==='object'&&!Array.isArray(pins)&&Object.keys(pins).length===WEBVIEW_INPUTS.length&&
   WEBVIEW_INPUTS.every(rel=>Object.hasOwn(pins,rel)&&typeof pins[rel]==='string'&&/^[a-f0-9]{64}$/.test(pins[rel])),
   'EXACT_WEBVIEW_COMPONENT_SOURCE_PINS_REQUIRED');
- for(const rel of WEBVIEW_INPUTS)need(readHash(rel)===pins[rel],'COMPONENT_SOURCE_CHANGED:'+rel);
+ const unreadable=[];
+ const changed=WEBVIEW_INPUTS.filter(rel=>{
+  try{return readHash(rel)!==pins[rel];}
+  catch(error){if(!['ENOENT','ENOTDIR','EACCES','EPERM','EISDIR'].includes(error?.code))throw error;unreadable.push(rel);return true;}
+ });
+ need(changed.length===0,'COMPONENT_SOURCE_CHANGED:'+changed.join(',')+(unreadable.length?';UNREADABLE:'+unreadable.join(','):''));
 }
 const verifyRepo=verifyWebViewSourcePins;
 function verifyRuntime(manifest){
@@ -88,10 +93,11 @@ export const ORIGINAL_CHECK_NAMES=Object.freeze([
  'all production native event hooks and owners released',
  'own explicit browser exits naturally before owned Job cleanup',
 ]);
-export function describeFailedBrowserExit(raw){
- const last=ORIGINAL_CHECK_NAMES.at(-1);
- if(raw?.status!=='FAIL'||raw.error!==last||raw.checks!==19||!Array.isArray(raw.cases)||raw.cases.length!==19||
-  !raw.cases.every((row,i)=>row?.name===ORIGINAL_CHECK_NAMES[i]&&row.passed===(i<18)))return null;
+export function describeFailedBrowserExit(raw,checkNames=ORIGINAL_CHECK_NAMES){
+ const last=checkNames.at(-1),count=checkNames.length;
+ if(raw?.status!=='FAIL'||raw.error!==last||raw.checks!==count||!Array.isArray(raw.cases)||raw.cases.length!==count||
+  !raw.cases.every((row,i)=>row?.name===checkNames[i]&&row.passed===(i<count-1)))return null;
+ if(raw.browserNaturalExitBeforeJobClose===true)return {status:'SAMPLES_INCOMPLETE_OR_INVALID'};
  const o=raw.browserExitObservation;
  if(!o||['afterFailedWait','beforeComUninitialize','afterComUninitialize'].every(phase=>!Object.hasOwn(o,phase)))return {status:'SAMPLES_NOT_RECORDED'};
  const phases=['afterFailedWait','beforeComUninitialize','afterComUninitialize'];
@@ -99,7 +105,7 @@ export function describeFailedBrowserExit(raw){
  const validInt=value=>Number.isSafeInteger(value)&&value>=0;
  const ticks=[o.releaseBeginTickMs,o.waitBeginTickMs,o.waitEndTickMs,...phases.map(phase=>o[phase]?.tickMs)];
  const invalid={status:'SAMPLES_INCOMPLETE_OR_INVALID'};
- if(!ticks.every((value,i)=>validInt(value)&&(!i||value>=ticks[i-1]))||!Array.isArray(ids)||!ids.length||ids.length!==o.boundBrowserCount||
+ if(!ticks.every((value,i)=>validInt(value)&&(!i||value>=ticks[i-1]))||o.waitEndTickMs-o.waitBeginTickMs<15000||!Array.isArray(ids)||!ids.length||ids.length!==o.boundBrowserCount||
   new Set(ids).size!==ids.length||!ids.every(pid=>validInt(pid)&&pid>0))return invalid;
  const snapshots=[];
  for(const phase of phases){
@@ -112,17 +118,25 @@ export function describeFailedBrowserExit(raw){
  return {status:'FAILED_WAIT_SAMPLES_RECORDED',waitElapsedMs:o.waitEndTickMs-o.waitBeginTickMs,snapshots};
 }
 export function readFailedBrowserExit(root){
- const file=path.join(root,'p','real-webview-result.json');
+ return readFailedBrowserExitFile(path.join(root,'p','real-webview-result.json'));
+}
+export function readFailedBrowserExitFile(file,checkNames){
  try{
   noReparse(file);const stat=fs.lstatSync(file);
   if(!stat.isFile()||stat.size<=0||stat.size>1024*1024)return null;
   const fd=fs.openSync(file,'r');let bytes;
   try{
-   const b=Buffer.allocUnsafe(stat.size+1),read=fs.readSync(fd,b,0,b.length,0);
-   if(read!==stat.size)return null;
-   bytes=b.subarray(0,read);
+   const b=Buffer.allocUnsafe(stat.size+1);
+   let offset=0;
+   while(offset<b.length){
+    const count=fs.readSync(fd,b,offset,b.length-offset,offset);
+    if(count===0)break;
+    offset+=count;
+   }
+   if(offset!==stat.size)return null;
+   bytes=b.subarray(0,offset);
   }finally{fs.closeSync(fd);}
-  const diagnostic=describeFailedBrowserExit(JSON.parse(bytes.toString('utf8')));
+  const diagnostic=describeFailedBrowserExit(JSON.parse(bytes.toString('utf8').replace(/^\uFEFF/,'')),checkNames);
   return diagnostic&&{...diagnostic,originalReceipt:{path:file,bytes:bytes.length,sha256:createHash('sha256').update(bytes).digest('hex')}};
  }catch{return null;}
 }

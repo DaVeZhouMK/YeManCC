@@ -34,7 +34,8 @@
     "openKeyboard": true,
     "returnDesktop": true,
     "mouseToggle": true,
-    "mouseBackend": "joyxoff",
+    "mouseMode": "auto",
+    "mouseBackend": "ymcc",
     "feedback": {
       "vibrationStrength": 70,
       "lighting": {

@@ -7,6 +7,10 @@ import {createHash} from 'node:crypto';
 import assert from 'node:assert/strict';
 const dataFile=new URL('./public_power_ownership.json',import.meta.url),expectedDataSha256='e118520857b7e75cce64834b170256ab0f27aee5487fa387a7f727fe3a7c7c04',hash=b=>createHash('sha256').update(b).digest('hex');
 const relativeFiles=Object.freeze(['native/input_host_shared_power.h','native/input_host_remote_power.h']);
+// The offer failure-stage labels leave the exact friend insertion unchanged.
+const remoteOfferDiagnostics={relative:relativeFiles[1],
+ beforeSha256:'bd165b089b4f26b1283cbab1be40a78e51e112408f490dc1007a8d6ddb8921da',
+ afterSha256:'a810792959ab66c8de8837a2563b2ae04f4fb70b395c415ad87ff33dab54a537'};
 function spec(){const bytes=fs.readFileSync(dataFile);assert.equal(hash(bytes),expectedDataSha256,'POWER_OWNER_OBSERVATION_DATA_CHANGED');const s=JSON.parse(bytes);assert.equal(s.kind,'EXACT_READ_ONLY_SHARED_INPUT_POWER_OWNER_OBSERVATION_V1');assert.equal(s.sourceApproval,false);assert.equal(s.runtimeAccepted,false);return s;}
 export function sharedInputOwnerObservationSources(){return [...relativeFiles];}
 export function observeSharedInputPowerOwners({fixture,headers,managedInputContract}={}){
@@ -15,7 +19,17 @@ export function observeSharedInputPowerOwners({fixture,headers,managedInputContr
  const anchor='int wmain(int argc,wchar_t**argv){try{';let text=fixture;const changes=[{before:anchor,after:s.addition+'\n'+anchor},s.branch,...(s.additionalBranches??[]),s.report];
  for(const [index,row]of changes.entries()){const count=row===s.report?2:1;assert.equal(text.split(row.before).length-1,count,'POWER_OWNER_ORIGINAL_FIXTURE_ANCHOR:'+index);text=text.split(row.before).join(row.after);}
  let inverse=text;for(const row of [...changes].reverse())inverse=inverse.split(row.after).join(row.before);assert.equal(inverse,fixture,'POWER_OWNER_FIXTURE_INVERSE');
- const generated=headers.map((row,index)=>{const rule=s.headers[index];assert.equal(row.relative,rule.relative);const bytes=Buffer.from(row.bytes);assert.equal(hash(bytes),rule.beforeSha256,'POWER_OWNER_HEADER_PREIMAGE:'+row.relative);const original=bytes.toString('utf8');assert.equal(original.split(rule.before).length,2);const changed=original.replace(rule.before,rule.after);assert.equal(changed.replace(rule.after,rule.before),original);assert.equal(hash(changed),rule.afterSha256,'POWER_OWNER_HEADER_OUTPUT:'+row.relative);return{relative:row.relative,bytes:Buffer.from(changed),originalSha256:rule.beforeSha256,generatedSha256:rule.afterSha256};});
+ const generated=headers.map((row,index)=>{
+  const base=s.headers[index];assert.equal(row.relative,base.relative);
+  const bytes=Buffer.from(row.bytes),originalSha256=hash(bytes);
+  const rule=base.relative===remoteOfferDiagnostics.relative&&originalSha256===remoteOfferDiagnostics.beforeSha256?
+   {...base,...remoteOfferDiagnostics}:base;
+  assert.equal(originalSha256,rule.beforeSha256,'POWER_OWNER_HEADER_PREIMAGE:'+row.relative);
+  const original=bytes.toString('utf8');assert.equal(original.split(rule.before).length,2);
+  const changed=original.replace(rule.before,rule.after);assert.equal(changed.replace(rule.after,rule.before),original);
+  assert.equal(hash(changed),rule.afterSha256,'POWER_OWNER_HEADER_OUTPUT:'+row.relative);
+  return{relative:row.relative,bytes:Buffer.from(changed),originalSha256,generatedSha256:rule.afterSha256};
+ });
  return {fixture:text,headers:generated,receipt:{kind:s.kind,dataSha256:expectedDataSha256,fixtureBeforeSha256:hash(fixture),fixtureAfterSha256:hash(text),headers:generated.map(({bytes,...row})=>row),inverseExact:true,originalBusinessChecksChanged:false,productApiOrStateChanged:false,resourceReturnGranted:false}};
 }
 // Called by the original generator after the exact source copy. Original

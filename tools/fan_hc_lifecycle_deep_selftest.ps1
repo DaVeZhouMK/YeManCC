@@ -192,11 +192,11 @@ Require-Contains 'YeMan resuspend benign skip' $hostText 'the next SystemReady r
 
 # 3. Native and renderer boundaries: native is the sole F4 sender; renderer
 #    observes suspend and participates only in the tagged F5 resume transaction.
-Require-Contains 'native power callback safety' $nativeText 'fanHostScheduleEmergencySuspend("suspend-confirmed", currentPowerGeneration())'
-Require-Contains 'native power callback safety' $nativeText 'fanHostScheduleEmergencySuspend("suspend-broadcast", generation)'
-Require-Contains 'native power callback safety' $nativeText 'fanHostScheduleEmergencySuspend("kernel-power-506", generation)'
+Require-Contains 'native power callback safety' $nativeText 'fanHostScheduleEmergencySuspend("suspend-confirmed", currentPowerGeneration(),powerReceipt.fileTime100ns)'
+Require-Contains 'native power callback safety' $nativeText 'fanHostScheduleEmergencySuspend("suspend-broadcast", generation,powerReceipt.fileTime100ns)'
+Require-Contains 'native power callback safety' $nativeText 'fanHostScheduleEmergencySuspend("kernel-power-506", generation, eventFileTime)'
 # Whitespace is irrelevant to the capture contract; reason is owned by value.
-Require-Contains 'native detached worker' ([regex]::Replace($nativeText, '\s+', '')) 'std::thread([reasonText=std::string(reason?reason:"unknown"),generation]'
+Require-Contains 'native detached worker' ([regex]::Replace($nativeText, '\s+', '')) 'std::thread([reasonText=std::string(reason?reason:"unknown"),generation,resumeUnstarted]'
 Require-Contains 'native detached worker' $nativeText '}).detach();'
 Require-Contains 'native resume generation gate' $nativeText 'g_resumeReadyGeneration'
 Require-Contains 'native resume generation gate' $nativeText 'PowerLifecycle::Resuming'
@@ -242,9 +242,9 @@ Require-Contains 'frontend resume lifecycle' $frontendText "async resume(): Prom
 Require-Contains 'frontend resume lifecycle' $frontendText '() => this.replayResumeCurve(generation, intentRevision)'
 Require-Contains 'frontend resume lifecycle' $frontendText 'this.applyMutation(this.desiredCurve as readonly FanNode[], intentRevision)'
 $resumeReplay = Slice $frontendText 'private async replayResumeCurve(generation: number, intentRevision: number): Promise<void>' 'async close(): Promise<void>'
-$resumeRead = $resumeReplay.Substring($resumeReplay.IndexOf('try { remote = await this.adapter.getState(); }', [StringComparison]::Ordinal))
+$resumeRead = $resumeReplay.Substring($resumeReplay.IndexOf("try { remote = await this.adapter.getState(undefined, 'resume-readback'); }", [StringComparison]::Ordinal))
 Require-Order 'frontend resume read/refusal/currentness' $resumeRead @(
-  'try { remote = await this.adapter.getState(); }',
+  "try { remote = await this.adapter.getState(undefined, 'resume-readback'); }",
   'if (isTerminalFanControlRefusal(error))',
   'this.parkTerminalControlRefusal(intentRevision, generation, readProcess, readEpoch, error);',
   'throw error;',

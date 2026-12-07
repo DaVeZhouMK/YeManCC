@@ -426,6 +426,7 @@ const performanceOwnershipInputs = [
 
 
 const performanceEntryParityInputs = [...performanceOwnershipInputs,
+  'tools/fixtures/performance_entry_evidence.mjs',
 
 
   'decky-plugin/src/index.tsx', 'decky-plugin/src/PerformanceControls.tsx',
@@ -447,7 +448,7 @@ const performanceEntryParityInputs = [...performanceOwnershipInputs,
   'src/bridge/virtualTargetPolicy.ts', 'src/components/ContinuousPerformancePanel.vue',
 
 
-  'src/components/GameCustomProfilePanel.vue', 'src/views/PerformanceScheduleView.vue',
+  'src/components/GameCustomProfilePanel.vue', 'src/components/GameQuickActions.vue', 'src/views/PerformanceScheduleView.vue',
 
 
 ];
@@ -1252,6 +1253,7 @@ export function getAdapters(_repoRoot, {identityOnly=false,selectedIds}={}) {
         "src/bridge/performanceSchedule.ts",
         "src/bridge/frameRateLimits.ts",
         "tools/continuous_performance_selftest.mjs",
+        "tools/fixtures/performance_entry_evidence.mjs",
         "tools/boot_modes_fixture/performancePreferences.mjs",
         "tools/boot_modes_fixture/performanceResident.mjs",
         "tools/continuous_float_runtime_selftest.mjs",
@@ -2414,16 +2416,16 @@ export function getAdapters(_repoRoot, {identityOnly=false,selectedIds}={}) {
       "tools/gyro_simulation_presentation_selftest.ts", ["package.json", "src/gyroSimulation/model.ts", "src/gyroSimulation/motorcycle.ts", "src/gyroSimulation/renderer.ts", "tsconfig.json"]),
 
 
-    make("gyro.game-haptics", "gyro", "Original game haptics memory-port pulses, stop and late-reply neutrality", "typescript",
+    make("gyro.game-haptics", "gyro", "Game haptics finite pulses, power admission and late replies", "typescript",
 
 
-      "tools/gyro_game_haptics_selftest.ts", ["package.json", "src/bridge/ipc.ts", "src/gyroSimulation/haptics.ts", "tsconfig.json"], {
+      "tools/gyro_game_haptics_selftest.ts", ["package.json", "src/bridge/ipc.ts", "src/bridge/powerLifecycleState.ts", "src/gyroSimulation/haptics.ts", "tsconfig.json"], {
 
 
-        completionContract: {schemaVersion:1,rules:[{line:'Game haptics selftest: 8/8 passed'}]},
+        completionContract: {schemaVersion:1,rules:[{line:'Game haptics selftest: 10/10 passed'}]},
 
 
-        boundary: 'Original eight GameHaptics producer cases with injected memory ports only. Does not prove GyroSimulationWindow SFC exit or downstream physical neutrality; no device, App/Host/Steam or OS sleep.',
+        boundary: 'Ten GameHaptics cases using injected native, browser actuator and power ports. Does not prove GyroSimulationWindow SFC exit or downstream physical neutrality; no device, App/Host/Steam or OS sleep.',
 
 
       }),

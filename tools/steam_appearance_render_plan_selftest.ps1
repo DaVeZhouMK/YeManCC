@@ -46,6 +46,13 @@ if($Case -eq 'IndexFreshness'){
  }
  [IO.File]::Copy($original,$owned,$true)
  Assert ([object]::ReferenceEquals($first,(Get-AppearanceContentIndex))) 'Rejected paths do not replace the valid index'
+ [IO.File]::WriteAllText($owned,$raw,[Text.UnicodeEncoding]::new($false,$true))
+ $unicode=Get-AppearanceContentIndex
+ Assert (![object]::ReferenceEquals($first,$unicode) -and $unicode.Count -eq $first.Count -and $unicode[$validPath] -ceq $first[$validPath]) 'BOM decoding preserves the index but hashes the actual bytes'
+ [IO.File]::WriteAllBytes($owned,[byte[]]::new(131073))
+ Assert (Reject { Get-AppearanceContentIndex }) 'Oversized index remains rejected'
+ [IO.File]::Copy($original,$owned,$true)
+ Assert ((Get-AppearanceContentIndex)[$validPath] -ceq $first[$validPath]) 'Valid index recovers after an oversized read'
  Assert ($null -eq (Get-AppearanceFileReceipt 'Round' 'shared.css' -ValidateOnly)) 'Path-only validation does not emit an unused receipt'
  Assert ((Get-AppearanceFileReceipt 'Round' 'shared.css') -ceq '--ymcc-file-f2a3b738282d5024') 'The plan still gets the exact file receipt'
  [pscustomobject]@{ok=$true;passed=$cases.Count;cases=@($cases);selectedCase=$Case;realSteamOperations=0;realCssOperations=0}|ConvertTo-Json -Depth 6|Set-Content -LiteralPath (Join-Path $Out 'result.json') -Encoding UTF8

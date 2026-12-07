@@ -133,13 +133,25 @@ inline void validateBootModeInputStartup(const nlohmann::json& modes) {
         return value.at(key);
     };
     if (modes.contains("bootEnabled") && !modes.at("bootEnabled").is_boolean()) reject();
-    const auto selected = modes.value("boot", json("global"));
-    if (selected != "global" && selected != "xbox" && selected != "steam" && selected != "xbox-steam") reject();
-    if (modes.contains("revision")) {
-        const auto& revision = modes.at("revision");
+    for (const auto* field : {"boot", "current"}) {
+        const auto id = modes.value(field, json("global"));
+        if (id != "global" && id != "xbox" && id != "steam" && id != "xbox-steam") reject();
+    }
+    const auto checkedRevision = [&](const json& revision) {
         if (!revision.is_number()) reject();
         const double value = revision.get<double>();
         if (!std::isfinite(value) || value < 0 || std::floor(value) != value || value > 9007199254740991.0) reject();
+        return value;
+    };
+    const auto revision = checkedRevision(modes.value("revision", json(0)));
+    // Preparation may describe an older revision after a template save, but
+    // it must still identify the selected mode and enable state.
+    if (modes.contains("preparation")) {
+        const auto& preparation = modes.at("preparation");
+        if (!preparation.is_object() || preparation.value("schema", json(nullptr)) != 1 ||
+            !modes.contains("boot") || preparation.value("mode", json(nullptr)) != modes.at("boot") ||
+            preparation.value("enabled", json(nullptr)) != modes.value("bootEnabled", json(true)) ||
+            checkedRevision(preparation.value("revision", json(nullptr))) > revision) reject();
     }
     const auto validate = [&](const json& snapshot) {
         const auto input = objectAt(snapshot, "input");
@@ -158,24 +170,19 @@ inline void validateBootModeInputStartup(const nlohmann::json& modes) {
     const auto scenes = objectAt(modes, "scenes");
     for (const auto* id : {"xbox", "steam", "xbox-steam"}) validate(objectAt(objectAt(scenes, id), "overrides"));
 }
-inline nlohmann::json bootModeInputStartupPreferences(const nlohmann::json& modes,
-                                                      const nlohmann::json& fallback) {
+inline nlohmann::json bootModeInputStartupPreferences(const nlohmann::json& modes) {
     using nlohmann::json;
     validateBootModeInputStartup(modes);
     if (!modes.is_object() || modes.value("schema", json(nullptr)) != 1)
-        return normalizeInputStartupPreferences(fallback);
+        return normalizeInputStartupPreferences(json::object());
     const auto objectAt = [](const json& value, const char* key) -> json {
         const auto it = value.is_object() ? value.find(key) : value.end();
         return it != value.end() && it->is_object() ? *it : json::object();
     };
     const auto global = objectAt(modes, "global");
-    // Missing old module fields inherit the explicit saved startup preference;
-    // explicit global/scene OFF still replaces these defaults. Validating the
-    // document above continues to reject corrupt, rather than absent, fields.
-    const auto startup = normalizeInputStartupPreferences(fallback);
-    auto input = json{{"persona", startup.at("virtualGamepadPersona")}};
-    auto motion = json{{"enabled", startup.at("gyroPreset") != "off"},
-                       {"preset", startup.at("gyroPreset")}};
+    // Missing intent defaults to physical input, never a previous mode's mirror.
+    auto input = json{{"persona", "disabled"}};
+    auto motion = json{{"enabled", false}};
     input.update(objectAt(global, "input"), true);
     motion.update(objectAt(objectAt(global, "gyro"), "motion"), true);
     const auto selected = modes.value("bootEnabled", json(nullptr)) == false ? json("global") : modes.value("boot", json(nullptr));
@@ -236,7 +243,7 @@ inline nlohmann::json initializeBootModeInputStartup(nlohmann::json document,
     if (!extensions.is_object()) extensions = json::object();
     const auto modes = extensions.value("bootModes", json::object());
     const bool configured = modes.is_object() && modes.value("schema", json(nullptr)) == 1;
-    const auto preferences = bootModeInputStartupPreferences(modes, startup);
+    const auto preferences = bootModeInputStartupPreferences(modes);
     const bool reconciled = normalizeInputStartupPreferences(startup) != preferences;
     if (configured) {
         startup.update(preferences);
@@ -272,7 +279,7 @@ inline nlohmann::json initializeBootModeInputStartup(nlohmann::json document,
             const auto selected = configured ? modes.value("boot", json(nullptr)) : json(nullptr);
             const bool validMode = selected == "global" || selected == "xbox" || selected == "steam" || selected == "xbox-steam";
             *decision = {{"schema", 1}, {"configured", configured},
-                {"source", configured ? "four-mode-startup" : "legacy-startupDesired"},
+                {"source", configured ? "four-mode-startup" : "physical-default"},
                 {"selectedMode", validMode ? selected : json(nullptr)},
                 {"effectiveMode", configured && modes.value("bootEnabled", json(true)) != false && validMode ? selected : json("global")},
                 {"bootEnabled", configured && (!modes.contains("bootEnabled") || modes.at("bootEnabled").is_boolean()) ? modes.value("bootEnabled", json(true)) : json(nullptr)},
@@ -287,7 +294,7 @@ inline nlohmann::json initializeBootModeInputStartup(nlohmann::json document,
                 {"scope", "settings-decision-only;not-host-start-or-game-consumption-proof"}};
         } catch (...) { /* Optional evidence must never change startup behavior. */ }
     }
-    auto next = initializeInputStartup(input, startup, session, !preserve);
+    auto next = initializeInputStartup(input, preferences, session, !preserve);
     if (!boot.empty()) next["startupAppliedBoot"] = boot;
     // Unknown observations must not make a previous boot's result look current.
     next["startupObservedBoot"] = boot.empty() ? json(nullptr) : json(boot);

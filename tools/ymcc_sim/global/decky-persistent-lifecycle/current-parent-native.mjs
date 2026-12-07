@@ -23,10 +23,15 @@ const write=(file,value)=>{fs.mkdirSync(path.dirname(file),{recursive:true});fs.
 const pin=file=>({path:path.resolve(file),sha256:sha(file)});
 const nativeReadyId='native.committed-ready-executes-original-rebind-consumer';
 const nativeStopFallbackId='native.job-stop-failure-falls-back-to-owned-job-close';
+const nativeOffId='native.explicit-off-and-fatal-off-veto-late-wakes';
+const nativeLateExitId='native.late-actual-recovery-callback-after-exit';
+const nativeExitPair='native.exit-off-and-late-callback-pair';
+const nativeLifecycleBatch='native.exit-and-ready-batch';
+const nativeCrashBudgetId='native.crash-budget-cannot-renew-on-recovery-or-unknown';
 const consumerReadyId='consumer.sleep-rejects-write-and-automatically-publishes-current-ready';
 const directed=args.includes('--native-case');
 const nativeId=directed?get('--native-case'):null;
-const needsReadyConsumer=nativeId===nativeReadyId;
+const needsReadyConsumer=nativeId===nativeReadyId||nativeId===nativeLifecycleBatch;
 const consumerDirected=args.includes('--consumer-case');
 const nativeFlags=['--evidence-dir','--workspace-dir'];
 const consumerFlags=['--consumer-native','--consumer-native-sha256','--consumer-output'];
@@ -38,7 +43,7 @@ if(consume){
  if(consumerDirected)assert.equal(get('--consumer-case'),consumerReadyId,'CONSUMER_CASE_UNKNOWN');
 }else{
  exactFlags(directed?[...nativeFlags,'--native-case']:nativeFlags);
- if(directed)assert([nativeReadyId,nativeStopFallbackId].includes(nativeId),'NATIVE_CASE_UNKNOWN');
+ if(directed)assert([nativeReadyId,nativeStopFallbackId,nativeOffId,nativeLateExitId,nativeCrashBudgetId,nativeExitPair,nativeLifecycleBatch].includes(nativeId),'NATIVE_CASE_UNKNOWN');
 }
 if(consume){
  const native=checkedNative(get('--consumer-native'),get('--consumer-native-sha256'));
@@ -108,6 +113,16 @@ if(consume){
   if(!directed){
   const originalDir=path.join(work,'o');
   const originalRun=run('original-typed',process.execPath,[path.join(repo,'tools/decky_binding_runtime_selftest.mjs'),originalDir],{timeout:135000});
+  if(originalRun.exitCode!==0){
+   const resultFile=path.join(originalDir,'RESULT.json');
+   if(fs.existsSync(resultFile)){
+    try{
+     const result=read(resultFile);
+     report.originalFailureObservation={receipt:pin(resultFile),compilerExit:result.compilerExit,runExit:result.runExit,
+      changedOriginalInputs:result.changedOriginalInputs,changedKnownSdkInputs:result.changedKnownSdkInputs};
+    }catch(error){report.originalFailureObservation={receiptReadError:String(error)};}
+   }
+  }
   assert.equal(originalRun.exitCode,0,'ORIGINAL_TYPED_PRODUCER_FAILED_SEE_ORIGINAL_TYPED_PROCESS_AND_STDERR');
   const raw=read(path.join(originalDir,'typed-runtime-result.json')),originalResult=read(path.join(originalDir,'RESULT.json'));
   report.originalSummary=validateOriginalResult(raw,originalResult);assert.equal(report.originalSummary.completeCurrentProducer,true,'ORIGINAL_FULL_PRODUCER_REQUIRED');report.originalProducerCoverage={...report.originalSummary,selection:null,execution:'complete-current-producer-once',aggregation:'six-original-observations-only'};assert.equal(originalRun.exitCode,raw.passed?0:1);
@@ -165,11 +180,13 @@ if(consume){
   const nativeRun=run('current-native',image,[path.join(nativeDir,'f'),...(directed?[nativeId]:[])],{timeout:45000,cwd:nativeDir,env});
   assert([0,1].includes(nativeRun.exitCode),'CURRENT_NATIVE_NONTERMINAL_EXIT:'+nativeRun.exitCode+'; original process/fault/progress receipts retained; no result inferred');
   const current=read(path.join(nativeDir,'native-result.json'));assert.equal(current.schema,'ymcc.current-decky-parent-native.v1');assert.equal(current.productCallbackMode,'typed-only; legacy macro absent');assert.equal(nativeRun.exitCode,current.passed?0:1);
-  const currentIds=['native.exit-clears-owned-process-job-worker-event','native.explicit-off-and-fatal-off-veto-late-wakes','native.late-actual-recovery-callback-after-exit',nativeReadyId,nativeStopFallbackId,'native.crash-budget-cannot-renew-on-recovery-or-unknown'];assert.deepEqual(current.cases.map(r=>r.id),directed?[nativeId]:currentIds,'CURRENT_CASE_MEMBERSHIP_CHANGED');
+  const currentIds=['native.exit-clears-owned-process-job-worker-event',nativeOffId,nativeLateExitId,nativeReadyId,nativeStopFallbackId,nativeCrashBudgetId];
+  const expectedIds=nativeId===nativeLifecycleBatch?[nativeOffId,nativeLateExitId,nativeReadyId]:nativeId===nativeExitPair?[nativeOffId,nativeLateExitId]:directed?[nativeId]:currentIds;
+  assert.deepEqual(current.cases.map(r=>r.id),expectedIds,'CURRENT_CASE_MEMBERSHIP_CHANGED');
   assert.equal(current.remainingTrackedJobHandles,0,'CURRENT_OWNED_JOB_HANDLE_LEDGER_NOT_EMPTY');assert.equal(current.resourceLedgerOverflow,false,'CURRENT_RESOURCE_LEDGER_OVERFLOW');
   report.currentProducer={raw:pin(path.join(nativeDir,'native-result.json')),exe:pin(image),cef:pin(cef)};report.cases.push(...current.cases.map(row=>({...row,evidence:report.currentProducer.raw})));
   if(!directed||(needsReadyConsumer&&current.passed)){
-  const combined={schemaVersion:1,passed:(directed||typedPassed)&&current.passed,cases:report.cases};const combinedFile=path.join(out,'native-result.json');write(combinedFile,combined);
+  const combined={schemaVersion:1,passed:(directed||typedPassed)&&current.passed,cases:directed?report.cases.filter(row=>row.id===nativeReadyId):report.cases};const combinedFile=path.join(out,'native-result.json');write(combinedFile,combined);
   const consumerFile=path.join(out,'consumer-result.json');const consumerRun=run('current-consumer',process.execPath,[path.join(repo,moduleRel,'current-parent-native.mjs'),'--consumer-native',combinedFile,'--consumer-native-sha256',sha(combinedFile),'--consumer-output',consumerFile,...(directed?['--consumer-case',consumerReadyId]:[])],{timeout:45000,cwd:repo});
   const consumer=read(consumerFile);assert.equal(consumerRun.exitCode,consumer.passed?0:1);assert.equal(consumer.productionHostExecuted,true);assert.equal(consumer.productionRelayExecuted,true);assert.equal(consumer.productionClientExecuted,true);report.cases.push(...consumer.cases.map(row=>({...row,evidence:pin(consumerFile)})));
   if(directed){

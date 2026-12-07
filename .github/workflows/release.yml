@@ -176,10 +176,16 @@ jobs:
           $repo = '${{ github.repository }}'
           $manifestPath = Join-Path $env:RUNNER_TEMP 'version.json'
           $generated = (Get-Content -LiteralPath $manifestPath -Raw -Encoding UTF8).TrimStart([char]0xFEFF) | ConvertFrom-Json
-          $current = gh api "repos/$repo/contents/version.json?ref=main" | ConvertFrom-Json
+          $before = gh api "repos/$repo/branches/main" | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0 -or !$before.commit.sha) { throw 'Cannot pin main before advertising.' }
+          $current = gh api "repos/$repo/contents/version.json?ref=$($before.commit.sha)" | ConvertFrom-Json
           if ($LASTEXITCODE -ne 0 -or -not $current.sha) { throw 'Cannot read current main manifest identity.' }
           $currentText = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String(($current.content -replace '\s', ''))).TrimStart([char]0xFEFF)
           $currentJson = $currentText | ConvertFrom-Json
+          $mainPackage = gh api "repos/$repo/contents/package.json?ref=$($before.commit.sha)" | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0 -or $mainPackage.encoding -cne 'base64') { throw 'Cannot read main package.json before advertising.' }
+          $packageJson = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String(($mainPackage.content -replace '\s',''))).TrimStart([char]0xFEFF) | ConvertFrom-Json
+          if ($packageJson.version -cne $generated.version -or $currentJson.version -cne $generated.version) { throw 'Mainline quick-export version changed; do not advertise this release.' }
           if ([version]$generated.version -lt [version]$currentJson.version) {
             throw "Refusing to replace main/version.json $($currentJson.version) with older $($generated.version)"
           }
@@ -192,6 +198,22 @@ jobs:
           } | ConvertTo-Json -Compress
           $result = $payload | gh api --method PUT "repos/$repo/contents/version.json" --input - | ConvertFrom-Json
           if ($LASTEXITCODE -ne 0 -or -not $result.commit.sha) { throw 'Failed to commit generated version manifest through GitHub API' }
+          $branch = gh api "repos/$repo/branches/main" | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0 -or !$branch.commit.sha) { throw 'Cannot pin main version readback.' }
+          foreach ($name in 'version.json','package.json') {
+            $file = gh api "repos/$repo/contents/${name}?ref=$($branch.commit.sha)" | ConvertFrom-Json
+            if ($LASTEXITCODE -ne 0 -or $file.encoding -cne 'base64') { throw "Cannot read $name at the pinned main commit." }
+            $text = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String(($file.content -replace '\s',''))).TrimStart([char]0xFEFF)
+            if (($text | ConvertFrom-Json).version -cne $generated.version -or ($name -eq 'version.json' -and ($file.content -replace '\s','') -cne $content)) {
+              throw "Main version readback failed: $name. Do not advance the quick export baseline."
+            }
+          }
+          [ordered]@{
+            version = [string]$generated.version
+            mainCommit = [string]$branch.commit.sha
+            manifestSha256 = (Get-FileHash -LiteralPath $manifestPath -Algorithm SHA256).Hash.ToLowerInvariant()
+            zipSha256 = ([string]$generated.sha256).ToLowerInvariant()
+          } | ConvertTo-Json | Set-Content -Encoding utf8 -LiteralPath (Join-Path $env:RUNNER_TEMP 'published-main-version-readback.json')
           Write-Output "version manifest committed: $($result.commit.sha)"
 
       - name: Preserve release provenance and checksums
@@ -204,5 +226,6 @@ jobs:
             ${{ runner.temp }}/release-runner-compatibility.json
             ${{ runner.temp }}/release-preflight-*.json
             ${{ runner.temp }}/version.json
+            ${{ runner.temp }}/published-main-version-readback.json
             ${{ env.YEMAN_WORKSPACE_ROOT }}/Release/Packages/SHA256SUMS.txt
           if-no-files-found: warn

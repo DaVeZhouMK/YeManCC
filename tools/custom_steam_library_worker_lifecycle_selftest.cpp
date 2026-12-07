@@ -761,12 +761,97 @@ int wmain(int argc,wchar_t** argv){try{
                 json observation=json::object();
                 check(!ymcc::media::downloads::identityNetworkUnavailable(out,toUtf8(exe.wstring()),&observation)&&
                     observation.value("steamLookupStage",std::string{})==expected,"Real producer and consumer diagnostics disagree");
+                const bool freshNoCandidates=expected=="no-parsed-candidate"||expected=="no-verification-candidate";
+                check(failure.value("steamFreshSearchNoVerificationCandidates",false)==freshNoCandidates&&
+                      observation.value("steamFreshSearchNoVerificationCandidates",false)==freshNoCandidates,
+                      "Fresh search evidence must exclude attempted verification and ambiguous results");
+                if(freshNoCandidates){
+                    auto cachedRounds=receipt.at("steam");
+                    for(auto& round:cachedRounds)if(round.contains("queries"))
+                        for(auto& query:round["queries"])for(auto& endpoint:query["endpoints"])
+                            endpoint["networkAttempts"]=json::array({{{"stage","steam-search-cache"},{"cacheHit",true},{"ok",true},{"identityAuthority",false}}});
+                    check(!describeResolutionFailure(cachedRounds,json::array(),false).contains("steamFreshSearchNoVerificationCandidates"),
+                          "Cached lookup granted fresh search evidence");
+                }
+                if(expected=="no-verification-candidate") {
+                    const json fresh={{"stage","steam-search-cache"},{"cacheHit",true},{"ok",true},{"identityAuthority",false}};
+                    auto stale=fresh;stale["stage"]="steam-search-stale-fallback";stale["stale"]=true;
+                    auto invalid=fresh;invalid["identityAuthority"]=true;
+                    const auto caches=json::array({fresh,stale,invalid});
+                    auto summary=describeResolutionFailure(caches,json::array(),false);
+                    check(summary.at("steamSearchCacheHits")==1&&summary.at("steamSearchStaleHits")==1&&
+                          summary.at("successfulResponses")==0&&summary.at("kind")=="unrecognized",
+                          "Search cache was counted as HTTP evidence or failed authority checks");
+                    auto mixed=caches;mixed.push_back({{"attempt",1},{"freshSession",true},{"status",429}});
+                    summary=describeResolutionFailure(mixed,json::array(),false);
+                    check(summary.at("kind")=="network-unavailable"&&summary.at("steamSearchStaleHits")==1,
+                          "Stale candidates suppressed retryable HTTP failure");
+                    auto transportReceipt=receipt;transportReceipt["failure"]=summary;
+                    const auto transportOut=out/L"cache-diagnostic-control";
+                    writeJsonAtomic(transportOut/L"rounds-failed.json",transportReceipt);
+                    observation=json::object();
+                    check(ymcc::media::downloads::identityNetworkUnavailable(transportOut,toUtf8(exe.wstring()),&observation)&&
+                          observation.at("steamSearchCacheHits")==1&&observation.at("steamSearchStaleHits")==1,
+                          "Matching helper receipt dropped separate cache counts");
+                }
             }
+        });
+    }
+    for(const bool malformed:{false,true}) test(malformed?"identity-lookup-stage-fallback-wrong-envelope":"identity-lookup-stage-fallback-valid-empty",[&](const auto&){
+        unsigned fallbacks=0;
+        artworkTestTransport=[&](const auto&,const auto&,const auto& url,const auto&){
+            const json html={{"success",1},{"total_count",0},{"results_html",""}};
+            if(url.find("search/results")!=std::string::npos)return payload(html);
+            check(url.find("storesearch")!=std::string::npos,"Unexpected provider call");
+            if(url.ends_with("&cc=us")){++fallbacks;if(malformed)return payload(html);}
+            return payload({{"items",json::array()}});
+        };
+        json rounds=json::array();
+        const auto result=resolveSteamGame({{1,"manual-name","Test Game",{}}},{"Test Game"},rounds);
+        const auto failure=describeResolutionFailure(rounds,json::array(),false);
+        check(!result&&fallbacks>0,"Alternate StoreSearch endpoint not exercised");
+        check(failure.at("kind")== (malformed?"network-unavailable":"unrecognized"),"Wrong envelope and real no-result must settle differently");
+        check(failure.at("retryWhenNetworkReturns")==malformed,"Wrong retry outcome for alternate StoreSearch");
+        check(failure.value("steamFreshSearchNoVerificationCandidates",false)==!malformed,"Wrong envelope granted fresh search evidence");
+    });
+    for (const int scenario : {0, 1, 2}) {
+        test(scenario==0?"identity-lookup-stage-console-unrelated-title":scenario==1?
+            "identity-lookup-stage-console-exact-steam-game":"identity-lookup-stage-console-mismatched-details",[&](const auto&){
+            namespace console = custom_steam_library::console_video;
+            const std::string title(console::totk.title);
+            unsigned details=0;
+            artworkTestTransport=[&](const auto&,const auto&,const auto& url,const auto&){
+                if(url.find("search/results")!=std::string::npos)return payload({{"success",1},{"total_count",0},{"results_html",""}});
+                if(url.find("storesearch")!=std::string::npos)return payload({{"items",json::array({
+                    {{"id",620},{"name",scenario==0?"Tears of the Lost Kingdom":title}}})}});
+                check(url.find("/api/appdetails")!=std::string::npos,"unexpected provider call");
+                ++details;
+                return payload(record(620,620,"game",scenario==2?"Tears of the Lost Kingdom":title));
+            };
+            json rounds=json::array();
+            const auto match=resolveSteamGame({{1,"console-library-title",title,{}}},{title},rounds,&console::totk);
+            check((details>0)==(scenario!=0),"unrelated search result reached AppDetails or exact title did not");
+            check((match&&match->confident&&match->appId==620)==(scenario==1),"only same-title official game may resolve");
+            check(completedSteamSearchWithoutVerificationCandidates(rounds)==(scenario==0),"mismatched AppDetails was mistaken for conclusive search absence");
         });
     }
     auto searchCache=[](const std::string& url){return g_workerDataRoot/L"cache"/L"steam-search"/toWide(sha256(std::vector<unsigned char>(url.begin(),url.end()))+".json");};
     const auto candidates=json{{"items",json::array({{{"id",620},{"name","Portal 2"},{"type","app"}}})}};
     auto seedSearch=[&](const std::string& url,const json& data,uint64_t age){const auto at=unixTimeMs()-age;writeJsonAtomic(searchCache(url),{{"schemaVersion",1},{"url",url},{"fetchedAt",at},{"data",data}});return at;};
+    test("identity-lookup-stage-refresh-warm-cache",[&](const auto&){
+        const std::string url="https://store.steampowered.com/api/storesearch/?term=Test%20Game&l=english&cc=US";
+        const json empty={{"items",json::array()}};
+        seedSearch(url,candidates,1000);
+        unsigned calls=0;bool limited=false;
+        artworkTestTransport=[&](const auto&,const auto&,const auto&,const auto&){++calls;return limited?HttpResponse{429}:payload(empty);};
+        json attempts=json::array();
+        check(steamCandidateSearchJson(url,&attempts)==candidates&&calls==0,"ordinary lookup lost warm cache");
+        struct Reset{~Reset(){g_refreshSteamSearchInventory=false;}} reset;
+        g_refreshSteamSearchInventory=true;attempts=json::array();
+        check(steamCandidateSearchJson(url,&attempts)==empty&&calls==1,"scoped refresh did not fetch current inventory");
+        seedSearch(url,candidates,1000);limited=true;attempts=json::array();
+        check(steamCandidateSearchJson(url,&attempts)==candidates&&calls==2&&networkVerificationPending(attempts),"scoped refresh bypassed backoff or misreported stale data");
+    });
     test("weak-mixed-search-success-and-verification-timeout-remains-retryable",[](const auto& p){const auto log=json::array({{{"attempt",1},{"freshSession",true},{"status",200}},{{"attempt",1},{"freshSession",true},{"retryable",true},{"win32Error",ERROR_WINHTTP_TIMEOUT}}});check(networkVerificationPending(log),"Partial network success hid verification timeout");const auto f=describeResolutionFailure(log,json::array(),false);check(f["kind"]=="network-unavailable"&&f["retryWhenNetworkReturns"]==true&&f["successfulResponses"]==1,"Incomplete search became permanent unrecognized");
         OwnedRetryEnvironment restoreRetryEnvironment;json observed=json::array();
         for(const auto* mode:{"timeout","not-found","recovered","managed-timeout","managed-not-found","managed-recovered","managed-existing-queue","managed-ordinary","ordinary-recovered","steam-only-recovered","recovered-newer","recovered-future","recovered-storage-error","queue-incompatible"}){
@@ -1246,7 +1331,7 @@ int wmain(int argc,wchar_t** argv){try{
         test("round6-real-steam-redistributable-stays-excluded-before-network",[&](const auto&){int calls=0;const auto detail=loadJsonDocument(source/L"steam-common-redist.json");artworkTestTransport=[&](const auto&,const auto&,const auto&,const auto&){++calls;return payload(detail);};json log=json::array();mustFail([&]{fetchSteamDetails(228980,log);});check(calls==0,"Real system tool entered metadata queue");});
     }
     check(!identityReceiptOnly||cases.size()==1,"Directed identity receipt case selection is incomplete");
-    check(!identityLookupStageOnly||cases.size()==5,"Directed identity lookup stage selection is incomplete");
+    check(!identityLookupStageOnly||cases.size()==11,"Directed identity lookup stage selection is incomplete");
     check(!videoCatalogOnly||cases.size()==2,"Directed video catalog case selection is incomplete");
     size_t failures=0;for(const auto& t:cases)if(!t["passed"].get<bool>())++failures;json report={{"allPassed",failures==0},{"caseCount",cases.size()},{"failedCount",failures},{"cases",cases},{"realSteamFilesModified",false},{"liveNetworkUsedByFixtures",false}};selftestMoveFault={};writeJsonAtomic(root/L"summary.json",report);std::cout<<report.dump(2)<<"\n";return failures?1:0;
 }catch(const std::exception& e){std::cerr<<e.what()<<"\n";return 1;}}

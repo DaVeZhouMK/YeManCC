@@ -29,11 +29,17 @@ static bool testAdapterFinalQuery=false;
 static unsigned testSubscriptions=0,testCloses=0,testSleepCalls=0,testPowerOffCalls=0,testTimerWrites=0;
 static bool testChannel=true,testAccepted=true,testPowerOffAccepted=true,testRetryBusy=false,testPrivilege=true,testWakeDuringPrivilege=false;
 static bool testSuspendOnHibernate=false,testTimerAvailable=true,testSuccessDuringPrivilege=false,testReplaceMarkerDuringRequest=false;
+static bool testSkipHibernateApi=false;
 static DWORD testError=0;
 static std::deque<MSG> testMessages;
 static std::string testXml;
 static bool testPostAvailable=true;
-struct SgSystemSleepRequestResult{bool accepted=false;DWORD requestError=0,shutdownPrivilegeError=0;ymcc::sleeprequest::Mode target=ymcc::sleeprequest::Mode::None;};
+struct SgSystemSleepRequestResult{
+    bool accepted=false;DWORD requestError=0,shutdownPrivilegeError=0;
+    ymcc::sleeprequest::Mode target=ymcc::sleeprequest::Mode::None;
+    struct ApiCallReceipt{bool called=false,accepted=false;};
+    std::array<ApiCallReceipt,static_cast<unsigned>(ymcc::sleeprequest::Mode::Hibernate)+1> apiCalls{};
+};
 static void sgAbnormalSuspendBoundary();
 static bool sgAbnormalDispatchReady();
 static void sgAbnormalPostCompleted(const std::string&,ULONGLONG);
@@ -47,10 +53,14 @@ static bool sgPrepareSleepPrivilege(SgSystemSleepRequestResult& result){
 static SgSystemSleepRequestResult sgRequestSystemSleep(ymcc::sleeprequest::Mode first,ymcc::sleeprequest::Mode,bool staged){
     check(staged,"stage uses shared power adapter");
     if(testAdapterFinalQuery&&!sgAbnormalDispatchReady())return {false,ERROR_CANCELLED,0,first};
+    if(testSkipHibernateApi&&first==ymcc::sleeprequest::Mode::Hibernate)
+        return {false,ERROR_NOT_SUPPORTED,0,ymcc::sleeprequest::Mode::None};
     ++testSleepCalls;g_sgAutomaticSleepTarget=first;
     if(testSuspendOnHibernate&&first==ymcc::sleeprequest::Mode::Hibernate)sgAbnormalSuspendBoundary();
     if(testReplaceMarkerDuringRequest)g_sgInternalSleepRequest={SgRetryKind::UnexpectedWake,testTick+1,testFileTime+1};
-    return {testAccepted,testAccepted?0UL:ERROR_NOT_SUPPORTED,0,first};
+    SgSystemSleepRequestResult result{testAccepted,testAccepted?0UL:ERROR_NOT_SUPPORTED,0,first};
+    result.apiCalls[static_cast<unsigned>(first)]={true,testAccepted};
+    return result;
 }
 struct TestFanBoundary{void retryBoundary(ULONGLONG,ULONGLONG){}};
 static TestFanBoundary g_fanPhysicalWake;
@@ -290,6 +300,20 @@ static unsigned abnormalRuntimeTests(const json& fixture){
     testReset();testArmHistoricalStaged(1,testEpoch);testAt(20000);sgAbnormalDisplay(1);sgAbnormalTick();
     check(g_sgAbnormalEpisode.active()&&!testSleepCalls,"display change is not classified as manual power-button wake");
     sgAbnormalStopAsync();check(!sgAbnormalPermitted(),"OFF revokes dispatch immediately before UI cancellation");testPump();check(!testDue&&!g_sgAbnormalEtw.session,"OFF releases source and timer");
+    testReset();testArmHistoricalStaged(1,testEpoch);testBad(30000,30000);testBad(230000,30000);
+    const auto beforeUnattemptedS4=captured.size();
+    testSkipHibernateApi=true;testBad(330000,30000);
+    check(!g_sgAbnormalEpisode.active()&&!testDue&&!g_sgAbnormalEtw.session,
+        "unattempted S4 retires its episode immediately");
+    testBad(340000,10000);testBad(350000,10000);testBad(360000,10000);
+    testSkipHibernateApi=false;
+    check(testSleepCalls==2&&!testPowerOffCalls&&!testDue&&!g_sgAbnormalEtw.session,
+        "a route that never called Windows S4 must not turn into shutdown");
+    const auto firstUnattemptedFact=captured.begin()+beforeUnattemptedS4;
+    const auto isFinished=[](const auto& fact){return fact.first=="abnormal-sleep-finished";};
+    const auto finished=std::find_if(firstUnattemptedFact,captured.end(),isFinished);
+    check(std::count_if(firstUnattemptedFact,captured.end(),isFinished)==1 && finished->second.at("reason")=="hibernate-not-dispatched",
+        "unattempted S4 reports exactly one explicit non-dispatch terminal fact");
     for(const bool accepted:{false,true}){
         testReset();testArmHistoricalStaged(1,testEpoch);testBad(30000,30000);testBad(230000,30000);
         testAccepted=false;testBad(330000,30000);check(testSleepCalls==3&&g_sgAutomaticSleepBudget.requests()==3,"two resleeps and S4 share existing three-call budget");

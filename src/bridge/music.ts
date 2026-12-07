@@ -6,20 +6,20 @@
 // - 本地音乐通过 native 专用 HTTPS 虚拟主机 `music-assets.invalid/` 加载，不直接使用 file://。
 import { ref, computed } from 'vue';
 import { dialog, fs, music as musicApi, type MusicState } from './api';
+import { isNativeRuntime } from './ipc';
+import { getSharedPowerLifecycle, onSharedPowerLifecycle, sharedPowerOperationKey } from './powerLifecycleState';
 
 const AUDIO_EXT = new Set(['mp3', 'm4a', 'aac', 'wav', 'ogg', 'flac']);
 const MUSIC_HOST = 'https://music-assets.invalid/';
 
 export type MusicMode = 'sequential' | 'random';
 
-// 单例音频元素：不放入任何组件模板，避免路由切换销毁。
-const audio = new Audio();
-audio.preload = 'metadata';
+// 跨路由复用，首次播放前不创建媒体元素。
+let audio: HTMLAudioElement | undefined;
 
 // ── 音量（0–1）：模块级单例，持久化到 native 配置（music_player.json），切换路由/页面不丢；部署清 EBWebView 缓存也不丢 ──
 export const volume = ref<number>(0.8);
 export const muted = ref<boolean>(false);
-audio.volume = volume.value; // 应用初始音量（muted 默认 false）
 
 export const folder = ref<string>('');
 export const baseUrl = ref<string>('');
@@ -27,6 +27,7 @@ export const tracks = ref<string[]>([]);
 export const index = ref<number>(-1);
 export const playing = ref<boolean>(false);
 export const mode = ref<MusicMode>('sequential');
+export const modeSaving = ref(false);
 export const error = ref<string | null>(null);
 export const currentName = computed(() =>
   index.value >= 0 && index.value < tracks.value.length ? tracks.value[index.value] : ''
@@ -35,7 +36,14 @@ export const hasFolder = computed(() => folder.value !== '' && baseUrl.value !==
 
 let brokenStreak = 0;
 let initialized = false;
-let initialization: Promise<void> | null = null;
+let initialization: {controller: AbortController; scope: string; done: Promise<void>; recheck: boolean} | null = null;
+let stopInitializationPower: (() => void) | undefined;
+let lastInitializationScope: string | undefined;
+let initializationRecheckUsed = false;
+let choosingFolder: AbortController | undefined;
+let folderRevision = 0;
+let playbackRevision = 0;
+type MusicAccepted = () => void;
 
 function extOf(name: string): string {
   const i = name.lastIndexOf('.');
@@ -43,9 +51,9 @@ function extOf(name: string): string {
 }
 
 function sortNames(names: string[]): string[] {
-  return names
-    .slice()
-    .sort((a, b) => a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' }));
+  if (names.length < 2) return names.slice();
+  const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
+  return names.slice().sort(collator.compare);
 }
 
 function currentUrl(): string {
@@ -53,168 +61,294 @@ function currentUrl(): string {
   return baseUrl.value + encodeURIComponent(tracks.value[index.value]);
 }
 
-// ── 音频事件：以媒体自身状态为唯一真相 ──
-audio.addEventListener('play', () => {
-  playing.value = true;
-});
-audio.addEventListener('pause', () => {
-  playing.value = false;
-});
-audio.addEventListener('ended', () => {
-  playNext();
-});
-audio.addEventListener('error', () => {
-  skipBroken();
-});
+function playbackAudio(): HTMLAudioElement {
+  if (audio) return audio;
+  const element = new Audio();
+  element.preload = 'metadata';
+  element.volume = volume.value;
+  element.muted = muted.value;
+  element.addEventListener('play', () => { playing.value = !element.paused; });
+  element.addEventListener('pause', () => { playing.value = !element.paused; });
+  element.addEventListener('ended', () => playNext());
+  element.addEventListener('error', skipBroken);
+  audio = element;
+  return element;
+}
 
-export function initMusic(): Promise<void> {
-  if (initialization) return initialization;
-  if (initialized) return Promise.resolve();
+const musicPowerKey = (power = getSharedPowerLifecycle()) =>
+  !power && !isNativeRuntime ? 'browser' : sharedPowerOperationKey(power);
 
-  initialization = (async () => {
+function startInitialization(scope: string): Promise<void> {
+  const controller = new AbortController();
+  const { signal } = controller;
+  const revision = folderRevision;
+  const owner = {controller, scope, done: Promise.resolve(), recheck: false};
+  initialization = owner;
+  if (lastInitializationScope !== scope) initializationRecheckUsed = false;
+  lastInitializationScope = scope;
+  const current = () => initialization === owner && !signal.aborted && revision === folderRevision && musicPowerKey() === scope;
+  let retire!: () => void;
+  const retired = new Promise<void>(resolve => { retire = () => resolve(); });
+  signal.addEventListener('abort', retire, {once: true});
+  const load = async () => {
     try {
-      const st = await musicApi.get();
-      if (st.enabled && st.folder && st.baseUrl) {
+      const st = await musicApi.get(signal);
+      if (!current()) return;
+      const configured = st.enabled && st.folder && st.baseUrl;
+      const names = configured ? await readMusicNames(st.folder, signal) : null;
+      if (!current()) return;
+      if (names) {
         folder.value = st.folder;
         baseUrl.value = st.baseUrl;
-        await scanFolder();
+        applyMusicNames(names);
       }
       // 恢复音量和播放顺序（与文件夹一样持久化在 native 配置）
       if (typeof st.volume === 'number' && st.volume >= 0 && st.volume <= 1) {
         volume.value = st.volume;
-        audio.volume = st.volume;
+        if (audio) audio.volume = st.volume;
       }
       if (st.mode === 'random' || st.mode === 'sequential') mode.value = st.mode;
       initialized = true;
     } catch {
       /* 启动期读取失败不阻塞界面 */
     }
-  })().finally(() => {
+  };
+  owner.done = Promise.race([retired, load()]).finally(() => {
+    signal.removeEventListener('abort', retire);
+    if (initialization !== owner) return;
+    const retry = owner.recheck && current() && !initialized;
     initialization = null;
+    if (initialized) {
+      stopInitializationPower?.();
+      stopInitializationPower = undefined;
+    } else if (retry) {
+      recheckInitialization(scope);
+    }
   });
-
-  return initialization;
+  return owner.done;
 }
 
-export async function chooseFolder(): Promise<void> {
-  const picked = await dialog.openFolder();
-  if (!picked) return;
-  let st: MusicState;
+function recheckInitialization(scope: string | undefined): void {
+  if (!scope || scope !== lastInitializationScope || initialized || initializationRecheckUsed) return;
+  if (initialization) {
+    if (initialization.scope === scope) initialization.recheck = true;
+    return;
+  }
+  initializationRecheckUsed = true;
+  void startInitialization(scope);
+}
+
+export function initMusic(): Promise<void> {
+  if (initialized) return Promise.resolve();
+  if (!stopInitializationPower && isNativeRuntime) {
+    stopInitializationPower = onSharedPowerLifecycle(power => {
+      const scope = musicPowerKey(power);
+      if (initialization && initialization.scope !== scope) {
+        const retired = initialization;
+        initialization = null;
+        retired.controller.abort();
+        // An abort listener can synchronously deliver a newer power receipt.
+        if (musicPowerKey() !== scope) return;
+      }
+      if (!scope) lastInitializationScope = undefined;
+      else if (!initialized && scope !== lastInitializationScope) void startInitialization(scope);
+    }, {
+      observeNotificationSequence: true, observeSuspendSerial: true,
+      onReadyRecheck: power => recheckInitialization(musicPowerKey(power)),
+    });
+  }
+  if (initialization) return initialization.done;
+  const scope = musicPowerKey();
+  return scope ? startInitialization(scope) : Promise.resolve();
+}
+
+export async function chooseFolder(onAccepted?: MusicAccepted): Promise<void> {
+  const powerKey = musicPowerKey;
+  const scope = powerKey();
+  if (!scope) return;
+  if (choosingFolder) return;
+  const request = new AbortController();
+  const { signal } = request;
+  choosingFolder = request;
+  const current = () => choosingFolder === request && !signal.aborted && powerKey() === scope;
+  const release = () => {
+    if (choosingFolder === request) choosingFolder = undefined;
+    request.abort();
+  };
+  const unsubscribe = onSharedPowerLifecycle(power => {
+    if (powerKey(power) !== scope) release();
+  }, { observeNotificationSequence: true, observeSuspendSerial: true });
   try {
-    st = await musicApi.setFolder(picked);
+    if (!current()) return;
+    const picked = await dialog.openFolder(signal);
+    if (!picked || !current()) return;
+    if (initialization) {
+      let cancel!: () => void;
+      const cancelled = new Promise<void>(resolve => { cancel = () => resolve(); });
+      signal.addEventListener('abort', cancel, { once: true });
+      try { await Promise.race([initialization.done, cancelled]); }
+      finally { signal.removeEventListener('abort', cancel); }
+      if (!current()) return;
+    }
+    const previousFolder = folder.value;
+    const st: MusicState = await musicApi.setFolder(picked, signal);
+    if (!current()) return;
+    if (!st.enabled || st.folder !== picked || st.baseUrl !== MUSIC_HOST) {
+      error.value = '无法设置音乐目录';
+      return;
+    }
+    ++folderRevision;
+    ++playbackRevision;
+    // Confirm the persisted choice before the initiating button is replaced or the page reloads.
+    if (st.folder !== previousFolder) onAccepted?.();
+    folder.value = st.folder;
+    baseUrl.value = st.baseUrl;
+    if (st.reloadRecommended) {
+      window.location.reload();
+      return;
+    }
+    await scanFolder(signal);
   } catch (e) {
-    error.value = '无法设置音乐目录：' + (e as Error).message;
-    return;
+    if (current()) error.value = '无法设置音乐目录：' + (e as Error).message;
+  } finally {
+    unsubscribe();
+    if (choosingFolder === request) choosingFolder = undefined;
   }
-  if (!st.enabled || !st.folder || !st.baseUrl) {
-    error.value = '无法设置音乐目录';
-    return;
-  }
-  folder.value = st.folder;
-  baseUrl.value = st.baseUrl;
-  // 动态映射可能需要刷新页面才能对当前页生效；刷新后由 initMusic 重新恢复列表。
-  if (st.reloadRecommended) {
-    window.location.reload();
-    return;
-  }
-  await scanFolder();
 }
 
-export async function scanFolder(): Promise<void> {
-  if (!folder.value) return;
-  const entries = await fs.readDir(folder.value);
-  const names = entries
-    .filter((e: { isFile?: boolean; name?: string }) => e.isFile && AUDIO_EXT.has(extOf(e.name ?? '')))
-    .map((e: { name?: string }) => e.name ?? '');
+let folderScanRevision = 0;
+async function readMusicNames(directory: string, signal?: AbortSignal): Promise<string[]> {
+  const entries = await fs.readDir(directory, { timeoutMs: 5000, signal });
+  if (!Array.isArray(entries) || entries.some(entry => !entry || typeof entry.name !== 'string' || typeof entry.isFile !== 'boolean'))
+    throw new Error('目录列表未确认');
+  return entries.filter(entry => entry.isFile && AUDIO_EXT.has(extOf(entry.name))).map(entry => entry.name);
+}
+
+function applyMusicNames(names: string[]): void {
   tracks.value = sortNames(names);
   index.value = tracks.value.length > 0 ? 0 : -1;
   error.value = tracks.value.length === 0 ? '所选目录没有可播放的音乐文件' : null;
   stop();
 }
 
-export function playCurrent(): void {
+export async function scanFolder(signal?: AbortSignal): Promise<boolean> {
+  const directory = folder.value, url = baseUrl.value, selection = folderRevision;
+  if (!directory) return false;
+  const revision = ++folderScanRevision;
+  const current = () => !signal?.aborted && revision === folderScanRevision && selection === folderRevision && directory === folder.value && url === baseUrl.value;
+  let names: string[];
+  try {
+    names = await readMusicNames(directory, signal);
+  } catch (e) {
+    if (current()) error.value = '无法扫描音乐目录：' + (e as Error).message;
+    return false;
+  }
+  if (!current()) return false;
+  applyMusicNames(names);
+  return true;
+}
+
+export function playCurrent(onAccepted?: MusicAccepted): void {
   const url = currentUrl();
   if (!url) {
     error.value = '没有可播放的曲目';
     return;
   }
-  if (audio.src !== url) audio.src = url;
-  audio.play().catch(() => {
-    playing.value = false;
+  const element = playbackAudio();
+  if (element.src !== url) element.src = url;
+  const revision = ++playbackRevision;
+  void element.play().then(() => {
+    if (revision !== playbackRevision || currentUrl() !== url || element.paused || element.ended || element.error) return;
+    brokenStreak = 0;
+    onAccepted?.();
+  }, () => {
+    if (revision === playbackRevision) playing.value = false;
   });
 }
 
-export function togglePlay(): void {
+export function togglePlay(onAccepted?: MusicAccepted): void {
   if (!hasFolder.value) {
     void chooseFolder();
     return;
   }
   if (playing.value) {
+    const wasPlaying = audio?.paused === false;
     pause();
+    if (wasPlaying && audio?.paused) onAccepted?.();
     return;
   }
   // 尚未加载音源（初次开始、停止或重新扫描后）按播放模式选曲；暂停继续不换歌。
-  if (mode.value === 'random' && tracks.value.length > 0 && !audio.getAttribute('src')) {
+  if (mode.value === 'random' && tracks.value.length > 0 && !audio?.getAttribute('src')) {
     index.value = Math.floor(Math.random() * tracks.value.length);
   } else if (index.value < 0 && tracks.value.length > 0) {
     index.value = 0;
   }
-  playCurrent();
+  playCurrent(onAccepted);
 }
 
 export function pause(): void {
-  audio.pause();
+  ++playbackRevision;
+  audio?.pause();
+  playing.value = audio?.paused === false;
 }
 
 export function stop(): void {
-  audio.pause();
-  audio.removeAttribute('src');
-  audio.load();
+  ++playbackRevision;
+  if (audio) {
+    audio.pause();
+    audio.removeAttribute('src');
+    audio.load();
+  }
   playing.value = false;
 }
 
-export function playNext(): void {
-  if (tracks.value.length === 0) return;
+export function playNext(onAccepted?: MusicAccepted): void {
+  brokenStreak = 0;
+  stepTrack(1, onAccepted);
+}
+
+export function playPrev(onAccepted?: MusicAccepted): void {
+  brokenStreak = 0;
+  stepTrack(-1, onAccepted);
+}
+
+function stepTrack(direction: 1 | -1, onAccepted?: MusicAccepted) {
+  const count = tracks.value.length, previous = index.value;
+  if (!count) return;
   if (mode.value === 'random') {
-    if (tracks.value.length === 1) {
+    if (count === 1) {
       playCurrent();
       return;
     }
-    let n = index.value;
-    while (n === index.value) n = Math.floor(Math.random() * tracks.value.length);
-    index.value = n;
+    const hasCurrent = previous >= 0 && previous < count;
+    const n = Math.floor(Math.random() * (hasCurrent ? count - 1 : count));
+    index.value = hasCurrent && n >= previous ? n + 1 : n;
   } else {
-    index.value = (index.value + 1) % tracks.value.length;
+    index.value = (previous + direction + count) % count;
   }
-  brokenStreak = 0;
-  playCurrent();
+  playCurrent(index.value !== previous ? onAccepted : undefined);
 }
 
-export function playPrev(): void {
-  if (tracks.value.length === 0) return;
-  if (mode.value === 'random') {
-    if (tracks.value.length === 1) {
-      playCurrent();
-      return;
-    }
-    let n = index.value;
-    while (n === index.value) n = Math.floor(Math.random() * tracks.value.length);
-    index.value = n;
-  } else {
-    index.value = (index.value - 1 + tracks.value.length) % tracks.value.length;
-  }
-  brokenStreak = 0;
-  playCurrent();
-}
-
-export async function setMode(m: MusicMode): Promise<void> {
-  const previous = mode.value;
-  mode.value = m;
+export async function setMode(m: MusicMode): Promise<boolean> {
+  if (modeSaving.value) return false;
+  const power = musicPowerKey();
+  if (!power) return false;
+  modeSaving.value = true;
   try {
-    await musicApi.setMode(m);
+    // An older startup read must finish before a new write is accepted.
+    if (initialization) await initialization.done;
+    if (musicPowerKey() !== power) return false;
+    if (mode.value === m) return false;
+    const reply = await musicApi.setMode(m);
+    if (reply?.mode !== m) throw new Error('Music mode receipt mismatch');
+    mode.value = m;
+    if (error.value === '播放顺序保存失败') error.value = null;
+    return true;
   } catch {
-    mode.value = previous;
     error.value = '播放顺序保存失败';
+    return false;
+  } finally {
+    modeSaving.value = false;
   }
 }
 
@@ -229,33 +363,37 @@ function skipBroken(): void {
     error.value = '所有曲目都无法播放';
     return;
   }
-  playNext();
+  stepTrack(1);
 }
 
 // ── 音量控制 ──
 // setVolume：实时调音量（拖动 input 事件高频调用，不写盘）。
-export function setVolume(v: number): void {
+export function setVolume(v: number, unmute = true): void {
   const c = Math.max(0, Math.min(1, v));
   volume.value = c;
-  audio.volume = c;
+  if (audio) audio.volume = c;
   // 调大音量时若处于静音态，自动解除（避免“拉了音量却没声”的困惑）。
-  if (c > 0 && audio.muted) {
-    audio.muted = false;
+  if (unmute && c > 0 && muted.value) {
+    if (audio) audio.muted = false;
     muted.value = false;
   }
 }
 
 // persistVolume：拖动结束（change 事件）落盘到 native 配置，避免高频同步写盘。
-export async function persistVolume(): Promise<void> {
+export async function persistVolume(): Promise<boolean> {
+  const requested = volume.value;
   try {
-    await musicApi.setVolume(volume.value);
+    const reply = await musicApi.setVolume(requested);
+    if (reply?.volume !== requested) throw new Error('音量保存回执不匹配');
+    return true;
   } catch (failure) {
     error.value = `音量保存失败：${(failure as Error).message}`;
+    return false;
   }
 }
 
 // toggleMute：静音/恢复（与音量值相互独立；恢复时不改音量值）。
 export function toggleMute(): void {
   muted.value = !muted.value;
-  audio.muted = muted.value;
+  if (audio) audio.muted = muted.value;
 }

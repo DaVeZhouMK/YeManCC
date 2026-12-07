@@ -2,7 +2,7 @@
 import {ref,watch,onMounted,onActivated,onDeactivated,onBeforeUnmount} from 'vue';
 import SectionIcon from './SettingsSectionIcon.vue';
 import {focusGamepadElement} from '@/gamepad/focus';
-import {captureKeyFeedbackActivationPower,sendKeyFeedback} from '@/bridge/keyFeedback';
+import {feedbackOnChange,feedbackOnGamepadReturn} from '@/bridge/keyFeedback';
 export interface SettingsSection { id:string; title:string; description:string; icon:string }
 const props=defineProps<{sections:SettingsSection[];label:string;layoutVariant?:'a'|'b'|'c';shareNavigationScope?:boolean;initialSection?:string}>();
 const emit=defineEmits<{ 'section-change':[id:string] }>();
@@ -13,16 +13,14 @@ watch(()=>props.initialSection,selectInitial,{immediate:true});onActivated(selec
 watch(selected,id=>emit('section-change',id),{immediate:true,flush:'sync'});
 function selectSection(id:string,event:MouseEvent){
  if(id===selected.value)return;
- const power=captureKeyFeedbackActivationPower(event);
- selected.value=id;
- if(power)sendKeyFeedback('InnerTabs',event.currentTarget as HTMLElement,power);
+ return feedbackOnChange(event,'InnerTabs',id,()=>selected.value,()=>{selected.value=id;});
 }
 function backToSection(event:Event){
- if(event.defaultPrevented||[...document.querySelectorAll('.dd-open,[data-gp-modal]')].some(modal=>!modal.contains(root.value)))return;
+ if(event.defaultPrevented||props.layoutVariant==='c')return;
  const focused=document.activeElement as HTMLElement|null;
  if(!root.value?.contains(focused)||focused?.closest('.settings-section-tabs'))return;
  const target=root.value.querySelector<HTMLElement>('[data-settings-section="'+selected.value+'"]');
- if(target && props.layoutVariant!=='c'){event.preventDefault();focusGamepadElement(target);}
+ if(feedbackOnGamepadReturn(target,focusGamepadElement))event.preventDefault();
 }
 let listening=false;
 function listen(){if(!listening){window.addEventListener('ipc:gamepad-back',backToSection);listening=true;}}

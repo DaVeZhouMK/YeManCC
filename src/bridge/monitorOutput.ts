@@ -1,6 +1,6 @@
-import { admitHudDragPlacement, type HudDragPlacement } from './monitorHudDrag';
+import { admitHudDragPlacement, matchesHudDragPlacement, sameHudDragCoordinates, type HudDragPlacement } from './monitorHudDrag';
 import { deckySidebar } from './deckySidebar';
-import { readSettingsSection, saveSettingsSection, updateSettings, loadSettings, cachedBootStartupReceiptOwner, type UnifiedSettings } from './settingsRepository';
+import { readSettingsSection, saveSettingsSection, updateSettings, updateMonitorEditorWithReceipt, updateMonitorUnderlayWithReceipt, MonitorUnderlayWriteConflict, loadSettings, cachedBootStartupReceiptOwner, type UnifiedSettings } from './settingsRepository';
 import { captureBootPreferenceWrite, assertBootPreferenceOwner, bootStartupReceiptOwner, projectBootPreferenceExtensions, type BootStartupReceiptOwner, type BootPreferenceWrite } from './bootModeGlobalPreferences';
 import { normalizeBootStartupResult } from './bootModeModel';
 import { equalSettingsDocuments } from './settingsBaseline';
@@ -8,6 +8,7 @@ import { steamSettings, type SteamMonitorState } from './steamSettings';
 import { rtssRunning, toggleRtss, readOverlayLayout, setOverlayLayout, readRtssZoom, monitorOn } from './yeman';
 import { createMonitorOutputCoordinator, type AppliedMonitorOutput, type OutputAck, type MonitorOutputCurrent } from './monitorOutputCoordinator';
 import { normalizeMonitorOutput, switchMonitorHudTemplate, type HudTemplateId, selectableMonitorOutput, type RtssMonitorTemplate, type MonitorOutputPreferences } from './monitorHudModel';
+import { applyMonitorHudChoice, matchesMonitorHudChoice, monitorEditorContext, monitorHudChoiceContext, MonitorUnderlayChanged, type MonitorHudChoice } from './monitorHudModel';
 export interface YmccHudOutputAdapter {
   readonly global?:boolean;
   globalFor?(preferences:MonitorOutputPreferences):Promise<boolean>;
@@ -61,6 +62,47 @@ function mergeMonitorPreferences(previous:unknown,next:MonitorOutputPreferences)
   if(next.ymcc.dragX===undefined||next.ymcc.dragY===undefined){delete ymcc.dragX;delete ymcc.dragY;}
   return {...raw,...next,ymcc};
 }
+export interface MonitorEditorChange {
+  readonly context: string;
+  update(value: MonitorOutputPreferences): void;
+  matches(value: MonitorOutputPreferences): boolean;
+  admit?(value: MonitorOutputPreferences): boolean;
+}
+/** Apply only the controls that were edited, after acquiring the settings queue. */
+export async function saveMonitorEditorChanges(changes: ReadonlyMap<string, MonitorEditorChange>) {
+  let context: string | undefined;
+  const changed = new Set<string>();
+  class Unchanged extends Error { constructor(readonly saved: MonitorOutputPreferences) { super(); } }
+  const confirms = (saved: MonitorOutputPreferences) => monitorEditorContext(saved) === context &&
+    [...changes.values()].every(change => change.matches(saved));
+  let saved: MonitorOutputPreferences;
+  try {
+    saved = await updateMonitorEditorWithReceipt(settings => {
+      const raw = settings.rtss.monitorOutput;
+      const current = selectableMonitorOutput(raw);
+      const initial = monitorEditorContext(current);
+      // Check every intent against the same preimage before editing any field.
+      for (const change of changes.values()) {
+        if (change.context !== initial || (change.admit && !change.admit(current))) {
+          throw Error('监控配置已更改，请重新操作');
+        }
+      }
+      for (const [key, change] of changes) {
+        if (!change.matches(current)) { change.update(current); changed.add(key); }
+      }
+      if (!changed.size) throw new Unchanged(current);
+      const requested = normalizeMonitorOutput(current);
+      context = monitorEditorContext(requested);
+      settings.rtss.monitorOutput = mergeMonitorPreferences(raw, requested);
+    }, settings => selectableMonitorOutput(settings.rtss.monitorOutput), confirms);
+  } catch (error) {
+    if (error instanceof Unchanged) return { saved: error.saved, changed };
+    throw error;
+  }
+  for (const listener of preferenceListeners) { try { listener(saved, { origin: 'ordinary' }); } catch {} }
+  return { saved, changed };
+}
+
 export async function saveMonitorOutputPreferences(prefs: MonitorOutputPreferences, options: BootPreferenceWrite = {}): Promise<MonitorOutputPreferences> {
   const submitted=captureBootPreferenceWrite(options);
   // Existing repository merges this nested display-only section. Frame limits,
@@ -92,27 +134,80 @@ export async function saveMonitorOutputPreferences(prefs: MonitorOutputPreferenc
   for(const listener of preferenceListeners){try{listener(normalized,captureBootPreferenceWrite(submitted));}catch{}}
   return normalized;
 }
-export async function saveMonitorHudPlacement(raw:HudDragPlacement):Promise<void>{
-  const p=admitHudDragPlacement(raw);if(!p||!p.dragRevision)return;
-  let normalized:MonitorOutputPreferences|null=null;
-  await updateSettings(settings=>{
-    const saved=normalizeMonitorOutput(settings.rtss.monitorOutput);
-    if(p.dragRevision<=(saved.ymcc.dragRevision??0))return;
-    normalized={...saved,ymcc:{...saved.ymcc,...p}};settings.rtss.monitorOutput=mergeMonitorPreferences(settings.rtss.monitorOutput,normalized);
-  });
-  if(normalized)for(const listener of preferenceListeners){try{listener(normalized,{origin:'ordinary'});}catch{}}
+export async function saveMonitorHudPlacement(raw:HudDragPlacement, prior:HudDragPlacement,
+  admit:(saved:MonitorOutputPreferences)=>boolean):Promise<void>{
+  const p=admitHudDragPlacement(raw);
+  if(!p||p.dragLocked||p.dragX===undefined||p.dragRevision<=prior.dragRevision||sameHudDragCoordinates(p,prior))return;
+  let context:string|undefined, anchor:number|undefined;
+  const select=(settings:UnifiedSettings)=>normalizeMonitorOutput(settings.rtss.monitorOutput);
+  const committed=await updateMonitorEditorWithReceipt(settings=>{
+    const saved=select(settings);
+    if(!saved.enabled||saved.output!=='ymcc'||!admit(saved)||!matchesHudDragPlacement(saved.ymcc,prior))
+      throw Error('MONITOR_PLACEMENT_CONTEXT_CHANGED');
+    context=monitorEditorContext(saved);anchor=saved.ymcc.position;
+    const updated=normalizeMonitorOutput({...saved,ymcc:{...saved.ymcc,...p}});
+    settings.rtss.monitorOutput=mergeMonitorPreferences(settings.rtss.monitorOutput,updated);
+  },select,saved=>saved.enabled&&monitorEditorContext(saved)===context&&saved.ymcc.position===anchor&&matchesHudDragPlacement(saved.ymcc,p));
+  for(const listener of preferenceListeners){try{listener(committed,{origin:'ordinary'});}catch{}}
 }
-export async function saveMonitorHudTemplate(template:HudTemplateId,revision:number,admit?:(current:MonitorOutputPreferences)=>boolean):Promise<void>{
-  if((template!=='A'&&template!=='B')||!Number.isSafeInteger(revision)||revision<1)return;
-  let normalized:MonitorOutputPreferences|null=null;
-  await updateSettings(settings=>{
-    const saved=normalizeMonitorOutput(settings.rtss.monitorOutput);
-    if(admit&&!admit(saved))throw Error('MONITOR_TEMPLATE_CONTEXT_CHANGED');
-    if(revision<=(saved.ymccTemplateRevision??0))return;
-    normalized=switchMonitorHudTemplate(saved,template,revision);
-    settings.rtss.monitorOutput=mergeMonitorPreferences(settings.rtss.monitorOutput,normalized);
-  });
-  if(normalized)for(const listener of preferenceListeners){try{listener(normalized,{origin:'ordinary'});}catch{}}
+// A discrete edit may only update its own fields in the current template.
+export async function saveMonitorHudChoice(context: string, choice: MonitorHudChoice,
+  admit?: () => boolean): Promise<MonitorOutputPreferences> {
+  let requested: MonitorOutputPreferences | undefined;
+  let committed: MonitorOutputPreferences;
+  const mutate = (settings: UnifiedSettings) => {
+    if (admit && !admit()) throw Error('监控编辑已失效，请重新选择');
+    const current = settings.rtss.monitorOutput;
+    requested = applyMonitorHudChoice(selectableMonitorOutput(current), context, choice);
+    settings.rtss.monitorOutput = mergeMonitorPreferences(current, requested);
+  };
+  const selected = (settings: UnifiedSettings) => selectableMonitorOutput(settings.rtss.monitorOutput);
+  const confirms = (preferences: MonitorOutputPreferences) => matchesMonitorHudChoice(preferences, context, choice, requested);
+  try {
+    committed = choice.key === 'underlayImage' ? await updateMonitorUnderlayWithReceipt(mutate, selected, confirms)
+      : await updateMonitorEditorWithReceipt(mutate, selected, confirms);
+  } catch (error) {
+    if (error instanceof MonitorUnderlayWriteConflict) {
+      const current = selectableMonitorOutput(error.monitorOutput);
+      if (monitorHudChoiceContext(current) === context && current.ymcc.underlayPreset === 'custom')
+        throw new MonitorUnderlayChanged(current.ymcc.underlayImage ?? '');
+    }
+    throw error;
+  }
+  if (!confirms(committed)) throw Error('监控设置保存回读不一致');
+  for (const listener of preferenceListeners) { try { listener(committed, { origin: 'ordinary' }); } catch {} }
+  return committed;
+}
+export async function saveMonitorHudTemplate(template: HudTemplateId, revision: number,
+  admit?: (current: MonitorOutputPreferences) => boolean): Promise<MonitorOutputPreferences | undefined> {
+  if ((template !== 'A' && template !== 'B') || !Number.isSafeInteger(revision) || revision < 1) return;
+  let requested: MonitorOutputPreferences | undefined;
+  const select = (settings: UnifiedSettings) => normalizeMonitorOutput(settings.rtss.monitorOutput);
+  class Unchanged extends Error {}
+  const mutate = (settings: UnifiedSettings) => {
+    const saved = normalizeMonitorOutput(settings.rtss.monitorOutput);
+    if (admit && !admit(saved)) throw Error('MONITOR_TEMPLATE_CONTEXT_CHANGED');
+    if (revision <= (saved.ymccTemplateRevision ?? 0) || (admit && template === saved.ymccTemplate)) {
+      if (admit) throw new Unchanged();
+      return;
+    }
+    requested = switchMonitorHudTemplate(saved, template, revision);
+    settings.rtss.monitorOutput = mergeMonitorPreferences(settings.rtss.monitorOutput, requested);
+  };
+  // Production gestures supply the originating input owner and use the locked editor write.
+  let receipt: MonitorOutputPreferences | undefined;
+  if (admit) {
+    try {
+      receipt = await updateMonitorEditorWithReceipt(mutate, select,
+        (saved) => !!requested && equalSettingsDocuments(saved, requested));
+    } catch (error) {
+      if (error instanceof Unchanged) return;
+      throw error;
+    }
+  } else await updateSettings(mutate);
+  const published = receipt ?? requested;
+  if (published) for (const listener of preferenceListeners) { try { listener(published, { origin: 'ordinary' }); } catch {} }
+  return receipt ? selectableMonitorOutput(receipt) : undefined;
 }
 export async function readMonitorOutputRuntime(preferences?: MonitorOutputPreferences): Promise<{ applied: AppliedMonitorOutput; backend: boolean; ymccAvailable: boolean; rtssScale: number; rtssTemplate: RtssMonitorTemplate | null; steam: SteamMonitorState }> {
   const prefs=preferences ? normalizeMonitorOutput(preferences) : await readMonitorOutputPreferences();

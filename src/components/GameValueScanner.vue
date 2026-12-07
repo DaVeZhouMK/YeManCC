@@ -3,13 +3,16 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import AppIcon from '@/components/AppIcon.vue';
 import { keyboard, windowApi } from '@/bridge/api';
 import { focusGamepadElement } from '@/gamepad/focus';
+import { captureKeyFeedbackActivationPower, captureKeyFeedbackGamepadPower, captureKeyFeedbackPopupActivation, createPopupKeyFeedback, type KeyFeedbackScope } from '@/bridge/keyFeedback';
 import { detectedGameName } from '@/bridge/gamedetect';
 import type { LockedGameTarget } from '@/bridge/gameQuickSession';
 import { startGameValueSession, subscribeGameValueState, gameValueCommand, cancelGameValueScan, stopGameValueSession, getGameValueDraft, saveGameValueDraft, getGameValueState, type GameValueState } from '@/bridge/gameValueScan';
 
-const props = defineProps<{ target: LockedGameTarget }>();
+const props = defineProps<{ target: LockedGameTarget; openFeedback?: KeyFeedbackScope | null }>();
 const emit = defineEmits<{ (e: 'close'): void }>();
 const panel = ref<HTMLElement | null>(null), state = ref<GameValueState | null>(null);
+const feedback = createPopupKeyFeedback();
+let closing = false;
 const firstValue = ref(''), nextValue = ref(''), desiredValue = ref('99999');
 const operation = ref<'' | 'first' | 'next' | 'writeAll'>('');
 const starting = ref(true), returning = ref(false), error = ref('');
@@ -70,7 +73,7 @@ async function restart(): Promise<void> {
   if (mounted) { firstValue.value = last; saveDraft(); }
 }
 async function returnToGame(): Promise<void> {
-  if (busy.value) return;
+  if (busy.value || !ownsDialog()) return;
   returning.value = true; error.value = ''; saveDraft();
   try {
     const current = getGameValueState();
@@ -83,22 +86,55 @@ async function inputKeyboard(selector: string): Promise<void> {
   panel.value?.querySelector<HTMLInputElement>(selector)?.focus({ preventScroll: true });
   try { await keyboard.open(); } catch (cause) { error.value = (cause as Error).message; }
 }
-function close(): void { if (operation.value === 'writeAll' || state.value?.stage === 'writing') return; saveDraft(); void stopGameValueSession().catch(() => {}); emit('close'); }
-function back(event: Event): void { event.preventDefault(); event.stopImmediatePropagation(); close(); }
+function ownsDialog(): boolean {
+  if (!panel.value?.isConnected || closing) return false;
+  const dialogs = document.querySelectorAll<HTMLElement>('[data-gp-modal]');
+  for (let i = dialogs.length - 1; i >= 0; --i) {
+    const dialog = dialogs[i];
+    if (dialog.getClientRects().length && getComputedStyle(dialog).visibility === 'visible') return dialog === panel.value;
+  }
+  return false;
+}
+function close(power: KeyFeedbackScope | null): void {
+  if (closing || operation.value === 'writeAll' || state.value?.stage === 'writing') return;
+  closing = true;
+  feedback.close(true, power);
+  saveDraft();
+  void stopGameValueSession().catch(() => {});
+  emit('close');
+}
+function dismiss(event: MouseEvent): void { if (ownsDialog()) close(captureKeyFeedbackPopupActivation(event)); }
+function back(event: Event): void {
+  if (event.defaultPrevented || !ownsDialog()) return;
+  event.preventDefault();
+  event.stopImmediatePropagation();
+  close(event instanceof KeyboardEvent ? captureKeyFeedbackActivationPower(event) : captureKeyFeedbackGamepadPower());
+}
+function pageCommand(event: Event): void {
+  if ((event as CustomEvent<{ action?: string }>).detail?.action === 'back') back(event);
+}
 function keydown(event: KeyboardEvent): void { if (event.key === 'Escape') back(event); }
 watch([firstValue, nextValue, desiredValue], saveDraft, { flush: 'sync' });
 watch(screen, () => { void nextTick(() => focusGamepadElement(panel.value?.querySelector<HTMLElement>('input:not(:disabled), button:not(:disabled)') || null)); });
 onMounted(() => {
   unsub = subscribeGameValueState(receive);
+  // Claim B before the enclosing game menu reserves the legacy back event.
+  window.addEventListener('gp:page-command', pageCommand);
   window.addEventListener('ipc:gamepad-back', back, true); window.addEventListener('keydown', keydown, true);
+  if (ownsDialog()) feedback.show(panel.value, props.openFeedback ?? null);
   void initialize();
 });
-onBeforeUnmount(() => { saveDraft(); mounted = false; unsub?.(); void stopGameValueSession().catch(() => {}); window.removeEventListener('ipc:gamepad-back', back, true); window.removeEventListener('keydown', keydown, true); });
+onBeforeUnmount(() => {
+  feedback.close(false); saveDraft(); mounted = false; unsub?.(); void stopGameValueSession().catch(() => {});
+  window.removeEventListener('gp:page-command', pageCommand);
+  window.removeEventListener('ipc:gamepad-back', back, true);
+  window.removeEventListener('keydown', keydown, true);
+});
 </script>
 
 <template>
   <Teleport to="body">
-    <div class="value-scan-shade" @click.self="close">
+    <div class="value-scan-shade" @click.self="dismiss">
       <section ref="panel" class="value-scan" data-gp-modal data-gp-game-quick-dialog data-value-scan role="dialog" aria-modal="true" :aria-label="name + ' 数值修改'">
         <header class="value-game" :title="name">{{ name }}</header>
         <ol class="value-steps" aria-label="修改步骤"><li v-for="(label, index) in ['记下数字', '数字变小', '改成新数']" :key="label" :aria-current="step === index + 1 ? 'step' : undefined" :class="{ done: step > index + 1 }">{{ index + 1 }} {{ label }}</li></ol>
@@ -120,7 +156,7 @@ onBeforeUnmount(() => { saveDraft(); mounted = false; unsub?.(); void stopGameVa
             <p class="value-note"><AppIcon name="pause" />扫描沿用CE设置。</p>
           </template>
           <template v-else-if="screen === 'done'">
-            <h3>改好了</h3><div class="value-result">{{ state?.lastWriteValue }}</div><p class="value-hint">{{ state?.lastWriteCount }} 处已一起修改。</p><button type="button" class="value-primary" data-value-return :disabled="busy" @click="returnToGame">返回游戏</button>
+            <h3>改好了</h3><div class="value-result">{{ state?.lastWriteValue }}</div><p class="value-hint">{{ state?.lastWriteCount }} 处已一起修改。</p><button type="button" class="value-primary" data-value-return data-key-feedback-own-cue :disabled="busy" @click="returnToGame">返回游戏</button>
           </template>
           <template v-else-if="['starting', 'scanning', 'writing'].includes(screen)">
             <h3>{{ screen === 'writing' ? '正在修改数值' : screen === 'starting' ? '正在连接当前游戏' : '正在找这个数' }}</h3><p class="value-hint">{{ screen === 'writing' ? '稍等一下。' : screen === 'scanning' ? (state?.totalBytes ? 'CE正在搜索 · ' + scanPercent + '% · ' + Math.floor((state?.scanElapsedMs || 0) / 1000) + ' 秒' : 'CE正在准备搜索…') : '稍等一下。' }}</p>
@@ -131,7 +167,7 @@ onBeforeUnmount(() => { saveDraft(); mounted = false; unsub?.(); void stopGameVa
           </template>
           <p v-if="error" class="value-error" role="alert">{{ error }}</p>
         </div>
-        <footer class="value-buttons" :class="{ single: screen === 'done' }"><button v-if="screen !== 'done'" type="button" data-value-return :disabled="busy" @click="returnToGame">返回游戏</button><button type="button" class="value-close" :disabled="screen === 'writing'" @click="close"><span class="controller-key" data-controller-key="B">B</span>关闭页面</button></footer>
+        <footer class="value-buttons" :class="{ single: screen === 'done' }"><button v-if="screen !== 'done'" type="button" data-value-return data-key-feedback-own-cue :disabled="busy" @click="returnToGame">返回游戏</button><button type="button" class="value-close" :disabled="screen === 'writing'" data-key-feedback-own-cue @click="dismiss"><span class="controller-key" data-controller-key="B">B</span>关闭页面</button></footer>
       </section>
     </div>
   </Teleport>

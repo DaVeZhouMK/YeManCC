@@ -13,6 +13,7 @@ import {startOwnedRawProducer,rawProgramLauncherDeclaration,verifyRawProducerBud
 const SELF=fileURLToPath(import.meta.url),REPO=path.resolve(path.dirname(SELF),'../../../..');
 const WORKSPACE=path.resolve(REPO,'../../..'),EVIDENCE=path.join(WORKSPACE,'Testing/YMCC/Evidence');
 const MODULE='tools/ymcc_sim/global/controller-coordinator-lifecycle',ID='controller.coordinator-lifecycle';
+const pcPublicSelector='wake-dead-host:PC:public-ready';
 const CONFIG=path.join(REPO,MODULE,'prehost-writer-fixtures.json');
 const key=p=>path.resolve(p).toLowerCase(),inside=(parent,p)=>key(p).startsWith(key(parent)+path.sep);
 const sha=b=>crypto.createHash('sha256').update(b).digest('hex');
@@ -57,6 +58,7 @@ function managedLifecycleAdapter({caseName,deadlineEpochMs,planning,managedDll,d
   const fixture='tools/fixtures/input_coordinator_lifecycle/';
   const win5Quarantine=caseName===win5QuarantineSelector;
   const pcDirect=caseName===pcDirectSelector;
+  const pcPublic=caseName===pcPublicSelector;
   const win5Source=fixture+'win5_elite_quarantine_cases.inc';
   const nativeWriterReturn=caseName==='gpd-expired-first-on-full-cycle';
   const settledFirstOn=caseName==='gpd-settled-first-on-full-cycle';
@@ -64,13 +66,15 @@ function managedLifecycleAdapter({caseName,deadlineEpochMs,planning,managedDll,d
   const lateWake=caseName==='wake-kept-source:GPD:expired-then-current';
   const psExitPair=caseName==='ps-exit-held-ownership-receipt:pair';
   const psExitReceipt=caseName==='ps-exit-held-ownership-receipt'||psExitPair;
-  const suite=gpd||lateWake||psExitReceipt||win5Quarantine||pcDirect?'lifecycle-directed':'target-return';
+  const eof=caseName==='managed-hello-eof'||caseName==='managed-hello-eof-ready';
+  const suite=gpd||lateWake||psExitReceipt||win5Quarantine||pcDirect||pcPublic||eof?'lifecycle-directed':'target-return';
   const pipeSource='tools/fixtures/input_coordinator_lifecycle/pipe_cases.inc';
   const args=['--out','{outDir}/p','--suite',suite,'--case',caseName];
+  if(psExitPair)args.push('--native-optimization','Od');
   if(nativeWriterReturn)args.push('--native-writer-return','actual');
   const bound=managedDll!==undefined||dotnet!==undefined;
   const safePath=p=>typeof p==='string'&&path.isAbsolute(p)&&!/[\0\r\n]/.test(p)&&!p.includes('{outDir}');
-  if(!planning||bound)need(safePath(managedDll)&&path.extname(managedDll).toLowerCase()==='.dll'&&safePath(dotnet)&&path.basename(dotnet).toLowerCase()==='dotnet.exe',pcDirect?'PC_DIRECT_EXPLICIT_MANAGED_DLL_AND_DOTNET_REQUIRED':gpd||lateWake||win5Quarantine?'GPD_EXPLICIT_MANAGED_DLL_AND_DOTNET_REQUIRED':'PREPARE_REJECTION_EXPLICIT_MANAGED_DLL_AND_DOTNET_REQUIRED');
+  if(!planning||bound)need(safePath(managedDll)&&path.extname(managedDll).toLowerCase()==='.dll'&&safePath(dotnet)&&path.basename(dotnet).toLowerCase()==='dotnet.exe',pcDirect?'PC_DIRECT_EXPLICIT_MANAGED_DLL_AND_DOTNET_REQUIRED':psExitReceipt?'PS_EXIT_EXPLICIT_MANAGED_DLL_AND_DOTNET_REQUIRED':gpd||lateWake||win5Quarantine?'GPD_EXPLICIT_MANAGED_DLL_AND_DOTNET_REQUIRED':'PREPARE_REJECTION_EXPLICIT_MANAGED_DLL_AND_DOTNET_REQUIRED');
   const artifactInputs=[];
   if(!planning){
     need(Number.isSafeInteger(deadlineEpochMs)&&deadlineEpochMs>Date.now(),'INHERITED_FUTURE_DEADLINE_REQUIRED');
@@ -78,6 +82,20 @@ function managedLifecycleAdapter({caseName,deadlineEpochMs,planning,managedDll,d
     artifactInputs.push(dll,plain(path.join(dir,'fixture-manifest.json')),plain(stem+'.deps.json'),plain(stem+'.runtimeconfig.json'),exe);
     args.push('--managed-dll',dll,'--dotnet',exe);
   }
+  if(pcPublic)return {id:ID,domain:'controller',title:'Public PC wake after owned Host return',kind:'node',path:MODULE+'/pc-public-wake.mjs',args,
+    timeoutMs:390000,inheritExecutionDeadline:true,profiles:['desktop','full'],scope:'behavioral-mock',selectedCoordinatorCase:caseName,
+    selectionDetails:{suite,expectedCases:['WAKE/PC/wake-dead-host-public-ready-real-managed-pipe'],publicReady:true,requiresSdkFreeManagedFixture:true,runtimeBudgetMs:68000,cleanupReserveMs:6800},
+    evidenceInputs:[MODULE+'/supplemental.mjs',MODULE+'/pc-public-wake.mjs','tools/ymcc_sim/global/decky-persistent-lifecycle/raw-owned-producer.mjs',original,pipeSource,fixture+'fixture.cpp',fixture+'compiler_inputs.mjs',fixture+'pc_return_receipt.mjs',
+      fixture+'settings_mutex_isolation.mjs','native/main.cpp','native/virtual_wake_execution_runtime.h','tools/ymcc_sim/global/host-process.ps1'],
+    artifactInputs,resultFiles:['p/RESULT.json','p/full-pipe-core/fixture-result.json'],cacheAcceptance:false,
+    boundary:'One explicit public Ready case using a private SDK-free Host and native return ledger. No default suite, device I/O or release acceptance.'};
+  if(eof)return {id:ID,domain:'controller',title:'Private Managed HELLO to EOF',kind:'node',path:original,args,
+    timeoutMs:420000,inheritExecutionDeadline:true,profiles:['desktop','full'],scope:'behavioral-mock',selectedCoordinatorCase:caseName,
+    selectionDetails:{suite,expectedCases:[caseName],requiresSdkFreeManagedFixture:true},
+    evidenceInputs:[MODULE+'/supplemental.mjs',pipeSource,fixture+'fixture.cpp',fixture+'compiler_inputs.mjs',
+      'native/main.cpp','native/input_host_exit_owner_runtime.h',...(caseName==='managed-hello-eof-ready'?['native/input_capture_completion.h']:[]),'tools/fixtures/input_lifecycle_integration/ManagedEntry.cs'],
+    artifactInputs,resultFiles:['p/RESULT.json','p/'+caseName+'-observed.json','p/full-pipe-core/fixture-result.json'],cacheAcceptance:false,
+    boundary:'One private peer case; no default suite, hardware, formal Host exit or release acceptance.'};
   if(pcDirect){
     return {id:ID,domain:'controller',title:'Original PC dead-Host direct wake control',kind:'node',
       path:fixture+'pc_dead_host_direct_loader.mjs',args,timeoutMs:420000,inheritExecutionDeadline:true,profiles:['desktop','full'],
@@ -143,16 +161,22 @@ export function getSupplementalAdapter({caseName,deadlineEpochMs,planning=false,
     const fixture='tools/fixtures/input_coordinator_lifecycle/';
     return {id:ID,domain:'controller',title:'Original failed HELLO and single recovery',kind:'node',
       path:'tools/input_coordinator_lifecycle_selftest.mjs',args:['--out','{outDir}/p','--suite','switch-recovery','--case',caseName,'--native-optimization','Od'],
-      timeoutMs:375000,profiles:['desktop','full'],scope:'behavioral-mock',selectedCoordinatorCase:caseName,
+      timeoutMs:375000,inheritExecutionDeadline:true,profiles:['desktop','full'],scope:'behavioral-mock',selectedCoordinatorCase:caseName,
       selectionDetails:{suite:'switch-recovery',expectedCases:[caseName],nativeOnly:true,requiresSdkFreeManagedFixture:false,nativeOptimization:'Od'},
-      evidenceInputs:[MODULE+'/supplemental.mjs',fixture+'fixture.cpp',fixture+'failed_start_selection.mjs',fixture+'compiler_inputs.mjs',fixture+'settings_mutex_isolation.mjs',
-        fixture+'denied_touchpad_input.mjs',fixture+'gpd_settled_first_on_inputs.mjs','native/virtual_controller_ui_output_runtime.h',
+      evidenceInputs:[MODULE+'/supplemental.mjs','tools/ymcc_sim/global/controller-coordinator-pipe/r3-terminal26-switch-expectations.json',fixture+'fixture.cpp',fixture+'failed_start_selection.mjs',fixture+'compiler_inputs.mjs',fixture+'settings_mutex_isolation.mjs',fixture+'link_observation.mjs',
+        fixture+'denied_touchpad_input.mjs',fixture+'gpd_settled_first_on_inputs.mjs',fixture+'pipe_cases.inc','native/main.cpp','native/virtual_controller_ui_output_runtime.h',
         'tools/virtual_controller_runtime_source.mjs','tools/fixtures/legion_motion_consumer/extract_main.mjs','tools/fixtures/hc_reviewed_calibration/toolchain.mjs'],
       artifactInputs:[],resultFiles:['p/RESULT.json','p/switch-recovery/fixture-result.json'],cacheAcceptance:false,
       boundary:'One original simulated HELLO failure with a single bounded fallback and healthy final. Functional /Od fixture only. Original compile and mode caps; no default switch suite, optimized equivalence, managed Host, hardware, or release acceptance.'};
   }
   if(caseName?.startsWith(gpdPreHidePrefix))return gpdPreHideAdapter({caseName,deadlineEpochMs,planning,toolPlan,managedDll,dotnet});
-  if(caseName===win5QuarantineSelector||caseName===pcDirectSelector||caseName==='prepare-rejection-cold'||caseName==='gpd-expired-first-on-full-cycle'||caseName==='gpd-settled-first-on-full-cycle'||caseName==='wake-kept-source:GPD:expired-then-current'||caseName==='ps-exit-held-ownership-receipt'||caseName==='ps-exit-held-ownership-receipt:pair')return managedLifecycleAdapter({caseName,deadlineEpochMs,planning,managedDll,dotnet});
+  if(caseName===pcPublicSelector){
+    need(toolPlan===undefined,'PC_PUBLIC_UNEXPECTED_TOOL_PLAN');
+    const adapter=managedLifecycleAdapter({caseName,deadlineEpochMs,planning,managedDll,dotnet});
+    if(!planning)need(fs.existsSync(path.join(REPO,adapter.path)),'PC_PUBLIC_OWNED_EXECUTOR_NOT_AVAILABLE');
+    return adapter;
+  }
+  if(caseName==='managed-hello-eof'||caseName==='managed-hello-eof-ready'||caseName===win5QuarantineSelector||caseName===pcDirectSelector||caseName==='prepare-rejection-cold'||caseName==='gpd-expired-first-on-full-cycle'||caseName==='gpd-settled-first-on-full-cycle'||caseName==='wake-kept-source:GPD:expired-then-current'||caseName==='ps-exit-held-ownership-receipt'||caseName==='ps-exit-held-ownership-receipt:pair')return managedLifecycleAdapter({caseName,deadlineEpochMs,planning,managedDll,dotnet});
   if(caseName==='onex-diagnostic-tls-startup'){
     need(typeof planning==='boolean','SUPPLEMENTAL_PLANNING_BOOLEAN_REQUIRED');
     need(typeof toolPlan==='string'&&path.isAbsolute(toolPlan)&&!/[\0\r\n]/.test(toolPlan),'ONEX_TLS_ABSOLUTE_TOOL_PLAN_REQUIRED');

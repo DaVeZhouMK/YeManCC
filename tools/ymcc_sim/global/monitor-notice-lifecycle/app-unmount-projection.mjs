@@ -14,6 +14,8 @@ let videoPowerProbeTimer = null, dynamicBackgroundNoGameTimer = null, resumeRetr
 let powerChangeRestoreTimer = null, sleepPlanOptimizationTimer = null, resumeVideoTimer = null;
 let powerChangeRestore = null, powerChangeRestoreScope = null;
 const clearPowerChangeRestoreTimer = () => { powerChangeRestoreTimer = null; };
+let stopSpeedCleanupReadback = sibling('stopSpeedCleanupReadback');
+let resumePreparation = {abort:{abort:sibling('resumePreparation.abort')}};
 let sleepPlanOptimizationRequest = null;
 const stopUndervoltRuntime = sibling('stopUndervoltRuntime');
 const cancelBootModeLaunches = sibling('cancelBootModeLaunches');

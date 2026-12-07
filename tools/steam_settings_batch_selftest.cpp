@@ -645,7 +645,7 @@ static bool sgWriteFileAtomic(const std::wstring& file,const std::string& text){
 static json ymSettingsRead(){return prefs;}
 static json ymSettingsSection(const char* name){const auto it=prefs.find(name);return it!=prefs.end()&&it->is_object()?*it:json::object();}
 static json ymSettingsField(const char* name,const char* field){return ymSettingsSection(name).value(field,json());}
-static bool ymSettingsWriteSection(const char* name,const json& value,const std::function<bool(json&,json&)>& prepare={}){json prepared=value;if(prepare&&beforeSectionPrepareHook){auto hook=std::move(beforeSectionPrepareHook);beforeSectionPrepareHook={};hook();}if(prepare&&!prepare(prepared,prefs))return false;++storeWrites;if(!storeOk)return false;storePreimages.push_back(prefs);prefs[name]=prepared;if(storeHook)storeHook(name,prepared);return true;}
+static bool ymSettingsWriteSection(const char* name,const json& value,const std::function<bool(json&,json&)>& prepare={},const std::function<bool()>& current={}){json prepared=value;if((prepare||current)&&beforeSectionPrepareHook){auto hook=std::move(beforeSectionPrepareHook);beforeSectionPrepareHook={};hook();}if((prepare&&!prepare(prepared,prefs))||(current&&!current()))return false;++storeWrites;if(!storeOk)return false;storePreimages.push_back(prefs);prefs[name]=prepared;if(storeHook)storeHook(name,prepared);return true;}
 static bool ymSettingsPatchSection(const char* name,const json& value){auto merged=ymSettingsSection(name);merged.update(value);return ymSettingsWriteSection(name,merged);}
 static void ipc_emit(const char* name,const json& value){if(std::string(name)=="steam.settings.updated")monitorEvents.push_back(value);}
 static void appendNativeLifecycleLog(const char*,const json&){}
@@ -686,11 +686,21 @@ static void steamSettingsQueue(const char*,bool=false);
 static const char* nativeSteamPrepareSessionModuleProfile() noexcept { std::terminate(); }
 static json steamDeckMouseSet(const json& args){if(!args.contains("percent")||!args["percent"].is_number_integer())return {{"ok",false}};g_sdmEventPending=true;steamSettingsQueue("mouse-user");return sdmStateLocked();}
 //__PRODUCTION_OVERLAY_KICK__
+static unsigned monitorPowerEpoch=1;
+static bool monitorPowerReady=true;
+static std::function<bool()> steamMonitorCapturePower(){
+    if(!monitorPowerReady)return {};
+    return [epoch=monitorPowerEpoch]{return monitorPowerReady&&epoch==monitorPowerEpoch;};
+}
+static bool steamMonitorWriteFile(const std::wstring& file,const std::string& text,const std::function<bool()>& current){
+    return current()&&sgWriteFileAtomic(file,text);
+}
 #include "steam_settings_runtime.h"
 #include "steam_overlay_startup.h"
 static void check(bool condition,const char* text){if(!condition)throw std::runtime_error(text);++passed;std::cout<<"PASS "<<text<<'\n';}
 static void flush(){while(!jobs.empty()){auto next=std::move(jobs);jobs.clear();for(auto& job:next)job();}}
 static void reset(){
+    ++monitorPowerEpoch;monitorPowerReady=true;g_steamMonitorPendingCurrent={};g_steamMonitorPendingDocument=nullptr;
     prefs=json::object();jobs.clear();order.clear();liveHook={};liveGetHook={};copyHook={};writeHook={};storeHook={};readFault=false;getPatch=json::object();storePreimages.clear();monitorEvents.clear();overrideGet=overrideSet=throwGet=throwSet=false;replyOverride=nullptr;activePid=777;running=false;writeOk=copyOk=poolOk=storeOk=true;
     account="42";path=LR"(R:\memory-only\42\config\localconfig.vdf)";liveMode=liveSetMode="ok";
     disk=R"VDF("UserLocalConfigStore" {
@@ -858,7 +868,7 @@ int main(int argc,char** argv){try{
     reset();running=true;
     prefs["steamMonitor"]={{"account",account},{"path",W2U(path)},{"pending",true},{"desired",{{"position",0}}},{"reason","steam-session-starting"},{"via","deferred"},{"restartRequired",true}};
     auto pendingBefore=prefs;auto fresh=steamMonitorGet();
-    check(fresh["ok"]==true&&fresh["liveConfirmed"]==true&&fresh["via"]=="live"&&fresh["position"]==1&&fresh["pending"]==true,"stale pending hidden intent does not replace live visible position");
+    check(fresh["ok"]==true&&fresh["liveConfirmed"]==true&&fresh["via"]=="live"&&fresh["position"]==1&&fresh["pending"]==false,"unowned pending record does not replace live position or become active intent");
     check(prefs==pendingBefore&&storeWrites==0&&liveSetCalls==0&&liveGetCalls==1&&writes==0&&jobs.empty(),"GET is read-only: never replays, clears or persists old pending intent");
     auto awaited=steamSettingsSet({{"monitor",{{"position",0}}},{"awaitApplied",true}});
     check(awaited["ok"]==true&&awaited["applicationConfirmed"]==true&&awaited["liveConfirmed"]==true&&awaited["position"]==0&&!awaited["pending"].get<bool>(),"awaited switch returns application ACK only after durable receipt AND fresh live readback");
@@ -932,7 +942,7 @@ int main(int argc,char** argv){try{
         sectionCase("malformed-live-SET",[&]{reset();running=true;overrideSet=true;replyOverride=reply;const auto state=steamMonitorSet({{"position",4}},true);check(state["ok"]==false&&state["pending"]==false&&!state.value("liveConfirmed",false)&&!state.value("applicationConfirmed",false),"malformed live SET cannot be confirmed by a later valid GET");check(!g_steamClientPending&&prefs["steamMonitor"]["pending"]==false&&writes==0&&backups==0,"invalid SET receipt is non-replayable and never falls back to Steam file writes");overrideSet=false;steamSettingsQueue("section-receipt-retry");flush();check(liveSetCalls==1&&writes==0,"retry after invalid SET receipt does not replay uncertain work");const auto good=steamMonitorSet({{"position",4}},true);check(good["applicationConfirmed"]==true&&good["liveConfirmed"]==true,"explicit valid save also recovers after bad live receipt");});
     }
     sectionCase("store-refusal-preserves-bad-original",[&]{reset();running=true;prefs["steamMonitor"]=broken[7];const auto original=prefs;storeOk=false;const auto denied=steamMonitorSet({{"position",4}},true);check(denied["ok"]==false&&prefs==original&&storePreimages.empty()&&liveCalls==0&&jobs.empty(),"store preservation/write refusal blocks valid recovery before a Steam SET");});
-    sectionCase("valid-deferred-legacy-section",[&]{reset();running=true;prefs["steamMonitor"]=seed();prefs["steamMonitor"]["via"]="deferred";prefs["steamMonitor"]["restartRequired"]=true;const auto state=steamMonitorGet();check(state["ok"]==true&&state["pending"]==true&&state["liveConfirmed"]==true,"valid legacy pending remains queryable; no blanket removal of deferred monitor settings");check(liveSetCalls==0&&storeWrites==0,"valid pending GET stays read only");});
+    sectionCase("valid-deferred-legacy-section",[&]{reset();running=true;prefs["steamMonitor"]=seed();prefs["steamMonitor"]["via"]="deferred";prefs["steamMonitor"]["restartRequired"]=true;const auto old=prefs;const auto state=steamMonitorGet();check(state["ok"]==true&&state["pending"]==false&&state["liveConfirmed"]==true,"legacy pending document without a current process owner cannot rearm");check(liveSetCalls==0&&storeWrites==0&&prefs==old,"legacy document remains read-only evidence");});
 
     for(const bool setter:{false,true})sectionCase(setter?"throwing-live-SET":"throwing-live-GET",[&]{reset();running=true;throwSet=setter;throwGet=!setter;const auto state=setter?steamMonitorSet({{"position",4}},true):steamMonitorGet();check(state["ok"]==false&&state["pending"]==false&&!state.value("liveConfirmed",false)&&!state.value("applicationConfirmed",false),"throwing live transport is contained without a fabricated confirmation");check(writes==0&&backups==0&&!g_steamClientPending,"transport exception causes no Steam file fallback or automatic replay");});
     sectionCase("valid-live-cache-and-unknown-extension",[&]{reset();running=true;const auto applied=steamMonitorSet({{"position",4}},true);check(applied["applicationConfirmed"]==true,"well formed live receipt is accepted");prefs["steamMonitor"]["futureNote"]={{"preserve","owned elsewhere"}};const auto state=steamMonitorGet();check(state["liveConfirmed"]==true&&state["position"]==4,"unknown harmless metadata does not invalidate a complete bounded receipt");});

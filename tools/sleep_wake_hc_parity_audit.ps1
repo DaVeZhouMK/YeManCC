@@ -106,11 +106,11 @@ if ($wakeHibernate.IndexOf('sgApplyLongSleepResumeGrace(item.generation)') -lt 0
 }
 
 # G3: 507 Reason=7 (joystick) plumbed into the accidental-wake evaluation.
-if ($native -notmatch 'static void sgNoteExternalDeviceKernel507Reason7\(\)') {
+if ($native -notmatch 'static void sgNoteExternalDeviceKernel507Reason7\(ULONGLONG originalExit\)') {
   throw 'YMCC missing sgNoteExternalDeviceKernel507Reason7 (G3)'
 }
 if ($native -notmatch 'else if \(g_sgLastS0WakeReason == 7\)\s*\r?\n\s*' +
-    'sgNoteExternalDeviceKernel507Reason7\(\);') {
+    'sgNoteExternalDeviceKernel507Reason7\(eventFileTime\);') {
   throw 'YMCC WM_SG_S0_WAKE must route Reason=7 to joystick handler (G3)'
 }
 
@@ -124,7 +124,7 @@ Require-Absent 'YMCC WakeAutomatic (G1 reverse)' $auto 'sgApplyLongSleepResumeGr
 # window must stay an entry-failure retry, not an accidental-wake evaluation.
 $s0Wake = Slice $native 'case WM_SG_S0_WAKE:' 'case WM_SG_S4_WAKE:'
 $ifEntry = $s0Wake.IndexOf('if (entryFailure) {')
-$ifJoystick = $s0Wake.IndexOf('sgNoteExternalDeviceKernel507Reason7();')
+$ifJoystick = $s0Wake.IndexOf('sgNoteExternalDeviceKernel507Reason7(eventFileTime);')
 if ($ifEntry -lt 0) { throw 'YMCC missing entryFailure branch (G3 reverse)' }
 if ($ifJoystick -lt 0) { throw 'YMCC missing joystick branch (G3 reverse)' }
 if ($ifJoystick -le $ifEntry) {

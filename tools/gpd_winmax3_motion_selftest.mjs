@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { extract } from './fixtures/legion_motion_consumer/extract_main.mjs';
 import { calibrationToolchainPreamble } from './fixtures/hc_reviewed_calibration/toolchain.mjs';
 import { buildMotionArtifacts } from './lib/hc_motion_catalog.mjs';
@@ -16,6 +17,8 @@ const catalog = JSON.parse(read('capabilities/hc-device-catalog.json'));
 const generated = buildMotionArtifacts({ repo, catalog });
 assert.deepEqual(generated.metadata, catalog.domains.motion);
 for (const [file, content] of Object.entries(generated.artifacts)) assert.equal(read(file), content);
+const max3Recipe = generated.metadata.rows.find(row => row.deviceId === 'ymcc.device.GPDWinMax3');
+assert.equal(max3Recipe.sourceSha256, createHash('sha256').update(read('capabilities/GPD-WINMAX3-MOTION-AXES.md')).digest('hex'));
 
 const main = read('native/main.cpp');
 const fn = name => extract(main, name).code;
@@ -39,6 +42,7 @@ const cpp = `#define NOMINMAX
 #include "msi_motion_capabilities.h"
 #include "hc_oem_windows_motion_catalog.h"
 #include "windows_source_view.h"
+#include "windows_source_eligibility.h"
 #include "gyro_calibration_policy.h"
 ${families}
 ${struct('MachineIdentity')}
@@ -76,8 +80,37 @@ int main(){
     for(bool accel:{false,true}){
         auto id=accel?g_hcMotionSelector.accelMatrixId:g_hcMotionSelector.gyroMatrixId;
         double x,y,z;
-        check(ymccApplyNamedImuMatrix(id,2,-3,5,x,y,z)&&x==2&&y==5&&z==-3,"legacy observed transform preserved");
+        check(ymccApplyNamedImuMatrix(id,2,-3,5,x,y,z)&&x==-3&&y==-2&&z==5,"gyro and accel use the same proper body rotation");
     }
+    // Raw dated capture excerpts (first left/right, up/down, second left/right).
+    // Assert axis assignment without calling either motion sign a physical direction.
+    struct Recorded { double gx,gy,gz; bool horizontal; };
+    for(const auto& s : {Recorded{12.20703125,7.87353515625,45.5322265625,true},   // seq 3969
+                        Recorded{-10.8642578125,-0.6103515625,-45.7763671875,true}, // seq 3997
+                        Recorded{-2.86865234375,68.4814453125,5.67626953125,false}, // seq 1477
+                        Recorded{0.67138671875,-56.21337890625,1.953125,false},    // seq 1645
+                        Recorded{-9.033203125,2.8076171875,63.41552734375,true},  // seq 2051
+                        Recorded{-15.13671875,0.732421875,-86.669921875,true}}){ // seq 2093
+        double x,y,z,oldX,oldY,oldZ;
+        check(ymccApplyNamedImuMatrix(g_hcMotionSelector.gyroMatrixId,s.gx,s.gy,s.gz,x,y,z),"field sample transform");
+        check(ymccApplyNamedImuMatrix("legacy:gyro:x-z-y",s.gx,s.gy,s.gz,oldX,oldY,oldZ),"legacy transform control");
+        // Default Local Space short-axis projection is (Z, X).
+        check(s.horizontal ? std::abs(z)>3*std::abs(x) : std::abs(x)>3*std::abs(z),"default output follows measured movement axis");
+        check(s.horizontal ? std::abs(z)>3*std::abs(oldZ) : std::abs(oldZ)>3*std::abs(oldX),"old mapping misses or crosses the recorded axis");
+    }
+    double ax,ay,az;
+    check(ymccApplyNamedImuMatrix(g_hcMotionSelector.accelMatrixId,0.00103759765625,-0.093017578125,-0.972900390625,ax,ay,az)&&
+        ax==-0.093017578125&&ay==-0.00103759765625&&az==-0.972900390625,"rest gravity stays on body Z");
+    namespace selection = ymcc::sensors::selection;
+    const std::string oldHash="c5c539950e9bc737bff519b4bfd6879669f5e3d952e4dd2fdc7ee9f78528ccd7";
+    const selection::ModelRecipe oldModel{g_hcMotionSelector.deviceClass,"hc-a250b19a:generic-DefaultDevice:gyro:x-z-y",
+        "hc-a250b19a:generic-DefaultDevice:accel:x-z-y",oldHash,oldHash,true,true};
+    const selection::ModelRecipe newModel{g_hcMotionSelector.deviceClass,g_hcMotionSelector.gyroMatrixId,g_hcMotionSelector.accelMatrixId,
+        g_hcMotionSelector.matrixSourceSha256,g_hcMotionSelector.matrixSourceSha256,true,true};
+    check(oldModel.valid()&&newModel.valid()&&selection::fingerprint(oldModel)!=selection::fingerprint(newModel),"explicit source cannot reuse old calibration fingerprint");
+    g_hcMotionSelector.selectorId="ymcc:observed-default:GPDWinMax3";
+    check(!inputCaptureMotionSelectorBound(),"old default calibration selector is not current");
+    select("GPD","G1638-01");
     g_hcMotionSelector.matrixSourceSha256="wrong";
     check(!inputCaptureMotionSelectorBound(),"reject stale or foreign receipt");
     row=select("GPD","G1618-05");check(row&&row->deviceId=="hc.device.GPDWin5"&&inputCaptureMotionSelectorBound(),"Win5 unchanged");

@@ -4,10 +4,10 @@
 import { performancePanelTarget } from './performanceNavigation';
 import { EDIT_REPEAT_BASE_MS, editRepeatInterval } from './sliderRepeat';
 import { emitNativeEvent } from '@/bridge/ipc';
-import { acceptKeyFeedbackConfirm, captureKeyFeedbackPower, sendKeyFeedback, withKeyFeedbackInputPower } from '@/bridge/keyFeedback';
+import { acceptKeyFeedbackConfirm, captureKeyFeedbackInputPresentation, captureKeyFeedbackPower, feedbackOnGamepadFocusMove, sendKeyFeedback, withKeyFeedbackInputPower } from '@/bridge/keyFeedback';
 import { watchMouseModeState } from '@/bridge/mouseModeState';
 import { getSharedPowerLifecycle, isSharedPowerLifecycleAdmitted, onSharedPowerLifecycle,
-  requestSharedPowerLifecycleReconcile, type SharedPowerLifecycleSnapshot } from '@/bridge/powerLifecycleState';
+  requestSharedPowerLifecycleReconcile, sharedPowerOperationKey, type SharedPowerLifecycleSnapshot } from '@/bridge/powerLifecycleState';
 // gamepad/engine.ts — 手柄全量导航引擎（对齐 PLAN §五）
 //
 // Native Raw Input/XInput supplies page actions; this module maps those
@@ -35,6 +35,7 @@ import { residentNavigationRoutes } from '@/bridge/residentNavigation';
 import { spatialNavigationTarget, createSpatialMeasurements, type SpatialMeasurements } from '@/gamepad/spatial';
 import { InputOwnerRuntime, type RuntimeStopReason } from '@/bridge/inputOwnerRuntime';
 import { withGamepadActivation } from '@/gamepad/activationEvidence';
+import { GAMEPAD_DROPDOWN_MENU, gamepadTargetInCurrentLayer, isGamepadFocusCandidate, openGamepadDropdown, topGamepadModal } from '@/gamepad/controlScope';
 
 export interface GamepadEngineOptions {
   router: Router;
@@ -44,7 +45,8 @@ export interface GamepadEngineOptions {
 // 可聚焦元素选择器（需与各 View 的 tabindex 配合）。
 // 带 data-gp-ignore 的元素被排除——用于左侧 NavRail 的页面图标/刷新/退出，避免上下左右误切页/退出。
 const FOCUSABLE =
-  'button:not([disabled]):not([tabindex="-1"]):not([data-gp-ignore]), [tabindex]:not([tabindex="-"]):not([tabindex="-1"]):not([data-gp-ignore]), input:not([disabled]):not([tabindex="-1"]):not([data-gp-ignore]), select:not([disabled]):not([tabindex="-1"]):not([data-gp-ignore])';
+  'button:not([disabled]):not([tabindex="-1"]):not([data-gp-ignore]), [tabindex]:not([tabindex="-"]):not([tabindex="-1"]):not([data-gp-ignore]), input:not([disabled]):not([tabindex="-1"]):not([data-gp-ignore]), select:not([disabled]):not([tabindex="-1"]):not([data-gp-ignore]), details > summary:first-of-type:not([tabindex="-1"]):not([data-gp-ignore])';
+const CONFIRMABLE = 'button, a[href], summary, [role="button"], [role="link"], [role="tab"], [role="menuitem"], [role="switch"], [role="option"], .dd-option, input[type="button"], input[type="submit"], input[type="reset"], input[type="checkbox"], input[type="radio"]';
 
 let rafId = 0;
 let prevButtons: boolean[] = [];
@@ -69,7 +71,7 @@ const SLIDER_ACCEL_CAP   = 12;  // 单帧最大步长（原 20）
 let gamepadConnected = false; // 追踪手柄连接状态
 let lastPadTs = 0;   // 上一帧手柄读数时间戳（用于检测唤醒后冻结快照）
 let stuckSince = 0;  // 读数停滞起始时间
-let sliderEditMode = false; // 滑块编辑模式：A 进入后，左右键调整数值，B/上下退出
+let sliderEditMode: HTMLInputElement | null = null; // Only the range armed by A owns directional edits.
 let testMode = false;       // 手柄测试模式：仅显示/检测输入，不操作程序 UI
 let testBHoldStart = 0;     // 测试模式中 B 按住退出计时
 const TEST_B_HOLD_MS = 3000;
@@ -83,7 +85,7 @@ let gpSettings: GamepadSettings = {
   openKeyboard: true,
   returnDesktop: true,
   mouseToggle: true,
-  mouseBackend: 'joyxoff',
+  mouseBackend: 'ymcc',
 };
 // 快捷应用「模拟鼠标」开启时：屏蔽内页按键选择/功能（上下导航、A/X），
 // 保留 LR 切页、B 返回和 Y 编辑游戏；只消费统一准入后的鼠标状态。
@@ -105,27 +107,28 @@ function resetInlineEditCadence(): void {
   inlineEditLastRepeatAt = 0;
 }
 
-function activeFanNodeEditor(): HTMLElement | null {
+function keepFanNodeEditorIn(modal?: HTMLElement | null, hasDropdown?: boolean): HTMLElement | null {
   const active = document.activeElement as HTMLElement | null;
-  const activeEditor = active?.closest<HTMLElement>(
+  let editor = active?.closest<HTMLElement>(
     '[data-gp-inline-edit-scope="fan-curve-node"].edit-armed, ' +
     '[data-gp-inline-edit-active="true"][data-gp-inline-edit-scope="fan-curve-node"]',
   );
-  if (activeEditor) return activeEditor;
-  // Vue updates aria/class state one render turn after HTMLElement.click().
-  // Keep the armed node usable during that turn, even if WebView2 reports a
-  // transient focus target outside the graph button.
-  const candidates = document.querySelectorAll<HTMLElement>(
-    '[data-gp-inline-edit-scope="fan-curve-node"][data-gp-inline-edit-active="true"], ' +
-    '[data-gp-inline-edit-scope="fan-curve-node"][aria-pressed="true"], ' +
-    '[data-gp-inline-edit-scope="fan-curve-node"].edit-armed',
-  );
-  return Array.from(candidates).find((el) => {
-    const style = getComputedStyle(el);
-    const rect = el.getBoundingClientRect();
-    return style.display !== 'none' && style.visibility !== 'hidden' &&
-      rect.width > 0 && rect.height > 0 && !el.closest('[hidden], [inert]');
-  }) || null;
+  if (!editor) {
+    // WebView2 can briefly report a different focus while Vue renders A's edit marker.
+    const candidates = document.querySelectorAll<HTMLElement>(
+      '[data-gp-inline-edit-scope="fan-curve-node"][data-gp-inline-edit-active="true"], ' +
+      '[data-gp-inline-edit-scope="fan-curve-node"][aria-pressed="true"], ' +
+      '[data-gp-inline-edit-scope="fan-curve-node"].edit-armed',
+    );
+    editor = Array.from(candidates).find(el => isGamepadFocusCandidate(el));
+  }
+  if (!editor) return null;
+  const layer = modal === undefined ? topGamepadModal(document) : modal;
+  if ((!layer || layer.contains(editor)) && !(hasDropdown ?? !!openGamepadDropdown(layer)) &&
+      isGamepadFocusCandidate(editor)) return editor;
+  editor.dispatchEvent(new Event('gp:inline-edit-cancel'));
+  resetInlineEditCadence();
+  return null;
 }
 
 function fanNodeEditRepeatInterval(element: HTMLElement | null, now: number, directionKey: string): number {
@@ -339,6 +342,8 @@ if (typeof window !== 'undefined') {
     // re-check it at execution time so a stale semantic action cannot run
     // after ownership has been revoked.
     const admission = inputOwnerRuntime.semanticAction();
+    const powerScope = sharedPowerOperationKey(getSharedPowerLifecycle());
+    const feedbackPresentation = captureKeyFeedbackInputPresentation();
     publishOwnerTrace();
     if (traceable) traceNativeGamepadAction('entry-pass', action, uiSeq, prov, { admissionEpoch: admission.epoch });
     enqueueGamepadTaskDetached(() => {
@@ -371,6 +376,10 @@ if (typeof window !== 'undefined') {
         traceNativeGamepadAction('exec-drop', action, uiSeq, prov, { entryGate: 'engine-gone-at-exec' });
         return;
       }
+      if (sharedPowerOperationKey(getSharedPowerLifecycle()) !== powerScope) {
+        traceNativeGamepadAction('exec-drop', action, uiSeq, prov, { entryGate: 'power-scope-changed' });
+        return;
+      }
       if (isDuplicateUiAction(prov, uiSeq)) {
         traceNativeGamepadAction('exec-dedup', action, uiSeq, prov, { uiSeq, session: prov.session });
         return;
@@ -381,7 +390,7 @@ if (typeof window !== 'undefined') {
         ? {repeat:e.detail.repeat,heldMs:typeof e.detail.heldMs==='number'?e.detail.heldMs:0} : undefined,
         action === 'page-prev' || action === 'page-next' ? nativeUiActionLink(uiSeq, prov) : undefined,
         action === 'confirm' && e.detail.repeat === false && prov.keyFeedbackConfirm === true
-          ? () => acceptKeyFeedbackConfirm(uiSeq, prov) : undefined));
+          ? () => acceptKeyFeedbackConfirm(uiSeq, prov) : undefined), feedbackPresentation);
     });
   }) as EventListener);
   window.addEventListener('ipc:gamepad.input-owner', ((e: CustomEvent<{ owner?: string }>) => {
@@ -468,7 +477,7 @@ if (typeof window !== 'undefined') {
     restartGamepadState();
     stopNativeSliderEdit();
     resetSliderCadence();
-    sliderEditMode = false;
+    sliderEditMode = null;
     startUsedAsModifier = false;
     testBHoldStart = 0;
     resetInlineEditCadence();
@@ -571,7 +580,6 @@ function offerPageCommand(action: string): boolean {
 function handleGamepadStart(_opts: GamepadEngineOptions): void {
   if (offerPageCommand('debug')) {
     cancelPerformanceSliderEdit();
-    sliderEditMode = false;
     resetInlineEditCadence();
     return;
   }
@@ -589,6 +597,7 @@ function tracePageNavigation(stage: string, dir: -1 | 1, link: NativeUiActionLin
   traceGamepadAdmission(stage, dir < 0 ? 'page-prev' : 'page-next', link ? { ...detail, uiActionLink: link } : detail);
 }
 function navigate(opts: GamepadEngineOptions, dir: -1 | 1, link?: NativeUiActionLink): boolean {
+  const powerScope = sharedPowerOperationKey(getSharedPowerLifecycle());
   if (offerPageCommand(dir < 0 ? 'page-prev' : 'page-next')) {
     if (link) tracePageNavigation('nav-not-started', dir, link, { gate: 'before-queue', reason: 'page-command-handled' });
     return false;
@@ -599,12 +608,17 @@ function navigate(opts: GamepadEngineOptions, dir: -1 | 1, link?: NativeUiAction
     return false;
   }
   const power = captureKeyFeedbackPower();
-  enqueueGamepadTaskDetached(() => navigateNow(opts, dir, link, power));
+  enqueueGamepadTaskDetached(() => navigateNow(opts, dir, link, power, powerScope));
   return true;
 }
 
 async function navigateNow(opts: GamepadEngineOptions, dir: -1 | 1, link: NativeUiActionLink | undefined,
-  power: ReturnType<typeof captureKeyFeedbackPower>) {
+  power: ReturnType<typeof captureKeyFeedbackPower>, powerScope: string | undefined) {
+  const powerCurrent = () => sharedPowerOperationKey(getSharedPowerLifecycle()) === powerScope;
+  if (!powerCurrent()) {
+    if (link) tracePageNavigation('nav-not-started', dir, link, { gate: 'after-queue', reason: 'power-scope-changed' });
+    return;
+  }
   // Fullscreen editors retain controller ownership; LB/RB must not change the underlying page.
   const modalOpen = navigationModalOpen();
   if (modalOpen || document.querySelector('[data-gp-page-lock]')) {
@@ -625,13 +639,16 @@ async function navigateNow(opts: GamepadEngineOptions, dir: -1 | 1, link: Native
   let failureAt: 'router-push' | 'after-push' = 'router-push';
   try {
     const result = await opts.router.push(target);
-    if (target !== cur && !isNavigationFailure(result) && opts.router.currentRoute.value.path === target && browserLoopAllowed()) {
-      sendKeyFeedback('ChangeTabs', null, power);
-    }
+    const arrived = opts.router.currentRoute.value;
+    const routerFailure = isNavigationFailure(result) ? result.type : null;
+    const ownsArrival = () => powerCurrent() && routerFailure === null && target !== cur && !arrived.redirectedFrom &&
+      opts.router.currentRoute.value === arrived && arrived.path === target && browserLoopAllowed() &&
+      !navigationModalOpen() && !document.querySelector('[data-gp-page-lock]');
+    const focusAtArrival = document.activeElement;
+    if (ownsArrival()) sendKeyFeedback('ChangeTabs', null, power);
     failureAt = 'after-push';
     await new Promise<void>((resolve) => window.setTimeout(resolve, 80));
-    const initialFocusApplied = focusFirst();
-    const routerFailure = isNavigationFailure(result) ? result.type : null;
+    const initialFocusApplied = ownsArrival() && document.activeElement === focusAtArrival && focusFirst();
     tracePageNavigation(routerFailure === null ? 'nav-done' : 'nav-rejected', dir, link, {
       from: cur, to: String(target), route: opts.router.currentRoute.value.path,
       ms: Math.round(performance.now() - startedAt),
@@ -651,7 +668,7 @@ async function navigateNow(opts: GamepadEngineOptions, dir: -1 | 1, link: Native
 // 自动聚焦页面内首个可见可聚焦元素（手柄初值光标位置）
 function focusFirst(): boolean {
   // Page entry only selects a control. A is always required to edit a slider.
-  sliderEditMode = false;
+  cancelPerformanceSliderEdit();
   const els = focusables();
   if (els.length === 0) return false;
   const el = els.find(el => el.dataset.gpInitialFocus === 'true') ?? els[0];
@@ -663,23 +680,6 @@ function focusFirst(): boolean {
     // visibility scan and focus(); retrying on the next summon/frame is safe.
     return false;
   }
-}
-
-// A custom dropdown menu is teleported to <body>, but its trigger remains in
-// the owning page/modal. When a modal is open, never let a stale dropdown from
-// the page underneath receive navigation events; this is especially important
-// for the controller shortcut editor, whose action picker must own A/Up/Down.
-function openDropdownTrigger(): HTMLElement | null {
-  const selector = '[aria-expanded="true"][aria-haspopup="listbox"]';
-  const modals = Array.from(document.querySelectorAll<HTMLElement>('[data-gp-modal]'))
-    .filter((el) => {
-      const style = getComputedStyle(el);
-      const r = el.getBoundingClientRect();
-      return style.display !== 'none' && style.visibility !== 'hidden' && r.width > 0 && r.height > 0;
-    });
-  const modal = modals[modals.length - 1] ?? null;
-  if (modal) return modal.querySelector<HTMLElement>(selector);
-  return document.querySelector<HTMLElement>(selector);
 }
 
 function cancelSummonFocus(): void {
@@ -713,46 +713,15 @@ function scheduleSummonFocus(): void {
 // When checking if focus needs repair, a valid current element is sufficient.
 // Navigation omits the second argument and still receives the complete list.
 function focusables(measurements?: SpatialMeasurements, retainFocus?: HTMLElement | null): HTMLElement[] {
-  // Transitions can leave the old panel in the DOM briefly. Use the last
-  // visible modal so a newly opened Teleport overlay owns navigation.
-  const modals = Array.from(document.querySelectorAll<HTMLElement>('[data-gp-modal]'))
-    .filter((el) => {
-      const style = (measurements ? measurements.style(el) : getComputedStyle(el));
-      const r = (measurements ? measurements.rect(el) : el.getBoundingClientRect());
-      return style.display !== 'none' && style.visibility !== 'hidden' && r.width > 0 && r.height > 0;
-    });
-  const modal = modals[modals.length - 1] ?? null;
-  // Dropdown options are teleported to body. Keep them in the same focus
-  // scope as the open top-menu modal so A can activate the option after D-pad
-  // navigation instead of treating the option as an out-of-scope element.
+  const modal = topGamepadModal(document, measurements);
+  const popup = openGamepadDropdown(modal, measurements)?.menu ?? null;
   const roots: ParentNode[] = [modal || document];
-  const openDropdowns = Array.from(document.querySelectorAll<HTMLElement>('[role="listbox"]'))
-    .filter((el) => {
-      const style = (measurements ? measurements.style(el) : getComputedStyle(el));
-      const r = (measurements ? measurements.rect(el) : el.getBoundingClientRect());
-      return style.display !== 'none' && style.visibility !== 'hidden' && r.width > 0 && r.height > 0;
-    });
-  roots.push(...openDropdowns);
-  const admitted =
-    (el: HTMLElement) => {
-      if (el.hasAttribute('disabled')) return false;
-      if (el.getAttribute('aria-hidden') === 'true') return false;
-      if (el.closest('[aria-hidden="true"]')) return false;
-      if (el.closest('[hidden], [inert]')) return false;
-      const closedDetails = el.closest('details:not([open])');
-      if (closedDetails && !(el.tagName === 'SUMMARY' && el.parentElement === closedDetails)) return false;
-      if (el.getAttribute('aria-disabled') === 'true') return false;
-      // Vue Transition 会在离场动画期间保留二级菜单 DOM。父气泡状态
-      // 已经折叠时，即使旧按钮仍有尺寸，也绝不能进入手柄候选列表。
-      const submenuBody = el.closest<HTMLElement>('[data-gp-game-rules-body], [data-gp-custom-body], [data-gp-timeout-body]');
-      const submenuPanel = submenuBody?.closest<HTMLElement>('[data-gp-expanded]');
-      if (submenuBody && submenuPanel?.dataset.gpExpanded !== 'true') return false;
-      const style = (measurements ? measurements.style(el) : getComputedStyle(el));
-      if (style.display === 'none' || style.visibility === 'hidden') return false;
-      const r = (measurements ? measurements.rect(el) : el.getBoundingClientRect());
-      // 必须可见且有实际尺寸
-      return r.width > 0 && r.height > 0;
-    };
+  if (popup && !roots[0].contains(popup)) roots.push(popup);
+  const admitted = (el: HTMLElement) => {
+    // The document can also contain retired or unrelated Teleports.
+    const menu = el.closest(GAMEPAD_DROPDOWN_MENU);
+    return (!menu || menu === popup) && isGamepadFocusCandidate(el, measurements);
+  };
   if (retainFocus && retainFocus.matches(FOCUSABLE) &&
     roots.some((root) => root !== retainFocus && root.contains(retainFocus)) && admitted(retainFocus)) {
     return [retainFocus];
@@ -964,8 +933,18 @@ function moveGameMenuFocus(menu: HTMLElement, base: HTMLElement, dy: number): HT
   return null;
 }
 
-function moveFocus(dx: number, dy: number) {
-  if (offerPageCommand(dx < 0 ? 'nav-left' : dx > 0 ? 'nav-right' : dy < 0 ? 'nav-up' : 'nav-down')) return;
+function playDirectionalFocusChange(previous: Element | null): void {
+  const target = document.activeElement;
+  if (target instanceof HTMLElement && target.matches(FOCUSABLE)) feedbackOnGamepadFocusMove(previous, target);
+}
+
+function moveFocus(dx: number, dy: number, modal = topGamepadModal(document), fanEditor = keepFanNodeEditorIn(modal)) {
+  const before = document.activeElement;
+  if ((!modal || modal.contains(before)) &&
+      offerPageCommand(dx < 0 ? 'nav-left' : dx > 0 ? 'nav-right' : dy < 0 ? 'nav-up' : 'nav-down')) {
+    playDirectionalFocusChange(before);
+    return;
+  }
   const measurements = createSpatialMeasurements();
   const els = focusables(measurements);
   if (els.length === 0) return;
@@ -974,17 +953,17 @@ function moveFocus(dx: number, dy: number) {
   // 可见的入口和可见的独立气泡内容都是真实焦点目标；只有 v-if 已移除、
   // inert/aria-hidden 或不可见的内容才由 focusables() 排除。
   const navEls = els;
-  const cur = activeFanNodeEditor() || document.activeElement as HTMLElement | null;
+  const cur = fanEditor || document.activeElement as HTMLElement | null;
   // 当前焦点元素必须在列表中，否则从第一个开始
   const baseIdx = cur ? navEls.indexOf(cur) : -1;
-  if (baseIdx < 0) { sliderEditMode = false; recoverGamepadFocus(navEls); return; }
+  if (baseIdx < 0) {
+    cancelPerformanceSliderEdit();
+    if (recoverGamepadFocus(navEls)) playDirectionalFocusChange(before);
+    return;
+  }
   const base = navEls[baseIdx];
   const moveTo = (target: HTMLElement) => {
-    const before = document.activeElement;
-    focusGamepadElement(target);
-    if (before !== target && document.activeElement === target && !target.closest('[data-gp-disable-nav-sounds]')) {
-      sendKeyFeedback('BasicNav', target);
-    }
+    if (focusGamepadElement(target)) playDirectionalFocusChange(before);
   };
 
   // Performance editors share a scoped row map even inside the top game menu.
@@ -1018,7 +997,10 @@ function moveFocus(dx: number, dy: number) {
       cancelable: true,
       detail: { dx: dx > 0 ? 1 : dx < 0 ? -1 : 0, dy: dy > 0 ? 1 : dy < 0 ? -1 : 0 },
     });
-    if (!inlineEditor.dispatchEvent(editEvent)) return;
+    if (!inlineEditor.dispatchEvent(editEvent)) {
+      playDirectionalFocusChange(before);
+      return;
+    }
     // A custom handler may synchronously change layout even without consuming.
     measurements.clear();
   }
@@ -1295,33 +1277,61 @@ function isRangeInput(el: HTMLElement | null): el is HTMLInputElement {
 
 // ── 激活当前焦点 ──
 function activate(opts: GamepadEngineOptions, acceptPhysicalConfirm?: () => void) {
-  if (offerPageCommand('confirm')) return;
   const el = document.activeElement as HTMLElement | null;
-  if (!el) return;
-  // Vue 的离场动画会短暂保留已经折叠的二级菜单 DOM。即使组件已经
-  // 把焦点恢复到入口，WebView2 仍可能在同一帧报告旧 activeElement。
-  // A 只能激活“当前焦点列表”中的节点，禁止程序化 click 穿透到已折叠
-  // 的黑白名单按钮或专属配置 AC/DC 下拉。
-  if (!focusables().includes(el)) {
-    const gameMenu = document.querySelector<HTMLElement>('[data-gp-game-quick-menu]');
-    const recovery = el.closest('[data-gp-timeout-body]')
-      ? document.querySelector<HTMLElement>('[data-gp-timeout-entry]')
-      : el.closest('[data-gp-custom-body]')
-      ? gameMenu?.querySelector<HTMLElement>('[data-gp-custom-entry]')
-      : el.closest('[data-gp-game-rules-body]')
-        ? gameMenu?.querySelector<HTMLElement>('[data-gp-game-rules-entry]')
-        : null;
-    if (!recovery || !focusGamepadElement(recovery)) recoverGamepadFocus(focusables());
+  const modal = topGamepadModal(document);
+  const dropdown = openGamepadDropdown(modal);
+  // A synchronous callback can hand off focus or open a different layer.
+  // The new target must wait for a fresh press.
+  const stillOwnsPress = () => {
+    if (document.activeElement !== el || topGamepadModal(document) !== modal) return false;
+    const current = openGamepadDropdown(modal);
+    return current?.trigger === dropdown?.trigger && current?.menu === dropdown?.menu;
+  };
+  keepFanNodeEditorIn(modal, !!dropdown);
+  keepSliderEditIn(modal, !!dropdown);
+  if (!stillOwnsPress()) return;
+  if (!dropdown && (!modal || modal.contains(el)) && !el?.closest(GAMEPAD_DROPDOWN_MENU)) {
+    if (offerPageCommand('confirm') || !stillOwnsPress()) return;
+  }
+  if (dropdown && (!el || !dropdown.menu.contains(el) || !el.matches(FOCUSABLE) || !isGamepadFocusCandidate(el))) {
+    // The press cannot activate either the underlay or the recovered option.
+    if (el !== dropdown.trigger) {
+      const highlighted = dropdown.menu.querySelector<HTMLElement>('[role="option"][data-hl="true"]');
+      const target = highlighted && isGamepadFocusCandidate(highlighted) ? highlighted :
+        Array.from(dropdown.menu.querySelectorAll<HTMLElement>('[role="option"]')).find(option => isGamepadFocusCandidate(option));
+      focusGamepadElement(target ?? dropdown.trigger);
+    }
     return;
+  }
+  if (!el) return;
+  if (!dropdown) {
+    // Keep A out of nodes left behind by a closing submenu or layer.
+    const candidates = focusables(undefined, el);
+    if (!candidates.includes(el)) {
+      const gameMenu = document.querySelector<HTMLElement>('[data-gp-game-quick-menu]');
+      const recovery = el.closest('[data-gp-timeout-body]')
+        ? document.querySelector<HTMLElement>('[data-gp-timeout-entry]')
+        : el.closest('[data-gp-custom-body]')
+        ? gameMenu?.querySelector<HTMLElement>('[data-gp-custom-entry]')
+        : el.closest('[data-gp-game-rules-body]')
+          ? gameMenu?.querySelector<HTMLElement>('[data-gp-game-rules-entry]')
+          : null;
+      if (!recovery || !candidates.includes(recovery) || !focusGamepadElement(recovery)) recoverGamepadFocus(candidates);
+      return;
+    }
   }
   // 滑块：A 进入/退出编辑模式
   if (isRangeInput(el)) {
-    if (sliderEditMode) {
-      commitSlider();
-      sliderEditMode = false;
+    sendKeyFeedback('DefaultOk', el);
+    if (sliderEditMode === el) {
+      sliderEditMode = null;
+      commitSlider(el);
+      if (nativeSliderEditInput === el) stopNativeSliderEdit();
+      resetSliderCadence();
       log(opts, 'A · 应用并退出滑块编辑');
     } else {
-      sliderEditMode = true;
+      cancelPerformanceSliderEdit();
+      sliderEditMode = el;
       resetSliderCadence();
       el.dispatchEvent(new CustomEvent('gp:slider-edit-start',{bubbles:true}));
       log(opts, 'A · 进入滑块编辑模式');
@@ -1344,14 +1354,20 @@ function activate(opts: GamepadEngineOptions, acceptPhysicalConfirm?: () => void
   // 原生下拉框 → 循环 option
   if (el.tagName === 'SELECT') {
     const sel = el as HTMLSelectElement;
-    const next = (sel.selectedIndex + 1) % sel.options.length;
-    sel.selectedIndex = next;
-    sel.dispatchEvent(new Event('change', { bubbles: true }));
+    for (let step = 1; step <= sel.options.length; ++step) {
+      const next = (sel.selectedIndex + step) % sel.options.length;
+      if (next === sel.selectedIndex) break;
+      if (sel.options[next].matches(':disabled, [hidden]') || sel.options[next].closest('optgroup[hidden]')) continue;
+      sel.selectedIndex = next;
+      sendKeyFeedback('DefaultOk', sel);
+      sel.dispatchEvent(new Event('change', { bubbles: true }));
+      break;
+    }
     return;
   }
   // 其他可点击元素 → click
   if (typeof (el as any).click === 'function') {
-    const feedbackControl = el.matches('button, a[href], [role="button"], [role="switch"], [role="option"], .dd-option, input[type="checkbox"], input[type="radio"]');
+    const feedbackControl = el.matches(CONFIRMABLE);
     const feedbackAccepted = feedbackControl && !el.closest('[aria-disabled="true"], [data-key-feedback-silent], [data-settings-section][aria-pressed="true"]');
     if (feedbackAccepted && !el.closest('[data-key-feedback-own-cue], [role="switch"], [role="option"], .dd-option')) {
       sendKeyFeedback('DefaultOk', el);
@@ -1361,7 +1377,7 @@ function activate(opts: GamepadEngineOptions, acceptPhysicalConfirm?: () => void
     } else {
       (el as any).click();
     }
-    if (feedbackAccepted) acceptPhysicalConfirm?.();
+    if (feedbackAccepted && acceptPhysicalConfirm && !el.closest('[data-key-feedback-own-vibration]')) acceptPhysicalConfirm();
   }
 }
 
@@ -1383,19 +1399,27 @@ function adjustSlider(delta: number) {
       v = base + (delta > 0 ? Math.floor(index) + delta : Math.ceil(index) + delta) * step;
     }
     v = Math.max(min, Math.min(max, v));
+    const power = captureKeyFeedbackPower();
     inp.value = String(v);
+    const proposed = inp.valueAsNumber;
     inp.dispatchEvent(new Event('input', { bubbles: true }));
-    if (v !== original) sendKeyFeedback(v > original ? 'SliderUp' : 'SliderDown', inp);
-    else sendKeyFeedback('FailedNav', inp);
+    // A synchronous input handler can retire the draft or hand focus to a new layer.
+    const stillEditing = sliderEditMode === inp;
+    if (!stillEditing || document.activeElement !== inp || !isGamepadFocusCandidate(inp) || !gamepadTargetInCurrentLayer(inp)) {
+      // Vue can batch the step and cancel into an unchanged model prop.
+      if ((stillEditing || !sliderEditMode) && inp.isConnected && inp.valueAsNumber === proposed) inp.value = String(original);
+      if (stillEditing) cancelPerformanceSliderEdit();
+      return;
+    }
+    const accepted = inp.valueAsNumber;
+    if (accepted !== original) sendKeyFeedback(accepted > original ? 'SliderUp' : 'SliderDown', inp, power);
+    else if (proposed === original) sendKeyFeedback('FailedNav', inp, power);
     // 不立即 dispatch change；按 A 应用并退出滑块编辑模式。
   }
 }
 
-function commitSlider() {
-  const el = document.activeElement as HTMLElement | null;
-  if (el && el.tagName === 'INPUT' && (el as HTMLInputElement).type === 'range') {
-    el.dispatchEvent(new Event('change', { bubbles: true }));
-  }
+function commitSlider(input: HTMLInputElement) {
+  input.dispatchEvent(new Event('change', { bubbles: true }));
 }
 
 function resetSliderCadence(): void {
@@ -1417,8 +1441,11 @@ function syncNativeSliderEdit(event: Event): void {
   emitNativeEvent('gamepad.slider-edit', { active: true });
 }
 function endNativeSliderEdit(event: Event): void {
-  if (event.target !== nativeSliderEditInput) return;
-  stopNativeSliderEdit(); resetSliderCadence();
+  const ownsEdit = event.target === sliderEditMode;
+  const ownsRepeat = event.target === nativeSliderEditInput;
+  if (ownsEdit) sliderEditMode = null;
+  if (ownsRepeat) stopNativeSliderEdit();
+  if (ownsEdit || ownsRepeat) resetSliderCadence();
 }
 
 /** A panel context change cancels its edit without confirming the old value. */
@@ -1426,24 +1453,40 @@ function invalidateSliderEdit(event: Event): void {
   const detail = (event as CustomEvent<{panel?: HTMLElement; input?: HTMLInputElement}>).detail;
   const panel = detail?.panel ?? event.target;
   if (!(panel instanceof HTMLElement)) return;
-  if (nativeSliderEditInput && panel.contains(nativeSliderEditInput)) stopNativeSliderEdit();
-  resetSliderCadence();
-  if (panel.contains(document.activeElement) || (detail?.input && panel.contains(detail.input))) sliderEditMode = false;
+  const invalidates = (input: HTMLInputElement | null) => !!input && (input === detail?.input || panel.contains(input));
+  const ownsEdit = invalidates(sliderEditMode);
+  const ownsRepeat = invalidates(nativeSliderEditInput);
+  if (ownsEdit) sliderEditMode = null;
+  if (ownsRepeat) stopNativeSliderEdit();
+  if (ownsEdit || ownsRepeat) resetSliderCadence();
   for (const input of panel.querySelectorAll<HTMLInputElement>('input[type="range"]')) {
     input.dispatchEvent(new CustomEvent('gp:slider-edit-reset'));
   }
 }
 
-/** Cancel an explicitly owned slider draft; legacy ranges keep their existing behaviour. */
+/** Retire the armed range; only scoped editors restore a draft. */
 function cancelPerformanceSliderEdit(): boolean {
-  const input = document.activeElement as HTMLElement | null;
-  const panel = input?.closest<HTMLElement>('[data-gp-performance-panel],[data-gp-slider-draft]');
-  if (!sliderEditMode || !isRangeInput(input) || !panel) return false;
-  sliderEditMode = false;
-  stopNativeSliderEdit(); resetSliderCadence();
+  const input = sliderEditMode;
+  if (!input) return false;
+  sliderEditMode = null;
+  if (nativeSliderEditInput === input) stopNativeSliderEdit();
+  resetSliderCadence();
   input.dispatchEvent(new CustomEvent('gp:slider-edit-reset'));
-  panel.dispatchEvent(new CustomEvent(panel.matches('[data-gp-slider-draft]') ? 'gp:slider-edit-cancel' : 'gp:performance-edit-cancel'));
+  const panel = input.closest<HTMLElement>('[data-gp-performance-panel],[data-gp-slider-draft]');
+  if (!panel) return false;
+  if (panel.matches('[data-gp-slider-draft]')) input.dispatchEvent(new CustomEvent('gp:slider-edit-cancel', { bubbles: true }));
+  else panel.dispatchEvent(new CustomEvent('gp:performance-edit-cancel'));
   return true;
+}
+
+/** A retained DOM focus cannot keep editing after a higher layer takes over. */
+function keepSliderEditIn(modal: HTMLElement | null, hasDropdown: boolean): HTMLInputElement | null {
+  const input = sliderEditMode;
+  if (!input) return null;
+  if (!hasDropdown && document.activeElement === input && isRangeInput(input) &&
+      (!modal || modal.contains(input)) && isGamepadFocusCandidate(input)) return input;
+  cancelPerformanceSliderEdit();
+  return null;
 }
 
 // Performance edits keep a fixed grid step and shorten only the held repeat interval.
@@ -1482,20 +1525,23 @@ function microAdjustSlider(now: number, heldL: boolean, heldR: boolean, lt: bool
 // These two actions are global controller commands. They must remain usable
 // even while simulated-mouse mode intentionally suppresses page controls.
 function handleGamepadBack(opts: GamepadEngineOptions): void {
-  if (cancelPerformanceSliderEdit()) { log(opts, 'B · 取消性能参数编辑'); return; }
+  const modal = topGamepadModal(document);
+  const trigger = openGamepadDropdown(modal)?.trigger;
   // The first B exits an active slider before its enclosing modal handles B.
   // Otherwise a simulation/settings modal could close while leaving edit mode armed.
-  if (sliderEditMode) {
-    sliderEditMode = false;
-    if (isRangeInput(document.activeElement as HTMLElement | null)) { log(opts, 'B · 退出滑块编辑'); return; }
+  if (keepSliderEditIn(modal, !!trigger)) {
+    log(opts, cancelPerformanceSliderEdit() ? 'B · 取消性能参数编辑' : 'B · 退出滑块编辑');
+    return;
   }
+  keepFanNodeEditorIn(modal, !!trigger);
+  if (trigger && !trigger.dispatchEvent(new CustomEvent('gp:dropdown-back', { bubbles: true, cancelable: true }))) return;
   if (offerPageCommand('back')) return;
   const backEvent = new CustomEvent('ipc:gamepad-back', { cancelable: true });
   window.dispatchEvent(backEvent);
   if (backEvent.defaultPrevented) {
     log(opts, 'B · 当前页面处理');
   } else if (sliderEditMode) {
-    sliderEditMode = false;
+    cancelPerformanceSliderEdit();
     log(opts, 'B · 退出滑块编辑');
   } else {
     setGamepadFocused(null);
@@ -1547,8 +1593,12 @@ function dispatchNativeUiAction(opts: GamepadEngineOptions, action: NativeUiActi
     return;
   }
   if (action === 'slider-decrease' || action === 'slider-increase') {
+    const modal = topGamepadModal(document);
+    const hasDropdown = !!openGamepadDropdown(modal);
+    const editing = keepSliderEditIn(modal, hasDropdown);
+    if (hasDropdown || (modal && !modal.contains(document.activeElement))) return;
     if (offerPageCommand(action)) return;
-    if (sliderEditMode && isRangeInput(document.activeElement as HTMLElement)) {
+    if (editing && editing === sliderEditMode && editing === document.activeElement) {
       adjustSlider(action === 'slider-increase' ? 1 : -1);
     }
     return;
@@ -1556,11 +1606,14 @@ function dispatchNativeUiAction(opts: GamepadEngineOptions, action: NativeUiActi
 
   const dx = action === 'nav-right' ? 1 : action === 'nav-left' ? -1 : 0;
   const dy = action === 'nav-down' ? 1 : action === 'nav-up' ? -1 : 0;
+  if (dx === 0 && dy === 0) return;
+  const modal = topGamepadModal(document);
+  const ddTrigger = openGamepadDropdown(modal)?.trigger;
   // Native Raw Input is the authoritative controller path. When a fan node
   // is armed, forward the direction to the node's existing spatial-edit
   // handler instead of dropping the action and waiting for the disabled
   // browser Gamepad API loop.
-  const fanNodeEditor = (dx !== 0 || dy !== 0) ? activeFanNodeEditor() : null;
+  const fanNodeEditor = keepFanNodeEditorIn(modal, !!ddTrigger);
   if (fanNodeEditor) {
     fanNodeEditor.dispatchEvent(new CustomEvent('gp:spatial-edit', {
       bubbles: true,
@@ -1569,20 +1622,19 @@ function dispatchNativeUiAction(opts: GamepadEngineOptions, action: NativeUiActi
     }));
     return;
   }
-  if (sliderEditMode && isRangeInput(document.activeElement as HTMLElement)) {
+  if (keepSliderEditIn(modal, !!ddTrigger)) {
     if (dx !== 0) adjustSlider(dx);
-    else if (dy !== 0) { cancelPerformanceSliderEdit(); sliderEditMode = false; }
+    else if (dy !== 0) cancelPerformanceSliderEdit();
     return;
   }
-  const ddTrigger = openDropdownTrigger();
   if (ddTrigger) {
     if (dy !== 0) {
       ddTrigger.dispatchEvent(new CustomEvent('gp:dropdown-nav', { bubbles: true, detail: { dir: dy } }));
     }
     return;
   }
-  if (dx !== 0) moveFocus(dx, 0);
-  else if (dy !== 0) moveFocus(0, dy);
+  if (dx !== 0) moveFocus(dx, 0, modal, null);
+  else if (dy !== 0) moveFocus(0, dy, modal, null);
 }
 
 // ── 主循环 ──
@@ -1729,12 +1781,11 @@ function tick(opts: GamepadEngineOptions) {
     if (startHeld) {
       startUsedAsModifier = gpSettings.tdpShortcut || gpSettings.fpsShortcut;
       lastNav = now;
-    } else if (sliderEditMode && isRangeInput(document.activeElement as HTMLElement)) {
+    } else if (sliderEditMode && sliderEditMode === document.activeElement) {
       // 滑块编辑模式：左右调整数值（线性加速），上下/B退出（B 在上方处理）
       microAdjustSlider(now, heldLeft, heldRight, b[6], b[7]);
       if (pressed(12) || pressed(13)) {
         cancelPerformanceSliderEdit();
-        sliderEditMode = false;
         log(opts, '方向键 · 退出滑块编辑');
       }
       lastNav = now;
@@ -1744,7 +1795,7 @@ function tick(opts: GamepadEngineOptions) {
         // （见上方 sliderEditMode 分支）。这修复了“焦点一上滑块、左右就被吃掉、无法选后续元素”。
         const dirX = heldRight ? 1 : heldLeft ? -1 : 0;
         const dirY = heldDown ? 1 : heldUp ? -1 : 0;
-        const inlineEditActive = activeFanNodeEditor();
+        const inlineEditActive = (dirX !== 0 || dirY !== 0) ? keepFanNodeEditorIn() : null;
         // A diagonal input is dispatched as one horizontal move by moveFocus;
         // use the same effective direction for the graph editor's acceleration
         // clock so changing axes never inherits the previous hold speed.
@@ -1761,7 +1812,7 @@ function tick(opts: GamepadEngineOptions) {
           // ── 下拉菜单打开（teleport 到 body）时：只上下在菜单项内移动高亮，
           //    焦点严格限制在菜单内，不穿透到下层页面（修复手柄上下选出菜单外内容）；
           //    左右方向键不做事（与鼠标菜单一致，不再循环档位）──
-          const ddTrigger = openDropdownTrigger();
+          const ddTrigger = openGamepadDropdown(topGamepadModal(document))?.trigger;
           if (ddTrigger) {
             if (dirY !== 0) {
               // 上下：驱动 Dropdown 自己的 highlight（视觉与焦点一致），不跳出菜单
@@ -1912,6 +1963,8 @@ export function stopGamepad() {
   traceGamepadOwnerResult('stop', 'engine-stop', 'close');
   publishOwnerTrace();
   restartGamepadState();
+  sliderEditMode = null;
+  stopNativeSliderEdit(); resetSliderCadence();
   summonActive = false;
   summonSuppress = false;
   overlayPresentationActive = false;

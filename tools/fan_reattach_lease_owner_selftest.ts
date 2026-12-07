@@ -23,9 +23,9 @@ class StrictLeaseHost extends NoIoHost {
  override async restoreOem(){this.calls.push('restore');this.writes=false;this.restored=true;return this.snapshot();}
  override async close(){this.writes=false;this.restored=true;return super.close();}
 }
-async function setup(family='ClawCG3EM',heartbeatIntervalMs=0){
+async function setup(family='ClawCG3EM',heartbeatIntervalMs=0,wake?:{ready:boolean}){
  const h=new StrictLeaseHost(family);let starts=0,stops=0;const displays:boolean[]=[];let displayHook:((active:boolean)=>void)|null=null;
- const life=new FanHostLifecycle({enabled:true,adapter:h,heartbeatIntervalMs,onControlDisplay:a=>{displays.push(a);displayHook?.(a);},launcher:{start:async()=>{starts++;return{pid:1062,executable:'inert.exe',adopted:true};},stop:async()=>{stops++;}},readNativePowerState:async()=>({generation:3,phase:'ready',hardwareWritesAllowed:true,inputReady:true,resumeReady:true,hibernateAvailable:true})});
+ const life=new FanHostLifecycle({enabled:true,adapter:h,heartbeatIntervalMs,onControlDisplay:a=>{displays.push(a);displayHook?.(a);},launcher:{start:async()=>{starts++;return{pid:1062,executable:'inert.exe',adopted:true};},stop:async()=>{stops++;}},readNativePowerState:async()=>({generation:3,phase:'ready',hardwareWritesAllowed:true,inputReady:true,resumeReady:wake?.ready??true,physicalWakeObserved:!!wake,hibernateAvailable:true})});
  life.setPowerGeneration(3);life.observePowerBoundary('resume-ready',3);life.rememberDesiredCurve(curve);await life.start();return{h,life,displays,counts:()=>({starts,stops}),setDisplayHook:(hook:((active:boolean)=>void)|null)=>{displayHook=hook;}};
 }
 const cases:{name:string,ok:boolean,error?:string,evidence?:unknown}[]=[];
@@ -115,6 +115,29 @@ async function main(){
   }finally{setDisplayHook(null);await life.close().catch(()=>{});}
  });
 
+ for(const outcome of ['delayed-reply','lost-reply','off'] as const)await check(`published wake reattach: ${outcome} after committed acquire`,async()=>{
+  const wake={ready:true};const {h,life}=await setup('GPDWin5',60_000,wake);const owner=life as any;
+  const acquire=h.acquireControl.bind(h);
+  try{
+   h.holdAcquire=true;
+   if(outcome==='lost-reply')h.acquireControl=async()=>{await acquire();throw new FanApiError('lost receipt',0,'FAN_HTTP_RESULT_UNKNOWN','/api/acquire-control');};
+   const first=life.reattachExistingControlSession();
+   for(let i=0;i<100&&!h.acquireEntered;i++)await Promise.resolve();assert(h.acquireEntered);
+   wake.ready=false;h.releaseAcquire!();
+   assert.equal(await bounded(first),false,'revoked grant completed the in-flight reattach');
+   assert.equal(owner.heartbeatTimer,null,'revoked grant started lease maintenance');
+   assert.equal(await bounded(life.reattachExistingControlSession()),false,'Host lease readback bypassed the revoked grant');
+   assert.equal(owner.heartbeatTimer,null);
+   if(outcome==='off')await bounded(life.disable());
+   wake.ready=true;
+   assert.equal(await bounded(life.reattachExistingControlSession()),outcome!=='off');
+   assert.equal(h.calls.filter(x=>x==='acquire').length,1,'reattach repeated the committed acquisition');
+   assert.equal(h.written.length,0,'reattach rewrote an existing curve');
+   if(outcome==='off')assert.equal(owner.heartbeatTimer,null);
+   else assert.equal(life.currentLease?.leaseId,h.lease?.leaseId);
+   return{outcome,calls:[...h.calls]};
+  }finally{h.releaseAcquire?.();await life.close();}
+ });
  const result={ok:cases.every(c=>c.ok),checks:cases.length,cases,hardwareCalls:0,scope:'actual bridge; server-committed delayed unique lease, LEASE_HELD/INVALID semantics; inert Host/native/launcher; no device or CPU benchmark'};console.log(JSON.stringify(result));if(!result.ok)process.exitCode=1;
 }
 main().catch(e=>{console.error(e);process.exitCode=1;});

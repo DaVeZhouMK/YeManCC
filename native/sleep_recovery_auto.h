@@ -1,4 +1,5 @@
 #pragma once
+#include "sleep_fact_log_record.h"
 #include "sleep_steam_settle.h"
 #include "sleep_steam_command_attempt.h"
 #include "sleep_wake_admission.h"
@@ -28,6 +29,7 @@ static std::mutex& mx=ymcc::sleeppower::nativeWakeFacts.mutex;
 static std::mutex reportMx;
 static std::timed_mutex setMx;
 static State state;
+static std::uint64_t statusRevision=0; // guarded by mx; shared by reads, save receipts and pushes
 static std::uint64_t nextInitialInspection=0; // guarded by mx; not reset with an episode
 static ymcc::sleeppower::WakeProjection sharedWakeFactsLocked(){
     const auto generation=currentPowerGeneration(),epoch=g_sleepRecoveryAutoConfigEpoch.load();
@@ -195,20 +197,37 @@ static unsigned pidWindowAttempts(const json& receipt){
 static std::wstring reportPath(){return SG_DIR+L"\\wake-recovery-last.json";}
 static json get() {
     std::lock_guard<std::mutex> lock(mx);
-    return {{"ok",true},{"enabled",g_sleepRecoveryAutoEnabled.load()},{"phase",state.phase},
-        {"generation",state.generation},{"reason",state.reason},{"commandInFlight",state.commandInFlight},{"commandWait",state.commandWait},{"wakeAdmission",state.wakeAdmission},{"wakeReadiness",state.wakeReadiness},{"scope","steam"},{"steamRecovery",state.steamStatus},{"steamInputRecovery",state.inputStatus},{"healthVerified",false},{"logPath",W2U(reportPath())}};
+    const bool enabled=g_sleepRecoveryAutoEnabled.load(std::memory_order_acquire);
+    // Preference revocation precedes task cleanup; a new snapshot can see both.
+    const bool taskCurrent=enabled&&state.configEpoch!=0&&
+        state.configEpoch==g_sleepRecoveryAutoConfigEpoch.load(std::memory_order_acquire);
+    return {{"ok",true},{"statusRevision",++statusRevision},{"enabled",enabled},{"phase",taskCurrent?state.phase:enabled?"idle":"off"},
+        {"generation",taskCurrent?state.generation:0ULL},{"reason",taskCurrent?state.reason:""},
+        {"commandInFlight",taskCurrent&&state.commandInFlight},{"commandWait",taskCurrent?state.commandWait:json()},
+        {"wakeAdmission",taskCurrent?state.wakeAdmission:json()},{"wakeReadiness",taskCurrent?state.wakeReadiness:json()},
+        {"scope","steam"},{"steamRecovery",taskCurrent?state.steamStatus:json()},{"steamInputRecovery",taskCurrent?state.inputStatus:json()},
+        {"healthVerified",false},{"logPath",W2U(reportPath())}};
 }
 static std::wstring exportCurrentSnapshot() {
     json evidence;
+    bool taskCurrent=false;
+    const auto& writer=ymcc::sleepfactlog::writerIdentity();
+    const auto& writerBirth=ymcc::sleepfactlog::writerCreation100nsJson();
     {
         std::lock_guard<std::mutex> lock(mx);
         const bool pending=g_sleepRecoveryAutoPending.load();
-        const bool active=pending&&sleepSteamRecoveryAllows(state.generation,state.configEpoch);
+        const auto powerGeneration=currentPowerGeneration();
+        const auto configEpoch=g_sleepRecoveryAutoConfigEpoch.load(std::memory_order_acquire);
+        const bool hasTask=pending||(state.generation!=0&&state.phase!="idle"&&state.phase!="off");
+        taskCurrent=hasTask&&state.generation==powerGeneration&&state.configEpoch==configEpoch&&
+            sleepSteamRecoveryAllows(state.generation,state.configEpoch);
+        const bool active=pending&&taskCurrent;
         evidence={{"schema",4},{"implementation","steam-wake-round50-native-record-diagnostic"},{"scope","steam"},
             {"automatic",true},{"exportOnly",true},{"readOnly",true},{"repairTriggered",false},
-            {"generation",state.generation},{"currentPowerGeneration",currentPowerGeneration()},{"configEpoch",state.configEpoch},
+            {"writerPid",writer.pid},{"writerProcessCreation100ns",writerBirth},
+            {"generation",state.generation},{"currentPowerGeneration",powerGeneration},{"configEpoch",state.configEpoch},{"currentConfigEpoch",configEpoch},
             {"enabled",g_sleepRecoveryAutoEnabled.load()},{"pending",pending},{"active",active},
-            {"reportState",active?"pending":pending?"superseded":state.phase=="wake-proof-wait"?"waiting-confirmed-wake":(state.phase=="recorded"||state.phase=="blocked")?"terminal":"idle"},
+            {"reportState",active?"pending":hasTask&&!taskCurrent?"superseded":state.phase=="wake-proof-wait"?"waiting-confirmed-wake":(state.phase=="recorded"||state.phase=="blocked")?"terminal":"idle"},
             {"phase",state.phase},{"reason",state.reason},{"wakeAdmission",state.wakeAdmission},{"wakeReadiness",state.wakeReadiness},{"associationHistory",state.associationHistory},{"elapsedMs",state.armed&&GetTickCount64()>=state.armed?GetTickCount64()-state.armed:0},
             {"before",state.before},{"after",state.last},{"receipt",state.receipt},{"secondaryRejection",state.secondaryRejection},{"preflightRejections",state.preflightRejections},{"observations",state.timeline},
             {"steamRecovery",state.steamStatus},{"steamInputRecovery",state.inputStatus},
@@ -223,9 +242,17 @@ static std::wstring exportCurrentSnapshot() {
     std::error_code ec;const auto size=fspath::file_size(fspath::path(reportPath()),ec);
     json previous;
     if(!ec&&size<=512*1024){std::ifstream f{fspath::path(reportPath()),std::ios::binary};if(f)previous=json::parse(f,nullptr,false);}
-    if(previous.is_object())evidence["lastCompletedReport"]={{"available",true},{"generation",previous.value("generation",json())},
-        {"phase",previous.value("phase",json())},{"reason",previous.value("reason",json())},{"recordEpoch",previous.value("recordEpoch",json())},
-        {"sameGenerationAsCurrent",number(evidence,"generation")!=0&&number(previous,"generation")==number(evidence,"generation")&&previous.value("configEpoch",json())==evidence["configEpoch"]}};
+    if(previous.is_object()){
+        const auto previousPid=previous.value("writerPid",json());
+        const auto previousBirth=previous.value("writerProcessCreation100ns",json());
+        // Generation and configuration counters alone cannot bind a persisted report across process restarts.
+        const bool sameWriter=writer.pid!=0&&!writerBirth.is_null()&&previousPid.is_number_integer()&&
+            previousPid==writer.pid&&previousBirth==writerBirth;
+        evidence["lastCompletedReport"]={{"available",true},{"generation",previous.value("generation",json())},
+            {"writerPid",previousPid},{"writerProcessCreation100ns",previousBirth},
+            {"phase",previous.value("phase",json())},{"reason",previous.value("reason",json())},{"recordEpoch",previous.value("recordEpoch",json())},
+            {"sameGenerationAsCurrent",taskCurrent&&sameWriter&&number(previous,"generation")==number(evidence,"generation")&&previous.value("configEpoch",json())==evidence["configEpoch"]}};
+    }
     else evidence["lastCompletedReport"]={{"available",false}};
     auto bytes=evidence.dump(2,' ',false,json::error_handler_t::replace);
     if(bytes.size()>512*1024){evidence.erase("observations");evidence.erase("before");evidence["truncated"]=true;bytes=evidence.dump(2,' ',false,json::error_handler_t::replace);}
@@ -285,29 +312,36 @@ static void finish(unsigned long long gen,unsigned long long epoch,const std::st
         else if(evidence.contains("before"))state.inputStatus=evidence["before"].value("steamInputRecovery",json::object());
         g_sleepRecoveryAutoPending.store(false,std::memory_order_release);
     }
-    for(const auto key:{"before","after"})if(evidence.contains(key)&&evidence[key].is_object()){
-        evidence[key]["inspectionToken"]=nullptr;evidence[key]["repairTicketReusable"]=false;
-    }
-    evidence["schema"]=4;evidence["implementation"]="steam-wake-round50-native-record-diagnostic";evidence["scope"]="steam";evidence["automatic"]=true;evidence["generation"]=gen;evidence["configEpoch"]=epoch;
-    evidence["phase"]=phase;evidence["reason"]=reason;evidence["healthVerified"]=false;evidence["uploaded"]=false;
-    evidence["gameInput"]="unknown";evidence["recordEpoch"]=sgNowEpoch();
     bool saved=false;
-    {
-        std::lock_guard<std::mutex> io(reportMx);
-        if(sleepSteamRecoveryAllows(gen,epoch)) {
-            auto bytes=evidence.dump(2,' ',false,json::error_handler_t::replace);
-            if(bytes.size()>512*1024)bytes=json{{"automatic",true},{"generation",gen},{"phase",phase},
-                {"reason",reason},{"truncated",true},{"healthVerified",false},{"uploaded",false}}.dump(2);
-            saved=sgEnsureMarkerDir(SG_DIR)&&sgWriteFileAtomic(reportPath(),bytes);
+    try{
+        for(const auto key:{"before","after"})if(evidence.contains(key)&&evidence[key].is_object()){
+            evidence[key]["inspectionToken"]=nullptr;evidence[key]["repairTicketReusable"]=false;
         }
-    }
-    sgRecordFact("sleep-recovery-automatic-result",{{"generation",gen},{"phase",phase},{"reason",reason},
+        evidence["schema"]=4;evidence["implementation"]="steam-wake-round50-native-record-diagnostic";evidence["scope"]="steam";evidence["automatic"]=true;evidence["generation"]=gen;evidence["configEpoch"]=epoch;
+        evidence["phase"]=phase;evidence["reason"]=reason;evidence["healthVerified"]=false;evidence["uploaded"]=false;
+        evidence["gameInput"]="unknown";evidence["recordEpoch"]=sgNowEpoch();
+        const auto& writer=ymcc::sleepfactlog::writerIdentity();
+        const auto& writerBirth=ymcc::sleepfactlog::writerCreation100nsJson();
+        evidence["writerPid"]=writer.pid;evidence["writerProcessCreation100ns"]=writerBirth;
+        std::lock_guard<std::mutex> io(reportMx);
+        const auto reportCurrent=[gen,epoch]{return sleepSteamRecoveryAllows(gen,epoch);};
+        if(reportCurrent()) {
+            auto bytes=evidence.dump(2,' ',false,json::error_handler_t::replace);
+            if(bytes.size()>512*1024)bytes=json{{"automatic",true},{"generation",gen},{"configEpoch",epoch},{"phase",phase},
+                {"writerPid",writer.pid},{"writerProcessCreation100ns",writerBirth},
+                {"reason",reason},{"truncated",true},{"healthVerified",false},{"uploaded",false}}.dump(2);
+            // Recheck after staging and immediately before each replacement attempt.
+            saved=sgEnsureMarkerDir(SG_DIR)&&sgWriteFileAtomicFlags(reportPath(),bytes,true,nullptr,reportCurrent);
+        }
+    }catch(...){/* Keep saved=false and complete the current task's notification. */}
+    // Journal failure must not suppress the status or change the report result.
+    try{sgRecordFact("sleep-recovery-automatic-result",{{"generation",gen},{"configEpoch",epoch},{"phase",phase},{"reason",reason},
         {"feedbackSaved",saved},{"healthVerified",false},{"uploaded",false},{"wakeReadiness",evidence["wakeReadiness"]},
-        {"attempts",{{"list",evidence["attempts"]["list"]},{"input",evidence["attempts"]["input"]},{"inputDispatches",evidence["attempts"]["inputDispatches"]}}}});
+        {"attempts",{{"list",evidence["attempts"]["list"]},{"input",evidence["attempts"]["input"]},{"inputDispatches",evidence["attempts"]["inputDispatches"]}}}});}catch(...){}
     {
         std::lock_guard<std::mutex> lock(mx);
-        if(state.generation!=gen||state.configEpoch!=epoch)return;
-        if(!saved&&sleepSteamRecoveryAllows(gen,epoch)){state.phase="blocked";state.reason="log-write-failed";}
+        if(state.generation!=gen||state.configEpoch!=epoch||!sleepSteamRecoveryAllows(gen,epoch))return;
+        if(!saved){state.phase="blocked";state.reason="log-write-failed";}
     }
     notify();
 }
@@ -342,7 +376,8 @@ static json set(const json& a, const std::function<bool(bool)>& savePreference =
             });
         }
         requireOwner();
-        sgRecordFact("sleep-recovery-automatic-preference",{{"enabled",enabled},{"trigger","future-explicit-wake-only"}});
+        // The preference has committed; journal failure must not mask its receipt.
+        try{sgRecordFact("sleep-recovery-automatic-preference",{{"enabled",enabled},{"trigger","future-explicit-wake-only"}});}catch(...){}
         requireOwner();notify(withOwner);requireOwner();
     }
     const auto result=get();requireOwner();return result;
@@ -374,9 +409,10 @@ static void arm(unsigned long long gen,bool relayOriginal=false) {
     const auto original=SleepSteamRecovery::capturedFor(gen);
     const bool modernStandby=sgModernStandbyRepairSupported();
     bool deferred=false,changed=false;json admission;
+    unsigned long long epoch=0;
     {
         std::lock_guard<std::mutex> lock(mx);
-        const auto epoch=g_sleepRecoveryAutoConfigEpoch.load();
+        epoch=g_sleepRecoveryAutoConfigEpoch.load();
         if(!sleepSteamRecoveryAllows(gen,epoch))return;
         // Preserve the explicit request even if the previous cycle still owns
         // this pre-increment generation. It cannot replay that cycle, but may
@@ -415,6 +451,8 @@ static void arm(unsigned long long gen,bool relayOriginal=false) {
             {"completedEventId",interactiveConfirmed?completedResume.eventId:0},{"completedReason",interactiveConfirmed?completedResume.reason:0},
             {"completedEventFileTime",interactiveConfirmed?json(std::to_string(completedResume.eventFileTime)):json()},
             {"modernStandby",modernStandby},{"kernelWakeConfirmed",confirmed},{"boundaryFileTime",std::to_string(original.powerBoundaryFileTime)},
+            {"originalBoundaryStatus",!original.powerBoundaryFileTime?"missing":
+                original.generation!=gen||original.configEpoch!=epoch?"not-current":"current"},
             {"boundaryGeneration",original.boundaryGeneration},{"proofObservedGeneration",kernelWake.generation},
             {"proofOriginallyAwaitedCapture",confirmed&&kernelWake.awaitedCapture},{"proofFollowedPreparedBoundary",confirmed&&transferredBoundary},
             {"eventFileTime",confirmed?json(std::to_string(kernelWake.eventFileTime)):interactiveConfirmed?json(std::to_string(interactiveResume.eventFileTime)):json()},
@@ -449,7 +487,8 @@ static void arm(unsigned long long gen,bool relayOriginal=false) {
     if(!changed)return;
     // Arm has already committed. Observation failures must not strand that work.
     try{sgRecordFact(deferred?"sleep-steam-wake-await-kernel":"sleep-recovery-automatic-armed",
-        {{"generation",gen},{"trigger",admission["source"]},{"wakeAdmission",admission},{"repairTriggered",!deferred},{"healthVerified",false}});
+        {{"generation",gen},{"configEpoch",epoch},{"trigger",admission["source"]},{"wakeAdmission",admission},
+         {"observationArmed",!deferred},{"repairTriggered",false},{"healthVerified",false}});
     }catch(...){}
     sgNotifyWork();
     try{postSleepRecoveryAutoStatus();}catch(...){}
@@ -1009,9 +1048,15 @@ gen=state.generation;epoch=state.configEpoch;
             else beginSubmit(true);
         }
     }
-    if(readinessNotice.is_object())sgRecordFact("sleep-steam-wake-readiness",{{"generation",gen},{"readiness",readinessNotice},{"repairTriggered",false},{"healthVerified",false}});
-    if(revokedProofOnly){sgRecordFact("sleep-steam-wake-proof-revoked-before-action",{{"generation",gen},
-        {"repairTriggered",false},{"actionReplayAllowed",false},{"awaitingFreshFinalWake",true},{"healthVerified",false}});notify();if(continueFromCurrentFacts)captureReady(gen);return;}
+    // The decision is already committed; diagnostics must not interrupt delivery or continuation.
+    if(readinessNotice.is_object()){
+        try{sgRecordFact("sleep-steam-wake-readiness",{{"generation",gen},{"readiness",readinessNotice},{"repairTriggered",false},{"healthVerified",false}});}catch(...){}
+    }
+    if(revokedProofOnly){
+        try{sgRecordFact("sleep-steam-wake-proof-revoked-before-action",{{"generation",gen},
+            {"repairTriggered",false},{"actionReplayAllowed",false},{"awaitingFreshFinalWake",true},{"healthVerified",false}});}catch(...){}
+        notify();if(continueFromCurrentFacts)captureReady(gen);return;
+    }
     if(!failure.empty()){finish(gen,epoch,"blocked",failure,json::object());return;}
     if(submit) {
         const bool finalObservation=previousPhase=="settle-wait"||previousPhase=="confirm-wait";

@@ -2219,6 +2219,15 @@ if($Case -eq 'ReloadCoalesced'){& {
 
 if($Case -eq 'OverdueSlots'){& {
  $source=${function:Invoke-AutomaticAppearanceRefresh}.ToString()
+ # Correction end relative to refresh start, followed by the estimated
+ # start of the wait for the old 7000 ms slot (not pixel paint timing).
+ $fieldTiming=@{
+  'corrected-overdue'=@(2235,2411)
+  'corrected-overdue-unreadable'=@(2235,2411)
+  'corrected-overdue-win5-163604'=@(2291,2485)
+  'corrected-overdue-win5-175604'=@(3988,4019)
+  'corrected-max3-215535'=@(2000,2101)
+ }
  $clockLeaf='$clock=[Diagnostics.Stopwatch]::StartNew()'
  Assert ([regex]::Matches($source,[regex]::Escape($clockLeaf)).Count -eq 1) 'Exactly one monotonic time source is substituted; the original retry logic runs unchanged'
  Set-Item Function:Invoke-AutomaticAppearanceRefresh ([scriptblock]::Create($source.Replace($clockLeaf,'$clock=$script:FakeRefreshClock')))
@@ -2230,7 +2239,7 @@ if($Case -eq 'OverdueSlots'){& {
  function Invoke-AppearanceControl([string]$ControlAction){
   if($ControlAction -ceq 'Reconcile' -and $scenario -like 'corrected-*'){
    $script:FakeActions.Add($ControlAction)
-   $script:FakeRefreshClock.Elapsed.TotalMilliseconds=2100
+   $script:FakeRefreshClock.Elapsed.TotalMilliseconds=if($fieldTiming.ContainsKey($scenario)){$fieldTiming[$scenario][0]}else{2100}
    return [pscustomobject]@{ok=$false;snapshot=$script:FakeStatus.snapshot;renderConfirmed=$false;correctionSynchronized=$true;styleConfirmationPending=($scenario -cne 'corrected-unreadable')}
   }
   if($ControlAction -cnotin @('Status','UpdateOwnedResources')){throw ('Unexpected retry side effect: '+$ControlAction)}
@@ -2238,6 +2247,7 @@ if($Case -eq 'OverdueSlots'){& {
   $script:FakeReads.Add([int]$script:FakeRefreshClock.Elapsed.TotalMilliseconds)
   $attempt=$script:FakeReads.Count
   if($attempt -eq 1 -and $scenario -ceq 'slow-status'){$script:FakeRefreshClock.Elapsed.TotalMilliseconds=16000}
+  if($fieldTiming.ContainsKey($scenario) -and $attempt -eq 2){$script:FakeRefreshClock.Elapsed.TotalMilliseconds=$fieldTiming[$scenario][1]}
   $backend=$scenario -like 'corrected-*' -or $scenario -cin @('healthy','slow-dom','recovers-on-next-read','single-overdue')
   $script:FakeStatus=[pscustomobject]@{ok=$true;snapshot=[pscustomobject]@{backendReady=$backend;configuredMatchesBackend=$true;backendProcessCount=2;packPrepared=$true;revision=('a'*64);targetId=('b'*16)}}
   $script:FakeStatus
@@ -2245,7 +2255,10 @@ if($Case -eq 'OverdueSlots'){& {
  function Get-AppearanceRenderedStatus($Session,$Status){
   $script:FakeRenders++
   if($scenario -like 'corrected-*'){
-   return [pscustomobject]@{checked=($script:FakeRenders -ge 2);confirmed=($scenario -ceq 'corrected-fast' -and $script:FakeRenders -ge 3);reason='render-fixture'}
+   $overdue=$fieldTiming.ContainsKey($scenario)
+   $checked=if($overdue){$scenario -cne 'corrected-overdue-unreadable' -or $script:FakeRenders -ne 2}else{$script:FakeRenders -ge 2}
+   $confirmed=($scenario -ceq 'corrected-fast' -or ($overdue -and $scenario -cne 'corrected-overdue-unreadable')) -and $script:FakeRenders -ge 3
+   return [pscustomobject]@{checked=$checked;confirmed=$confirmed;mismatched=@(if($checked -and !$confirmed){'Round'});reason='render-fixture'}
   }
   if($script:FakeRenders -eq 1){
    if($scenario -ceq 'slow-dom'){$script:FakeRefreshClock.Elapsed.TotalMilliseconds=25000}
@@ -2256,6 +2269,11 @@ if($Case -eq 'OverdueSlots'){& {
   [pscustomobject]@{checked=$ok;confirmed=$ok;reason='render-fixture-document-not-ready'}
  }
  $expected=[ordered]@{healthy='0';normal='0,2000,7000,15000,24000';'slow-status'='0,16000,24000';'late-wake'='0,16000,24000';'slow-dom'='0,25000';'recovers-on-next-read'='0,16000';'single-overdue'='0,3500';'corrected-fast'='0,2000,2600';'corrected-persistent'='0,2000,2600,15000,24000';'corrected-unreadable'='0,2000,7000,15000,24000'}
+ $expected['corrected-overdue']='0,2235,2911'
+ $expected['corrected-overdue-unreadable']='0,2235,7000,15000,24000'
+ $expected['corrected-overdue-win5-163604']='0,2291,2985'
+ $expected['corrected-overdue-win5-175604']='0,3988,4519'
+ $expected['corrected-max3-215535']='0,2000,2601'
  $observed=@(foreach($scenario in $expected.Keys){
   $script:FakeRefreshClock=[pscustomobject]@{Elapsed=[pscustomobject]@{TotalMilliseconds=0}}
   $script:FakeReads=[Collections.Generic.List[int]]::new();$script:FakeWaits=[Collections.Generic.List[int]]::new();$script:FakeActions=[Collections.Generic.List[string]]::new();$script:FakeRenders=0
@@ -2267,7 +2285,7 @@ if($Case -eq 'OverdueSlots'){& {
  $observed|ConvertTo-Json -Depth 8|Set-Content -LiteralPath (Join-Path $Out 'overdue-observations.json') -Encoding UTF8
  foreach($row in $observed){
   Assert (($row.reads -join ',') -ceq $expected[$row.scenario]) ('Actual observations follow the finite schedule without replaying expired slots: '+$row.scenario)
-  $ok=$row.scenario -cin @('healthy','recovers-on-next-read','single-overdue','corrected-fast')
+  $ok=$row.scenario -cin @('healthy','recovers-on-next-read','single-overdue','corrected-fast','corrected-overdue','corrected-overdue-win5-163604','corrected-overdue-win5-175604','corrected-max3-215535')
   $code=if($ok){0}elseif($row.scenario -ceq 'slow-dom' -or $row.scenario -like 'corrected-*'){6}else{3}
   Assert ($row.result -eq $ok -and $row.failureCode -eq $code -and $row.actions[0] -ceq 'UpdateOwnedResources' -and @($row.actions|Where-Object {$_ -ceq 'UpdateOwnedResources'}).Count -eq 1 -and $row.attempts -eq $row.reads.Count -and $row.trace.Count -eq 2*$row.reads.Count) ('Result and trace still describe exactly the work done: '+$row.scenario)
  }

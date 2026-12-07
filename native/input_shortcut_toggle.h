@@ -13,11 +13,16 @@ inline bool inputShortcutPadPreset(const std::string& preset) {
     // Match the reachable controller-page personas; do not re-expose legacy targets.
     return controllerPersona::currentOutput(preset);
 }
+inline constexpr char kInputShortcutGyroPower[] = "input.gyroPower";
+inline bool inputShortcutGyroAction(const std::string& action) {
+    return action == "input.gyroToggle" || action == kInputShortcutGyroPower;
+}
 inline bool inputShortcutAction(const std::string& action) {
-    return action == "input.gyroToggle" || action == "input.virtualGamepadToggle";
+    return inputShortcutGyroAction(action) || action == "input.virtualGamepadToggle";
 }
 inline bool inputShortcutPreset(const std::string& action, const std::string& preset) {
-    return (action == "input.gyroToggle" && inputShortcutGyroPreset(preset)) ||
+    return (action == kInputShortcutGyroPower && preset.empty()) ||
+        (action == "input.gyroToggle" && inputShortcutGyroPreset(preset)) ||
         (action == "input.virtualGamepadToggle" && inputShortcutPadPreset(preset));
 }
 inline InputShortcutJson inputShortcutObject(const InputShortcutJson& input, const char* key) {
@@ -35,7 +40,7 @@ inline std::string inputShortcutString(const InputShortcutJson& input, const cha
 // A rule-only revision/ACK is not a new owner. Explicit target/motion edits,
 // game A -> B, dedicated-profile changes, or exit to global clear the temporary switch.
 inline InputShortcutJson inputShortcutContext(const InputShortcutJson& input, const std::string& session) {
-    const auto base = effectiveGameInput(input, session);
+    const auto& base = effectiveGameInputView(input, session);
     auto target = inputShortcutObject(base, "outputTarget");
     auto motion = inputShortcutObject(base, "gyroMotion");
     target.erase("revision"); motion.erase("revision");
@@ -148,13 +153,17 @@ public:
         auto target = inputShortcutObject(current, "outputTarget");
         auto motion = inputShortcutObject(current, "gyroMotion");
         bool enable = false;
-        if (action == "input.gyroToggle") {
+        if (inputShortcutGyroAction(action)) {
             enable = !(inputShortcutBool(target, "gyroEnabled") && inputShortcutBool(motion, "enabled"));
-            if (enable && !controllerPersona::current(inputShortcutString(target, "persona", "disabled")))
-                return {false, false, "invalid-output-persona", {}};
             if (enable) {
-                motion.update(inputShortcutGyroParams(motion, preset));
-                motion["preset"] = preset; motion["activePreset"] = preset;
+                const auto persona = inputShortcutString(target, "persona", "disabled");
+                if (action == kInputShortcutGyroPower && !controllerPersona::currentOutput(persona))
+                    return {false, false, "gyro-output-persona-required", {}};
+                if (!controllerPersona::current(persona)) return {false, false, "invalid-output-persona", {}};
+                if (action != kInputShortcutGyroPower) {
+                    motion.update(inputShortcutGyroParams(motion, preset));
+                    motion["preset"] = preset; motion["activePreset"] = preset;
+                }
                 motion["outputMode"] = "virtual-stick";
             }
             target["gyroEnabled"] = enable; motion["enabled"] = enable;

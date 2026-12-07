@@ -5,6 +5,7 @@ param(
  [ValidateSet('YeManCC.exe','YeManInputHost.exe')][string]$TargetImageName='YeManCC.exe',
  [switch]$FullDuration,
  [switch]$PeakSweep,
+ [object]$MouseSampleReader,
  [ValidateRange(0.01,100)][double]$TriggerPercent=0.30,
  [ValidateRange(10,600)][int]$MaximumSeconds=360,
  [ValidateRange(1,10)][int]$TailSeconds=1,
@@ -14,22 +15,102 @@ param(
  [Parameter(Mandatory=$true)][ValidateNotNullOrEmpty()][string]$ExpectedIdentityPath,
  [string]$ExpectedBirthFileTime='',
  [string]$ExpectedImagePath='',
+ [ValidateRange(0,2147483647)][int]$ExpectedForegroundProcessId=0,
+ [string]$ExpectedForegroundBirthFileTime='',
  [Parameter(Mandatory=$true)][ValidateNotNullOrEmpty()][string]$EvidenceRoot,
- [string]$OutputRoot=''
+ [string]$OutputRoot='',
+ [ValidateRange(1,65536)][int]$MinimumFreeGiB=3
 )
 $ErrorActionPreference='Stop'
+if($MouseSampleReader){
+ if(!$PeakSweep -or $Mode -ne 'Capture' -or $ProfileMode -eq 'FileIO' -or
+   $MouseSampleReader.GetType().FullName -cne 'StockMouseSampleProbe+HeldReader' -or
+   $MouseSampleReader.Pid -ne $TargetProcessId -or [string]$MouseSampleReader.Birth -cne $ExpectedBirthFileTime){
+   throw 'Mouse sample exposure requires a held reader for this scheduling target'
+ }
+ . (Join-Path $PSScriptRoot 'MouseSampleExposure.ps1')
+}
+if($ExpectedForegroundProcessId -and ((!$PeakSweep -and (-not $FullDuration -or $FileMode -or $ProfileMode -ne 'Samples')) -or $MaximumSeconds -gt 30 -or $ExpectedForegroundBirthFileTime -notmatch '^[1-9][0-9]{0,18}$')){
+ throw 'Foreground qualification requires a birth FILETIME and either PeakSweep or FullDuration Samples memory, at most 30 seconds.'
+}
+if(!$ExpectedForegroundProcessId -and $ExpectedForegroundBirthFileTime){throw 'Foreground birth requires a foreground PID.'}
 if($PeakSweep){
  if(!$PSBoundParameters.ContainsKey('MaximumSeconds')){$MaximumSeconds=20}
  if($MaximumSeconds -gt 60){throw 'PeakSweep recording is limited to 60 seconds.'}
- $ProfileMode='Scheduling'
+ if($ProfileMode -ne 'FileIO'){$ProfileMode='Scheduling'}
  $FileMode=$true
 }
 if($ProfileMode -eq 'FileIO' -and -not $FileMode){throw 'FileIO diagnosis requires explicit -FileMode; memory history is not used for this high-volume profile.'}
-$taskEvidenceRoot=[IO.Path]::GetFullPath($EvidenceRoot)
+function Get-NormalizedDirectoryPath([string]$path) {
+ $full=[IO.Path]::GetFullPath($path)
+ if($full.Length -gt [IO.Path]::GetPathRoot($full).Length){return $full.TrimEnd([char[]]'\/')}
+ return $full
+}
+$taskEvidenceRoot=Get-NormalizedDirectoryPath $EvidenceRoot
 if(-not [IO.Directory]::Exists($taskEvidenceRoot)){throw 'EvidenceRoot must be an existing development evidence directory.'}
-$taskOutputRoot=if($OutputRoot){[IO.Path]::GetFullPath($OutputRoot)}else{Join-Path $taskEvidenceRoot 'StackCapture'}
+$taskOutputRoot=if($OutputRoot){Get-NormalizedDirectoryPath $OutputRoot}else{Join-Path $taskEvidenceRoot 'StackCapture'}
 $taskEvidencePrefix=$taskEvidenceRoot.TrimEnd([char[]]'\/')+[IO.Path]::DirectorySeparatorChar
 if($taskOutputRoot -ine $taskEvidenceRoot -and -not $taskOutputRoot.StartsWith($taskEvidencePrefix,[StringComparison]::OrdinalIgnoreCase)){throw 'OutputRoot must stay within the explicit EvidenceRoot.'}
+$taskVolume=$null
+function Assert-OutputFreeSpace {
+ $existing=Get-Item -LiteralPath $taskEvidenceRoot -Force
+ for($item=$existing;$item;$item=$item.Parent){
+  if($item.Attributes -band [IO.FileAttributes]::ReparsePoint){throw "Capture evidence ancestor is a reparse point: $($item.FullName)"}
+ }
+ $path=$taskOutputRoot
+ while($path -ine $taskEvidenceRoot){
+  $item=Get-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
+  if($item -and ($item -isnot [IO.DirectoryInfo] -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint))){throw "Unsafe capture output path: $path"}
+  $path=[IO.Path]::GetDirectoryName($path)
+ }
+ if(-not $taskVolume.IsReady -or $taskVolume.AvailableFreeSpace -lt ([long]$MinimumFreeGiB * 1GB)){
+  throw "Capture output needs $MinimumFreeGiB GiB free on $($taskVolume.Name); no recording started."
+ }
+}
+if($Mode -eq 'Capture'){
+ $taskVolume=[IO.DriveInfo]::new([IO.Path]::GetPathRoot($taskOutputRoot))
+ Assert-OutputFreeSpace
+}
+function Test-CaptureDiskPressure($volume,[long]$minimumBytes){
+ try { return (-not $volume.IsReady -or $volume.AvailableFreeSpace -lt $minimumBytes) }
+ catch { return $true }
+}
+function Assert-CaptureDiskSpace {
+ $now=$taskClock.ElapsedMilliseconds
+ if($now -lt $taskDisk.nextCheckMs){return}
+ $taskDisk.nextCheckMs=$now+1000
+ if(Test-CaptureDiskPressure $taskVolume ([long]$MinimumFreeGiB * 1GB)){
+  $taskDisk.cancel=$true
+  throw "Capture output dropped below $MinimumFreeGiB GiB free or became unavailable; cancelling only $taskInstance."
+ }
+}
+function Wait-CaptureMilliseconds([long]$duration,[Collections.Generic.List[object]]$foregroundSamples){
+ $deadline=$taskClock.ElapsedMilliseconds+$duration
+ do {
+  Assert-CaptureDiskSpace
+  if($null -ne $foregroundSamples){$foregroundSamples.Add((Assert-SweepForeground))}
+  $remaining=$deadline-$taskClock.ElapsedMilliseconds
+  if($remaining -gt 0){Start-Sleep -Milliseconds ([int][Math]::Min($remaining,250))}
+ }while($remaining -gt 0)
+}
+function Get-CaptureFinishArguments([string]$instance,[string]$trace,[bool]$cancel){
+ if($cancel){return '-cancel','-instancename',$instance}
+ return '-stop',$trace,'YMCC native idle CPU peak; inspect PID birth and TRIGGER.json','-instancename',$instance
+}
+function Clear-CaptureScratch([string]$runPath){
+ $run=Get-Item -LiteralPath $runPath -Force
+ $scratch=Get-Item -LiteralPath (Join-Path $run.FullName 'WprScratch') -Force -ErrorAction SilentlyContinue
+ if(!$scratch){return}
+ for($item=$scratch;$item;$item=$item.Parent){
+  if($item -isnot [IO.DirectoryInfo] -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)){throw "Unsafe capture scratch path: $($item.FullName)"}
+ }
+ $files=@(Get-ChildItem -LiteralPath $scratch.FullName -Force)
+ foreach($file in $files){
+  if($file -isnot [IO.FileInfo] -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $file.DirectoryName -ine $scratch.FullName){throw "Unexpected capture scratch entry: $($file.FullName)"}
+ }
+ foreach($file in $files){Remove-Item -LiteralPath $file.FullName -ErrorAction Stop}
+ [IO.Directory]::Delete($scratch.FullName,$false)
+}
 if($TargetProcessId -eq 0){
  $taskNativeRows=@(Get-CimInstance Win32_Process -Filter "Name='$TargetImageName'" -ErrorAction Stop)
  $taskNativeIds=@($taskNativeRows|ForEach-Object{[int]$_.ProcessId})
@@ -52,6 +133,12 @@ public static class YmccStackCaptureReadOnly {
  [DllImport("kernel32.dll",SetLastError=true)]public static extern bool GetProcessTimes(IntPtr h,out long birth,out long exit,out long kernel,out long user);
  [DllImport("kernel32.dll",CharSet=CharSet.Unicode,SetLastError=true)]public static extern bool QueryFullProcessImageName(IntPtr h,uint flags,StringBuilder image,ref uint size);
  [DllImport("kernel32.dll")]public static extern bool CloseHandle(IntPtr h);
+ [DllImport("user32.dll")]static extern IntPtr GetForegroundWindow();
+ [DllImport("user32.dll")]static extern uint GetWindowThreadProcessId(IntPtr h,out uint pid);
+ public static uint ForegroundPid(){
+  var h=GetForegroundWindow();uint pid;
+  return h!=IntPtr.Zero && GetWindowThreadProcessId(h,out pid)!=0 && h==GetForegroundWindow()?pid:0;
+ }
 }
 "@
 $taskProcessHandle=[YmccStackCaptureReadOnly]::OpenProcess(0x101000,$false,[uint32]$TargetProcessId)
@@ -69,6 +156,23 @@ function Read-TargetTimes {
 }
 function Write-Json($taskValue,[string]$taskPath){$taskValue|ConvertTo-Json -Depth 10|Set-Content -LiteralPath $taskPath -Encoding utf8}
 $taskOwnStarted=$false;$taskRunPath=$null;$taskWriter=$null;$taskFailure=$null;$taskTraceSaved=$false;$taskStopExitCode=$null
+$taskDisk=@{nextCheckMs=0;cancel=$false}
+$taskForegroundHandle=[IntPtr]::Zero;$taskForegroundRejected=$false
+function Read-QualifiedForeground {
+ $at=[Diagnostics.Stopwatch]::GetTimestamp().ToString()
+ $observed=[YmccStackCaptureReadOnly]::ForegroundPid()
+ $live=[YmccStackCaptureReadOnly]::WaitForSingleObject($taskForegroundHandle,0) -eq 258
+ [ordered]@{pid=$observed;expectedPid=$ExpectedForegroundProcessId;capturedAtQpc=$at;heldAlive=$live;matched=($live -and $observed -eq $ExpectedForegroundProcessId)}
+}
+function Assert-SweepForeground {
+ $focus=Read-QualifiedForeground
+ if(!$focus.matched){
+  $script:taskForegroundRejected=$true
+  Write-Json $focus (Join-Path $taskRunPath 'FOREGROUND-REJECTED.json')
+  throw 'Foreground no longer matches; canceling the owned capture.'
+ }
+ $focus
+}
 try{
  $taskInitial=Read-TargetTimes
  $taskImageText=[Text.StringBuilder]::new(32768);[uint32]$taskImageSize=32768
@@ -84,7 +188,16 @@ try{
   if(([string]$taskExpectedIdentity.exeSha256) -notmatch '^[0-9a-fA-F]{64}$'){throw 'Expected full EXE hash absent'}
   if((Get-FileHash -LiteralPath $taskImage -Algorithm SHA256).Hash.ToLowerInvariant() -cne $taskExpectedIdentity.exeSha256.ToLowerInvariant()){throw 'Expected EXE differs; no recording started'}
  }
+ if($ExpectedForegroundProcessId){
+  $taskForegroundHandle=[YmccStackCaptureReadOnly]::OpenProcess(0x101000,$false,[uint32]$ExpectedForegroundProcessId)
+  [long]$foregroundBorn=0;[long]$fgExit=0;[long]$fgKernel=0;[long]$fgUser=0
+  if($taskForegroundHandle -eq [IntPtr]::Zero -or
+     -not [YmccStackCaptureReadOnly]::GetProcessTimes($taskForegroundHandle,[ref]$foregroundBorn,[ref]$fgExit,[ref]$fgKernel,[ref]$fgUser) -or
+     $foregroundBorn.ToString() -cne $ExpectedForegroundBirthFileTime -or
+     [YmccStackCaptureReadOnly]::WaitForSingleObject($taskForegroundHandle,0) -ne 258){throw 'Foreground process identity did not qualify.'}
+ }
 
+ if($Mode -eq 'Capture' -and !$taskIsAdmin){throw 'Windows CPU stack profiling requires an elevated Administrator PowerShell here; no elevation or recording was attempted. Run this same script with -Mode Capture from an Administrator PowerShell.'}
  $taskRunId=[DateTime]::UtcNow.ToString('yyyyMMddTHHmmssfffZ')+'-'+[Guid]::NewGuid().ToString('N').Substring(0,8)
  $taskRunPath=Join-Path $taskOutputRoot $taskRunId
  [IO.Directory]::CreateDirectory($taskOutputRoot)|Out-Null
@@ -97,8 +210,19 @@ try{
   [ordered]@{status='READ_ONLY_PREFLIGHT';elevatedAdministrator=$taskIsAdmin;pid=$TargetProcessId;profile=$taskProbe.profile;captureReady=$taskIsAdmin;output=(Join-Path $taskRunPath 'WPR-PREFLIGHT.json')}|ConvertTo-Json
   return
  }
- if(!$taskIsAdmin){throw 'Windows CPU stack profiling requires an elevated Administrator PowerShell here; no elevation or recording was attempted. Run this same script with -Mode Capture from an Administrator PowerShell.'}
- if($PeakSweep -and !($taskProbe.wprStatus -match '^WPR is not recording\s*$')){throw 'WPR is not confirmed idle; no recording started.'}
+ if(($PeakSweep -or $ExpectedForegroundProcessId) -and !($taskProbe.wprStatus -match '^WPR is not recording\s*$')){throw 'WPR is not confirmed idle; no recording started.'}
+ if($ExpectedForegroundProcessId){
+  Write-Host "Switch to foreground PID $ExpectedForegroundProcessId and keep it active (15 seconds to switch)."
+  $focusWait=[Diagnostics.Stopwatch]::StartNew()
+  do {
+   $focus=Read-QualifiedForeground
+   if($focus.matched -or !$focus.heldAlive){break}
+   Start-Sleep -Milliseconds 100
+  }while($focusWait.Elapsed.TotalSeconds -lt 15)
+  if(!$focus.matched){throw 'Expected foreground was not observed; no recording started.'}
+  $taskProbe['foregroundAdmission']=$focus
+  $taskProbe['expectedForegroundBirthFileTime']=$ExpectedForegroundBirthFileTime
+ }
  $taskInstance='YMCC-CPU-'+$taskRunId
  $taskProbe['instanceName']=$taskInstance;$taskProbe['triggerPercent']=$TriggerPercent;$taskProbe['maximumSeconds']=$MaximumSeconds;$taskProbe['tailSeconds']=$TailSeconds
  Write-Json $taskProbe (Join-Path $taskRunPath 'IDENTITY.json')
@@ -111,33 +235,64 @@ try{
  $taskProbe['expectedBirthFileTime']=$ExpectedBirthFileTime
  Write-Json $taskProbe (Join-Path $taskRunPath 'IDENTITY.json')
  $taskStartArgs=@('-start',$taskProfileSelector,'-instancename',$taskInstance)
- if($FileMode){$taskStartArgs+='-filemode'}
+ if($FileMode){
+  $taskScratch=Join-Path $taskRunPath 'WprScratch'
+  $null=New-Item -ItemType Directory -Path $taskScratch
+  $taskStartArgs+=@('-filemode','-recordtempto',$taskScratch)
+ }
+ Assert-OutputFreeSpace
  $taskStartOutput=@(& $taskWpr @taskStartArgs 2>&1|ForEach-Object{[string]$_});$taskStartExitCode=$LASTEXITCODE
+ $taskOwnStarted=$taskStartExitCode -eq 0
  Write-Json ([ordered]@{atUtc=[DateTime]::UtcNow.ToString('o');exitCode=$taskStartExitCode;output=$taskStartOutput;command=($taskStartArgs -join ' ');memoryMode=(-not $FileMode);fileMode=[bool]$FileMode}) (Join-Path $taskRunPath 'WPR-START.json')
  if($taskStartExitCode -ne 0){throw "WPR start failed: $taskStartExitCode; no stop/cancel will be sent"}
- $taskOwnStarted=$true
  $taskClock=[Diagnostics.Stopwatch]::StartNew();$taskObserver=[Diagnostics.Process]::GetCurrentProcess();$taskObserverCpuStart=$taskObserver.TotalProcessorTime.TotalMilliseconds
  if($PeakSweep){
-  Start-Sleep -Milliseconds 750
+  Wait-CaptureMilliseconds 750
+   $foregroundSamples=if($ExpectedForegroundProcessId){,[Collections.Generic.List[object]]::new()}
+   if($ExpectedForegroundProcessId){$foregroundSamples.Add((Assert-SweepForeground))}
   $begin=[DateTime]::UtcNow
+  $beginQpc=[Diagnostics.Stopwatch]::GetTimestamp()
   $watch=[Diagnostics.Stopwatch]::StartNew()
-  Start-Sleep -Seconds $MaximumSeconds
+  if($MouseSampleReader){$mouseStart=$MouseSampleReader.ReadSample()}
+   Wait-CaptureMilliseconds ($MaximumSeconds * 1000) $foregroundSamples
+  if($MouseSampleReader){$mouseEnd=$MouseSampleReader.ReadSample()}
+  $endQpc=[Diagnostics.Stopwatch]::GetTimestamp()
   $end=[DateTime]::UtcNow
+   if($ExpectedForegroundProcessId){$foregroundSamples.Add((Assert-SweepForeground))}
   if([Math]::Abs(($end-$begin).TotalMilliseconds-$watch.Elapsed.TotalMilliseconds) -gt 50){throw 'PeakSweep UTC clock changed during the recording.'}
-  Start-Sleep -Milliseconds 750
+  Wait-CaptureMilliseconds 750
+   if($ExpectedForegroundProcessId){Write-Json (Assert-SweepForeground) (Join-Path $taskRunPath 'FOREGROUND-END.json')}
   $final=Read-TargetTimes
   $hash=(Get-FileHash -LiteralPath $taskImage -Algorithm SHA256).Hash.ToLowerInvariant()
   if(!$final.alive -or $final.birthFileTime -cne $taskInitial.birthFileTime -or $hash -cne $taskProbe.diskImageSha256){throw 'PeakSweep target identity changed.'}
-  Write-Json ([ordered]@{beginUtc=$begin.ToString('o');endUtc=$end.ToString('o');pid=$TargetProcessId;birthFileTime=$final.birthFileTime;diskImageSha256=$hash;heldAlive=$true;profileMode=$ProfileMode;formatVersion=1}) (Join-Path $taskRunPath 'PEAK-SWEEP-WINDOW.json')
+   $sweep=[ordered]@{beginUtc=$begin.ToString('o');endUtc=$end.ToString('o');beginQpc=$beginQpc;endQpc=$endQpc;qpcFrequency=[Diagnostics.Stopwatch]::Frequency;
+       pid=$TargetProcessId;birthFileTime=$final.birthFileTime;diskImageSha256=$hash;heldAlive=$true;profileMode=$ProfileMode;formatVersion=1}
+   if($ExpectedForegroundProcessId){$sweep['foreground']=[ordered]@{pid=$ExpectedForegroundProcessId;birthFileTime=$ExpectedForegroundBirthFileTime;frequency=[Diagnostics.Stopwatch]::Frequency;samples=$foregroundSamples.ToArray()}}
+   if($MouseSampleReader){
+    $before=Convert-MouseSampleRead $mouseStart $TargetProcessId $MouseSampleReader.Birth
+    $after=Convert-MouseSampleRead $mouseEnd $TargetProcessId $MouseSampleReader.Birth
+    $sweep['mouseSampleExposure']=[ordered]@{before=$before;after=$after;result=(Read-MouseSampleExposure $sweep $before $after)}
+   }
+   Write-Json $sweep (Join-Path $taskRunPath 'PEAK-SWEEP-WINDOW.json')
  }else{
  $taskWriter=[IO.StreamWriter]::new((Join-Path $taskRunPath 'CPU.jsonl'),$false,[Text.UTF8Encoding]::new($false))
  $taskSamples=[Collections.Generic.Queue[object]]::new();$taskTrigger=$null;$taskReason=if($FullDuration){'FIXED_DURATION'}else{'DEADLINE_WITHOUT_THRESHOLD'};$taskSequence=0
  while($taskClock.Elapsed.TotalSeconds -lt $MaximumSeconds){
+  Assert-CaptureDiskSpace
+  if($ExpectedForegroundProcessId){
+   $focus=Read-QualifiedForeground
+   if(!$focus.matched){
+    $taskForegroundRejected=$true
+    Write-Json $focus (Join-Path $taskRunPath 'FOREGROUND-REJECTED.json')
+    throw 'Foreground no longer matches; canceling the owned capture.'
+   }
+  }
   $taskTimes=Read-TargetTimes;$taskNow=$taskClock.Elapsed.TotalMilliseconds
   if($taskTimes.birthFileTime -ne $taskInitial.birthFileTime){throw 'Target birth changed'}
   if(-not $taskTimes.alive){$taskReason='TARGET_EXITED';break}
   $taskRow=[ordered]@{sample=$taskSequence;atUtc=[DateTime]::UtcNow.ToString('o');qpc=[Diagnostics.Stopwatch]::GetTimestamp().ToString();qpcFrequency=[Diagnostics.Stopwatch]::Frequency;wallMs=$taskNow;pid=$TargetProcessId;birthFileTime=$taskTimes.birthFileTime;cpu100ns=$taskTimes.cpu100ns;kernelCpu100ns=$taskTimes.kernelCpu100ns;userCpu100ns=$taskTimes.userCpu100ns;cpuCyclesKnown=$taskTimes.cpuCyclesKnown;cpuCycles=$taskTimes.cpuCycles;cpuCyclesError=$taskTimes.cpuCyclesError;counterReadBeginQpc=$taskTimes.counterReadBeginQpc;counterReadEndQpc=$taskTimes.counterReadEndQpc;cpuPercentMachine1s=$null;windowMs=$null}
   $taskSamples.Enqueue($taskRow)
+  if($ExpectedForegroundProcessId){$taskRow['foreground']=$focus}
   while($taskSamples.Count -gt 5){$null=$taskSamples.Dequeue()}
   if($taskSamples.Count -eq 5){$taskOld=$taskSamples.Peek();$taskWall=$taskNow-$taskOld.wallMs;$taskDelta=[long]$taskTimes.cpu100ns-[long]$taskOld.cpu100ns;if($taskWall -gt 0 -and $taskDelta -ge 0){$taskRow.cpuPercentMachine1s=$taskDelta/10000.0/$taskWall/[Environment]::ProcessorCount*100;$taskRow.windowMs=$taskWall}}
   $taskWriter.WriteLine(($taskRow|ConvertTo-Json -Compress));$taskWriter.Flush()
@@ -145,23 +300,50 @@ try{
   if($null -ne $taskTrigger -and $taskNow-$taskTrigger.wallMs -ge $TailSeconds*1000){break}
   ++$taskSequence;Start-Sleep -Milliseconds 250
  }
+ if($ExpectedForegroundProcessId){
+  $focus=Read-QualifiedForeground
+  if(!$focus.matched -or $taskReason -ne 'FIXED_DURATION'){
+   $taskForegroundRejected=$true
+   Write-Json $focus (Join-Path $taskRunPath 'FOREGROUND-REJECTED.json')
+   throw 'Foreground or target did not qualify at the end; canceling the owned capture.'
+  }
+  Write-Json $focus (Join-Path $taskRunPath 'FOREGROUND-END.json')
+ }
  $taskFinalIdentity=Read-TargetTimes
  $taskFinalImageSha256=(Get-FileHash -LiteralPath $taskImage -Algorithm SHA256).Hash.ToLowerInvariant()
+ if($ExpectedForegroundProcessId -and (!$taskFinalIdentity.alive -or $taskFinalIdentity.birthFileTime -cne $taskInitial.birthFileTime -or $taskFinalImageSha256 -cne $taskProbe.diskImageSha256)){
+  throw 'Target process identity changed before the qualified capture could finish.'
+ }
  $taskObserver.Refresh();$taskCollectorMs=$taskObserver.TotalProcessorTime.TotalMilliseconds-$taskObserverCpuStart
  Write-Json ([ordered]@{finishedUtc=[DateTime]::UtcNow.ToString('o');reason=$taskReason;finalTargetIdentity=$taskFinalIdentity;finalDiskImageSha256=$taskFinalImageSha256;finalHeldBirthVerified=($taskFinalIdentity.birthFileTime -ceq $taskInitial.birthFileTime);finalHeldAliveVerified=$taskFinalIdentity.alive;profileMode=$ProfileMode;sampleCount=$taskSequence+1;elapsedMs=$taskClock.Elapsed.TotalMilliseconds;trigger=$taskTrigger;collectorPid=$taskObserver.Id;collectorCpuMs=$taskCollectorMs;collectorMachineCpuPercent=$taskCollectorMs/$taskClock.Elapsed.TotalMilliseconds/[Environment]::ProcessorCount*100;limitations=@('Own collector CPU excludes ETW kernel/stack-walking and WPR start/stop costs.','Whole-system ETW has observation overhead. Sampled stacks locate running work; context-switch stacks locate scheduling edges.','Memory-mode retention depends on event rate; inspect ETL lost events and peak-window retention before accepting.','A saved ETL is not evidence of source-line resolution until module/PDB identities and sampled frames are checked.');candidateCpuAcceptance=$false}) (Join-Path $taskRunPath 'CAPTURE.json')
  }
 }catch{$taskFailure=$_.Exception.Message;throw}
 finally{
- if($taskWriter){$taskWriter.Dispose()}
- if($taskOwnStarted){
+ try {
+  try { if($taskWriter){$taskWriter.Dispose()} } finally {
+  if($taskOwnStarted){
+  if(Test-CaptureDiskPressure $taskVolume ([long]$MinimumFreeGiB * 1GB)){$taskDisk.cancel=$true}
   $taskTrace=Join-Path $taskRunPath 'YMCC-CPU.etl'
-  $taskStopOutput=@(& $taskWpr -stop $taskTrace 'YMCC native idle CPU peak; inspect PID birth and TRIGGER.json' -instancename $taskInstance 2>&1|ForEach-Object{[string]$_});$taskStopExitCode=$LASTEXITCODE
-  $taskTraceSaved=$taskStopExitCode -eq 0 -and (Test-Path -LiteralPath $taskTrace)
-  Write-Json ([ordered]@{atUtc=[DateTime]::UtcNow.ToString('o');exitCode=$taskStopExitCode;output=$taskStopOutput;traceSaved=$taskTraceSaved;path=$taskTrace;sha256=if($taskTraceSaved){(Get-FileHash -LiteralPath $taskTrace -Algorithm SHA256).Hash.ToLowerInvariant()}else{$null};onlyOwnInstanceStopped=$taskInstance;failure=$taskFailure;recoveryIfStopFailed="wpr -stop <new-output.etl> -instancename $taskInstance"}) (Join-Path $taskRunPath 'WPR-STOP.json')
+  $cancelTrace=$taskDisk.cancel -or (($ExpectedForegroundProcessId -or $MouseSampleReader) -and $taskFailure)
+  $finishArgs=Get-CaptureFinishArguments $taskInstance $taskTrace $cancelTrace
+  $taskStopOutput=@(& $taskWpr @finishArgs 2>&1|ForEach-Object{[string]$_});$taskStopExitCode=$LASTEXITCODE
+  $taskTraceSaved=!$cancelTrace -and $taskStopExitCode -eq 0 -and (Test-Path -LiteralPath $taskTrace)
+  $taskScratchCleanupError=$null
+  if($FileMode -and ($taskTraceSaved -or ($cancelTrace -and $taskStopExitCode -eq 0))){
+   try { Clear-CaptureScratch $taskRunPath } catch { $taskScratchCleanupError=$_.Exception.Message }
+  }
+  $taskRecovery=if($cancelTrace){"wpr -cancel -instancename $taskInstance"}else{"wpr -stop <new-output.etl> -instancename $taskInstance"}
+  Write-Json ([ordered]@{atUtc=[DateTime]::UtcNow.ToString('o');exitCode=$taskStopExitCode;output=$taskStopOutput;traceSaved=$taskTraceSaved;path=if(!$cancelTrace){$taskTrace}else{$null};sha256=if($taskTraceSaved){(Get-FileHash -LiteralPath $taskTrace -Algorithm SHA256).Hash.ToLowerInvariant()}else{$null};onlyOwnInstanceStopped=$taskInstance;cancelledForDiskPressure=$taskDisk.cancel;cancelledForForegroundMismatch=$taskForegroundRejected;scratchCleanupError=$taskScratchCleanupError;failure=$taskFailure;recoveryIfStopFailed=$taskRecovery}) (Join-Path $taskRunPath 'WPR-STOP.json')
+  }
+  }
+ } finally {
+  if($taskForegroundHandle -ne [IntPtr]::Zero){$null=[YmccStackCaptureReadOnly]::CloseHandle($taskForegroundHandle)}
+  $null=[YmccStackCaptureReadOnly]::CloseHandle($taskProcessHandle)
  }
- $null=[YmccStackCaptureReadOnly]::CloseHandle($taskProcessHandle)
 }
 if($Mode -eq 'Capture'){
+ if($taskDisk.cancel){throw "Own WPR cancellation for disk pressure returned exit $taskStopExitCode; see WPR-STOP.json. No ETL save was attempted."}
  if(!$taskTraceSaved){throw "Own WPR stop/save failed ($taskStopExitCode); see WPR-STOP.json. No foreign session was stopped."}
+ if($taskScratchCleanupError){throw "ETL saved, but owned scratch cleanup failed: $taskScratchCleanupError"}
  [ordered]@{status='ETL_SAVED_SOURCE_ANALYSIS_REQUIRED';path=$taskRunPath;trigger=$taskTrigger;appsChanged=$false;candidateCpuAcceptance=$false}|ConvertTo-Json -Depth 5
 }

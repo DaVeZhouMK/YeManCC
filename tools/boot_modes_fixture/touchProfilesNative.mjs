@@ -14,15 +14,18 @@ export function prepareTouchProfilesNative({out,main,slice,groups}){
    if(!dependency)throw Error('Missing quoted touch dependency '+match[1]+' in '+relative);visit(dependency);
   }
  };
- for(const file of ['native/settings_baseline.h','native/input_startup_policy.h','native/controller_persona_settings.h','native/controller_persona.h','native/boot_mode_shortcuts.h','native/screen_touchpad_profile_store.h','native/boot_mode_preferences.h','native/desktop_mouse_deck_proof.h'])visit(path.join(repo,file));
+ for(const file of ['native/settings_baseline.h','native/input_startup_policy.h','native/controller_persona_settings.h','native/controller_persona.h','native/boot_mode_shortcuts.h','native/screen_touchpad_profile_store.h','native/boot_mode_preferences.h','native/sleep_power_revocation.h'])visit(path.join(repo,file));
  for(const [file,bytes]of seen){const target=path.join(root,path.relative(repo,file));fs.mkdirSync(path.dirname(target),{recursive:true});fs.writeFileSync(target,bytes,{flag:'wx'});}
- const guardBody=slice('class SettingsLockTimeout :','// Defined beside the effective input consumer.');
- const timeoutType=slice('class SettingsLockTimeout :','class SettingsFileGuard');
- const group=groups.findIndex(body=>body.includes(timeoutType));
- if(group<0||groups[group].split(timeoutType).length!==2)throw Error('Touch settings timeout declaration placement changed');
- groups[group]=groups[group].replace(timeoutType,'');
+ const timeoutDeclaration='class SettingsLockTimeout : public std::runtime_error {';
+ const guardBody=slice(main.includes(timeoutDeclaration)?timeoutDeclaration:'class SettingsFileGuard {','// Defined beside the effective input consumer.');
+ if(main.includes(timeoutDeclaration)){
+  const declaration=slice(timeoutDeclaration,'class SettingsFileGuard {');
+  // The generated guard precedes the readers. Move, rather than duplicate, its exception type.
+  groups[3]=groups[3].replace(declaration,'');
+ }
  const writer=slice('static bool ymSettingsWriteSection(','// Native MSI shield writes');
  const handler=slice('    ipc_on("screenTouchpads.saveProfiles",','    ipc_on("screenTouchpads.set",');
+ const powerPolicy=slice('class PowerPolicyWriteScope {','static bool isPowerRegistryPath(');
  groups.push(writer);
  const inputs=[...seen].map(([file,bytes])=>({path:path.relative(repo,file).replaceAll('\\','/'),sha256:sha(bytes)}));
  fs.writeFileSync(out+'/touch-source.json',JSON.stringify({mainSha256:sha(Buffer.from(main)),fragments:{guard:{sha256:sha(Buffer.from(guardBody)),text:guardBody},writer:{sha256:sha(Buffer.from(writer)),text:writer},ipc:{sha256:sha(Buffer.from(handler)),text:handler}},headers:inputs},null,2),{flag:'wx'});
@@ -38,7 +41,8 @@ static DWORD WINAPI fixtureWait(HANDLE handle,DWORD timeout){const auto result=:
 #undef WaitForSingleObject
 `;
  const ioPorts=String.raw`
-static BOOL WINAPI fixtureMove(LPCWSTR from,LPCWSTR to,DWORD flags){const auto result=::MoveFileExW(from,to,flags);if(result&&to&&_wcsicmp(to,YM_SETTINGS_FILE.c_str())==0)++fixtureMainCommits;return result;}
+static bool fixturePowerReady=true,fixtureRetireBeforeReplace=false,fixtureRetireAfterCommit=false;
+static BOOL WINAPI fixtureMove(LPCWSTR from,LPCWSTR to,DWORD flags){const bool main=to&&_wcsicmp(to,YM_SETTINGS_FILE.c_str())==0;if(main&&fixtureRetireBeforeReplace){fixturePowerReady=false;SetLastError(ERROR_SHARING_VIOLATION);return FALSE;}const auto result=::MoveFileExW(from,to,flags);if(result&&main){++fixtureMainCommits;if(fixtureRetireAfterCommit)fixturePowerReady=false;}return result;}
 static BOOL WINAPI fixtureReplace(LPCWSTR replaced,LPCWSTR replacement,LPCWSTR backup,DWORD flags,LPVOID exclude,LPVOID reserved){const auto result=::ReplaceFileW(replaced,replacement,backup,flags,exclude,reserved);if(result&&replaced&&_wcsicmp(replaced,YM_SETTINGS_FILE.c_str())==0)++fixtureMainCommits;return result;}
 #define MoveFileExW fixtureMove
 #define ReplaceFileW fixtureReplace
@@ -46,6 +50,11 @@ static BOOL WINAPI fixtureReplace(LPCWSTR replaced,LPCWSTR replacement,LPCWSTR b
  const touchHandler=String.raw`
 #undef MoveFileExW
 #undef ReplaceFileW
+struct PowerWriteAdmissionRejected : std::runtime_error { using std::runtime_error::runtime_error; };
+static bool captureSharedPowerLifecycle(ymcc::sleeppower::SharedPowerV1& power){power.generation=4;power.suspendSerial=7;power.observedNotificationSequence=11;return fixturePowerReady;}
+static bool sharedPowerLifecycleCurrent(const ymcc::sleeppower::SharedPowerV1&) noexcept {return fixturePowerReady;}
+static auto observeSharedPowerRevocation(const ymcc::sleeppower::SharedPowerV1&){return ymcc::sleeppower::RevocationMirrors::Registration{};}
+`+powerPolicy+String.raw`
 static std::function<json(const json&)> touchProfilesHandler;
 static json fixtureTouchEvents=json::array();
 static json fixtureTouchControls=json::object();
@@ -70,6 +79,9 @@ static json executeTouchProfileHandler(const json& request){
  fixtureObservedBoot=controls.value("observedBoot",std::string("file-fixture-boot-1"));
  fixtureTouchEvents=json::array();fixtureSettingsLocks=0;fixtureMainCommits=0;
  fixtureTouchControls=controls;
+ fixturePowerReady=!controls.value("powerClosed",false);
+ fixtureRetireBeforeReplace=controls.value("retireBeforeReplace",false);
+ fixtureRetireAfterCommit=controls.value("retireAfterCommit",false);
  quickAccessContextObserver=[](){
   // Original configure can clear a previous window fault during refresh. The
   // explicit failure controls model its existing post-configure observation.
@@ -80,6 +92,7 @@ static json executeTouchProfileHandler(const json& request){
   else if(change=="teardown")inputTeardown=true;
   else if(change=="configuration"){std::lock_guard<std::mutex> lock(mutex);core.config.transparency=64;}
   else if(change=="deck-output")available=false;
+  else if(change=="power")fixturePowerReady=false;
  };
  registerTouchProfileHandler();
  HANDLE held=INVALID_HANDLE_VALUE;
@@ -104,9 +117,7 @@ static HWND WINAPI fixtureTouchNoWindow(DWORD,LPCWSTR,LPCWSTR,DWORD,int,int,int,
 #define CreateWindowExW fixtureTouchNoWindow
 #include "screen_touchpad_profile_store.h"
 #include "boot_mode_preferences.h"
-#include "desktop_mouse_deck_proof.h"
-using DesktopMouseDeckChange=ymcc::desktopMouse::DeckProof::Change;
-static ymcc::desktopMouse::DeckProof g_desktopMouseDeckProof;
+#include "sleep_power_revocation.h"
 #undef CreateWindowExW
 `;
  return {guard,ioPorts,touchHeaders,touchHandler,touchDispatch,includeRoot:root,extraInputs:inputs.map(row=>row.path)};

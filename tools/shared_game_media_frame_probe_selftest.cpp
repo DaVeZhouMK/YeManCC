@@ -12,7 +12,9 @@ int wmain(int argc,wchar_t** argv) {
         const wchar_t* actual=!c?L"unknown":c.exceeds30()?L"high":L"low";
         std::wcout<<path.filename().wstring()<<L" "<<actual<<L" "
                   <<std::setprecision(9)<<c.averageFps()<<L" "<<c.samples<<L" "<<c.shortSamples<<L"\n";
-        if(expected!=actual)++failed;
+        const auto separator=expected.find(L':');
+        if(expected.substr(0,separator)!=actual||
+           (separator!=std::wstring::npos&&c.ticks!=std::stoull(expected.substr(separator+1))))++failed;
     }
     return failed?1:0;
 }

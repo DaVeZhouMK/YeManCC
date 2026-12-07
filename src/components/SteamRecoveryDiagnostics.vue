@@ -22,9 +22,10 @@ const note = computed(() => {
   return '联系状态不代表游戏内手柄、Overlay 或大屏“继续”已经恢复。';
 });
 let active = false;
-let read: AbortController | null = null;
+let read: { controller: AbortController; canRetainConfirmation: boolean; confirmed: boolean } | null = null;
 let cancelConfirmation: (() => void) | undefined;
 let powerReady = false;
+let confirmNextReadFailure = false;
 let powerScope: string | undefined;
 let stopVisibility: (() => void) | undefined;
 let stopPower: (() => void) | undefined;
@@ -35,34 +36,48 @@ function retireRead(): void {
   cancelConfirmation = undefined;
   busy.value = false;
   cancel?.();
-  retired?.abort();
+  retired?.controller.abort();
 }
 function observationScope(state: SharedPowerLifecycleSnapshot, ready: boolean): string {
   return JSON.stringify([state.generation, state.suspendSerial, state.observedNotificationSequence, state.admissionRevision, ready]);
 }
-async function refresh(confirmOnFailure = false): Promise<void> {
+async function refresh(fromConfirmation = false): Promise<void> {
   if (!active || !powerReady || !isUiVisible() || read) return;
-  const owner = new AbortController();
+  const owner = { controller: new AbortController(), canRetainConfirmation: !fromConfirmation, confirmed: false };
   const scope = powerScope;
   read = owner;
   busy.value = true;
   error.value = '';
+  // The shared source also fans out the read that started this query.
+  if (fromConfirmation) queueMicrotask(() => { owner.canRetainConfirmation = true; });
+  let retry = false;
   try {
-    const value = await getSteamGameLink(owner.signal);
-    if (read === owner) snapshot.value = value;
+    const value = await getSteamGameLink(owner.controller.signal);
+    if (read === owner) {
+      confirmNextReadFailure = false;
+      snapshot.value = value;
+    }
   } catch {
     if (read === owner) {
       snapshot.value = null;
       error.value = 'Steam 联系状态读取失败，请重新检查。';
-      if (confirmOnFailure) {
+      if (owner.confirmed) {
+        confirmNextReadFailure = false;
+        retry = true;
+      } else if (confirmNextReadFailure) {
+        confirmNextReadFailure = false;
         cancelConfirmation = requestSharedPowerLifecycleReadyConfirmation(state => {
           cancelConfirmation = undefined;
-          if (scope === powerScope && observationScope(state, true) === scope) void refresh();
+          if (scope === powerScope && observationScope(state, true) === scope) void refresh(true);
         });
       }
     }
   } finally {
-    if (read === owner) { read = null; busy.value = false; }
+    if (read === owner) {
+      read = null;
+      busy.value = false;
+      if (retry) void refresh();
+    }
   }
 }
 function refreshIfVisible(): void {
@@ -78,11 +93,22 @@ function activate(): void {
     if (scope === powerScope) return;
     powerScope = scope;
     powerReady = ready;
+    // The first read may only start when the window becomes visible.
+    confirmNextReadFailure = ready;
     retireRead();
     snapshot.value = null;
     error.value = '';
-    void refresh(true);
-  }, { observeSuspendSerial: true, observeNotificationSequence: true });
+    void refresh();
+  }, {
+    observeSuspendSerial: true,
+    observeNotificationSequence: true,
+    onReadyRecheck(state) {
+      if (!powerReady || cancelConfirmation || observationScope(state, true) !== powerScope) return;
+      if (read) {
+        if (read.canRetainConfirmation) read.confirmed = true;
+      } else if (error.value) void refresh();
+    },
+  });
   stopVisibility = onUiVisibilityChange(({ visible }) => { if (visible) refreshIfVisible(); else retireRead(); });
   refreshIfVisible();
 }
@@ -90,6 +116,7 @@ function deactivate(): void {
   active = false;
   retireRead();
   powerReady = false;
+  confirmNextReadFailure = false;
   powerScope = undefined;
   snapshot.value = null;
   stopPower?.(); stopPower = undefined;

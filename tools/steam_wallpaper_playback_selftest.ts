@@ -225,6 +225,10 @@ check(a.start===8&&a.end===120&&a.initialStart===8,'whole video after intro is t
 for(const duration of [5,20,38,39,60,120,327.233333])for(const start of [0,8,15])for(const length of [30,60])for(const seed of [0,.1,.5,.9,1]){const range=randomGameMediaRange(duration,{start,end:start+length},()=>seed);check(range.initialStart>=range.start&&range.initialStart<range.end,'initial frame remains inside full playable media');check(range.end===duration,'segment setting never caps Steam playback');if(duration>start+1)check(range.start===start&&range.initialStart>=start,'intro is excluded both initially and on loop');}
 check(randomGameMediaRange(0,DEFAULT_GAME_MEDIA_PLAYBACK).end===0,'unknown duration does not seek invalid media');check(randomGameMediaRange(120,DEFAULT_GAME_MEDIA_PLAYBACK,()=>NaN).initialStart===8,'invalid random falls back after intro');
 const fromStart={...DEFAULT_GAME_MEDIA_PLAYBACK,startMode:'from-start'} as const;
+const shortDefault=randomGameMediaRange(10.6,DEFAULT_GAME_MEDIA_PLAYBACK,()=>.5);
+check(shortDefault.start===0&&shortDefault.end===10.6&&shortDefault.initialStart>0&&shortDefault.initialStart<shortDefault.end,'short default wallpaper loops the full clip without disabling random initial seek');
+check(randomGameMediaRange(16,DEFAULT_GAME_MEDIA_PLAYBACK).start===0&&randomGameMediaRange(16.01,DEFAULT_GAME_MEDIA_PLAYBACK).start===8,'default short clip boundary');
+check(randomGameMediaRange(10.6,{start:8,end:0}).start===8&&effectiveGameMediaRange(10.6,{start:3,end:38}).start===3,'non-default trims still apply to short clips');
 const beginning=randomGameMediaRange(120,fromStart,()=>{throw Error('from-start must not sample random');});
 check(beginning.start===0&&beginning.initialStart===0&&beginning.end===120,'Steam from-start starts at zero and loops the whole clip');
 const limited=effectiveGameMediaRange(120,fromStart);

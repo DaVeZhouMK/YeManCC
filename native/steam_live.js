@@ -967,7 +967,7 @@
       const overlayPopupCacheDiagnosticRead=()=>{
         const rows=[...new Set(ids)].map(appid=>({appid,available:false,reason:'cache-read-unavailable',popupCount:null,pidCandidates:null}));
         const result={implementation:'steam-overlay-popup-cache-v1',readOnly:true,sourceMatched:false,rows,
-          sourceContract:'GetOverlayInstances-179-sp5a28',normalGetterCalls:0,snapshotAtomic:false,
+          sourceContract:null,normalGetterCalls:0,snapshotAtomic:false,
           steamContactVerified:false,actualInputVerified:false,actualContinueVerified:false,recoveryAdmission:false};
         const unknown=reason=>{for(const row of rows)Object.assign(row,{available:false,reason,popupCount:null,pidCandidates:null});return result;};
         if(!rows.length)return unknown('no-target');
@@ -980,8 +980,13 @@
             const d=Object.getOwnPropertyDescriptor(owner,'GetOverlayInstances');
             if(d){if('value' in d&&typeof d.value==='function')method=d.value;break;}
           }
-          const expected='GetOverlayInstances(Zt){let Nt=Array.from(this.m_mapOverlayPopupByPID.values()).reverse();return Nt=Nt.filter(Er=>Er.params.browserInfo.m_unAppID==Zt),Nt}';
-          if(!method||Function.prototype.toString.call(method).trim()!==expected)return unknown('getter-source-unverified');
+          const body=method&&Function.prototype.toString.call(method).trim();
+          // The installed Big Picture bundle renames locals but keeps this same filter.
+          if(body==='GetOverlayInstances(Zt){let Nt=Array.from(this.m_mapOverlayPopupByPID.values()).reverse();return Nt=Nt.filter(Er=>Er.params.browserInfo.m_unAppID==Zt),Nt}')
+            result.sourceContract='GetOverlayInstances-179-sp5a28';
+          else if(body==='GetOverlayInstances(Zt){let sr=Array.from(this.m_mapOverlayPopupByPID.values()).reverse();return sr=sr.filter(lr=>lr.params.browserInfo.m_unAppID==Zt),sr}')
+            result.sourceContract='GetOverlayInstances-win64-1794536281-sp';
+          else return unknown('getter-source-unverified');
           result.sourceMatched=true;
           const cache=dataField(ws,'m_mapOverlayPopupByPID'),sizeGet=Object.getOwnPropertyDescriptor(Map.prototype,'size').get;
           let data=cache,wrapped=false,size;

@@ -3,11 +3,11 @@
 // BUS sees only due metadata. No mode write, selected-slot admission or new timer.
 namespace ymcc::inputHost::runtimeMsiReturn {
 struct Proof {
-    std::uint64_t serial=0,episode=0,mode=0,sourceEvent=0;
+    std::uint64_t serial=0,episode=0,mode=0,sourceEvent=0,lastProbeSourceEvent=0;
     unsigned topology=0,identity=0,checks=0;
     ULONGLONG nextAt=0,firstAt=0;
     unsigned long long firstSequence=0;
-    bool captured=false,qualified=false;
+    bool captured=false,qualified=false,lateSourceWindowUsed=false;
     msiRecovery::Record expected;
     ymcc::sleeppower::SharedPowerV1 powerScope;
     MsiOwnedReturnSignal signal;
@@ -42,6 +42,9 @@ static bool recordCurrent() { // g_msiCrashMx held, no nested lock acquisition.
 static bool sameSuspend(const ymcc::sleeppower::SharedPowerV1& power) noexcept {
     return proof.powerScope.generation==power.generation && proof.powerScope.suspendSerial==power.suspendSerial;
 }
+static bool lateSourceWindowAvailable(std::uint64_t sourceEvent) noexcept {
+    return !proof.lateSourceWindowUsed && sourceEvent!=proof.lastProbeSourceEvent;
+}
 }
 static void inputHostRuntimeMsiReturnCaptureLocked() {
     using namespace ymcc::inputHost::runtimeMsiReturn;
@@ -63,7 +66,8 @@ static bool inputHostRuntimeMsiReturnProbeDueLocked() {
     if(!incidentCurrent() || (!proof.qualified && GetTickCount64()<proof.nextAt))return false;
     ymcc::sleeppower::SharedPowerV1 power;
     return captureSharedPowerLifecycle(power) &&
-        (proof.qualified || proof.checks<20 || !sameSuspend(power));
+        (proof.qualified || proof.checks<20 || !sameSuspend(power) ||
+         lateSourceWindowAvailable(g_msiOwnedReturnSourceEvent.load(std::memory_order_acquire)));
 }
 static bool inputHostRuntimeMsiReturnProofCurrentLocked() {
     using namespace ymcc::inputHost::runtimeMsiReturn;
@@ -98,12 +102,17 @@ static bool inputHostRuntimeMsiReturnPrepareLocked() {
     if(!incidentCurrent() || now<proof.nextAt || runtime::held(now))return false;
     ymcc::sleeppower::SharedPowerV1 observation;
     if(!captureSharedPowerLifecycle(observation) || !sharedPowerLifecycleCurrent(observation))return false;
-    // Refresh only the read budget; retain the old owner and the next probe time.
-    if(!sameSuspend(observation))proof.checks=0;
+    // Keep the old owner and probe cadence. A late source edge can reopen only
+    // the read budget, once per admitted suspend scope.
+    const auto probeSourceEvent=g_msiOwnedReturnSourceEvent.load(std::memory_order_acquire);
+    if(!sameSuspend(observation)) {proof.checks=0;proof.lateSourceWindowUsed=false;}
+    if(proof.checks>=20 && lateSourceWindowAvailable(probeSourceEvent)) {
+        proof.checks=0;proof.lateSourceWindowUsed=true;proof.firstAt=0;proof.firstSequence=0;
+    }
     if(!ymcc::sleeppower::samePowerRevocation(proof.powerScope,observation)) {proof.firstAt=0;proof.firstSequence=0;}
     proof.powerScope=observation;
     if(proof.checks>=20)return false;
-    ++proof.checks;proof.nextAt=now+1000;
+    ++proof.checks;proof.nextAt=now+1000;proof.lastProbeSourceEvent=probeSourceEvent;
     if(!inputHostPipeRetirementProvenLocked())return false;
     std::unique_lock<std::mutex> pump(g_msiPersonaPumpMx,std::try_to_lock);if(!pump.owns_lock())return false;
     const auto mode=g_msiFeedbackModeGeneration.load(),event=g_msiOwnedReturnSourceEvent.load();

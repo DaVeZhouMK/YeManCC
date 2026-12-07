@@ -92,6 +92,35 @@ int main(int argc,char**argv){assert(argc==2);json checks=json::array(),examples
  }
  const auto wrongKind=temperatureTop({{"CPU (Tctl/Tdie)","C",77,0,5},{"GPU Temperature","C",66,1,3},{"GPU Clock","MHz",1200,1}});
  check("temperature-like names and units cannot admit a non-temperature reading kind",wrongKind["cpuTempValid"]==false&&wrongKind["gpuTempC"].is_null()&&wrongKind["gpuClockMhz"]==1200);
+ for(const char* gpuLabel:{"GPU \xae\xd6\xa4\xdf\xb7\xc5\xab\xd7","GPU \xba\xcb\xd0\xc4\xce\xc2\xb6\xc8",
+                          " GPU \xe6\xa0\xb8\xe5\xbf\x83\xe6\xba\xab\xe5\xba\xa6 ","GPU \xe6\xa0\xb8\xe5\xbf\x83\xe6\xb8\xa9\xe5\xba\xa6"}){
+   const auto p=temperatureTop({{" CPU \xab\xca\xb8\xcb\xb7\xc5\xab\xd7 ","\xa2\x4a",56,0,1},
+     {gpuLabel,"\xa2\x4a",51,1,1},{"GPU Hot Spot Temperature","C",96,1,1},{"GPU Clock","MHz",1200,1}});
+   check("exact localized package and GPU core labels work without admitting hotspots",p["cpuTempValid"]==true&&p["tempC"]==56&&p["gpuTempC"]==51&&p["gpuClockMhz"]==1200);
+   examples["localized-temperature-top"]=p;
+ }
+ check("AMD die average is a real fallback, not a CCD reading",temperatureTop({{"CPU CCD1 (Tdie)","C",98,0,1},{"CPU Die (average)","C",60,0,1}})["tempC"]==60);
+ check("package takes priority over die average",temperatureTop({{"CPU Die (average)","C",82,0,1},{"CPU Package","C",55,0,1}})["tempC"]==55);
+ check("control takes priority over package and die average",temperatureTop({{"CPU Die (average)","C",82,0,1},{"CPU Package","C",55,0,1},{"CPU (Tctl/Tdie)","C",63,0,1}})["tempC"]==63);
+ const auto onlyOtherTemps=temperatureTop({{"CPU CCD1 (Tdie)","C",98,0,1},{"CPU Core 1 (Tdie)","C",97,0,1},
+   {"CPU Die (average)","W",60,0,5},{"GPU \xae\xd6\xa4\xdf\xb7\xc5\xab\xd7 (hotspot)","C",91,1,1},
+   {"GPU Memory Junction Temperature","C",90,1,1},{"GPU Clock","MHz",1200,1}});
+ check("unrelated temperatures stay unavailable",onlyOtherTemps["cpuTempValid"]==false&&onlyOtherTemps["gpuTempC"].is_null());
+ examples["missing-temperature-top"]=onlyOtherTemps;
+ {
+  const std::string longLabel="CPU "+std::string(60,'x');
+  const std::vector<Row> unknown={{"CPU \xab\xca","C",63,0,1},{"CPU \xab\xca","C",63,0,1},
+   {longLabel.c_str(),"C",63,0,1},{"CPU other A","C",63,0,1},{"CPU other B","C",63,0,1},{"CPU other C","C",63,0,1},
+   {"GPU Hot Spot Temperature","C",96,1,1},{"GPU other","C",70,99,1},{"PresentMon [private.exe]","C",60,0,1}};
+  auto sample=capture(unknown);
+  const auto d=sample.cpuTemperatureCandidates.record(true,true,false,true).at("missingTemperatureOriginalLabels");
+  check("missing temperature evidence preserves original bytes and deduplicates",d["cpu"]["rows"].size()==4&&d["cpu"]["capped"]==true&&
+    d["cpu"]["rows"][0]["originalLabelHex"]=="43505520abca"&&d["cpu"]["rows"][1]["truncated"]==true&&
+    d["cpu"]["rows"][1]["originalLabelHex"].get<std::string>().size()==96);
+  check("samples record only bounded original CPU/GPU temperature labels in valid slots",d["gpu"]["rows"].size()==1&&d["gpu"]["rows"][0]["sensorIndex"]==1&&d.dump().size()<1350);
+  check("healthy selected values do not serialize labels",!sample.cpuTemperatureCandidates.record(true,true,true,false).contains("missingTemperatureOriginalLabels"));
+  check("disabled detail never captures label samples",capture(unknown,false).cpuTemperatureCandidates.cpuLabels.count==0&&capture(unknown,false).cpuTemperatureCandidates.gpuLabels.count==0);
+ }
  const auto unrelatedBig5=temperatureTop({{"CPU (Tctl/Tdie)","\xa2\x6a",77},{"GPU Temperature","\xa2\x6b",66,1}});
  check("legacy Big5 bytes matching only after ASCII folding are not units",unrelatedBig5["cpuTempValid"]==false&&unrelatedBig5["gpuTempC"].is_null());
  const auto invalidTemp=temperatureTop({{"CPU (Tctl/Tdie)","",151,0,1},{"GPU Temperature","?",std::numeric_limits<double>::quiet_NaN(),1,1},{"CPU Package Power","W",35,0,5},{"CPU Tdie RPM","",78,0,1},{"GPU Memory Junction Temperature","",97,1,1}});

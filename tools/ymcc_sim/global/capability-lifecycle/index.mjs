@@ -102,7 +102,7 @@ function auditComponents(repoRoot,adapters,actual,report){
   const result=actual.get(adapter.id);
   if(component.persistence==='unknown'){row.diagnostics.push({code:'LIFECYCLE_CLASSIFICATION_UNRESOLVED'});continue;}
   if(!result){row.diagnostics.push({code:'LIFECYCLE_COMPONENT_EXECUTION_MISSING'});continue;}
-  if(result.status==='NOT_RUN'||result.status==='NOT_RUN_BUDGET'){row.diagnostics.push({code:'LIFECYCLE_COMPONENT_NOT_RUN',reason:result.reason});continue;}
+  if(['NOT_RUN','NOT_RUN_BUDGET','NOT_RUN_PARENT'].includes(result.status)){row.diagnostics.push({code:'LIFECYCLE_COMPONENT_NOT_RUN',reason:result.reason});continue;}
   if(!originalExecutionAccepted(result)){row.componentExecutionStatus=result.status==='FAIL'?'FAIL':'NOT_ACCEPTED';row.diagnostics.push({code:'LIFECYCLE_COMPONENT_ORIGINAL_EXECUTION_NOT_ACCEPTED'});continue;}
   try{
    if(!adapter.resultFiles?.includes(component.evidenceFile))throw Error('LIFECYCLE_COMPONENT_RESULT_NOT_REQUIRED');
@@ -144,7 +144,7 @@ export function auditLifecycleAcceptance({repoRoot, adapters = [], results = [],
       report.features.push(row);
       if (feature.persistence === 'unknown') {row.diagnostics.push({code:'LIFECYCLE_CLASSIFICATION_UNRESOLVED'});continue;}
       if (!result) {row.diagnostics.push({code:'LIFECYCLE_RUNTIME_EVIDENCE_MISSING'});continue;}
-      if (result.status==='NOT_RUN'||result.status==='NOT_RUN_BUDGET') {row.diagnostics.push({code:'LIFECYCLE_RUNTIME_NOT_RUN',reason:result.reason});continue;}
+      if (['NOT_RUN','NOT_RUN_BUDGET','NOT_RUN_PARENT'].includes(result.status)) {row.diagnostics.push({code:'LIFECYCLE_RUNTIME_NOT_RUN',reason:result.reason});continue;}
       if (result.status !== 'PASS' || result.exitCode !== 0 || result.signal || result.timedOut || result.launchError || result.sourceChanged || result.candidateArtifactChanged || result.requiredEvidenceMissing || result.requiredEvidenceFailed || result.outputTruncated || result.buildError || result.missingInputs) {row.diagnostics.push({code:'LIFECYCLE_ORIGINAL_EXECUTION_NOT_ACCEPTED'});}
       try {
         if (!adapter.resultFiles?.includes(feature.evidenceFile)) throw Error('LIFECYCLE_RESULT_NOT_REQUIRED_BY_ADAPTER');

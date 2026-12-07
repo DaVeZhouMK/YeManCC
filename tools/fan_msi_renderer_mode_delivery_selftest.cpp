@@ -36,7 +36,8 @@ void traceLogTry(const char*){}
 bool isFanLeaseIdValid(const std::string& s){return ymcc::fan_response::leaseIdValid(s);}
 std::string ascii_lower(std::string s){for(char& c:s)if(c>='A'&&c<='Z')c=static_cast<char>(c-'A'+'a');return s;}
 void appendFanLifecycleLog(const char* name,const json& data){logs.push_back(json{{"event",name},{"details",data}});}
-void appendNativeLifecycleLog(const char*,const json&){}
+std::vector<json> nativeLogs;
+void appendNativeLifecycleLog(const char* name,const json& data){nativeLogs.push_back(json{{"event",name},{"details",data}});}
 bool SetEvent(HANDLE){++wakeCalls;return true;}
 void fanLeaseKeepaliveEnsureThread(){++ensureCalls;}
 std::function<void()> armUnlockHook;
@@ -96,8 +97,42 @@ void note(){fanHostNoteMsiModeWrite(sharedGeneration);}
 int main(int argc,char** argv){
  if(argc!=2)return 9;const std::string scenario=argv[1];
  try{
-  fanLeaseKeepaliveArm(g_fanLeaseId,"/api/acquire-control");
-  if(scenario=="renderer-expiry-rearm"){
+  if(scenario=="lease-log-sequence"){
+    g_fanLeaseId.clear();
+    fanLeaseKeepaliveArm("fixture-lease-0001","/api/acquire-control");
+  }else fanLeaseKeepaliveArm(g_fanLeaseId,"/api/acquire-control");
+  if(scenario=="lease-log-sequence"){
+    const auto first=g_fanKeepaliveLogLeaseSequence;
+    const auto boundary=[](const char* event,unsigned long long seq){
+      return std::any_of(logs.begin(),logs.end(),[&](const json& row){return row.at("event")==event&&row.at("details").value("leaseSequence",0ull)==seq;});
+    };
+    expect(first>0&&boundary("native-lease-keepalive-armed",first),"first arm lost its sequence");
+    const auto before=logs.size();
+    fanLeaseKeepaliveArm(g_fanLeaseId,"/api/heartbeat");
+    expect(logs.size()==before&&g_fanKeepaliveLogLeaseSequence==first,"same lease emitted a boundary or changed sequence");
+    armUnlockHook=[](){fanLeaseKeepaliveDisarm("fixture-owner-switch");fanLeaseKeepaliveArm("fixture-third-lease","/api/acquire-control");};
+    fanLeaseKeepaliveArm("fixture-second-lease","/api/acquire-control");
+    expect(boundary("native-lease-keepalive-stopped",first+1)&&boundary("native-lease-keepalive-armed",first+2)&&
+      boundary("native-lease-keepalive-refreshed",first+1)&&logs.back().at("event")=="native-lease-keepalive-refreshed",
+      "out-of-order replacement or stop borrowed another lease sequence");
+    expect(nativeLogs.size()==3&&nativeLogs.back()==logs.back(),"Native and fan replacement copies disagree");
+    g_fanKeepaliveRendererEpoch=2;
+    fixtureClock=g_fanKeepaliveRendererGraceUntil;
+    fanLeaseKeepaliveExpireRendererGrace(fixtureClock);
+    expect(boundary("native-lease-keepalive-stopped",first+2)&&!g_fanLeaseKeepaliveArmed,"renderer expiry lost the stopped sequence");
+  }else if(scenario=="acquire-grant-handoff"){
+    const auto oldLease=g_fanLeaseId;
+    const auto oldSequence=g_fanKeepaliveLogLeaseSequence;
+    const auto epoch=g_monitorFanDisplay.epoch();
+    FanHttpPowerAdmission oldPower;expect(oldPower.captureCurrent(),"old heartbeat was never admitted");
+    int commits=0;
+    fanLeaseKeepaliveArm("fixture-successor-lease","/api/acquire-control",epoch,[&]{++commits;return false;});
+    expect(g_fanLeaseId==oldLease&&g_fanKeepaliveLogLeaseSequence==oldSequence,"rejected grant changed native lease ownership");
+    armUnlockHook=[&]{fanLeaseKeepaliveDisarm("heartbeat-rejected",&oldLease,oldSequence,&oldPower);};
+    fanLeaseKeepaliveArm("fixture-successor-lease","/api/acquire-control",epoch,[&]{++commits;return true;});
+    expect(commits==2&&g_fanLeaseKeepaliveArmed&&g_fanLeaseId=="fixture-successor-lease"&&
+      g_fanKeepaliveLogLeaseSequence==oldSequence+1,"late old heartbeat retired the accepted successor lease");
+  }else if(scenario=="renderer-expiry-rearm"){
     const auto lease=g_fanLeaseId;
     const auto originalDisplayEpoch=g_monitorFanDisplay.epoch();
     g_fanKeepaliveRendererEpoch=2;
@@ -197,6 +232,8 @@ int main(int argc,char** argv){
   }else if(scenario=="cold-generation"){
    sharedGeneration=fanGeneration=0;note();renderer(validBody());expect(g_fanMsiModeRevision==1&&receivedRevisions==std::vector<unsigned long long>{1},"initial awake generation was wrongly excluded");
   }else throw std::runtime_error("unknown scenario");
-  std::cout<<json{{"ok",failures.empty()},{"scenario",scenario},{"checks",checks},{"failures",failures},{"rendererPosts",rendererPosts},{"nativePosts",nativePosts},{"receivedRevisions",receivedRevisions},{"lastStatus",lastStatus},{"metadataParseCalls",metadataParseCalls},{"metadataDumpCalls",metadataDumpCalls},{"canonicalBuildCalls",canonicalBuildCalls},{"wireBodies",wireBodies},{"modelLeaseExpired",modelExpired},{"modelExpiresAt",modelExpiresAt},{"controlReceipts",controlReceipts},{"renewalTimes",renewalTimes},{"hardwareCalls",0},{"cpuBenchmark",false}}.dump()<<'\n';return failures.empty()?0:1;
+  json result={{"ok",failures.empty()},{"scenario",scenario},{"checks",checks},{"failures",failures},{"rendererPosts",rendererPosts},{"nativePosts",nativePosts},{"receivedRevisions",receivedRevisions},{"lastStatus",lastStatus},{"metadataParseCalls",metadataParseCalls},{"metadataDumpCalls",metadataDumpCalls},{"canonicalBuildCalls",canonicalBuildCalls},{"wireBodies",wireBodies},{"modelLeaseExpired",modelExpired},{"modelExpiresAt",modelExpiresAt},{"controlReceipts",controlReceipts},{"renewalTimes",renewalTimes},{"hardwareCalls",0},{"cpuBenchmark",false}};
+  if(scenario=="lease-log-sequence")result["fanLifecycleWrites"]=logs;
+  std::cout<<result.dump()<<'\n';return failures.empty()?0:1;
  }catch(const std::exception& error){std::cout<<json{{"ok",false},{"fixtureError",error.what()},{"scenario",scenario}}.dump()<<'\n';return 2;}
 }

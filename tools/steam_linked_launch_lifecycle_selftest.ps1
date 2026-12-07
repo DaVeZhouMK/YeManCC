@@ -59,6 +59,10 @@ function Make-Chain([string]$Name) {
 function Read-Counts($Markers) {
     return @($Markers | ForEach-Object { $file = $_ + '.ticks'; if (Test-Path -LiteralPath $file) { (Get-Item -LiteralPath $file).Length } else { 0 } })
 }
+$cleanupFailures = [Collections.Generic.List[string]]::new()
+$workersStopped = 0
+$hidden = $null
+$observedWorkers = @{}
 try {
     $sync = Make-Chain 'sync-job'
     [void][SteamLinkedLaunchFixture]::Launch($cscript, $sync.Vbs, $true)
@@ -82,22 +86,50 @@ try {
     Start-Sleep -Milliseconds 600
     $second = Read-Counts $hidden.Markers
     if ($second[0] -le $first[0] -or $second[1] -le $first[1]) { throw ('Hidden descendants did not survive wrapper exit: first=' + ($first -join ',') + '; second=' + ($second -join ',')) }
+    foreach ($marker in $hidden.Markers) {
+        $workerId = 0
+        $pidText = (Get-Content -LiteralPath ($marker + '.pid') -Raw).Trim()
+        if (-not [int]::TryParse($pidText, [ref]$workerId) -or $workerId -le 0 -or $workerId -in $observedWorkers.Values) {
+            throw 'Hidden workers require distinct valid PID receipts'
+        }
+        $observedWorkers.Add($marker, $workerId)
+    }
     Write-Output 'PASS: detached hidden launch preserves both workers after all startup wrappers exit'
-    @{ passed = $true; cases = 2; oldSyncKillsDescendants = $true; hiddenWorkersSurvive = $true; realSteamOperations = 0; installationWrites = 0; fixtureRoot = $fixtureRoot } |
-        ConvertTo-Json | Set-Content -LiteralPath (Join-Path $OutputDirectory 'lifecycle-results.json') -Encoding UTF8
 } finally {
     # Only stop exact fixture PIDs after confirming their command line contains
     # this fixture's unique worker and marker paths. Never target a process name.
     foreach ($marker in $knownMarkers) {
         $pidFile = $marker + '.pid'
-        if (-not (Test-Path -LiteralPath $pidFile)) { continue }
-        $workerId = 0
-        if (-not [int]::TryParse((Get-Content -LiteralPath $pidFile -Raw).Trim(), [ref]$workerId)) { continue }
-        $process = Get-CimInstance Win32_Process -Filter ("ProcessId=" + $workerId) -ErrorAction SilentlyContinue
-        if ($process -and $process.ExecutablePath -ieq $powerShell -and
-            $process.CommandLine.IndexOf($worker, [StringComparison]::OrdinalIgnoreCase) -ge 0 -and
-            $process.CommandLine.IndexOf($marker, [StringComparison]::OrdinalIgnoreCase) -ge 0) {
-            Stop-Process -Id $workerId -Force -ErrorAction SilentlyContinue
+        if ($observedWorkers.ContainsKey($marker)) {
+            $workerId = $observedWorkers[$marker]
+        } elseif (-not (Test-Path -LiteralPath $pidFile)) {
+            if (Test-Path -LiteralPath ($marker + '.ticks')) { $cleanupFailures.Add("${marker}: missing worker PID receipt") }
+            continue
+        } else {
+            $workerId = 0
+            if (-not [int]::TryParse((Get-Content -LiteralPath $pidFile -Raw).Trim(), [ref]$workerId) -or $workerId -le 0) {
+                $cleanupFailures.Add("${marker}: invalid worker PID receipt")
+                continue
+            }
         }
+        $live = Get-Process -Id $workerId -ErrorAction SilentlyContinue
+        if (!$live) { continue }
+        try {
+            $null = $live.Handle
+            $process = Get-CimInstance Win32_Process -Filter ("ProcessId=" + $workerId)
+            if (!$live.HasExited -and $process -and $process.ExecutablePath -ieq $powerShell -and $process.CommandLine -and
+                $process.CommandLine.IndexOf($worker, [StringComparison]::OrdinalIgnoreCase) -ge 0 -and
+                $process.CommandLine.IndexOf($marker, [StringComparison]::OrdinalIgnoreCase) -ge 0) {
+                $live.Kill()
+                if (!$live.WaitForExit(2000)) { throw 'Fixture worker did not exit within 2 seconds' }
+                $workersStopped++
+            } elseif (!$live.HasExited -and $marker -in $hidden.Markers) {
+                throw 'Hidden fixture worker identity could not be verified for cleanup'
+            }
+        } catch { $cleanupFailures.Add("${marker}: $($_.Exception.Message)") }
+        finally { $live.Dispose() }
     }
 }
+if ($cleanupFailures.Count) { throw ($cleanupFailures -join '; ') }
+@{ passed = $true; cases = 2; oldSyncKillsDescendants = $true; hiddenWorkersSurvive = $true; cleanupVerified = $true; workersStopped = $workersStopped; realSteamOperations = 0; installationWrites = 0; fixtureRoot = $fixtureRoot } |
+    ConvertTo-Json | Set-Content -LiteralPath (Join-Path $OutputDirectory 'lifecycle-results.json') -Encoding UTF8

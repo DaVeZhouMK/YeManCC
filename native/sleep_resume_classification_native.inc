@@ -299,13 +299,12 @@ static void sgFinishResumeClassification(const char* reason,ULONGLONG acceptedBu
     const auto origin=g_sgLastPowerButtonSleepIntentFileTime.load(std::memory_order_acquire);
     const auto buttonWake=g_sgLastPowerButtonWakeEventFileTime.load(std::memory_order_acquire);
     const bool manual=sgUserWakeCancelsSleepIntent(origin,buttonWake);
-    // Diagnostic only: accepted507 carries THIS message's original time,
-    // including zero when unavailable. Collection time and a newer callback
-    // cannot replace it; the existing manual/action predicates stay unchanged.
+    // A manual veto keeps its recovery behavior without an original time.
+    // Refilling the shared budget requires an original button witness.
     const auto receiptOrigin=g_sgResumeClassification.origin;
     const auto originalButtonWake=g_sgOriginalPowerButtonWakeFileTime.load(std::memory_order_acquire);
     const bool acceptedButtonMessage=reason && strcmp(reason,"power-button-wake")==0;
-    const auto receiptWake=acceptedButtonMessage ? acceptedButtonWake :
+    const auto receiptWake=acceptedButtonMessage ? (acceptedButtonWake==originalButtonWake ? acceptedButtonWake : 0) :
         (manual && originalButtonWake==buttonWake ? originalButtonWake : 0);
     const bool confirmedUserWake=receiptWake && receiptWake<=sgNowFileTime() &&
         (!origin || manual) && sgUserWakeCancelsSleepIntent(receiptOrigin,receiptWake);
@@ -315,7 +314,10 @@ static void sgFinishResumeClassification(const char* reason,ULONGLONG acceptedBu
         if(manual)sgAbortSleepIntent(reason, receiptWake);
         return;
     }
-    if(manual){g_sgAutomaticSleepBudget.confirmedUserWake();sgSleepTimeoutStop("classified-user-wake");}
+    if(manual){
+        if(confirmedUserWake)g_sgAutomaticSleepBudget.confirmedOriginalUserWake(receiptWake);
+        sgSleepTimeoutStop("classified-user-wake");
+    }
     else if(sgSleepTimeoutSuccessAfter(origin))sgSleepTimeoutStop("classified-windows-success");
     g_sgModernStandbyActive=false;
     g_sgModernWakeClassified=true;
@@ -534,24 +536,29 @@ static void sgResumeClassificationTick() {
 
 static bool sgIgnorePowerReturnBeforeCurrentIntent(const ymcc::sleeppower::Dispatch::Receipt& receipt) {
     const bool queryRejected=receipt.type==PBT_APMQUERYSUSPENDFAILED||receipt.type==PBT_APMQUERYSTANDBYFAILED;
-    if(!queryRejected&&receipt.type!=PBT_APMRESUMEAUTOMATIC&&receipt.type!=PBT_APMRESUMESUSPEND&&
-       receipt.type!=PBT_APMRESUMECRITICAL)return false;
+    const bool finalResume=receipt.type==PBT_APMRESUMECRITICAL||receipt.type==PBT_APMRESUMESUSPEND;
+    if(!queryRejected&&!finalResume&&receipt.type!=PBT_APMRESUMEAUTOMATIC)return false;
     const auto origin=g_sgLastPowerButtonSleepIntentFileTime.load(std::memory_order_acquire);
-    if(!origin||g_sgTask.generation!=currentPowerGeneration()||!g_sgRepairEligible)return false;
+    const bool taskCurrent=g_sgTask.generation==currentPowerGeneration();
+    const bool protectsOriginal=taskCurrent&&origin&&g_sgRepairEligible;
     const auto entry=g_sgLatestUserSleepEntryFileTime.load(std::memory_order_acquire);
     // A callback predating a newer ORIGINAL entry is stale. UI processing time
     // is not the sleep origin: a real wake can precede delayed suspend handling.
-    const bool beforeOriginal=entry==origin&&receipt.fileTime100ns&&receipt.fileTime100ns<entry;
-    // An ingress received before the current attempt was prepared cannot
-    // describe that attempt. A later tick alone does not establish ownership.
-    const bool beforeAttempt=queryRejected&&receipt.tick&&sgSleepRetryActive()&&
-        g_sgInternalSleepRequest.kind==g_sgTask.retryKind&&receipt.tick<g_sgInternalSleepRequest.dispatchTick;
-    const bool missingForwardTime=receipt.callback&&(!receipt.tick||(queryRejected&&!receipt.fileTime100ns));
-    if(!beforeOriginal&&!beforeAttempt&&!missingForwardTime)return false;
+    const bool beforeOriginal=protectsOriginal&&entry==origin&&receipt.fileTime100ns&&receipt.fileTime100ns<entry;
+    // The independent timeout keeps its original intent even after the wake guard retires its marker.
+    const auto timeoutOrigin=finalResume ? sgSleepTimeoutOwnedOriginalIntent() : 0;
+    const bool beforeTimeout=timeoutOrigin&&receipt.fileTime100ns&&receipt.fileTime100ns<timeoutOrigin;
+    // The timeout sender can still own an attempt after the original guard
+    // retires its marker. Compare the callback tick with the attempt's own tick.
+    const bool beforeAttempt=(finalResume ? taskCurrent : queryRejected&&protectsOriginal)&&
+        receipt.tick&&sgSleepRetryActive()&&g_sgInternalSleepRequest.kind==g_sgTask.retryKind&&
+        receipt.tick<g_sgInternalSleepRequest.dispatchTick;
+    const bool missingForwardTime=protectsOriginal&&receipt.callback&&(!receipt.tick||(queryRejected&&!receipt.fileTime100ns));
+    if(!beforeOriginal&&!beforeTimeout&&!beforeAttempt&&!missingForwardTime)return false;
     try{sgRecordFact(queryRejected?"sleep-query-rejection-ignored":"power-resume-ignored",{{"reason",
-        beforeOriginal?"receipt-before-current-original-entry":beforeAttempt?"receipt-before-current-attempt":"forwarded-receipt-time-unknown"},
+        beforeTimeout?"receipt-before-current-timeout-intent":beforeOriginal?"receipt-before-current-original-entry":beforeAttempt?"receipt-before-current-attempt":"forwarded-receipt-time-unknown"},
         {"generation",currentPowerGeneration()},{"receiptSequence",receipt.sequence},
-        {"receiptFileTime100ns",receipt.fileTime100ns},{"originalHumanIntent100ns",origin},
+        {"receiptFileTime100ns",receipt.fileTime100ns},{"originalHumanIntent100ns",beforeTimeout?timeoutOrigin:origin},
         {"detailLogsRequired",false},{"mandatoryEvidence",true}});}catch(...){}
     return true;
 }

@@ -7,8 +7,26 @@ import crypto from 'node:crypto';
 import {createRequire} from 'node:module';
 const repo=path.resolve(import.meta.dirname,'..');
 const args=process.argv.slice(2);let out,apiSource,fieldState;
-for(let i=0;i<args.length;i+=2){if(args[i]==='--out')out=path.resolve(args[i+1]);else if(args[i]==='--api-source')apiSource=path.resolve(args[i+1]);else if(args[i]==='--field-state')fieldState=path.resolve(args[i+1]);else throw Error('Usage: --out path [--api-source path] [--field-state path]');}
-if(!out)throw Error('--out is required');fs.mkdirSync(out,{recursive:true});
+for(let i=0;i<args.length;i+=2){
+  const [flag,value]=args.slice(i,i+2);
+  if(!value||value.startsWith('--'))throw Error('Usage: [--out directory] [--api-source path] [--field-state path]');
+  if(flag==='--out')out=path.resolve(value);
+  else if(flag==='--api-source')apiSource=path.resolve(value);
+  else if(flag==='--field-state')fieldState=path.resolve(value);
+  else throw Error('Unknown option: '+flag);
+}
+if(out){
+  const workspace=path.resolve('G:/YeManCC-Work'),relative=path.relative(workspace,out);
+  assert(relative&&!path.isAbsolute(relative)&&relative!=='..'&&!relative.startsWith('..'+path.sep),
+    '--out must stay inside G:/YeManCC-Work');
+  assert.equal(fs.lstatSync(out,{throwIfNoEntry:false}),undefined,'--out must be new');
+  for(let parent=path.dirname(out);;parent=path.dirname(parent)){
+    const stat=fs.lstatSync(parent,{throwIfNoEntry:false});
+    if(stat)assert(stat.isDirectory()&&!stat.isSymbolicLink()&&path.relative(parent,fs.realpathSync.native(parent))==='',
+      '--out must not traverse a redirected path');
+    if(parent===workspace||path.relative(workspace,parent)==='')break;
+  }
+}
 const require=createRequire(path.join(repo,'package.json')),ts=require('typescript'),vue=require('vue');
 const files={fanApi:apiSource??path.join(repo,'src/bridge/fanApi.ts'),fanDiagnostics:path.join(repo,'src/bridge/fanDiagnostics.ts')};
 const digest=b=>crypto.createHash('sha256').update(b).digest('hex');
@@ -21,11 +39,13 @@ function load(name){if(cache.has(name))return cache.get(name).exports;const m={e
  const text=ts.transpileModule(source[name].toString('utf8'),{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.CommonJS},fileName:files[name]}).outputText;
  const req=id=>{if(id==='vue')return vue;if(id==='./api')return {http:{request:async(url,options)=>{httpCalls.push({url,options});if(error)throw error;return reply;}}};
   if(id==='./ipc')return {isNativeRuntime:true,invoke:async(command,args)=>{assert.equal(command,'fanLog.write');if(diagnosticFailure)throw Error('fixture diagnostic IPC');rows.push(JSON.parse(JSON.stringify(args)));return {ok:true};}};
+  if(id==='../bug-report/availability')return {BUG_REPORTING_AVAILABLE:false};
+  if(id==='../bug-report/client')return {observeFanFault:()=>{throw Error('fixture bug reporting is disabled');}};
   if(id==='./fanDiagnostics')return load('fanDiagnostics');throw Error('UNREVIEWED_MODULE '+id);};
  new vm.Script('(function(require,module,exports){'+text+'\n})',{filename:files[name]}).runInContext(context)(req,m,m.exports);return m.exports;
 }
 const api=load('fanApi'),diag=load('fanDiagnostics');const adapter=new api.HttpFanApiAdapter('http://fixture.invalid','SECRET_SESSION_VALUE');
-const checks=[],failures=[],syntheticRows=[];async function check(name,fn){try{await fn();checks.push({name,pass:true});for(const r of rows)syntheticRows.push({time:'2026-10-19T12:00:00.000',...r,fixtureCase:name,evidenceScope:'synthetic-memory-ports-not-field-observation'});}catch(e){checks.push({name,pass:false,error:e.message});failures.push(name);}}
+const checks=[],failures=[],syntheticRows=[];async function check(name,fn){try{await fn();checks.push({name,pass:true});if(out)for(const r of rows)syntheticRows.push({time:'2026-10-19T12:00:00.000',...r,fixtureCase:name,evidenceScope:'synthetic-memory-ports-not-field-observation'});}catch(e){checks.push({name,pass:false,error:e.message});failures.push(name);}}
 const ready={state:'Ready',openCalled:true,openEventsCalled:true,hardwareWritesEnabled:true};
 function reset(body={ok:true,state:ready},status=200){rows.length=0;httpCalls.length=0;error=null;diagnosticFailure=false;reply={status,body:JSON.stringify(body),headers:'X-YeMan-Fan-Request-Id: fixture-request-1',bodyComplete:true};diag.adoptFanDiagnosticLoggingState(true);}
 function row(event){const r=rows.find(r=>r.event===event);assert(r,'Missing '+event);return r.details;}
@@ -64,10 +84,9 @@ await check('complete success keeps one compact receipt for every heartbeat',asy
   for(const [i,r] of rows.entries()){
     const d=r.details;
     assert.equal(r.event,'api.response');assert.equal(d.path,'/api/heartbeat');assert.equal(d.method,'POST');
-    assert.equal(d.status,200);assert.equal(d.ok,true);assert.equal(d.bodyCompleteObserved,true);
-    assert.equal(d.bodyComplete,true);assert.equal(d.receiptValid,true);assert.equal(d.heartbeatReceiptSchema,1);
+    assert.equal(d.heartbeatReceiptSchema,2);
     assert.equal(d.requestId,(i+1).toString(16).padStart(32,'0'));assert.equal(typeof d.durationMs,'number');
-    for(const name of ['request','receipt','response'])assert.equal(Object.hasOwn(d,name),false);
+    for(const name of ['request','receipt','response','status','ok','bodyCompleteObserved','bodyComplete','receiptValid'])assert.equal(Object.hasOwn(d,name),false);
   }
   assert(!JSON.stringify(rows).includes(heartbeatLease.leaseId));
 });
@@ -124,6 +143,7 @@ await check('page-only stable state retains each receipt and refreshes the full 
   assert.equal(rows.at(-1).details.stateSnapshot.kind,'full');assert.equal(rows.at(-1).details.response.lastTemperatureC,52);
   reply.body=JSON.stringify({ok:true,state:telemetryState});await adapter.getState();
   assert.equal(Object.hasOwn(rows.at(-1).details,'stateSnapshot'),false);
+  assert.equal(rows.at(-1).details.diagnosticSource,'on-demand');
   assert.equal(rows.at(-1).details.response.deviceIdentity.fixtureDescription,telemetryState.deviceIdentity.fixtureDescription);
   await telemetryRead(19);assert.equal(rows.at(-1).details.stateSnapshot.kind,'full');
 });
@@ -138,6 +158,7 @@ await check('page state rearms after gate toggles, power or token changes, and f
   adapter.setSessionToken('fixture-third');await telemetryRead(26);assert.equal(rows.at(-1).details.stateSnapshot.kind,'full');
   reply.bodyComplete=false;await assert.rejects(()=>telemetryRead(27),/FAN_API_RESPONSE_INVALID/);
   assert.equal(rows.at(-1).event,'api.request-failure');
+  assert.equal(rows.at(-1).details.diagnosticSource,'page-telemetry');
   reply.bodyComplete=true;await telemetryRead(28);assert.equal(rows.at(-1).details.stateSnapshot.kind,'full');
   const fault={...telemetryState,unknownState:true};
   await telemetryRead(29,fault);await telemetryRead(30,fault);
@@ -146,6 +167,32 @@ await check('page state rearms after gate toggles, power or token changes, and f
     await telemetryRead(id,state);await telemetryRead(id+1,state);assert.equal(rows.at(-1).details.stateSnapshot.kind,'full');
   }
 });
+await check('lifecycle state sources retain complete receipts and label both failure paths',async()=>{
+  reset({ok:true,state:telemetryState});
+  const sources=['session-resync','recovery-admission','background-recovery','startup-readback','release-readback',
+    'reattach-readback','resume-readback','close-readback','close-safety-poll','close-cleanup-poll'];
+  for(const source of sources){
+    await telemetryRead(40,telemetryState,source);
+    const {details}=rows.at(-1);
+    assert.equal(details.diagnosticSource,source);
+    assert.equal(details.response.deviceIdentity.fixtureDescription,telemetryState.deviceIdentity.fixtureDescription);
+    assert.equal(Object.hasOwn(details,'stateSnapshot'),false);
+  }
+  const first=httpCalls[0];
+  assert.equal(first.options.method,'GET');
+  assert.equal(first.options.timeoutMs,5000);
+  for(const call of httpCalls)assert.deepEqual(call,first);
+  reply.bodyComplete=false;
+  await assert.rejects(()=>adapter.getState(1500,'close-cleanup-poll'),/FAN_API_RESPONSE_INVALID/);
+  assert.equal(row('api.request-failure').diagnosticSource,'close-cleanup-poll');
+  assert.equal(httpCalls.at(-1).options.timeoutMs,1500);
+  error=Error('fixture transport failure');
+  await assert.rejects(()=>adapter.getState(undefined,'background-recovery'),/fixture transport failure/);
+  assert.equal(row('api.transport-failure').diagnosticSource,'background-recovery');
+  reset(unavailable);await adapter.handshake();
+  assert.equal(Object.hasOwn(row('api.response'),'diagnosticSource'),false);
+});
+let fieldReport;
 if(fieldState){
   const input=JSON.parse(fs.readFileSync(fieldState,'utf8'));
   const states=input.rows;
@@ -176,11 +223,21 @@ if(fieldState){
     projectedBytes+=measure({...original,details:{...d,response:observed.response,diagnosticSource:observed.diagnosticSource,stateSnapshot:observed.stateSnapshot}});
   }
   assert.equal(httpCalls.length,states.length);assert(full>0&&unchanged>0);
-  const report={scope:'historical logged projections replayed with assumed page source; not historical call-site, raw HTTP or installed result',
+  fieldReport={scope:'historical logged projections replayed with assumed page source; not historical call-site, raw HTTP or installed result',
     rows:states.length,full,unchanged,originalBytes,projectedBytes,savedBytes:originalBytes-projectedBytes,input:input.source};
-  fs.writeFileSync(path.join(out,'field-projection.json'),JSON.stringify(report,null,2)+'\n',{flag:'wx'});
-  console.log(JSON.stringify(report));
+  console.log(JSON.stringify(fieldReport));
 }
 for(const [name,p] of Object.entries(files))assert.equal(digest(fs.readFileSync(p)),bindings[name].sha256,'source drift '+name);
 const report={status:failures.length?'FAIL':'PASS',checks,passed:checks.filter(c=>c.pass).length,failures,sourceBindings:bindings,scope:'actual TS API/diagnostics; fake HTTP/IPC; no product process, real network, setting or hardware'};
-fs.writeFileSync(path.join(out,'synthetic-fan-api-rows.json'),JSON.stringify({scope:'synthetic memory HTTP/IPC; not a field log',rows:syntheticRows},null,2)+'\n');fs.writeFileSync(path.join(out,'result.json'),JSON.stringify(report,null,2)+'\n');console.log(JSON.stringify({status:report.status,checks:checks.length,passed:report.passed,failures}));process.exitCode=failures.length?1:0;
+if(out){
+  fs.mkdirSync(path.dirname(out),{recursive:true});
+  fs.mkdirSync(out);
+  const write=(name,value)=>fs.writeFileSync(path.join(out,name),JSON.stringify(value,null,2)+'\n',{flag:'wx'});
+  if(fieldReport)write('field-projection.json',fieldReport);
+  write('synthetic-fan-api-rows.json',{scope:'synthetic memory HTTP/IPC; not a field log',rows:syntheticRows});
+  write('result.json',report);
+}else{
+  for(const check of checks)if(!check.pass)console.error(JSON.stringify(check));
+}
+console.log(JSON.stringify({status:report.status,checks:checks.length,passed:report.passed,failures}));
+process.exitCode=failures.length?1:0;

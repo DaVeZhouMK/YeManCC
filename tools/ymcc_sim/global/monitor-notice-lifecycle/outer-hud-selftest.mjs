@@ -23,7 +23,9 @@ const read=file=>JSON.parse(fs.readFileSync(file,'utf8'));
 const evidence=(dir,file,value)=>fs.writeFileSync(path.join(dir,file),JSON.stringify(value,null,2)+'\n',{flag:'wx',flush:true});
 const recoveryName='outer-hud-coalesced-ready-unblocks-failed-switch';
 const settingsRecoveryName='outer-hud-final-settings-read-crosses-same-scope-hold';
-const scenarioNames=['outer-hud-stop-owns-notice-retirement','outer-hud-stop-rejects-delayed-settings-admission',recoveryName,settingsRecoveryName];
+const settingsBackoffModes=['recover','success','stop','later'];
+const settingsBackoffName=mode=>'outer-hud-confirmation-before-final-settings-read-'+mode;
+const scenarioNames=['outer-hud-stop-owns-notice-retirement','outer-hud-stop-rejects-delayed-settings-admission',recoveryName,settingsRecoveryName,...settingsBackoffModes.map(settingsBackoffName)];
 const appScenarioNames=['app-unmount-retires-visible-owned-notice','app-unmount-rejects-delayed-settings-admission'];
 const ENTRY=`export {startMonitorHudHost} from './src/bridge/monitorHudHost';
 export {setLogSink} from './src/bridge/ipc';
@@ -166,8 +168,11 @@ function verifyVueDispatch(view,before){
   const after=view.inspect();
   assert(view.mounted&&before.nodeCount===1&&before.calls.length===0&&!before.hostReferenceCleared,'PRIMARY_CALLBACK_NOT_DEFERRED_TO_UNMOUNT');
   const readinessStop=after.calls.indexOf('stopResumeGameReadinessWatch');
+  const preparationAbort=after.calls.indexOf('resumePreparation.abort');
   assert(after.nodeCount===0&&after.hostReferenceCleared&&after.backgroundPresentationDisposed&&!after.resumeLifecycleActive&&
-    after.calls[0]==='stopUndervoltRuntime'&&after.calls.includes('radialHost')&&
+    after.calls[0]==='stopSpeedCleanupReadback'&&after.calls.lastIndexOf('stopSpeedCleanupReadback')===0&&
+    after.calls[1]==='stopUndervoltRuntime'&&after.calls.includes('radialHost')&&
+    preparationAbort>=0&&after.calls.lastIndexOf('resumePreparation.abort')===preparationAbort&&preparationAbort<readinessStop&&
     after.calls.filter(call=>call==='stopSharedFanWakeWatch').length===1&&
     readinessStop>=0&&after.calls.lastIndexOf('stopResumeGameReadinessWatch')===readinessStop&&readinessStop<after.calls.indexOf('resumeQueue')&&
     after.calls.at(-1)==='stopStartupPerformanceWatch'&&after.errors.length===0,'INCOMPLETE_PRIMARY_VUE_CALLBACK:'+JSON.stringify(after));
@@ -437,6 +442,52 @@ async function exerciseSettingsReadmission(bundle,runDir){
   return {id:settingsRecoveryName,checks,error,passed:!error&&checks.every(row=>row.passed)};
 }
 
+async function exerciseSettingsBackoff(bundle,runDir,mode){
+  const {memory}=runCase(bundle,false);
+  const {clock,host}=memory,id=settingsBackoffName(mode),checks=[];
+  const check=(name,value)=>{checks.push({name,passed:Boolean(value)});assert(value,name);};
+  let error,reads=0;
+  try{
+    memory.publishPowerSnapshot({phase:'ready',generation:1,suspendSerial:1,known:true,inputReady:true,hardwareWritesAllowed:true,publicationRevision:2,observedNotificationSequence:1,notificationPending:false});
+    memory.policy.decide=r=>r.cmd==='settings.read'&&++reads<=(mode==='success'?2:mode==='later'?4:3)?'error':'success';
+    await host.ready();await clock.advance(1000);
+    check('last read is scheduled',reads===2&&host.inspect().recovery.retryAt>0);
+    const before=memory.count('power.lifecycle');
+    memory.emit('window.shown');await clock.flush();
+    check('public confirmation does not skip backoff',memory.count('power.lifecycle')===before+1&&reads===2);
+    if(mode==='stop')memory.stop();
+    await clock.advance(10000);
+    let expected=mode==='recover'||mode==='later'?4:mode==='success'?3:2;
+    check('only failed final read uses the queued confirmation',reads===expected);
+    if(mode==='later'){
+      await clock.advance(30000);
+      check('failed confirmed read does not start another poll or create a notice',reads===4&&memory.count('monitorNotice.create')===0);
+      const sharedBefore=memory.count('power.lifecycle');
+      memory.emit('window.shown');await clock.advance(10000);
+      check('later same-scope confirmation is read from the public owner',memory.count('power.lifecycle')===sharedBefore+1);
+      check('later same-scope confirmation cannot spend the same retry again',reads===4&&memory.count('monitorNotice.create')===0);
+      const next={generation:2,suspendSerial:2,known:true,notificationPending:false};
+      memory.publishPowerSnapshot({...next,phase:'suspending',inputReady:false,hardwareWritesAllowed:false,publicationRevision:3,observedNotificationSequence:2});
+      await clock.flush();
+      check('new suspend does not read settings or create a notice',reads===4&&memory.count('monitorNotice.create')===0);
+      memory.publishPowerSnapshot({...next,phase:'ready',inputReady:true,hardwareWritesAllowed:true,publicationRevision:4,observedNotificationSequence:3});
+      await clock.advance(10000);
+      check('new committed Ready recovers the unresolved settings read',reads===5);
+      expected=5;
+    }
+    check('current settings create one notice unless stopped',memory.count('monitorNotice.create')===Number(mode!=='stop'));
+    await clock.advance(30000);
+    check('no periodic settings retry',reads===expected);
+  }catch(e){error=String(e.stack??e);}
+  finally{
+    memory.stop();await memory.lateReplies();await clock.advance(12000);
+    const resources=memory.outerResources();
+    checks.push({name:'fixture resources return on stop',passed:resources.windows===0&&resources.timers===0&&resources.nativeOperations===0&&resources.host.clock.users===0,detail:resources});
+    evidence(runDir,id+'.trace.json',memory.trace);
+  }
+  return {id,checks,error,passed:!error&&checks.every(row=>row.passed)};
+}
+
 async function worker(args){
   const context=readBudgetWorker(args[1],args[2],{repoRoot:REPO,coreRoot:CORE});
   const {appUnmount}=parseArgs(context.args);
@@ -450,6 +501,7 @@ async function worker(args){
     }
     if(!appUnmount)cases.push(await exerciseCoalescedReady(build.bundle,context.runDir));
     if(!appUnmount)cases.push(await exerciseSettingsReadmission(build.bundle,context.runDir));
+    if(!appUnmount)for(const mode of settingsBackoffModes)cases.push(await exerciseSettingsBackoff(build.bundle,context.runDir,mode));
     if(appUnmount&&cases.every(row=>row.passed))negativeControl=await exerciseMissingStop(build.bundle,context.runDir);
     provenance=build.verify();
   } catch(e) { error=String(e.stack??e); }

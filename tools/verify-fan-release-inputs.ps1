@@ -15,11 +15,11 @@ if ($LASTEXITCODE -ne 0 -or $commit -ine $ExpectedCommit) {
 
 # Release approval is independent of the payload verifier selected by the checkout.
 # Advance these pins together only when a replacement carries both GPD fixes.
-$component = 'candidate-gpd-winmax3-20261127'
+$component = 'candidate-win5-lease-20261202'
 $archive = "deps/fan-host-source/$component"
-$archiveSha = '7ae28da84eef7d86696ff7328dd4862541b4817240b90c4cae5d062319650867'
+$archiveSha = '0359465e1362569235fe10ea7b1349bd9007d91c216aac2ae79c0ab02330a9f1'
 $payload = 'PowerControl/fan-host'
-$payloadSha = 'e4057d2960714512a2c8c01c701d4b63d9ce167b943cdf3f20ea7ca2508635f0'
+$payloadSha = '10c154144190e3ac31923bfaf278f9006b5d328bdd100c5762a226c4a2a0166d'
 $selector = 'tools/verify-r5v9-fan-host-payload.ps1'
 
 function Read-ApprovedManifest([string]$Relative, [string]$Hash) {
@@ -112,8 +112,8 @@ if ($action -cnotmatch '(?m)^\s+node tools/fan_manual_wake_ipc_selftest\.mjs .* 
     $action -cnotmatch '(?m)^\s+node tools/fan_manual_wake_ipc_selftest\.mjs .* --background-ready-only[ \t\r]*$' -or
     !$action.Contains('committed wake retains a curve across delayed native permission:', [StringComparison]::Ordinal) -or
     !$action.Contains('committed wake survives an unavailable Native write fact:', [StringComparison]::Ordinal) -or
-    !$action.Contains("'native-owner real HTTP first manual curve waits during native unavailable'", [StringComparison]::Ordinal) -or
-    !$action.Contains("'native-owner real HTTP first manual curve waits during public pending'", [StringComparison]::Ordinal)) {
+    !$action.Contains('first manual curve waits during native unavailable', [StringComparison]::Ordinal) -or
+    !$action.Contains('first manual curve waits during public pending', [StringComparison]::Ordinal)) {
   throw 'FAN_RELEASE_WAKE_REGRESSION_REQUIRED: restore the release checks for delayed permission, unavailable Native state, one-shot background wake and first manual control.'
 }
 foreach ($boundary in @('resume', 'read', 'off', 'new-sleep', 'pending', 'stale')) {

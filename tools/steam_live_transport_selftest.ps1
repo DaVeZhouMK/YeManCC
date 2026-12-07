@@ -45,7 +45,7 @@ if($FailureDiagnosticsOnly -and $FailureDiagnosticsOldSourceNegativeOnly){throw 
 if($DocumentReadOnly -and @($FailureDiagnosticsOnly,$FailureDiagnosticsOldSourceNegativeOnly,$UiIdentityReceiptOnly,$MainSharedIdentityOnly,$ExpectedSteamIdentityOnly,$DeckyFinalAdmitOnly,$ListenerInventoryOnly,$LiveReadOnly,$LiveRunningReadOnly,$LiveAppLifetimeReadOnly,$LiveApiSurfaceReadOnly,$LiveApiContractReadOnly,$LiveOverlayRoundTrip).Where({$_}).Count){throw 'Document read selection cannot run another group or live operation'}
 if($UiIdentityReceiptCase -and (!$UiIdentityReceiptOnly -or $UiIdentityReceiptCase -notin @('late-caught-failure','client-state','public-read-owner','public-show-owner'))){throw 'Invalid UI receipt case or missing explicit UI receipt selection'}
 if($PSBoundParameters.ContainsKey('ListenerInventoryCase') -and (!$ListenerInventoryOnly -or $ListenerInventoryCase -notin @('endpoint-parent-prefilter','endpoint-parent-prefilter-cost'))){throw 'Invalid listener inventory case or missing explicit listener selection'}
-if($PSBoundParameters.ContainsKey('MainSharedIdentityCase') -and (!$MainSharedIdentityOnly -or $MainSharedIdentityCase -notin @('native-owner','native-return','mutation-policy','menu-mutation-fields','process-pid-fields','socket-owner-construction','command-busy-return','defer-receipt','reply-envelope','message-assembly','menu-pure-owner','qam-browser-lock','discovery-cancel','source-drain','source-drain-bound','source-drain-repair','source-drain-ui','source-drain-write','source-drain-missing'))){throw 'Invalid main identity case or missing explicit main identity selection'}
+if($PSBoundParameters.ContainsKey('MainSharedIdentityCase') -and (!$MainSharedIdentityOnly -or $MainSharedIdentityCase -notin @('native-owner','native-return','mutation-policy','menu-mutation-fields','process-pid-fields','socket-owner-construction','command-busy-return','defer-receipt','reply-envelope','message-assembly','menu-pure-owner','qam-browser-lock','discovery-cancel','mode-timeout-stage','source-drain','source-drain-bound','source-drain-repair','source-drain-ui','source-drain-write','source-drain-missing'))){throw 'Invalid main identity case or missing explicit main identity selection'}
 if($EndpointDiscoveryOnly -and @($FailureDiagnosticsOnly,$FailureDiagnosticsOldSourceNegativeOnly,$DocumentReadOnly,$UiIdentityReceiptOnly,$MainSharedIdentityOnly,$ExpectedSteamIdentityOnly,$DeckyFinalAdmitOnly,$ListenerInventoryOnly,$LiveReadOnly,$LiveRunningReadOnly,$LiveAppLifetimeReadOnly,$LiveApiSurfaceReadOnly,$LiveApiContractReadOnly,$LiveOverlayRoundTrip).Where({$_}).Count){throw 'Endpoint discovery selection cannot combine other groups or live access'}
 if($PSBoundParameters.ContainsKey('EndpointDiscoveryCase') -and (!$EndpointDiscoveryOnly -or $EndpointDiscoveryCase -ne 'bootstrap-failure-diagnostics')){throw 'Invalid endpoint discovery case or missing explicit endpoint selection'}
 $root=Split-Path $PSScriptRoot
@@ -104,6 +104,8 @@ if($UiIdentityReceiptOnly -or $MainSharedIdentityCase -eq 'source-drain-ui'){
  $uiSource=[IO.File]::ReadAllText((Join-Path $root 'native/steam_ui_mode.h')).Replace("`r`n","`n")
  $readStart=$uiSource.IndexOf('inline Json read(',[StringComparison]::Ordinal)
  if($readStart -lt 0){throw 'UI receipt read consumer missing'}
+ $readPathStart=$uiSource.IndexOf('enum class ReadPath {',[StringComparison]::Ordinal)
+ if($readPathStart -ge 0 -and $readPathStart -lt $readStart){$readStart=$readPathStart}
  $readEnd=$uiSource.IndexOf('inline const wchar_t* uriFor(',$readStart,[StringComparison]::Ordinal)
  if($readEnd -le $readStart){throw 'UI receipt read consumer end missing'}
  $readBody=$uiSource.Substring($readStart,$readEnd-$readStart).Replace('steamsession::Observer& observer','::DeckySelectedSessionPort& observer')
@@ -112,7 +114,9 @@ if($UiIdentityReceiptOnly -or $MainSharedIdentityCase -eq 'source-drain-ui'){
  $ownedModeRead=$mainSource.Contains($modePrefix)
  if(!$ownedModeRead){$modePrefix='    modeObserver.read = '}
  $modeReadAt=$mainSource.IndexOf($modePrefix,[StringComparison]::Ordinal)
- $modeReadEnd=$mainSource.IndexOf('    modeObserver.changed = ',$modeReadAt,[StringComparison]::Ordinal)
+ if($modeReadAt -lt 0){throw 'Actual shared mode-read callback missing'}
+ $callbackEnds=@('    modeObserver.changed = ','    modeObserver.changedWithTrigger = ') | ForEach-Object {$mainSource.IndexOf($_,$modeReadAt,[StringComparison]::Ordinal)}
+ $modeReadEnd=$callbackEnds | Where-Object {$_ -gt $modeReadAt} | Sort-Object | Select-Object -First 1
  if($modeReadAt -lt 0 -or $modeReadEnd -le $modeReadAt){throw 'Actual shared mode-read callback missing'}
  $modeBody='static const auto productionUiModeRead = '+$mainSource.Substring($modeReadAt+$modePrefix.Length,$modeReadEnd-$modeReadAt-$modePrefix.Length)
  [IO.File]::WriteAllText((Join-Path $OutputDirectory 'main_ui_mode_read.inc'),$modeBody,[Text.UTF8Encoding]::new($false))

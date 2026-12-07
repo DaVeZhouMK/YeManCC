@@ -42,7 +42,8 @@ function Get-TrainerSharedTargetIdentity([string]$GameName,[string]$ExecutablePa
     $key=Get-TrainerNameKey $GameName
     $selectedKeys=@(@($selected.title,$selected.name)|ForEach-Object{Get-TrainerNameKey (ConvertTo-YmccGameTitle $_)}|Where-Object{$_})
     if($key -notin $selectedKeys){throw '当前请求与顶部共享游戏名称不一致，请刷新游戏后重试'}
-    $matched=@(Get-GcmCatalogRows $DatabasePath 'translations.json'|Where-Object{
+    $rows=@(Get-GcmCatalogRows $DatabasePath 'translations.json')
+    $matched=@($rows|Where-Object{
         $row=$_
         @(foreach($language in @('en_US','zh_CN','zh_TW')){if((Get-TrainerNameKey ([string](Get-TrainerProperty $row $language ''))) -eq $key){$true}}).Count -gt 0
     })
@@ -50,7 +51,7 @@ function Get-TrainerSharedTargetIdentity([string]$GameName,[string]$ExecutablePa
     $names=@($matched|ForEach-Object{Get-TrainerNameKey ([string](Get-TrainerProperty $_ 'en_US' ''))}|Select-Object -Unique)
     if($ids.Count -ne 1 -or $names.Count -ne 1){return $null}
     if($ids[0] -in @('228980','223850','993090')){throw '该顶部目标对应 Steam 工具，未准备修改器'}
-    $aliases=@(Get-TrainerAppIdAliases $ids[0] ([string]$matched[0].en_US) $DatabasePath)
+    $aliases=@(Select-TrainerAppIdAliases $ids[0] ([string]$matched[0].en_US) $rows)
     $sha=(Get-FileHash -LiteralPath $ExecutablePath -Algorithm SHA256).Hash.ToLowerInvariant()
     $after=Assert-TrainerSharedGameTarget $ExecutablePath $ProcessId $Created
     return @{method='ymcc-game-target';gameName=$GameName;steamAppId=$ids[0];aliases=$aliases;processId=$ProcessId;processCreated=$Created;executablePath=$ExecutablePath;executableSha256=$sha;windowTitle=$selected.title;snapshotPath=$selected.snapshotPath}

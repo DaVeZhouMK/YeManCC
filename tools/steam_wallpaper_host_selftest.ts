@@ -6,7 +6,7 @@ import type {GameMediaEntry} from '../src/bridge/sharedGameMedia';
 import type {MirrorPeer} from '../src/bridge/deckyMirrorRelay';
 import {IpcPostError,IpcRemoteError,IpcTimeoutError} from '../src/bridge/ipc';
 import {subscribeGameMediaResume} from '../src/bridge/gameMediaPreparationPolicy';
-import {getSharedPowerLifecycle,onSharedPowerLifecycle} from '../src/bridge/powerLifecycleState';
+import {createSharedPowerLifecycleSource,getSharedPowerLifecycle,onSharedPowerLifecycle} from '../src/bridge/powerLifecycleState';
 import {MirrorClient} from '../decky-plugin/src/mirrorClient';
 const caseArgs=process.argv.filter(arg=>arg.startsWith('--case='));
 assert.ok(caseArgs.length<=1&&(!caseArgs.length||caseArgs[0].length>7&&!process.argv.includes('--stability-recovery')),'one nonempty exact case without recovery mode');
@@ -17,11 +17,15 @@ const settle=()=>new Promise<void>(resolve=>setImmediate(resolve));
 const entry=(id=570,revision=1):GameMediaEntry=>({key:'steam-'+id,appId:id,bindingRevision:revision,status:'ready',ready:true,asset:{id:'asset-'+id,revision:String(revision),kind:'video',extension:'mp4',mime:'video/mp4',bytes:120},url:'http://fixture/'+id,playback:{start:8,end:38,fit:'cover'}});
 const pairedEntry=(id=570,revision=1):GameMediaEntry=>({...entry(id,revision),staticReady:true,dynamicReady:true});
 const nativeProof=(extra:any={})=>({source:'native-steam-bigpicture-foreground',known:true,foreground:true,current:true,mode:'bigpicture',pid:77,birth:'12345',window:'789',ownerEpoch:'focus-1',revision:1,reason:'verified',...extra});
-function fixture(options:{foreground?:unknown;foregroundRead?:()=>Promise<unknown>;startReady?:boolean;startAttached?:boolean;lookup?:(target:any)=>Promise<GameMediaEntry>;ensure?:(target:any)=>Promise<GameMediaEntry>;shortcut?:any;shortcutRead?:()=>Promise<any>;nativePower?:boolean;playbackFailed?:(value:any)=>Promise<GameMediaEntry>;reply?:(message:any,options:any)=>Promise<boolean>}={}){
+function fixture(options:{foreground?:unknown;foregroundRead?: (signal?:AbortSignal)=>Promise<unknown>;startReady?:boolean;startAttached?:boolean;lookup?:(target:any)=>Promise<GameMediaEntry>;ensure?:(target:any)=>Promise<GameMediaEntry>;shortcut?:any;shortcutRead?:()=>Promise<any>;nativePower?:boolean;playbackFailed?:(value:any)=>Promise<GameMediaEntry>;reply?:(message:any,options:any)=>Promise<boolean>}={},
+ shared?:ReturnType<typeof createSharedPowerLifecycleSource>){
+ const start=(ports:Parameters<typeof startSteamWallpaperHost>[0])=>startSteamWallpaperHost(shared?{...ports,
+  onPower:(listener,onReadyRecheck)=>shared.onSharedPowerLifecycle(listener,{observeSuspendSerial:true,observeNotificationSequence:true,onReadyRecheck}),
+ }:ports);
  let foregroundChanged:(value:unknown)=>void=()=>{};
  let extension:any,changed:(reason:string,key?:string)=>void=()=>{},resumed:(event:{generation?:number})=>void=()=>{},enabled=true;let opacity=.64;let current=entry();
  let timerId=0,deliveryClock=0;const timers=new Map<number,{fn:()=>void;ms:number;at:number}>();const frames:any[]=[],calls:any[]=[],failures:any[]=[];const peer:MirrorPeer={connection:'1',runId:'a'.repeat(32)};
- const host=startSteamWallpaperHost({...({deliveryNow:()=>deliveryClock,schedule:(fn:()=>void,ms:number)=>{timers.set(++timerId,{fn,ms,at:deliveryClock+ms});return timerId;},cancel:(id:number)=>timers.delete(id)} as any),...(!options.nativePower?{onResume:(handler:(event:{generation?:number})=>void)=>{resumed=handler;return()=>{resumed=()=>{};};}}:{}),readForeground:async()=>{calls.push({command:'foreground-read'});return options.foregroundRead?options.foregroundRead():options.foreground===undefined?nativeProof():options.foreground;},onForeground:handler=>{foregroundChanged=handler;return()=>{foregroundChanged=()=>{};};},enabled:()=>enabled,inventory:()=>{calls.push({command:'inventory'});},appearance:()=>({opacity,blur:0}),register:(value:any)=>{extension=value;return()=>extension=null;},invoke:(async(command:string,args:any,invokeOptions:any)=>{calls.push({command,args,options:invokeOptions});if(command==='deckySidebar.mirrorReply'){frames.push(args.message);return options.reply?options.reply(args.message,invokeOptions):true;}if(command==='gameMedia.shortcut')return options.shortcutRead?options.shortcutRead():options.shortcut||{executable:'G:/Games/local.exe',name:'Local Game',shortcutAppId:'4131894616',steamAccount:'17'};throw Error(command);}) as any,media:{selectSteamTarget:target=>{calls.push({command:'selectSteamTarget',target});},lookup:async (target,demand)=>{calls.push({command:'lookup',target,demand});return options.lookup?options.lookup(target):{...current};},ensure:async (target,_consumer,_priority,_complete,demand)=>{calls.push({command:'ensure',target,demand});return options.ensure?options.ensure(target):{...current};},subscribe:fn=>{changed=fn;return()=>{changed=()=>{};};},playbackFailed:async value=>{failures.push(value);return options.playbackFailed?options.playbackFailed(value):{...current};}}});
+ const host=start({...({deliveryNow:()=>deliveryClock,schedule:(fn:()=>void,ms:number)=>{timers.set(++timerId,{fn,ms,at:deliveryClock+ms});return timerId;},cancel:(id:number)=>timers.delete(id)} as any),...(!options.nativePower?{onResume:(handler:(event:{generation?:number})=>void)=>{resumed=handler;return()=>{resumed=()=>{};};}}:{}),readForeground:async(signal?:AbortSignal)=>{calls.push({command:'foreground-read'});return options.foregroundRead?options.foregroundRead(signal):options.foreground===undefined?nativeProof():options.foreground;},onForeground:handler=>{foregroundChanged=handler;return()=>{foregroundChanged=()=>{};};},enabled:()=>enabled,inventory:()=>{calls.push({command:'inventory'});},appearance:()=>({opacity,blur:0}),register:(value:any)=>{extension=value;return()=>extension=null;},invoke:(async(command:string,args:any,invokeOptions:any)=>{calls.push({command,args,options:invokeOptions});if(command==='deckySidebar.mirrorReply'){frames.push(args.message);return options.reply?options.reply(args.message,invokeOptions):true;}if(command==='gameMedia.shortcut')return options.shortcutRead?options.shortcutRead():options.shortcut||{executable:'G:/Games/local.exe',name:'Local Game',shortcutAppId:'4131894616',steamAccount:'17'};throw Error(command);}) as any,media:{selectSteamTarget:target=>{calls.push({command:'selectSteamTarget',target});},lookup:async (target,demand)=>{calls.push({command:'lookup',target,demand});return options.lookup?options.lookup(target):{...current};},ensure:async (target,_consumer,_priority,_complete,demand)=>{calls.push({command:'ensure',target,demand});return options.ensure?options.ensure(target):{...current};},subscribe:fn=>{changed=fn;return()=>{changed=()=>{};};},playbackFailed:async value=>{failures.push(value);return options.playbackFailed?options.playbackFailed(value):{...current};}}});
  const context=(id='570',seq=1,visible=true,other={})=>extension.request({...peer,...other,request:{command:'wallpaper.context',runId:peer.runId,contextSeq:seq,appId:id,name:'Fixture',visible,...(other as any).request}});
  if(options.startReady!==false)host.ready();if(options.startAttached!==false)extension.connected(peer);
  return {host,frames,calls,failures,context,peer,timers,foreground:(value:unknown)=>foregroundChanged(value),fire:async()=>{const next=[...timers].sort((a,b)=>a[1].at-b[1].at)[0];assert.ok(next,'missing wallpaper delivery recovery timer');timers.delete(next[0]);deliveryClock=next[1].at;next[1].fn();await settle();},resume:(generation:number)=>resumed({generation}),status:(args:any)=>extension.request({...peer,request:{command:'wallpaper.status',runId:peer.runId,...args}}),change:(reason='asset',key?:string)=>changed(reason,key),connect:(value=peer)=>extension.connected(value),enable:(value:boolean)=>{enabled=value;},appearance:(value:number)=>{opacity=value;},setEntry:(value:GameMediaEntry)=>{current=value;},output:()=>frames.filter(f=>f.type==='wallpaper'&&f.contextSeq>0)};
@@ -954,9 +958,12 @@ await run('coalesced same-generation suspend scope revokes wallpaper over public
   same(count('lookup'),before[1]+1,'fresh context reads media once');
   const current=f.calls.filter(c=>c.command==='lookup').at(-1).demand;
   const stable=f.calls.length;
-  publish(3);publish();publish(2);await settle();
+  publish(3);
+  const currentRevision=getSharedPowerLifecycle()?.publicationRevision;
+  same(currentRevision,revision,'a complete current Ready advances the publication watermark');
+  publish();publish(2);await settle();
   same(getSharedPowerLifecycle()?.suspendSerial,3,'duplicates, old envelopes and absent metadata cannot rewind the scope');
-  same(getSharedPowerLifecycle()?.publicationRevision,5,'an out-of-order scope cannot advance ordering watermarks');
+  same(getSharedPowerLifecycle()?.publicationRevision,currentRevision,'incomplete and out-of-order Ready cannot advance ordering watermarks');
   same(current.current(),true,'current demand survives repeated and old facts');
   same(f.calls.length,stable,'repeated and old facts cause no playback replay');
   same(ordinary,normal,'ordinary subscribers do not replay on suspend-scope metadata');
@@ -967,8 +974,9 @@ await run('coalesced notification retires in-flight wallpaper without replaying 
  for(const held of ['foreground','cache'] as const){
   const previous=(globalThis as any).window;(globalThis as any).window=new EventTarget();
   let read=0,lookup=0,releaseForeground!:(value:unknown)=>void,releaseCache!:(value:GameMediaEntry)=>void;
+  let firstSignal:AbortSignal|undefined;
   const f=fixture({nativePower:true,
-   foregroundRead:async()=>++read===1&&held==='foreground'?new Promise(resolve=>releaseForeground=resolve):nativeProof(),
+   foregroundRead:async signal=>++read===1&&held==='foreground'?new Promise(resolve=>{releaseForeground=resolve;firstSignal=signal;}):nativeProof(),
    lookup:async()=>++lookup===1&&held==='cache'?new Promise(resolve=>releaseCache=resolve):pairedEntry(570,2)});
   const publish=(sequence:number,revision:number)=>{
    const value={phase:'ready',generation:9,known:true,hardwareWritesAllowed:true,notificationPending:false,
@@ -982,6 +990,7 @@ await run('coalesced notification retires in-flight wallpaper without replaying 
    // A revision-only duplicate must not retire a read that still owns its scope.
    const before=f.calls.length;publish(21,2);await settle();same(f.calls.length,before,'revision-only publication is inert');
    publish(22,2);await settle();
+   if(held==='foreground')same(firstSignal?.aborted,true,'superseded visible IPC is canceled before its reply');
    if(held==='foreground')releaseForeground(nativeProof());else releaseCache(pairedEntry(570,1));
    await settle();
    same(f.output().filter(packet=>packet.entry!==null).length,0,'retired reply cannot publish an old frame');
@@ -999,8 +1008,8 @@ await run('coalesced notification retires in-flight wallpaper without replaying 
 await run('coalesced power scope retires a withdrawn wallpaper foreground read',async()=>{
  for(const mode of ['coalesced','suspend','off'] as const){
  const previous=(globalThis as any).window;(globalThis as any).window=new EventTarget();
- const pending:Array<(value:unknown)=>void>=[];
- const f=fixture({nativePower:true,foregroundRead:()=>new Promise(resolve=>pending.push(resolve))});
+ const pending:Array<(value:unknown)=>void>=[],signals:Array<AbortSignal|undefined>=[];
+ const f=fixture({nativePower:true,foregroundRead:signal=>new Promise(resolve=>{pending.push(resolve);signals.push(signal);})});
  const publish=(sequence:number,admitted=true,serial=1)=>window.dispatchEvent(new CustomEvent('ipc:power.lifecycleChanged',{detail:{
   phase:admitted?'ready':'suspending',generation:9,known:true,hardwareWritesAllowed:admitted,notificationPending:false,
   suspendSerial:serial,observedNotificationSequence:sequence,publicationRevision:sequence,
@@ -1016,6 +1025,8 @@ await run('coalesced power scope retires a withdrawn wallpaper foreground read',
    if(mode==='off'){f.enable(false);f.change('settings');f.enable(true);f.change('settings');}
   }
   publish(23,true,serial);await settle();
+  same(signals[0]?.aborted,true,'old hidden IPC is canceled before its reply');
+  if(mode!=='off')same(signals[1]?.aborted,false,'replacement request has its own live signal');
   pending[0](nativeProof({revision:17}));await settle();
   same(hints(),[],'the retired foreground read cannot prompt the retained page');
   const expected=mode==='off'?1:2;
@@ -1058,12 +1069,76 @@ await run('a fresh admitted notice can recover an exhausted hidden transport rea
   }finally{f.host.stop();(globalThis as any).window=previous;}
  }
 });
+await run('same-scope confirmed Ready resumes an exhausted hidden read',async()=>{
+ for(const mode of ['recover','off','suspend','veto'] as const){
+  let fact={phase:'ready',generation:9,known:true,hardwareWritesAllowed:true,notificationPending:false,
+   suspendSerial:1,observedNotificationSequence:21,publicationRevision:21};
+  const listeners=new Map<string,(value:unknown)=>void>();
+  const shared=createSharedPowerLifecycleSource({read:async()=>({...fact}),listen(name,fn){listeners.set(name,fn);return()=>{listeners.delete(name);};}});
+  let reads=0;
+  const f=fixture({nativePower:true,foregroundRead:async()=>{
+   ++reads;
+   if(mode==='veto')return nativeProof({foreground:false});
+   if(reads<=3)throw new IpcTimeoutError('gameMedia.steamForeground');
+   return nativeProof({revision:18});
+  }},shared);
+  const recheck=async()=>{shared.requestSharedPowerLifecycleReconcile('fixture-same-scope-ready');await settle();};
+  try{
+   await settle();f.context('570',1,false,{request:{requestReady:true}});await settle();
+   const initial=mode==='veto'?1:2;
+   same(reads,initial,'initial hidden-read budget');
+   if(mode==='off'){f.enable(false);f.change('settings');f.enable(true);f.change('settings');}
+   if(mode==='suspend')fact={...fact,phase:'suspending',hardwareWritesAllowed:false,suspendSerial:2,observedNotificationSequence:22,publicationRevision:22};
+   else listeners.get('power.lifecycleChanged')?.({...fact});
+   await settle();same(reads,initial,'a duplicate push or denied boundary does not recheck');
+   await recheck();same(reads,mode==='recover'?3:initial,'confirmed Ready rechecks only current unresolved transport');
+   await settle();same(reads,mode==='recover'?3:initial,'failed recheck does not poll');
+   await recheck();await recheck();same(reads,mode==='recover'?4:initial,'later confirmation continues only until settled');
+   same(f.frames.filter(frame=>frame.type==='wallpaper-foreground-hint').map(frame=>frame.hintRevision),mode==='recover'?[18]:[],'only current foreground proof prompts once');
+   same(f.calls.filter(c=>['lookup','ensure','inventory'].includes(c.command)).length,0,'hidden context cannot start media work');
+   same(f.timers.size,0,'no resident timer');
+  }finally{f.host.stop();}
+  same(listeners.size,0,'final owner releases the shared source');
+ }
+});
+await run('same-scope Ready confirmation survives an in-flight hidden read',async()=>{
+ for(const outcome of ['failure','success','off','suspend'] as const){
+  let fact={phase:'ready',generation:9,known:true,hardwareWritesAllowed:true,notificationPending:false,
+   suspendSerial:1,observedNotificationSequence:21,publicationRevision:21};
+  const shared=createSharedPowerLifecycleSource({read:async()=>({...fact}),listen(){return()=>{};}});
+  let reads=0,finish!:(value:unknown)=>void,fail!:(error:Error)=>void;
+  const f=fixture({nativePower:true,foregroundRead:async()=>{
+   if(++reads===1)throw new IpcTimeoutError('gameMedia.steamForeground');
+   if(reads===2)return new Promise((resolve,reject)=>{finish=resolve;fail=reject;});
+   return nativeProof({revision:18});
+  }},shared);
+  const recheck=async()=>{shared.requestSharedPowerLifecycleReconcile('fixture-in-flight-ready');await settle();};
+  try{
+   await settle();f.context('570',1,false,{request:{requestReady:true}});await settle();
+   same(reads,2,'last initial read is in flight');
+   await recheck();await recheck();same(reads,2,'confirmations do not start a parallel read');
+   if(outcome==='off'){f.enable(false);f.change('settings');}
+   if(outcome==='suspend'){
+    fact={...fact,phase:'suspending',hardwareWritesAllowed:false,suspendSerial:2,observedNotificationSequence:22,publicationRevision:22};
+    await recheck();
+   }
+   if(outcome==='success')finish(nativeProof({revision:18}));
+   else fail(new IpcTimeoutError('gameMedia.steamForeground'));
+   await settle();
+   same(reads,outcome==='failure'?3:2,'only a failed current read consumes the held confirmation');
+   same(f.frames.filter(frame=>frame.type==='wallpaper-foreground-hint').map(frame=>frame.hintRevision),
+    outcome==='failure'||outcome==='success'?[18]:[],'only a current proof prompts');
+   same(f.calls.filter(c=>['lookup','ensure','inventory'].includes(c.command)).length,0,'hidden context cannot start media work');
+   same(f.timers.size,0,'no resident timer');
+  }finally{f.host.stop();}
+ }
+});
 await run('an exhausted hidden transport read follows the next committed sleep scope once',async()=>{
  for(const mode of ['merged','split','off','timeout'] as const){
   const previous=(globalThis as any).window;(globalThis as any).window=new EventTarget();
   let reads=0;
   const f=fixture({nativePower:true,foregroundRead:async()=>{
-   if(++reads<=2||mode==='timeout')throw new IpcTimeoutError('gameMedia.steamForeground');
+   if(++reads<=2||mode==='timeout'&&reads===3)throw new IpcTimeoutError('gameMedia.steamForeground');
    return nativeProof({revision:19});
   }});
   const power=(sequence:number,serial:number,ready=true,revision=sequence)=>window.dispatchEvent(new CustomEvent('ipc:power.lifecycleChanged',{detail:{
@@ -1082,6 +1157,12 @@ await run('an exhausted hidden transport read follows the next committed sleep s
    power(22,2,true,23);power(24,2);await settle();
    same(reads,mode==='off'?2:3,'duplicate and later same-scope Ready cannot renew the one-shot retry');
    same(f.frames.filter(frame=>frame.type==='wallpaper-foreground-hint').map(frame=>frame.hintRevision),mode==='off'||mode==='timeout'?[]:[19],'only the current Native foreground proof can prompt the page');
+   if(mode==='timeout'){
+    power(25,3,false);await settle();same(reads,3,'a later suspend does not read foreground');
+    power(25,3,true,26);await settle();
+    same(reads,4,'the next sleep can recover a foreground read whose previous recovery timed out');
+    same(f.frames.filter(frame=>frame.type==='wallpaper-foreground-hint').map(frame=>frame.hintRevision),[19],'only the new scope may prompt the page');
+   }
    same(f.calls.filter(c=>['lookup','ensure','inventory'].includes(c.command)).length,0,'hidden context cannot start media work');
    same(f.timers.size,0,'no polling survives recovery');
   }finally{f.host.stop();(globalThis as any).window=previous;}

@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cwctype>
 #include <cstdint>
+#include <utility>
 namespace ymcc::gameApplications {
 struct EmulatorProfile {
     std::string id;
@@ -49,10 +50,13 @@ inline const std::vector<EmulatorProfile>& emulatorProfiles() {
 }
 
 
-inline std::wstring base(std::wstring image){
- const auto slash=image.find_last_of(L"\\/");if(slash!=std::wstring::npos)image.erase(0,slash+1);
+inline std::wstring normalizeExecutableName(std::wstring image){
  std::transform(image.begin(),image.end(),image.begin(),[](wchar_t c){return static_cast<wchar_t>(towlower(c));});
  if(image.ends_with(L".exe"))image.resize(image.size()-4);return image;
+}
+inline std::wstring base(std::wstring image){
+ const auto slash=image.find_last_of(L"\\/");if(slash!=std::wstring::npos)image.erase(0,slash+1);
+ return normalizeExecutableName(std::move(image));
 }
 inline bool patternMatches(std::wstring_view value,std::wstring_view pattern){
  std::size_t v=0,p=0,star=std::wstring::npos,retry=0;

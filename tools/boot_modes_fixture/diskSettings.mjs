@@ -29,7 +29,7 @@ export function prepareDiskSettings(out,options={}){
   .replace('// FILE_SETTINGS_TOUCH_DISPATCH',touchDispatch).replace('// FILE_SETTINGS_PRODUCTION_BODIES',groups.join('\n'));
  if(options.sourceOnly===true)return {source,includeRoot,extraInputs,sourceOnly:true};
  const cpp=out+'/file-settings.cpp',exe=out+'/file-settings.exe';fs.writeFileSync(cpp,source);
- const msvc='C:/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools/VC/Tools/MSVC/14.44.35207',sdk='C:/Program Files (x86)/Windows Kits/10',version='10.0.26100.0';
+ const msvc=process.env.YMCC_BOOT_FIXTURE_MSVC||'C:/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools/VC/Tools/MSVC/14.44.35207',sdk=process.env.YMCC_BOOT_FIXTURE_SDK||'C:/Program Files (x86)/Windows Kits/10',version='10.0.26100.0';
  const compiler=msvc+'/bin/Hostx64/x64/cl.exe',env={...process.env,INCLUDE:[msvc+'/include',...['um','shared','ucrt','winrt','cppwinrt'].map(part=>sdk+'/Include/'+version+'/'+part),includeRoot+'/deps/json',includeRoot+'/native'].join(';'),LIB:[msvc+'/lib/x64',sdk+'/Lib/'+version+'/um/x64',sdk+'/Lib/'+version+'/ucrt/x64'].join(';'),PATH:[msvc+'/bin/Hostx64/x64','C:/Windows/System32',process.env.PATH].join(';')};
  const compileArgs=['/nologo','/EHsc','/std:c++20','/utf-8',...(options.touchProfiles?['/DUNICODE','/D_UNICODE','/DYMCC_SCREEN_NATIVE_INPUT_CANDIDATE=1']:[]),
   '/sourceDependencies',out+'/source-dependencies.json',cpp,'/Fo'+out+'/file-settings.obj','/Fe'+exe,'/link','/VERBOSE:LIB',...(options.touchProfiles?['user32.lib','gdi32.lib','ole32.lib']:[])];
@@ -77,6 +77,6 @@ export function createNativeSettingsFixtureStorage(native,directory){
   snapshot:()=>new Map(fs.readdirSync(root).filter(name=>name.startsWith('yeman-settings.json')).map(name=>{const file=safe(path.join(root,name));return [file,fs.readFileSync(file,'utf8')];})),
   seed:(file,raw)=>{fs.writeFileSync(safe(file),raw);},
   read:args=>native.invoke(safe(args.path),{operation:'read',stamp:args.stamp||''}),
-  write:args=>native.invoke(safe(args.path),{operation:'write',content:args.content,baseline:args.baseline,initialize:args.initialize===true,...(args.expectedInputRevision===undefined?{}:{expectedInputRevision:args.expectedInputRevision}),...(args.guardBootMode?{guardBootMode:true}:{})})
+  write:args=>native.invoke(safe(args.path),{operation:'write',content:args.content,baseline:args.baseline,initialize:args.initialize===true,...(args.expectedInputRevision===undefined?{}:{expectedInputRevision:args.expectedInputRevision}),...(args.guardBootMode?{guardBootMode:true}:{}),...(args.readPreimage?{readPreimage:args.readPreimage}:{})})
  };
 }

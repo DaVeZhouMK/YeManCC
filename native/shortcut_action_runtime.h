@@ -31,35 +31,40 @@ static bool nativeShortcutUiDispatch(const NativeKeyboardShortcutRule& rule,uint
         if(!allowed)revoked->store(true,std::memory_order_release);
         return allowed&&!revoked->load(std::memory_order_acquire);
     };
-    return nativeYmccShortcutSubmit([action,params,power,revision,current] {
+    return nativeYmccShortcutSubmit([action,params,power,revision,actionRevision,current] {
         if(!current())return;
         const auto request=g_shortcutActionMailbox.issue(action,params,
             {power.generation,power.suspendSerial,power.observedNotificationSequence},static_cast<uint64_t>(revision),
             GetTickCount64(),nativeShortcutUnixMs(),current);
         if(request.empty()) {
-            appendNativeLifecycleLog("shortcut-action-request",{{"actionId",action},{"status","not-issued"}});return;
+            appendNativeLifecycleLog("shortcut-action-request",{{"actionId",action},{"status","not-issued"}});
+            if(current())nativeShortcutFeedback(action,"failed","快捷动作","当前未能提交快捷动作。",json::object(),power.generation,actionRevision);
+            return;
         }
-        appendNativeLifecycleLog("shortcut-action-request",{{"id",request["id"]},{"actionId",action},{"status","issued"}});
-        ipc_emit("input.shortcutAction",request);
+        const bool posted=gamepadSerialTryPostEvent("input.shortcutAction",request,power.generation,actionRevision);
+        appendNativeLifecycleLog("shortcut-action-request",{{"id",request["id"]},{"actionId",action},{"status",posted?"issued":"not-posted"}});
+        if(!posted&&current())nativeShortcutFeedback(action,"failed","快捷动作","当前未能发送快捷动作。",json::object(),power.generation,actionRevision);
     },SerialJobKind::YmccOwn,sourceEpoch,wmiGeneration,wmiSequence,keyboardWmiFallback,producerTokens);
 }
 static json nativeShortcutTdpEvent(int delta,const ymcc::sleeppower::SharedPowerV1& power) {
-    if(!sharedPowerLifecycleCurrent(power))return {{"delta",0}};
+    const auto powerCurrent=[power] { return ymcc::sleeppower::powerPublicationCurrent(&readSharedSystemPower,power); };
+    if(!powerCurrent())return {{"delta",0}};
     const auto revision=ymSettingsSection("input").value("revision",0ll);
     const auto epoch=g_oemShortcutEdgeEpoch.load(std::memory_order_acquire);
     const auto actionRevision=GamepadSerialEvent::captureRevision();
-    const auto current=[power,revision,epoch,actionRevision] {return GamepadSerialEvent::currentRevision(actionRevision) && g_inputReady.load(std::memory_order_acquire) &&
+    const auto current=[powerCurrent,revision,epoch,actionRevision] {return GamepadSerialEvent::currentRevision(actionRevision) && g_inputReady.load(std::memory_order_acquire) &&
         sgVirtualWriterAllowedNow() && !g_exitRequested.load(std::memory_order_acquire) && !g_shortcutRecordingActive.load(std::memory_order_acquire) &&
         g_oemShortcutEdgeEpoch.load(std::memory_order_acquire)==epoch && ymSettingsSection("input").value("revision",0ll)==revision &&
-        sharedPowerLifecycleCurrent(power);};
+        powerCurrent();};
     json event={{"delta",delta}};
-    if(!sharedPowerLifecycleCurrent(power))return {{"delta",0}};
+    if(!powerCurrent())return {{"delta",0}};
     const auto ticket=g_shortcutActionMailbox.issueResultTicket("power.tdpAdjust",
         {power.generation,power.suspendSerial,power.observedNotificationSequence},static_cast<uint64_t>(revision),
         GetTickCount64(),nativeShortcutUnixMs(),current);
     if(!ticket.empty()) {
         event["feedbackId"]=ticket["id"];
         event["powerScope"]=ticket["powerScope"];
+        event["powerPublicationRevision"]=power.publicationRevision;
     }
     else event["delta"]=0; // bounded admission: never enqueue an untracked duplicate burst
     return event;

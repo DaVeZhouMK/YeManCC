@@ -17,6 +17,7 @@
 #include "update_download_control.h"
 #include "update_cache_maintenance.h"
 #include "update_install_recovery.h"
+#include "update_stage_cleanup.h"
 #include "version.h"
 #include "shared_game_media_capacity.h"
 #include "sleep_power_state.h"
@@ -287,8 +288,13 @@ static int __cdecl readSharedSystemPower(ymcc::sleeppower::SharedPowerV1* out,ui
 [[maybe_unused]] static bool captureSharedPowerLifecycle(ymcc::sleeppower::SharedPowerV1& out){return ymcc::sleeppower::capturePower(readSharedSystemPower,out);}
 [[maybe_unused]] static bool sharedPowerLifecycleCurrent(const ymcc::sleeppower::SharedPowerV1& value){return ymcc::sleeppower::powerCurrent(readSharedSystemPower,value);}
 [[maybe_unused]] static auto observeSharedPowerRevocation(const ymcc::sleeppower::SharedPowerV1& value){return fixturePowerRevocations.observe(readSharedSystemPower,value);}
-static json fixtureTarget(const json& args){return {{"version",args.at("version")},{"sha256",args.at("sha256")},
-    {"power",{{"generation",fixturePower.generation},{"suspendSerial",fixturePower.suspendSerial},{"observedNotificationSequence",fixturePower.observedNotificationSequence}}}};}
+//__PRODUCTION_POLICY_PERMIT__
+static json fixturePolicyWrite(json args){
+    args["powerScope"]=json::array({fixturePower.generation,fixturePower.suspendSerial,fixturePower.observedNotificationSequence});
+    args["powerPublicationRevision"]=fixturePower.publicationRevision;
+    return args;
+}
+static json fixtureTarget(const json& args){return fixturePolicyWrite({{"version",args.at("version")},{"sha256",args.at("sha256")}});}
 static json fixtureIdleActivity(){return {{"known",true},{"idle",true},
     {"power",json::array({fixturePower.generation,fixturePower.suspendSerial,fixturePower.observedNotificationSequence})}};}
 static bool ioShortWrite=false,ioFailFlush=false,ioFailPublish=false,ioCorruptAfterPublish=false,ioSuspendAtFlush=false;
@@ -353,10 +359,20 @@ static json fixtureDownloadUpdateReceived(const json& a) {
 //__PRODUCTION_UPDATE_HANDLER__
 #undef sgWriteFileAtomicFlags
 }
-static json fixtureDownloadUpdate(const json& args){return fixtureDownloadUpdateReceived(stampDownload(args));}
+static json fixtureDownloadUpdate(const json& args){return fixtureDownloadUpdateReceived(stampDownload(fixturePolicyWrite(args)));}
 [[maybe_unused]] static void fixtureInstallAdmission(const json& a){
 //__PRODUCTION_INSTALL_ADMISSION__
     // Deliberately stop before any install, module, process or live-journal IO.
+}
+static void fixtureInstallLaunchGate(const PowerPolicyWriteScope& power, int& cleaned, int& launched){
+    ymcc::update_stage::PrelaunchCleanup prelaunch([&]() noexcept { ++cleaned; });
+    constexpr auto powerExpired="UPDATE_INSTALL_POWER_EXPIRED";
+    constexpr auto powerInterrupted="fixture interrupted";
+    const auto failPreparedInstall=[&](const char* error,const char*){prelaunch.run();throw std::runtime_error(error);};
+//__PRODUCTION_INSTALL_LAUNCH_GATE__
+    (void)process;
+    ++launched; // Inert process port; successful launch transfers cleanup ownership.
+    prelaunch.handoff();
 }
 static void reset(const std::string& name, std::vector<Scenario> responses) {
     g_officialUpdateOffer.store(nullptr);
@@ -410,8 +426,27 @@ static int updaterConfigStorm(const std::string& selected = {}) {
         check(save(writing)==false&&!ioSuspendAtFlush&&policyFile()==before,"successor revoked after flush replaced the previous policy");
         for(const auto& entry:fspath::directory_iterator(dataRoot/"update"))
             check(entry.path().filename()=="predownload-policy.json","revoked successor retained a temporary image");
-        const auto current=fixtureTarget(args);++fixturePower.publicationRevision;
-        check(save(current)==true&&updatePredownloadPolicyRead().at("targetVersion")==args.at("version"),"current successor could not persist after revocation");
+        const auto oldPublication=fixtureTarget(args);++fixturePower.publicationRevision;
+        check(save(oldPublication)==false&&policyFile()==before,"same-scope newer publication renewed a queued successor");
+        check(save(fixtureTarget(args))==true&&updatePredownloadPolicyRead().at("targetVersion")==args.at("version"),"current successor could not persist after revocation");
+    });
+    test("install publication admission and final launch gate",[&]{
+        reset("storm-install-power",{});
+        const json args={{"operationId","install-power"},{"version",std::to_string(APP_VER_MAJOR+1)+".0.0"},{"sha256",std::string(64,'a')}};
+        const auto original=fixturePolicyWrite(args);
+        fixtureInstallAdmission(original);
+        const PowerPolicyWriteScope beforeMetadata(original);
+        ++fixturePower.publicationRevision;
+        const auto denied=[](const json& request){try{fixtureInstallAdmission(request);}catch(const PowerWriteAdmissionRejected&){return true;}return false;};
+        check(denied(original)&&denied(args),"queued or unstamped install passed Native admission");
+        int cleaned=0,launched=0;
+        const auto launchDenied=[&](const auto& permit){try{fixtureInstallLaunchGate(permit,cleaned,launched);}catch(const std::exception& e){return std::string(e.what())=="UPDATE_INSTALL_POWER_EXPIRED";}return false;};
+        check(launchDenied(beforeMetadata)&&cleaned==1&&launched==0,"late metadata publication launched helper or failed to clean stage once");
+        const PowerPolicyWriteScope beforeSuspend(fixturePolicyWrite(args));
+        fixtureCoalescedReady();
+        check(launchDenied(beforeSuspend)&&cleaned==2&&launched==0,"recovered Ready reauthorized the staged install");
+        fixtureInstallLaunchGate(PowerPolicyWriteScope(fixturePolicyWrite(args)),cleaned,launched);
+        check(cleaned==2&&launched==1,"fresh launch did not transfer cleanup ownership");
     });
     const auto progressFile=[&](const json& document){writeText(updateProgressPath(),document.dump());g_updateProgress=json::object();};
     test("uncommitted started marker is never completion",[&]{reset("storm-started",{});fixtureRecoveryJournal=json::object();progressFile({{"phase","installing"},{"stage","install"},{"version","0.0.99"}});writeText(updateTransactionStatePath(),"{\"phase\":\"started\",\"pid\":1}");const auto value=fixtureActualStateRead();check(value.value("phase",std::string())!="completed","started marker became completed without commit proof");});
@@ -448,6 +483,44 @@ static int updaterConfigStorm(const std::string& selected = {}) {
         check(evidence.at("helperState").at("errorKind")=="startup-handshake"&&evidence.at("protectedJournal").at("phase")=="repair-required","helper or journal evidence lost");
         for(const auto* secret:{"private","secret","sha256","operationId","token"})check(raw.find(secret)==std::string::npos,"private update data exported");
         check(!exportEvidence(json::object(),{{"phase",123}},json::object()).at("helperState").at("present").get<bool>(),"invalid helper record claimed present");
+        for(const auto& [code,kind]:std::initializer_list<std::pair<const char*,const char*>>{
+            {"UPDATE_INSTALLER_LAUNCH_BLOCKED_BY_ANTIVIRUS","helper-antivirus-block"},
+            {"UPDATE_INSTALLER_LAUNCH_FAILED","helper-launch"},
+            {"UPDATE_INSTALLER_HELPER_EXITED","helper-exited"},
+            {"UPDATE_INSTALLER_HELPER_OBSERVATION_FAILED","helper-observation"},
+            {"UPDATE_INSTALLER_START_FAILED","helper-start"}}){
+            const auto detail=std::string(code)+": exitCode=1 HTTP 502: C:\\private\\helper.ps1 secret-token";
+            const json failure={{"phase","failed"},{"stage","install"},{"version","0.0.99"},{"error",detail}};
+            const auto result=exportEvidence(failure,json::object(),json::object());
+            const auto& projected=result.at("progress");
+            check(projected.at("errorKind")==kind&&!projected.contains("httpStatus"),"helper failure misclassified");
+            const auto serialized=result.dump();
+            for(const auto* secret:{"private","secret-token","exitCode","HTTP 502"})
+                check(serialized.find(secret)==std::string::npos,"raw helper failure leaked");
+        }
+        const auto lookalike=exportEvidence({{"phase","failed"},{"error","UPDATE_INSTALLER_HELPER_EXITED_UNKNOWN: exitCode=1"}},json::object(),json::object());
+        check(lookalike.at("progress").at("errorKind")=="other","unknown helper code accepted");
+    });
+    test("committed repair and cache refill observations stay distinct",[&]{
+        reset("storm-committed-repair-refill",{});
+        fixtureRecoveryJournal={{"schema",1},{"owner","YMCC.FullInstall"},{"operationId","protected-op"},
+            {"phase","committed"},{"repairPending",true},{"version","0.0.99"},{"sha256",std::string(64,'a')},
+            {"exePath",ymcc::updaterecovery::utf8(fixtureExe)},{"powerControl",ymcc::updaterecovery::utf8(POWER_CONTROL_DIR)}};
+        json receipt={{"operationId","refill"},{"phase","downloaded"},{"stage","install"},
+            {"version","0.0.99"},{"sha256",std::string(64,'a')}};
+        progressFile(receipt);
+        const auto startup=fixtureActualStateRead();
+        check(startup.at("phase")=="interrupted"&&startup.at("repairAuthorized")==true&&
+              startup.at("operationId")=="protected-op","startup lost committed repair");
+        const auto transfer=fixtureActualStateRead("refill");
+        check(transfer.at("phase")=="downloaded"&&!transfer.contains("repairAuthorized")&&
+              !transfer.contains("installerActive"),"refill observation lost completion or inherited repair authority");
+        check(fixtureActualStateRead("other-refill").empty(),"another operation observed the terminal receipt");
+        receipt["repairAuthorized"]=true;
+        progressFile(receipt);
+        check(fixtureActualStateRead("refill").empty(),"writable receipt attempted to supply repair authority");
+        progressFile({{"operationId","refill"},{"phase","installing"},{"stage","install"}});
+        check(fixtureActualStateRead("refill").empty(),"install progress appeared as a download observation");
     });
     test("protected committed receipt is the completion authority",[&]{reset("storm-protected-complete",{});g_updateProgress=json::object();fixtureRecoveryJournal={{"schema",1},{"owner","YMCC.FullInstall"},{"operationId","protected-op"},{"phase","committed"},{"version","0.0.99"},{"sha256",std::string(64,'a')},{"exePath",ymcc::updaterecovery::utf8(fixtureExe)},{"powerControl",ymcc::updaterecovery::utf8(POWER_CONTROL_DIR)}};const auto value=fixtureActualStateRead();check(value.at("phase")=="completed"&&value.at("percent")==100&&!value.at("repairAuthorized").get<bool>(),"trusted committed transaction could not complete safely");});
     test("protected commit for different version cannot complete current job",[&]{reset("storm-protected-wrong-version",{});progressFile({{"phase","installing"},{"version","0.0.99"}});fixtureRecoveryJournal={{"phase","committed"},{"version","0.0.98"}};check(fixtureActualStateRead().at("phase")!="completed","other version receipt completed current operation");});
@@ -458,12 +531,21 @@ static int updaterConfigStorm(const std::string& selected = {}) {
     const json args={{"url",ymcc::update_download::packageUrl(target)},{"version",target},{"sha256",hash},{"operationId","config-op"}};
     const json meta={{"url",args["url"]},{"version",target},{"sha256",hash},{"etag","\"A\""},{"totalBytes",payload.size()}};
     for(const auto& kind:std::vector<std::string>{"future","locked","directory"})test("resume "+kind+" uses bounded new-data-first recovery",[&]{
-        reset("storm-resume-"+kind,{full(payload)});const auto part=dataRoot/"update/package.zip.part",side=dataRoot/"update/package.zip.part.json";
+        reset("storm-resume-"+kind,{kind=="locked"?partial(4,payload):full(payload)});const auto part=dataRoot/"update/package.zip.part",side=dataRoot/"update/package.zip.part.json";
         writeText(part,payload.substr(0,4));HANDLE held=INVALID_HANDLE_VALUE;auto document=meta;document["schemaVersion"]=99;
         if(kind=="directory")fspath::create_directory(side);else writeText(side,kind=="future"?document.dump():meta.dump());
-        if(kind=="locked")held=CreateFileW(side.c_str(),GENERIC_READ,0,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
+        if(kind=="locked"){
+            held=CreateFileW(side.c_str(),GENERIC_READ,0,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
+            check(held!=INVALID_HANDLE_VALUE,"exclusive resume metadata lock was not acquired");
+        }
         bool refused=false;try{fixtureDownloadUpdate(args);}catch(...){refused=true;}if(held!=INVALID_HANDLE_VALUE)CloseHandle(held);
-        if(kind=="locked")check(refused&&requestCount==0,"locked metadata must fail bounded before network");
+        if(kind=="locked"){
+            check(refused&&requestCount==0,"locked metadata must fail bounded before network");
+            check(readText(part)==payload.substr(0,4)&&readText(side)==meta.dump(),"locked attempt changed the resume state");
+            fixtureDownloadUpdate(args);
+            check(requestCount==1&&requestHeaders[0].find(L"Range: bytes=4-")!=std::wstring::npos&&
+                  readText(dataRoot/"update/package.zip")==payload,"same operation did not resume after metadata lock release");
+        }
         else check(!refused&&requestCount==1&&requestHeaders[0].find(L"Range:")==std::wstring::npos&&readText(dataRoot/"update/package.zip")==payload,"old resume annotations blocked fresh verified download");
     });
     test("duplicate resume identity preserved before fresh download",[&]{reset("storm-resume-duplicate",{full(payload)});const auto part=dataRoot/"update/package.zip.part",side=dataRoot/"update/package.zip.part.json";const auto raw=std::string("{\"url\":\"foreign\",")+meta.dump().substr(1);writeText(part,payload.substr(0,4));writeText(side,raw);const auto old=archives(side),oldPart=archives(part);fixtureDownloadUpdate(args);check(requestCount==1&&requestHeaders[0].find(L"Range:")==std::wstring::npos,"duplicate resume data was appended");exactArchive(side,old,raw);exactArchive(part,oldPart,payload.substr(0,4));check(readText(dataRoot/"update/package.zip")==payload,"fresh resumed recovery did not require final SHA");});
@@ -515,9 +597,24 @@ static int updaterWeakNetwork(){
  check(exhausted&&requestCount==3&&g_updateDownloadControl.status().operation.empty(),"offline background round does not release ownership after bounded retries");
  scenarios={full(payload)};requestCount=0;cursor=0;requestHeaders.clear();fixtureDownloadUpdate(background);
  check(requestCount==1&&readText(dataRoot/"update/package.zip")==payload,"released network outage cannot self-heal on next admitted round");pass("three offline attempts release ownership and next healthy round recovers");
+ reset("download-publication-admission",{});
+ const auto rendererRequest=fixturePolicyWrite(background);
+ const auto enqueued=stampDownload(rendererRequest);
+ ++fixturePower.publicationRevision;
+ const auto rejectDispatch=[&](const json& candidate){
+  try{fixtureDownloadUpdateReceived(candidate);}catch(const std::exception& e){return std::string(e.what())=="Background download paused for power transition";}
+  return false;
+ };
+ check(rejectDispatch(stampDownload(rendererRequest))&&rejectDispatch(enqueued)&&rejectDispatch(stampDownload(background))&&requestCount==0&&
+       g_updateDownloadControl.status().operation.empty(),"receive-time stamp renewed stale or missing renderer permission");
+ auto metadataOnly=full(payload);
+ metadataOnly.onHeaders=[&]{std::lock_guard lock(fixturePowerMutex);++fixturePower.publicationRevision;};
+ scenarios={metadataOnly};fixtureDownloadUpdate(background);
+ check(requestCount==1&&readText(dataRoot/"update/package.zip")==payload,"metadata-only publication interrupted an already admitted download");
+ pass("renderer and queue publication checked before starting; same-scope metadata does not stop active transfer");
  reset("power-revoked-partial",{});
  auto held=full(payload);held.chunkLimit=4;held.stallBodyAfter=4;scenarios={held,partial(4,payload)};
- const auto oldRequest=stampDownload(background);
+ const auto oldRequest=stampDownload(fixturePolicyWrite(background));
  fixtureHeadersEvent=CreateEventW(nullptr,TRUE,FALSE,nullptr);check(fixtureHeadersEvent!=nullptr,"owned power-stalled body event setup");
  std::promise<std::string> retired;auto outcome=retired.get_future();
  std::jthread old([&]{try{fixtureDownloadUpdateReceived(oldRequest);retired.set_value("success");}catch(const std::exception& e){retired.set_value(e.what());}});
@@ -942,7 +1039,7 @@ static void updaterRouteCases() {
                 case 3:other["cacheOnly"]=true;break;
                 case 4:outcomes[i]=policyHandlers.at("app.clearUpdateCache")(other).value("busy",false)?"busy":"accepted";return;
                 case 5:other["sha256"]="invalid-hash";[[fallthrough]];
-                case 6:fixtureInstallAdmission(other);outcomes[i]="accepted";return;
+                case 6:fixtureInstallAdmission(fixturePolicyWrite(other));outcomes[i]="accepted";return;
                 }
                 fixtureDownloadUpdate(other);outcomes[i]="accepted";
             } catch(const std::exception& e) {outcomes[i]=e.what();}
@@ -1214,16 +1311,16 @@ int wmain(int argc, wchar_t** argv) {
         reset("policy-roundtrip",{});fixtureRegisterPredownload();
         const auto readPolicy=[&](){return policyHandlers.at("app.updatePredownloadRead")(json::object());};
         check(readPolicy()["enabled"]==true && readPolicy()["bootId"]=="fixture-boot-A","policy defaults on with explicit OS boot identity");
-        policyHandlers.at("app.updatePredownloadSet")({{"enabled",false}});
+        policyHandlers.at("app.updatePredownloadSet")(fixturePolicyWrite({{"enabled",false}}));
         check(readPolicy()["enabled"]==false,"disabled preference persists with actual atomic file readback");
-        policyHandlers.at("app.updatePredownloadSchedule")({{"failureCount",2},{"nextCheckAt",0}});
+        policyHandlers.at("app.updatePredownloadSchedule")(fixturePolicyWrite({{"failureCount",2},{"nextCheckAt",0}}));
         check(readPolicy()["enabled"]==false && readPolicy()["failureCount"]==2,"schedule write preserves user preference");
         auto notifyArgs=args;notifyArgs["bootId"]="fixture-boot-A";
-        check(policyHandlers.at("app.updatePredownloadNotified")(notifyArgs)==false,"notice cannot be acknowledged without a verified ready package receipt");
+        check(policyHandlers.at("app.updatePredownloadNotified")(fixturePolicyWrite(notifyArgs))==false,"notice cannot be acknowledged without a verified ready package receipt");
         updateProgressPost({{"phase","downloaded"},{"version",args["version"]},{"sha256",args["sha256"]}});
-        check(policyHandlers.at("app.updatePredownloadNotified")(notifyArgs)==true && readPolicy()["lastNotifiedBoot"]=="fixture-boot-A","accepted notice boot receipt persists alongside disabled preference");
+        check(policyHandlers.at("app.updatePredownloadNotified")(fixturePolicyWrite(notifyArgs))==true && readPolicy()["lastNotifiedBoot"]=="fixture-boot-A","accepted notice boot receipt persists alongside disabled preference");
         notifyArgs["bootId"]="another-boot";
-        check(policyHandlers.at("app.updatePredownloadNotified")(notifyArgs)==false,"late receipt for another boot cannot overwrite deduplication");
+        check(policyHandlers.at("app.updatePredownloadNotified")(fixturePolicyWrite(notifyArgs))==false,"late receipt for another boot cannot overwrite deduplication");
         policyHandlers.at("app.updatePredownloadTarget")(fixtureTarget(args));
         check(readPolicy()["targetVersion"]==args["version"] && readPolicy()["nextCheckAt"]==0 && readPolicy()["lastNotifiedBoot"]=="fixture-boot-A","successor identity is durable before cancellation and preserves boot receipt");
         bool disabledBlocked=false;try{fixtureDownloadUpdate(backgroundArgs);}catch(const std::exception&){disabledBlocked=true;}
@@ -1242,12 +1339,12 @@ int wmain(int argc, wchar_t** argv) {
             check(activity(fixtureIdleActivity())==true&&updateBackgroundAdmitted(fixturePower),"current idle receipt recovers background admission");
         }
         auto before=readText(updatePredownloadPolicyPath());failMetadataWrite=metadataWrites+1;bool saveFailed=false;
-        try{policyHandlers.at("app.updatePredownloadSet")({{"enabled",true}});}catch(const std::exception&){saveFailed=true;}
+        try{policyHandlers.at("app.updatePredownloadSet")(fixturePolicyWrite({{"enabled",true}}));}catch(const std::exception&){saveFailed=true;}
         check(saveFailed && readText(updatePredownloadPolicyPath())==before,"atomic persistence failure cannot report a fictitious enabled state");failMetadataWrite=0;
         writeText(updatePredownloadPolicyPath(),"{broken JSON");check(readPolicy()["enabled"]==true&&readPolicy().contains("configReadError"),"malformed disposable policy blocks default background preparation");
         writeText(updatePredownloadPolicyPath(),"");check(readPolicy()["enabled"]==true&&readPolicy().contains("configReadError"),"empty old policy blocks default background preparation");
         writeText(updatePredownloadPolicyPath(),std::string(65537,'x'));check(readPolicy()["enabled"]==true&&readPolicy().contains("configReadError"),"oversized disposable policy blocks bounded default recovery");
-        policyHandlers.at("app.updatePredownloadSet")({{"enabled",false}});check(readPolicy()["enabled"]==false,"recovered policy can be saved and read back normally");
+        policyHandlers.at("app.updatePredownloadSet")(fixturePolicyWrite({{"enabled",false}}));check(readPolicy()["enabled"]==false,"recovered policy can be saved and read back normally");
         Control control;
         { Control::Lease lease(control,"background-owner",true);
           check(!control.cancel("stale-owner") && !control.cancelled("background-owner"),"stale operation cancellation cannot affect a newer owner");
@@ -1265,7 +1362,7 @@ int wmain(int argc, wchar_t** argv) {
         reset("cache-clear",{});fixtureTransaction=json::object();
         auto cacheRoot=dataRoot/"update";fspath::create_directories(cacheRoot/"staging");fspath::create_directories(cacheRoot/"rollback");
         writeText(cacheRoot/"staging/keep","staging");writeText(cacheRoot/"rollback/keep","rollback");writeText(cacheRoot/"transaction.json","transaction");
-        policyHandlers.at("app.updatePredownloadSet")({{"enabled",false}});
+        policyHandlers.at("app.updatePredownloadSet")(fixturePolicyWrite({{"enabled",false}}));
         policyHandlers.at("app.updatePredownloadTarget")(fixtureTarget(args));
         writeText(cacheRoot/"package.zip","123456");writeText(cacheRoot/"package.zip.part","1234");writeText(cacheRoot/"package.zip.part.json","12");
         const auto clearArgs=json{{"operationId","maintenance-owner"}};
@@ -1281,7 +1378,7 @@ int wmain(int argc, wchar_t** argv) {
         check(savedClear["enabled"]==false&&!savedClear.contains("targetVersion")&&!savedClear.contains("targetSha256")&&savedClear["nextCheckAt"].get<int64_t>()>static_cast<int64_t>(time(nullptr))*1000+590000,"cleanup preserves enabled preference and starts ten minute quiet window");
         check(policyHandlers.at("app.updatePredownloadTarget")(fixtureTarget(args))==false&&!readPolicy().contains("targetVersion"),"late successor hint cannot revive cleared cache within quiet window");
         check(policyHandlers.at("app.clearUpdateCache")(clearArgs)["bytesFreed"]==0,"empty cache clear is idempotent");
-        policyHandlers.at("app.updatePredownloadSet")({{"enabled",true}});
+        policyHandlers.at("app.updatePredownloadSet")(fixturePolicyWrite({{"enabled",true}}));
         auto unknownQueued=backgroundArgs;unknownQueued["operationId"]="queued-before-renderer-loss";
         bool quietBlocked=false;try{fixtureDownloadUpdate(unknownQueued);}catch(const std::exception& error){quietBlocked=std::string(error.what()).find("paused after cache cleanup")!=std::string::npos;}
         check(quietBlocked&&requestCount==0,"persisted quiet policy rejects unidentified queued background work after renderer loss");
@@ -1310,7 +1407,7 @@ int wmain(int argc, wchar_t** argv) {
                 const auto retiredReply=policyHandlers.at("app.retireUpdateDownload")({{"operationId","late-background"}});
         check(retiredReply["retired"]==true&&retiredReply["active"]==false,"real retirement handler proves queued owner inactive");
         bool blockedQueued=false;auto queuedArgs=backgroundArgs;queuedArgs["operationId"]="late-background";
-        policyHandlers.at("app.updatePredownloadSet")({{"enabled",true}});
+        policyHandlers.at("app.updatePredownloadSet")(fixturePolicyWrite({{"enabled",true}}));
         {auto policy=updatePredownloadPolicyRead();policy["cacheQuietUntil"]=0;updatePredownloadPolicyWrite(policy);}
         try{fixtureDownloadUpdate(queuedArgs);}catch(const std::exception&){blockedQueued=true;}
         check(blockedQueued&&requestCount==0,"real downloader rejects retired queued POST without network or cache writes");

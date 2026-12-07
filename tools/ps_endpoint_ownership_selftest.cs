@@ -171,6 +171,74 @@ internal static partial class Program
         PsCase("host/release invalidates even if writer barrier fails", () => { var s = PsHello(); PsSend(s, "PREPARE_TARGET", 2); Fixture.OutputStops = false; PsCheck(!PsSend(s, "RELEASE_TARGET", 3).GetProperty("ok").GetBoolean()); var calls = PsOwnershipCmReader.Reads; var e = PsEvidence(PsSend(s, "QUERY_TARGET_OWNERSHIP", 4)); PsCheck(!e.GetProperty("complete").GetBoolean() && e.GetProperty("bindingGeneration").GetUInt64() == 1 && PsOwnershipCmReader.Reads == calls); });
         PsCase("host/QUERY standard tuple and nonce checks precede CM", () => { var s = PsHello(); PsSend(s, "PREPARE_TARGET", 2); var calls = PsOwnershipCmReader.Reads; foreach (var key in new[] { "runId", "ownerIdentity", "startupNonce", "targetId", "configHash" }) { var r = PsSend(s, "QUERY_TARGET_OWNERSHIP", 3, m => m[key] = key == "configHash" ? new string('b',64) : "foreign"); PsCheck(!r.GetProperty("ok").GetBoolean() && PsOwnershipCmReader.Reads == calls); } PsCheck(PsSend(s, "QUERY_TARGET_OWNERSHIP", 3).GetProperty("ok").GetBoolean()); });
         PsCase("host/non-PS lifecycle has no PS evidence or CM reads", () => { var s = Prepared(); var query = Send(s, "TUPLE_SUBMIT_STATS", 3); PsCheck(query.GetProperty("ok").GetBoolean() && !query.TryGetProperty("psEndpointOwnership", out _) && PsOwnershipCmReader.Reads == 0); });
+        foreach (var pinStillPresent in new[] { false, true })
+        {
+            PsCase("host/ordered-release/after-failed-recreate/" + pinStillPresent, () => {
+                var session = PsHello();
+                PsCheck(PsEvidence(PsSend(session, "PREPARE_TARGET", 2)).GetProperty("complete").GetBoolean());
+                Fixture.OutputStops = false;
+                PsCheck(!PsSend(session, "RECREATE_TARGET", 3).GetProperty("ok").GetBoolean());
+                PsCheck(!PsEvidence(PsSend(session, "QUERY_TARGET_OWNERSHIP", 4)).GetProperty("complete").GetBoolean());
+                Fixture.OutputStops = true;
+                PsCheck(PsSend(session, "SUBMIT_NEUTRAL", 5).GetProperty("ok").GetBoolean());
+                if (pinStillPresent)
+                    Fixture.OnObserve = () => Empty() with { PresentInstanceIds = new[] { ManagedPsRoot(1) } };
+                var release = PsSend(session, "RELEASE_TARGET", 6);
+                PsCheck(release.GetProperty("ok").GetBoolean() == !pinStillPresent, release.ToString());
+                PsCheck(!session.HasController && !session.HasContext);
+            });
+        }
+        foreach (var sample in new[] { "root-present", "hid-present", "unknown", "missing-id-snapshot", "missing-pin", "absent-first", "absent-second", "recreated-root-present" })
+        {
+            PsCase("host/ordered-release/" + sample, () => {
+                PsFixtureMissingSdkRoot = sample == "missing-pin";
+                var session = PsHello();
+                var pin = PsEvidence(PsSend(session, "PREPARE_TARGET", 2));
+                PsCheck(pin.GetProperty("complete").GetBoolean() != PsFixtureMissingSdkRoot);
+                ulong seq = 3;
+                if (sample == "recreated-root-present")
+                {
+                    var replacement = PsEvidence(PsSend(session, "RECREATE_TARGET", seq++));
+                    PsCheck(replacement.GetProperty("complete").GetBoolean() && replacement.GetProperty("bindingGeneration").GetUInt64() == 2);
+                    PsCheck(replacement.GetProperty("sdkRootInstanceId").GetString() == ManagedPsRoot(2));
+                }
+                PsCheck(PsSend(session, "QUIESCE", seq++).GetProperty("ok").GetBoolean());
+                PsCheck(PsSend(session, "SUBMIT_NEUTRAL", seq++).GetProperty("ok").GetBoolean());
+                Fixture.Events.Clear();
+                Fixture.Sweeps = 0;
+                Fixture.OnSweep = null;
+                Fixture.OnObserve = () => sample switch {
+                    "root-present" => Empty("present-root-without-hardware-classification") with { PresentInstanceIds = new[] { ManagedPsRoot(1).ToLowerInvariant() } },
+                    "recreated-root-present" => Empty("present-recreated-root-without-hardware-classification") with { PresentInstanceIds = new[] { ManagedPsRoot(2) } },
+                    "hid-present" => Empty("present-pinned-hid-without-parent-classification") with { PresentInstanceIds = new[] { ManagedPsHid(1) } },
+                    "unknown" => new(false, 0, 0, 0, 0, 0, false, "strict-instance-read-failed"),
+                    "missing-id-snapshot" => Empty() with { PresentInstanceIds = null },
+                    "absent-second" when Fixture.Sweeps == 1 => Empty() with { PresentInstanceIds = new[] { ManagedPsRoot(1) } },
+                    _ => Empty()
+                };
+                var before = Fixture.Now;
+                var release = PsSend(session, "RELEASE_TARGET", seq++);
+                var success = sample is "absent-first" or "absent-second";
+                PsCheck(release.GetProperty("ok").GetBoolean() == success, release.ToString());
+                PsCheck(release.GetProperty("status").GetString() == (success ? "release-local-dispose-complete" : "release-local-dispose-failed"));
+                PsCheck(Fixture.Sweeps == (sample == "absent-first" ? 1 : 2));
+                PsCheck(Fixture.Now - before == (sample == "absent-first" ? 0 : sample == "absent-second" ? 3500 : 7000));
+                var observations = Fixture.Events.Count(e => e == "observe:strict");
+                PsCheck(observations == (sample == "absent-first" ? 1 : sample == "absent-second" ? 71 : 140));
+                PsCheck(!Fixture.Events.Contains("observe") && !session.HasController && !session.HasContext);
+                if (!success)
+                {
+                    var detail = release.GetProperty("detail").GetString();
+                    PsCheck(detail!.StartsWith("ps-ordered-release-absence-unconfirmed:", StringComparison.Ordinal));
+                    var terminal = HostTerminalCleanup.Settle(new(5, "read-failed"),
+                        (out string result) => session.ReleaseLocal(out result, terminal: true));
+                    PsCheck(!terminal.ManagedReleaseComplete && terminal.ExitCode == 5 && !terminal.Retried && terminal.FirstDetail == detail);
+                    var shutdown = PsSend(session, "SHUTDOWN", seq);
+                    PsCheck(!shutdown.GetProperty("ok").GetBoolean() && shutdown.GetProperty("detail").GetString() == detail);
+                    PsCheck(Fixture.Sweeps == 2 && Fixture.Events.Count(e => e == "observe:strict") == observations);
+                }
+            });
+        }
         Console.WriteLine(JsonSerializer.Serialize(new { status = PsFailures == 0 ? "PASS" : "FAIL", checks = PsChecks, cases = PsRows, failures = PsFailures, hostReplies = PsReplies, normalHostMainExecuted = false, realSdkLoaded = false, hardwareIo = false, privateCmLeaves = true }));
         return PsFailures == 0 ? 0 : 1;
     }

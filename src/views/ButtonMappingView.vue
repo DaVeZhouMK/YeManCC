@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { feedbackOnChange } from '@/bridge/keyFeedback';
+import { captureKeyFeedbackPopupActivation, feedbackOnChange, feedbackOnGamepadReturn, sendKeyFeedback, type KeyFeedbackScope } from '@/bridge/keyFeedback';
+import { gamepadTargetInCurrentLayer, isControlAvailable } from '@/gamepad/controlScope';
 // [AI:USER:CONTROLLER] 选择SteamDeck/PS5/Xbox→请求对应虚拟输出；关闭虚拟手柄→结束虚拟输出、返回本机手柄并停止相关体感联动。
 // 切换、唤醒与退出不能留下旧输出继续响应；未确认恢复时须如实显示，保存选择不等于运行成功。
 // 切页/重新进入不是新的开启动作；公用与当前游戏专属分别编辑，外置优先是独立选择。
@@ -26,9 +27,9 @@ import ControllerCalibrationCard from '@/components/ControllerCalibrationCard.vu
 import ControllerShortcutEditorView from '@/views/ControllerShortcutEditorView.vue';
 import { compareAndSwapInputSettings, onInputSettingsChanged, VirtualStartProtectionActive, type InputSettingsSnapshot } from '@/bridge/settingsRepository';
 import { invoke, on, setGyroTelemetryInterest } from '@/bridge/ipc';
-import { getSharedPowerLifecycle, onSharedPowerLifecycle, requestSharedPowerLifecycleScopedReadback, sharedPowerOperationKey, sharedPowerWriteScope, type SharedPowerLifecycleSnapshot, type SharedPowerWriteScope } from '@/bridge/powerLifecycleState';
+import { getSharedPowerLifecycle, onSharedPowerLifecycle, requestSharedPowerLifecycleReconcile, requestSharedPowerLifecycleScopedReadback, sharedPowerOperationKey, sharedPowerWriteScope, type SharedPowerLifecycleSnapshot, type SharedPowerWriteScope } from '@/bridge/powerLifecycleState';
 import { onInputShortcutRuntime, type InputShortcutRuntimeSnapshot } from '@/bridge/inputShortcutRuntimeState';
-import { isUiPowerReady } from '@/bridge/uiLifecycle';
+import { isUiPowerReady, isUiVisible, onUiVisibilityChange } from '@/bridge/uiLifecycle';
 import { gamepadEnvironmentNotice, LEGACY_HIDHIDE_TARGET_MESSAGE } from '@/bridge/gamepadEnvironmentNotice';
 import type { HidHideSetupSnapshot } from '@/bridge/hidHideSetupPrompt';
 import { normalizeOemKeysSnapshot } from '@/bridge/controllerShortcutRules';
@@ -44,8 +45,10 @@ import { acceptVirtualOutputRuntime, externalControllerPriorityPresentation, vir
 const basePersonaOptions = CONTROLLER_PERSONA_OPTIONS;
 type ControllerPage = 'controller' | 'calibration' | 'feedback';
 const controllerPage = ref<ControllerPage>('controller');
+let personaPresentation = 0;
 const controllerPages = [{id:'controller',title:'控制器',icon:'gamepad'}, {id:'calibration',title:'校对',icon:'calibration-steam'}, {id:'feedback',title:'灯光震动',icon:'volume'}] as const;
 function selectControllerPage(page: ControllerPage): void {
+  if (controllerPage.value !== page) ++personaPresentation;
   controllerPage.value = page;
   void nextTick(() => controllerRoot.value?.closest('.app-content')?.scrollTo({top:0}));
 }
@@ -54,7 +57,7 @@ function backToControllerSection(event: Event): void {
   const focused = document.activeElement as HTMLElement | null;
   if (!controllerRoot.value?.contains(focused) || focused?.closest('.controller-page-tabs')) return;
   event.preventDefault();
-  focusGamepadElement(controllerRoot.value.querySelector<HTMLElement>('[data-controller-section="'+controllerPage.value+'"]'));
+  feedbackOnGamepadReturn(controllerRoot.value.querySelector<HTMLElement>('[data-controller-section="'+controllerPage.value+'"]'), focusGamepadElement);
 }
 onMounted(() => window.addEventListener('ipc:gamepad-back', backToControllerSection));
 onActivated(() => window.addEventListener('ipc:gamepad-back', backToControllerSection));
@@ -81,14 +84,21 @@ let channelStatusMounted = false;
 let channelWasInactive = false;
 let channelPower: SharedPowerLifecycleSnapshot | null = null;
 let channelPowerReady = false;
-let channelRead: AbortController | null = null;
+let channelRead: { controller: AbortController; rechecked: boolean } | null = null;
 let channelReadFailed = false, channelRepairSpent = false;
 const oemUsage = ref<OemInputUsage | null>(null);
 const observedOemKeys = ref<string[]>([]);
 function retireChannelRead(): void {
   const old = channelRead;
   channelRead = null;
-  old?.abort();
+  old?.controller.abort();
+}
+function repairPhysicalChannelRead(): void {
+  if (!channelStatusMounted || !controllerActive || !channelPowerReady || channelRead || !channelReadFailed || channelRepairSpent) return;
+  const scope = sharedPowerOperationKey(channelPower);
+  if (!scope || scope !== sharedPowerOperationKey(getSharedPowerLifecycle())) return;
+  channelRepairSpent = true;
+  void readPhysicalChannelCapabilities();
 }
 // Presentation reads only the existing OEM catalog/source state. No sensor
 // enumeration, remapping, target creation or settings write is added here.
@@ -96,21 +106,30 @@ async function readPhysicalChannelCapabilities(): Promise<void> {
   if (!channelStatusMounted || !controllerActive || !channelPowerReady) return;
   retireChannelRead();
   channelReadFailed = false;
-  const owner = channelRead = new AbortController();
+  const owner = channelRead = { controller: new AbortController(), rechecked: false };
+  const options = { signal: owner.controller.signal, timeoutMs: 3000 };
   const current = () => channelRead === owner && channelStatusMounted && controllerActive && channelPowerReady;
   try {
-    const raw = await invoke<unknown>('oem.keys.status', {}, { signal: owner.signal });
+    const raw = await invoke<unknown>('oem.keys.status', {}, options);
     if (!current()) return;
     const usage = normalizeOemInputUsage(raw);
     oemUsage.value = usage;
-    const state = usage || normalizeOemKeysSnapshot(await invoke<unknown>('oem.keys.get', {}, { signal: owner.signal }));
+    const state = usage || normalizeOemKeysSnapshot(await invoke<unknown>('oem.keys.get', {}, options));
     if (!current()) return;
     if (!state.supported) { physicalBackButtons.value = null; physicalBackButtonsCaptured.value = null; return; }
     const keys = state.keys.filter(key => key.backIndex !== null);
     physicalBackButtons.value = keys.length;
     physicalBackButtonsCaptured.value = keys.filter(key => key.captureImplemented !== false).length;
   } catch { if (current()) { oemUsage.value = null; channelReadFailed = true; } }
-  finally { if (channelRead === owner) channelRead = null; }
+  finally {
+    if (channelRead === owner) {
+      channelRead = null;
+      if (channelReadFailed && !channelRepairSpent) {
+        if (owner.rechecked) repairPhysicalChannelRead();
+        else requestSharedPowerLifecycleReconcile('oem-channel-status-read-failed');
+      }
+    }
+  }
 }
 const externalPriorityRuntime = ref<ExternalPriorityRuntimeState | null>(null);
 type ControllerRuntimeReceipt = {
@@ -119,6 +138,7 @@ type ControllerRuntimeReceipt = {
   output: VirtualOutputRuntimeState | null;
 };
 let pendingControllerRuntime: ControllerRuntimeReceipt | null = null;
+let lastReadyControllerScope: SharedPowerWriteScope | null = null;
 const powerReceiptFloor = (power: SharedPowerLifecycleSnapshot | null) =>
   [power?.generation ?? 0, power?.suspendSerial ?? 0, power?.observedNotificationSequence ?? 0];
 function applyControllerRuntime(receipt: ControllerRuntimeReceipt): void {
@@ -136,14 +156,18 @@ function observeControllerRuntime(wire: unknown, priority: ExternalPriorityRunti
     applyControllerRuntime(receipt);
     return;
   }
-  // The device receipt can precede its public Ready. Retain only a strictly
-  // later scope; a cached receipt from a closed gate cannot grant admission.
+  // The device receipt can overtake the matching Ready publication.
+  // Never reuse a receipt from a scope whose Ready was already withdrawn.
   const floor = powerReceiptFloor(power);
-  if (scope.some((n,i) => n < floor[i]) || scope.every((n,i) => n === floor[i]) ||
+  const atFloor = scope.every((n,i) => n === floor[i]);
+  const awaitingReady = power?.phase === 'resuming' ||
+    (power?.phase === 'ready' && power.known === true && power.notificationPending === true);
+  if (scope.some((n,i) => n < floor[i]) ||
+      (atFloor && (!awaitingReady || lastReadyControllerScope?.every((n,i) => n === scope[i]))) ||
       pendingControllerRuntime?.scope.some((n,i) => n > scope[i])) return;
   const alreadyRequested = pendingControllerRuntime?.scope.every((n,i) => n === scope[i]);
   pendingControllerRuntime = receipt;
-  if (!alreadyRequested) requestSharedPowerLifecycleScopedReadback(scope);
+  if (!atFloor && !alreadyRequested) requestSharedPowerLifecycleScopedReadback(scope);
 }
 const externalControllerPriority = ref(false);
 const externalPriorityBusy = ref(false);
@@ -380,62 +404,67 @@ async function loadTarget(): Promise<void> {
   inputEditor.value = editor;
   applyInputSnapshot(editor.input);
 }
-async function saveFrontendIsolation(requested: boolean): Promise<void> {
-  if (!snapshot.value || frontendIsolationBusy.value || externalPriorityBusy.value || targetBusy.value ||
-      startProtectionLocked.value || profileRemovalBusy.value || profileRemoval.value) return;
-  frontendIsolationError.value = '';
-  frontendIsolationBusy.value = true;
+async function saveControllerOwnership(field: 'frontendIsolationEnabled' | 'externalControllerPriority', requested: boolean, accepted: () => void): Promise<void> {
+  const isolation = field === 'frontendIsolationEnabled';
+  const read = (input: InputSettingsSnapshot) => isolation
+    ? input.ownership?.frontendIsolationEnabled !== false : input.ownership?.externalControllerPriority === true;
+  const baseline = !requested;
+  if (!snapshot.value || read(snapshot.value) !== baseline || frontendIsolationBusy.value || externalPriorityBusy.value ||
+      targetBusy.value || (isolation && startProtectionLocked.value) || profileRemovalBusy.value) return;
+  const row = controllerRoot.value?.querySelector<HTMLElement>(`[data-controller-ownership="${field}"]`);
+  const presentation = personaPresentation;
+  const power = getSharedPowerLifecycle();
+  const powerKey = sharedPowerOperationKey(power);
+  let presentationRetired = false;
+  const current = () => {
+    const live = getSharedPowerLifecycle();
+    return !presentationRetired && isUiVisible() && controllerActive && presentation === personaPresentation && controllerPage.value === 'controller' &&
+      !editorOpen.value && !profileRemoval.value && !!row && isControlAvailable(row) && gamepadTargetInCurrentLayer(row) &&
+      (powerKey ? sharedPowerOperationKey(live) === powerKey && isUiPowerReady(live) : live === power && (!live || isUiPowerReady(live)));
+  };
+  if (!current()) return;
+  const busy = isolation ? frontendIsolationBusy : externalPriorityBusy;
+  const error = isolation ? frontendIsolationError : externalPriorityError;
+  const name = isolation ? '呼出隔离' : '外置优先';
+  const conflict = `${name}设置已被其他操作更新，请重试`;
+  const failed = `${name}保存失败，请重试`;
+  error.value = '';
+  busy.value = true;
+  const stopVisibility = onUiVisibilityChange(state => { if (!state.visible) presentationRetired = true; });
   try {
-    // Keep the same narrow intent when retrying against a newer shared snapshot.
     for (let attempt = 0; attempt < 2; attempt++) {
-      const result = await compareAndSwapInputSettings(snapshot.value.revision, {
-        ownership: { frontendIsolationEnabled: requested },
-      });
-      inputEditor.value = await readGameInputEditor();
-      applyInputSnapshot(inputEditor.value.input);
-      if (result.ok === true || (result.reason === 'revision-conflict' && frontendIsolationEnabled.value === requested)) {
-        if (frontendIsolationEnabled.value !== requested) frontendIsolationError.value = '呼出隔离设置已被其他操作更新，请重试';
+      const result = await compareAndSwapInputSettings(snapshot.value.revision, { ownership: { [field]: requested } },
+        latest => current() && (!isolation || !startProtectionLocked.value) && (!latest || read(latest.input) === baseline));
+      const committed = await readGameInputEditor();
+      if (committed.input.revision >= snapshot.value.revision) {
+        inputEditor.value = committed;
+        applyInputSnapshot(committed.input);
+      }
+      if (!current()) return;
+      const actual = read(snapshot.value);
+      if (result.ok === true) {
+        if (read(result.value) === requested && read(committed.input) === requested && actual === requested) accepted();
+        else error.value = conflict;
         return;
       }
-      if (result.reason === 'revision-conflict' && attempt === 0) continue;
-      frontendIsolationError.value = result.reason === 'revision-conflict'
-        ? '呼出隔离设置已被其他操作更新，请重试' : '呼出隔离保存失败，请重试';
+      if (result.reason === 'revision-conflict' || result.reason === 'cancelled') {
+        if (actual === requested) return; // Another writer already settled the field.
+        if (result.reason === 'revision-conflict' && attempt === 0 && read(result.value) === baseline &&
+            read(committed.input) === baseline && (!isolation || !startProtectionLocked.value)) continue;
+        error.value = conflict;
+      } else error.value = failed;
       return;
     }
   } catch {
-    frontendIsolationError.value = '呼出隔离保存失败，请重试';
-    await loadTarget().catch(() => undefined);
-  } finally { frontendIsolationBusy.value = false; }
-}
-async function saveExternalPriority(): Promise<void> {
-  if (!snapshot.value || externalPriorityBusy.value || frontendIsolationBusy.value || targetBusy.value || profileRemovalBusy.value) return;
-  const requested = !externalControllerPriority.value;
-  externalPriorityError.value = '';
-  externalPriorityBusy.value = true;
-  try {
-    // Retry one revision conflict with the same narrow intent. Never resend a
-    // whole ownership/target snapshot that could erase another writer's fields.
-    for (let attempt = 0; attempt < 2; attempt++) {
-      const result = await compareAndSwapInputSettings(snapshot.value.revision, {
-        ownership: { externalControllerPriority: requested },
-      });
-      inputEditor.value = await readGameInputEditor();
-      applyInputSnapshot(inputEditor.value.input);
-      if (result.ok === true || (result.reason === 'revision-conflict' && externalControllerPriority.value === requested)) {
-        if (externalControllerPriority.value !== requested) externalPriorityError.value = '设置已被其他操作更新，请重试';
-        return;
-      }
-      if (result.reason === 'revision-conflict' && attempt === 0) continue;
-      externalPriorityError.value = result.reason === 'revision-conflict'
-        ? '设置已被其他操作更新，请重试' : '保存失败，请重试';
-      return;
+    if (current()) {
+      error.value = failed;
+      await loadTarget().catch(() => undefined);
     }
-  } catch {
-    externalPriorityError.value = '保存失败，请重试';
-    await loadTarget().catch(() => undefined);
-  } finally { externalPriorityBusy.value = false; }
+  } finally { stopVisibility(); busy.value = false; }
 }
-async function saveTarget(nextEnabled: boolean, nextPersona: ControllerPersona): Promise<void> {   // 批112
+const saveFrontendIsolation = (value: boolean, accepted: () => void) => saveControllerOwnership('frontendIsolationEnabled', value, accepted);
+const saveExternalPriority = (value: boolean, accepted: () => void) => saveControllerOwnership('externalControllerPriority', value, accepted);
+async function saveTarget(nextEnabled: boolean, nextPersona: ControllerPersona, accepted?: () => void): Promise<void> {   // 批112
   refreshTargetWait();
   if (gameLocked.value || !snapshot.value || externalPriorityBusy.value || frontendIsolationBusy.value || profileRemovalBusy.value) return;
   if (targetBusy.value || startProtectionLocked.value) return;
@@ -485,14 +514,22 @@ async function saveTarget(nextEnabled: boolean, nextPersona: ControllerPersona):
     const committedEditor = await readGameInputEditor();
     if (!targetRequestCurrent(epoch)) return;
     inputEditor.value = committedEditor;
+    const matchesSelection = (input: InputSettingsSnapshot) => input.outputTarget?.persona === nextPersona &&
+      (input.outputTarget?.buttonMappingEnabled === true) === nextEnabled;
+    if (!matchesSelection(result.value) || !matchesSelection(committedEditor.input) ||
+        persona.value !== nextPersona || targetEnabled.value !== nextEnabled) {
+      applyInputSnapshot(committedEditor.input);
+      return;
+    }
     // A manual selection wins over a runtime-only shortcut, even if reselecting the saved persona.
     const cleared = await invoke<{ ok?: boolean; reason?: string; startProtection?: VirtualStartProtectionState }>('input.shortcutRuntime.clear', { observeProtection: true });
     if (!targetRequestCurrent(epoch)) return;
     // Both successful and refused ACKs carry the producer's original deadline.
     // This observes admission only; it cannot declare target creation complete.
     if (cleared?.startProtection) acceptStartProtection(cleared.startProtection);
-    if (cleared?.ok === false) return;
+    if (cleared?.ok !== true) return;
     shortcutRuntime.value = null;
+    if (accepted && persona.value === nextPersona && targetEnabled.value === nextEnabled) accepted();
     // S4 常驻（2026-09-15 用户定案）：关闭开关 = 停写不拆（虚拟设备保持
     // 存活、身份不变、物理手柄持续隐藏）；仅切回「本机手柄」才真正拆除解隐。
     // 2026-09-27 用户裁决：状态行整行移除，保存结果不再回显文案。
@@ -504,16 +541,31 @@ async function saveTarget(nextEnabled: boolean, nextPersona: ControllerPersona):
 // 用户裁决（2026-09-16）：删除「启用虚拟手柄」开关——「本机手柄」即关闭态，
 // 由输出控制器按钮直接控制（选中即启用，选回本机手柄即关闭/拆塔解隐）。
 // 原 onTargetEnabled 已随之删除。
-function onPersona(value: string | number): void {
+function onPersona(value: string | number, event: MouseEvent): void {
+  const button = event.currentTarget;
+  if (!snapshot.value || !inputEditor.value || !controllerActive || controllerPage.value !== 'controller' ||
+      editorOpen.value || profileRemoval.value || !(button instanceof HTMLButtonElement) ||
+      !controllerRoot.value?.contains(button) || !isControlAvailable(button) || !gamepadTargetInCurrentLayer(button)) return;
   refreshTargetWait();
   if (gameLocked.value || externalPriorityBusy.value || frontendIsolationBusy.value || profileRemovalBusy.value) return;
   const next = isControllerPersona(value) ? value : 'disabled';   // 批112
   if (targetBusy.value || startProtectionLocked.value) return;
   if (controllerTargetSelectionError(next)) return;
+  const enabled = next !== 'disabled';
+  // Returning from a runtime override changes the visible choice even if the setting already matches.
+  const changed = next !== displayPersona.value || enabled !== displayTargetEnabled.value;
+  const origin = changed ? captureKeyFeedbackPopupActivation(event) : null;
+  const presentation = personaPresentation;
   // 2026-09-30 用户裁决：切到 SteamDeck 虚拟手柄时鼠标交给 Steam，JoyXoff 若在跑
   // 强行关掉（存在才关）；顶部专属菜单里切同一人格时走同一处理。
   if (next === 'steamdeck') void closeJoyxoffIfRunning().catch(() => undefined);
-  void saveTarget(next !== 'disabled', next);
+  void saveTarget(enabled, next, origin ? () => {
+    if (!controllerActive || presentation !== personaPresentation || controllerPage.value !== 'controller' ||
+      editorOpen.value || profileRemoval.value || !controllerRoot.value?.contains(button) ||
+      button.closest('[inert], [hidden], [aria-hidden="true"]') || !gamepadTargetInCurrentLayer(button) ||
+      !button.getClientRects().length || getComputedStyle(button).visibility !== 'visible') return;
+    sendKeyFeedback('DefaultOk', button, origin);
+  } : undefined);
 }
 onMounted(() => {
   channelStatusMounted = true;
@@ -524,6 +576,7 @@ onMounted(() => {
     channelPower = state;
     channelPowerReady = isUiPowerReady(state) && state.scopeReadbackPending !== true;
     const nextRuntimeScope = channelPowerReady ? sharedPowerOperationKey(state) : undefined;
+    if (nextRuntimeScope) lastReadyControllerScope = sharedPowerWriteScope(state);
     if (!nextRuntimeScope || nextRuntimeScope !== sharedPowerOperationKey(previous)) {
       externalPriorityRuntime.value = null;
       virtualOutputRuntime.value = null;
@@ -531,8 +584,9 @@ onMounted(() => {
     if (pendingControllerRuntime) {
       const pending = pendingControllerRuntime;
       const floor = powerReceiptFloor(state);
-      if (pending.scope.some((n,i) => n < floor[i])) pendingControllerRuntime = null;
-      else if (nextRuntimeScope && pending.scope.every((n,i) => n === floor[i])) {
+      const atFloor = pending.scope.every((n,i) => n === floor[i]);
+      if (pending.scope.some((n,i) => n < floor[i]) || (atFloor && state.phase === 'suspended')) pendingControllerRuntime = null;
+      else if (nextRuntimeScope && atFloor) {
         pendingControllerRuntime = null;
         applyControllerRuntime(pending);
       }
@@ -555,7 +609,13 @@ onMounted(() => {
       if (repairChannel) channelRepairSpent = true;
       void readPhysicalChannelCapabilities();
     }
-  }, { observeSuspendSerial: true, observeNotificationSequence: true });
+  }, { observeSuspendSerial: true, observeNotificationSequence: true, onReadyRecheck: state => {
+    if (!channelStatusMounted || !controllerActive || !channelPowerReady || channelRepairSpent) return;
+    const scope = sharedPowerOperationKey(state);
+    if (!scope || scope !== sharedPowerOperationKey(channelPower) || scope !== sharedPowerOperationKey(getSharedPowerLifecycle())) return;
+    if (channelRead) channelRead.rechecked = true;
+    else repairPhysicalChannelRead();
+  } });
   stopPhysicalGyro = on<{ sensorPresent?: boolean; gamepadMotionPlane?: unknown }>('gyro.telemetry', state => {
     if (!controllerActive || !channelPowerReady || !displayTargetEnabled.value) return;
     // Existing virtual telemetry only; native mode never starts a gyro query.
@@ -610,6 +670,7 @@ onMounted(() => {
 onBeforeUnmount(() => {
   channelStatusMounted = false; retireChannelRead(); releaseShortcutRuntime(); stopChannelPower?.(); stopChannelPower = null;
   pendingControllerRuntime = null;
+  lastReadyControllerScope = null;
   stopPhysicalGyro?.();
   setGyroTelemetryInterest(physicalGyroSupported, false);
   stopOemObserved?.();
@@ -623,13 +684,29 @@ onBeforeUnmount(() => {
 onActivated(() => { controllerActive=true; observeShortcutRuntime(); setGyroTelemetryInterest(physicalGyroSupported, true); refreshTargetWait(); void loadTarget().catch(() => undefined); if (channelWasInactive) { channelWasInactive=false; void readPhysicalChannelCapabilities(); } });
 // The controller page is cached by KeepAlive. Do not leave a Teleport-ed
 // modal visible after navigating to another page.
-onDeactivated(() => { controllerActive=false; setGyroTelemetryInterest(physicalGyroSupported, false); channelWasInactive=true; retireChannelRead(); releaseShortcutRuntime(); observedOemKeys.value=[]; physicalGyroSupported.value=null; ++profileRemovalEpoch; editorOpen.value=false; profileRemoval.value=null; });
-function openShortcutEditor(): void {
-  if (editorOpen.value) return;
+onDeactivated(() => { controllerActive=false; ++personaPresentation; setGyroTelemetryInterest(physicalGyroSupported, false); channelWasInactive=true; retireChannelRead(); releaseShortcutRuntime(); observedOemKeys.value=[]; physicalGyroSupported.value=null; ++profileRemovalEpoch; editorOpen.value=false; profileRemoval.value=null; });
+let shortcutEditorOrigin: KeyFeedbackScope | null = null;
+let shortcutEditorEntry: { button: HTMLButtonElement; presentation: number } | null = null;
+function openShortcutEditor(event: MouseEvent): void {
+  const button = event.currentTarget;
+  if (editorOpen.value || !controllerActive || controllerPage.value !== 'controller' || !isUiVisible() ||
+      !(button instanceof HTMLButtonElement) || !controllerRoot.value?.contains(button) ||
+      !isControlAvailable(button) || !gamepadTargetInCurrentLayer(button)) return;
+  shortcutEditorEntry = { button, presentation: personaPresentation };
+  shortcutEditorOrigin = captureKeyFeedbackPopupActivation(event);
   editorOpen.value = true;
 }
-function closeShortcutEditor(): void {
+function closeShortcutEditor(restoreFocus: boolean): void {
+  const entry = shortcutEditorEntry;
+  shortcutEditorEntry = shortcutEditorOrigin = null;
   editorOpen.value = false;
+  if (restoreFocus && entry) void nextTick(() => {
+    if (document.activeElement === document.body && isUiVisible() && controllerActive && !editorOpen.value &&
+        controllerPage.value === 'controller' && personaPresentation === entry.presentation &&
+        controllerRoot.value?.contains(entry.button) && isControlAvailable(entry.button) && gamepadTargetInCurrentLayer(entry.button)) {
+      focusGamepadElement(entry.button);
+    }
+  });
 }
 </script>
 
@@ -637,12 +714,12 @@ function closeShortcutEditor(): void {
   <IntegratedPage :title="controllerTitle" hide-heading>
   <div ref="controllerRoot" class="page controller-page controller-paged" :data-controller-panel="controllerPage" data-gp-scope="controller-page" data-gp-spatial="nearest">
     <header class="console-heading controller-unified-header"><h1 class="controller-page-title"><InlineIcon :name="controllerPage==='calibration'?'calibration-steam':'gamepad'"/><span>{{controllerPage==='controller'?controllerTitle:controllerPage==='calibration'?'校对':'灯光与震动'}}</span></h1><div v-if="controllerPage==='controller'" class="controller-heading-actions">
-        <Toggle :model-value="frontendIsolationEnabled" label="呼出隔离" compact
+        <Toggle :model-value="frontendIsolationEnabled" label="呼出隔离" data-controller-ownership="frontendIsolationEnabled" compact
           title="开启时，YMCC 呼出或最大化会隔离后台手柄输入，界面导航仍可用；关闭时允许手柄输入传递到后台。"
           aria-describedby="frontend-isolation-status"
           :disabled="!snapshot || frontendIsolationBusy || targetBusy || startProtectionLocked || externalPriorityBusy || profileRemovalBusy || !!profileRemoval"
           :commit="saveFrontendIsolation" />
-        <Toggle :model-value="externalControllerPriority" label="外置优先" compact aria-describedby="external-priority-status" :title="externalPriorityDescription" :disabled="!snapshot || externalPriorityBusy || frontendIsolationBusy || targetBusy || profileRemovalBusy" :commit="saveExternalPriority"/>
+        <Toggle :model-value="externalControllerPriority" label="外置优先" data-controller-ownership="externalControllerPriority" compact aria-describedby="external-priority-status" :title="externalPriorityDescription" :disabled="!snapshot || externalPriorityBusy || frontendIsolationBusy || targetBusy || profileRemovalBusy || !!profileRemoval" :commit="saveExternalPriority"/>
       </div><span v-if="controllerPage==='controller' && mouseModeState?.on && mouseModeState.stateKnown && mouseModeState.provider === 'ymcc'" class="controller-mouse-active" role="status"><InlineIcon name="mouse"/>{{mouseModeState.verification === 'process-liveness' ? '鼠标映射待确认' : '模拟鼠标开启'}}</span><span v-if="controllerPage==='feedback'" class="controller-current-persona"><InlineIcon name="gamepad"/>当前设备</span><span id="external-priority-status" class="policy-accessible-status" role="status" aria-live="polite">{{externalPriorityDescription}}</span></header>
     <GameProfileModeBanner v-if="editingGame" class="controller-profile-banner" :game-name="editingGame"><template #actions><button class="controller-profile-exit" data-controller-profile-exit data-gp-pane="controller-editor" :disabled="targetBusy || externalPriorityBusy || frontendIsolationBusy || profileRemovalBusy" @click="requestProfileRemoval">退出专属</button></template></GameProfileModeBanner>
     <p v-if="profileRemovalNote" class="controller-profile-note" role="status">{{profileRemovalNote}}</p>
@@ -683,7 +760,8 @@ function closeShortcutEditor(): void {
             :data-gp-initial-focus="o.value === 'disabled' ? 'true' : undefined"
             :disabled="gameLocked || (targetBusy || startProtectionLocked) || externalPriorityBusy || frontendIsolationBusy || profileRemovalBusy || !snapshot || !!controllerTargetSelectionError(o.value)"
             :title="controllerTargetSelectionError(o.value)"
-            @click="onPersona(o.value)"
+            data-key-feedback-own-cue
+            @click="onPersona(o.value, $event)"
           >{{ o.label }}</button>
         </div>
 <p v-if="startProtectionLocked || targetProtectionNotice" class="field-hint" role="status" aria-live="polite">{{ targetProtectionNotice || '手柄切换处理中，请稍候。' }}</p>
@@ -704,7 +782,7 @@ function closeShortcutEditor(): void {
     <ControllerCalibrationCard v-if="controllerPage==='calibration'" :disabled="targetBusy || startProtectionLocked || profileRemovalBusy" />
     <ControllerFeedbackCapabilitiesCard v-if="controllerPage==='feedback'" />
     </div>
-    <ControllerShortcutEditorView v-if="editorOpen" :persona="displayPersona" @close="closeShortcutEditor" />
+    <ControllerShortcutEditorView v-if="editorOpen" :persona="displayPersona" :feedback-origin="shortcutEditorOrigin" @close="closeShortcutEditor" />
     <GameProfileRemoveDialog v-if="profileRemoval" :game-name="profileRemoval.gameName" :busy="profileRemovalBusy" :error="profileRemovalError" @cancel="cancelProfileRemoval" @confirm="confirmProfileRemoval" />
   </div>
 

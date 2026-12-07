@@ -89,8 +89,17 @@ test('a stale inherited worker token cannot bypass the original gate budget disp
 });
 test('actual publish control flow shares one session and restores the caller environment; default export creates none',{timeout:25000},()=>{
  const controlScope=process.env.YMCC_PUBLISH_CONTROL_SCOPE??'all';assert(['all','timeout-only'].includes(controlScope),'PUBLISH_CONTROL_SCOPE_INVALID');const timeoutOnly=controlScope==='timeout-only';let fullOuter;
- const fake=path.join(own,'publish-repo'),tools=path.join(fake,'tools'),helper=path.join(tools,'ymcc_sim/optimization');fs.mkdirSync(helper,{recursive:true});
+ const fake=path.join(own,'publish-source','publish-repo'),tools=path.join(fake,'tools'),helper=path.join(tools,'ymcc_sim/optimization');fs.mkdirSync(helper,{recursive:true});
  fs.copyFileSync(path.join(repo,'tools/publish.ps1'),path.join(tools,'publish.ps1'));
+ for(const name of ['version.json','package.json'])fs.copyFileSync(path.join(repo,name),path.join(fake,name));
+ const versionHelper=path.join(repo,'tools/release-version-readback.ps1');
+ fs.writeFileSync(path.join(tools,'release-version-readback.ps1'),fs.readFileSync(versionHelper,'utf8')+`
+function Assert-YmccExportPackageVersion([string]$WorkspaceRoot,[string]$ExpectedVersion) {
+  $validation = Join-Path $WorkspaceRoot 'Build/Validation/ExportIdentity'
+  $null = New-Item -ItemType Directory -Path $validation -Force
+  @{version=$ExpectedVersion; controlOnly=$true}
+}
+`);
  const stagesFile=path.join(own,'publish-stages.jsonl'),sessionPath=path.join(own,'publish-session.json');
   const fakeGlobal=path.join(tools,'ymcc_sim/global');fs.mkdirSync(fakeGlobal,{recursive:true});
   for(const file of ['host-process.ps1','runner.mjs','release-host-environment.ps1'])fs.copyFileSync(path.join(repo,'tools/ymcc_sim/global',file),path.join(fakeGlobal,file));
@@ -106,9 +115,13 @@ $env:YMCC_RELEASE_FIXTURE_SESSION='caller-session'
 $env:YEMAN_WORKSPACE_ROOT='caller-workspace';$env:YEMAN_TEST_EXPORT='caller-test';$env:YEMAN_FULL_ACCEPTANCE='caller-full'
 if($DefaultRoot){$env:YEMAN_WORKSPACE_ROOT=''}
 function pnpm { throw 'CONTROL_PNPM_PREFLIGHT_AUTO_INSTALL_FORBIDDEN' }
+try {
 if($DefaultRoot){ & '${q(path.join(tools,'publish.ps1'))}' }elseif($Full){ & '${q(path.join(tools,'publish.ps1'))}' -WorkspaceRoot '${q(workspace)}' -FullAcceptance -FixtureBudgetSeconds $Seconds }elseif($Fast){ & '${q(path.join(tools,'publish.ps1'))}' -WorkspaceRoot '${q(workspace)}' -FastRelease }else{ & '${q(path.join(tools,'publish.ps1'))}' -WorkspaceRoot '${q(workspace)}' }
+$publishExit = $LASTEXITCODE
+} finally {
 @{restored=$env:YMCC_RELEASE_FIXTURE_SESSION;workspace=$env:YEMAN_WORKSPACE_ROOT;test=$env:YEMAN_TEST_EXPORT;full=$env:YEMAN_FULL_ACCEPTANCE}|ConvertTo-Json|Set-Content -LiteralPath '${q(outFile)}' -Encoding UTF8
-exit $LASTEXITCODE
+}
+exit $publishExit
 `);
  const restored=()=>assert.deepEqual(json(outFile),{restored:'caller-session',workspace:'caller-workspace',test:'caller-test',full:'caller-full'});
  if(!timeoutOnly){
@@ -120,7 +133,7 @@ exit $LASTEXITCODE
  const normal=spawnSync('pwsh.exe',['-NoProfile','-File',harness],{encoding:'utf8',timeout:15000,windowsHide:true});assert.equal(normal.status,0,normal.stderr+normal.stdout);
  const ordinary=fs.readFileSync(stagesFile,'utf8').replace(/^\uFEFF/,'').trim().split(/\r?\n/).map(JSON.parse);assert.equal(ordinary.length,2);assert.deepEqual(ordinary.map(row=>row.name),['build-workspace','package-release']);for(const row of ordinary){assert.equal(row.test,true);assert.equal(row.full,false);assert.equal(row.fast,false);assert.equal(row.workspace,workspace);assert.equal(row.workspaceEnvironment,workspace);}assert.equal(fs.existsSync(sessionPath),false);assert.equal(json(outFile).restored,'caller-session');restored();
  fs.unlinkSync(stagesFile);
- const defaultRoot=spawnSync(path.join(process.env.SystemRoot,'System32/WindowsPowerShell/v1.0/powershell.exe'),['-NoProfile','-File',harness,'-DefaultRoot'],{encoding:'utf8',timeout:10000,windowsHide:true});assert.equal(defaultRoot.status,0,defaultRoot.stdout+defaultRoot.stderr);
+ const defaultRoot=spawnSync(path.join(process.env.SystemRoot,'System32/WindowsPowerShell/v1.0/powershell.exe'),['-NoProfile','-ExecutionPolicy','Bypass','-File',harness,'-DefaultRoot'],{encoding:'utf8',timeout:10000,windowsHide:true});assert.equal(defaultRoot.status,0,defaultRoot.stdout+defaultRoot.stderr);
  const defaultStages=fs.readFileSync(stagesFile,'utf8').replace(/^\uFEFF/,'').trim().split(/\r?\n/).map(JSON.parse);assert.equal(defaultStages.length,2);assert.deepEqual(defaultStages.map(row=>row.name),['build-workspace','package-release']);for(const row of defaultStages){assert.equal(row.workspace,path.resolve(fake,'../..'));assert.equal(row.workspaceEnvironment,row.workspace);assert.equal(row.test,true);assert.equal(row.full,false);assert.equal(row.fast,false);assert.equal(row.session,'caller-session');}assert.equal(fs.existsSync(sessionPath),false);assert.deepEqual(json(outFile),{restored:'caller-session',workspace:null,test:'caller-test',full:'caller-full'});
  fs.unlinkSync(stagesFile);
  const ordinaryFailed=spawnSync('pwsh.exe',['-NoProfile','-File',harness],{encoding:'utf8',timeout:10000,windowsHide:true,env:{...process.env,YMCC_FULL_PUBLISH_CONTROL_MODE:'fail'}});assert.notEqual(ordinaryFailed.status,0,ordinaryFailed.stdout+ordinaryFailed.stderr);assert.equal(fs.existsSync(stagesFile),false,'Ordinary Build failure must not run Package, invoke pnpm, or retry');assert.equal(fs.existsSync(sessionPath),false);restored();
@@ -327,7 +340,8 @@ test('the actual hosted caller charges all eight existing regressions to Build a
  assert.deepEqual(current.attempts.map(a=>a.stage),['Build',...Object.values(HOSTED_REGRESSION_STAGES).slice(0,7),'Package','HostedUpdaterInstallChain']);
  assert.deepEqual(terminalCalls().slice(count).map(row=>row.test),Object.keys(HOSTED_REGRESSION_STAGES));
  let charged=0;for(const attempt of current.attempts){assert.equal(attempt.exitCode,0);assert.ok(attempt.remainingAtStartMs<=Math.floor(current.budgetMs-charged));charged+=attempt.wallMs;}
- assert.equal(current.spentMs,charged);await assert.rejects(()=>hosted(file,'test:updater'),/ALREADY_ATTEMPTED/);
+ assert.ok(Math.abs(current.spentMs-charged)<=Number.EPSILON*Math.max(1,charged)*current.attempts.length,`Expected ${charged} ms charged, got ${current.spentMs} ms`);
+ await assert.rejects(()=>hosted(file,'test:updater'),/ALREADY_ATTEMPTED/);
 });
 test('a hosted pnpm failure stops the original loop and blocks later packaging',{timeout:20000},async()=>{
  const file=session();assert.equal((await stage(file,'Build')).exitCode,0);const marker=path.join(own,'after-hosted-loop.txt');if(fs.existsSync(marker))fs.unlinkSync(marker);

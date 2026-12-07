@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -63,7 +64,26 @@ inline bool successfulFloatingDetail(const char* event, const Json& detail) {
     const auto source = detail.find("source");
     if (source == detail.end() || !source->is_string() || *source != "autofloat") return false;
     const std::string_view name(event);
-    if (name == "tdp.failed" || name == "tdp.skipped" || name == "tdp.unverified" || name == "tdp.runtime-identity") return false;
+    if (name == "tdp.failed" || name == "tdp.skipped" || name == "tdp.unverified" ||
+        name == "tdp.runtime-identity" || name == "tdp.operator-marker") return false;
+    if (name == "tdp.accepted" || name == "tdp.msi-result") {
+        // An OEM-adjusted value is not a routine match, even with rc=0.
+        const bool native = name == "tdp.msi-result";
+        const auto outcome = detail.find("outcome");
+        const auto matched = detail.find(native ? "readbackMatched" : "requestMatched");
+        const auto watts = detail.find(native ? "acceptedPL1W" : "acceptedW");
+        if (outcome == detail.end() || *outcome != "applied" ||
+            matched == detail.end() || !matched->is_boolean() || !matched->get<bool>() ||
+            watts == detail.end() || !watts->is_number_integer() || *watts <= 0 || *watts > 255) return false;
+        if (native) {
+            const auto verified = detail.find("acceptedVerified"), provider = detail.find("provider");
+            const auto rc = detail.find("rc"), ok = detail.find("ok");
+            if (verified == detail.end() || !verified->is_boolean() || !verified->get<bool>() ||
+                provider == detail.end() || *provider != "msi-g3e-wmi" ||
+                rc == detail.end() || !rc->is_number_integer() || *rc != 0 ||
+                ok == detail.end() || !ok->is_boolean() || !ok->get<bool>()) return false;
+        }
+    }
     for (const auto* key : {"stale", "ignored", "outcomeUnknown"}) {
         const auto flag = detail.find(key);
         if (flag != detail.end() && (!flag->is_boolean() || flag->get<bool>())) return false;
@@ -73,6 +93,30 @@ inline bool successfulFloatingDetail(const char* event, const Json& detail) {
     const auto rc = detail.find("rc"), ok = detail.find("ok");
     return (rc == detail.end() || (rc->is_number_integer() && *rc == 0)) &&
         (ok == detail.end() || (ok->is_boolean() && ok->get<bool>()));
+}
+inline void compactFloatingTimeOffset(Json& row) {
+    constexpr auto marker = "timeOffsetV1";
+    const auto schema = row.find("schemaVersion"), time = row.find("time"),
+        offset = row.find("utcOffsetMinutes"), full = row.find("timeWithOffset");
+    if (row.contains(marker) || schema == row.end() || !schema->is_number_integer() || *schema != 1 ||
+        time == row.end() || !time->is_string() || full == row.end() || !full->is_string() ||
+        offset == row.end() || !offset->is_number_integer()) return;
+    if (offset->is_number_unsigned() && offset->get<unsigned long long>() > 1439) return;
+    const auto minutes = offset->get<long long>();
+    if (minutes < -1439 || minutes > 1439) return;
+    const auto& base = time->get_ref<const std::string&>();
+    const auto& original = full->get_ref<const std::string&>();
+    constexpr std::string_view layout = "dddd-dd-ddTdd:dd:dd.ddd";
+    if (base.size() != layout.size() || original.size() != base.size() + 6 || !original.starts_with(base)) return;
+    for (size_t i = 0; i < layout.size(); ++i)
+        if (layout[i] == 'd' ? (base[i] < '0' || base[i] > '9') : base[i] != layout[i]) return;
+    const auto absolute = static_cast<int>(minutes < 0 ? -minutes : minutes);
+    char suffix[8]{};
+    if (std::snprintf(suffix, sizeof suffix, "%c%02d:%02d", minutes < 0 ? '-' : '+', absolute / 60, absolute % 60) != 6 ||
+        std::string_view(original).substr(base.size()) != suffix) return;
+    try { row.emplace(marker, 1); }
+    catch (const std::bad_alloc&) { return; }
+    row.erase(full);
 }
 inline bool plainAsciiDiagnostic(std::string_view value) {
     for (unsigned char c : value) if (c >= 0x80) return false;

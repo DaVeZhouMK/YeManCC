@@ -30,6 +30,16 @@ inline constexpr bool sameRecoveryPowerObservation(const SharedPowerV1& a,const 
         a.publicationRevision==b.publicationRevision&&a.observedNotificationSequence==b.observedNotificationSequence&&
         a.phase==b.phase&&a.flags==b.flags&&a.suspendSerial==b.suspendSerial;
 }
+// Call only with a coherent, process-bound RecoveryState snapshot. The live
+// words belong to the same retained mapping and are read outside the snapshot.
+inline bool recoveryCommandPublicationCurrent(const RecoveryPowerProjection& projection,
+        const RecoveryBoundaryTicket& boundary,const volatile LONG64* livePublication) noexcept {
+    if(!livePublication||!boundary.required||projection.size!=sizeof(projection)||projection.version!=1||
+        !powerAdmitted(projection.power))return false;
+    const auto token=recoveryPublicationToken(projection.power.publicationRevision);
+    return token>0&&ReadAcquire64(livePublication)==token&&boundary.current()&&
+        ReadAcquire64(livePublication)==token;
+}
 inline bool freshRecoveryWake(const RecoveryWakeObservation& observation,
         std::uint64_t suspendTick,std::uint64_t now,std::uint64_t maxAge,bool requireSuspend=true,bool requireHardware=true) noexcept {
     const auto& value=observation.projection;

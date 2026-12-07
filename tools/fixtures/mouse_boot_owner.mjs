@@ -29,10 +29,10 @@ export function prepareBootMouseOwner(root, out) {
   for (const anchor of [read, gamebar, write]) assert.equal(ports.split(anchor).length, 2, anchor);
   ports = ports.replace(read, read + 'fixtureProviderRead();').replace(gamebar, gamebar + 'fixtureProviderRead();')
     .replace(write, ' fixtureSubmitted(enabled);\n' + write);
-  const guards = ['ymSettingsBootWriteMatches', 'mouseModeBootOwnerCheck', 'mouseModeRequestExpired', 'mouseModeSaveBootIntent'];
-  const providers = ['selectMouseBackendLocked', 'summonSave', 'mouseModeSelectedBackend', 'mouseModeSteamDeckBlocked', 'mouseModeSteamDeckState',
-    'mouseModeGamebarAbsent', 'desktopMousePhysicalDeck', 'desktopMouseDeckRejection', 'retireLegacyGamebarMouse', 'mouseModeStateLocked', 'mouseModeGetState',
-    'mouseModeSetBackend', 'mouseModeApplyState', 'mousePolicySet', 'mousePolicyGet', 'mousePolicyCycle'];
+  const guards = ['ymSettingsBootWriteMatches', 'mouseModeBootOwnerCheck', 'mouseModeRequestExpired', 'mouseModeAuthorizeBootIntent'];
+  const providers = ['ymccIsRogFamily', 'mouseModeSelectedBackend', 'mouseModeSteamDeckBlocked', 'mouseModeSteamDeckState',
+    'mouseModeGamebarAbsent', 'mouseModeGamebarModelRejection', 'mouseModeStateLocked', 'mouseModeGetState',
+    'mouseModeSetBackend', 'mouseModeApplyState', 'mousePolicySet', 'mousePolicyGet'];
   const fragments = [...guards, ...providers].map(name => extract(main, name));
   const registrations = ['mouseMode.setPolicy', 'mouseMode.setBackend', 'mouseMode.set'].map(name => {
     const start = main.indexOf('    ipc_on("' + name + '",');

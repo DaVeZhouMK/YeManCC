@@ -394,6 +394,78 @@ async function run(name,fn){if(selectedCasePattern&&!selectedCasePattern.test(na
 
 try{
 
+ await run('short default wallpaper preview keeps the full clip without rewriting playback settings',async()=>{
+  const ranges=await page.evaluate(()=>{
+   const range=(duration,settings)=>wallpaperEffectiveRange({duration},settings);
+   return [range(10.6,WALLPAPER_DEFAULT_PLAYBACK),range(16,WALLPAPER_DEFAULT_PLAYBACK),range(16.01,WALLPAPER_DEFAULT_PLAYBACK),range(45,WALLPAPER_DEFAULT_PLAYBACK),range(10.6,{start:8,end:0}),range(10.6,{start:3,end:38}),range(45,{...WALLPAPER_DEFAULT_PLAYBACK,startMode:'from-start'}),range(NaN,WALLPAPER_DEFAULT_PLAYBACK)];
+  });
+  check(JSON.stringify(ranges.map(({start,end})=>[start,end]))===JSON.stringify([[0,10.6],[0,16],[8,16.01],[8,38],[8,10.6],[3,10.6],[0,30],[0,0]]),'short clip fallback changed custom trim, from-start, or the normal default');
+ });
+
+ await run('console video initial and retry can use the saved local title but typed query stays exact',async()=>{
+  const calls=await page.evaluate(async()=>{
+   const game=selectedActionGame,entry={key:'exe-console-title',appId:0,executable:game.primaryExecutable,bindingRevision:7,assets:{}};
+   game.gameMedia=entry;snapshot.gameMedia.entries[entry.key]=entry;
+   $('#identity-steam-id').value='';$('#identity-name').value='Wrong scraped title';
+   const actual=invoke,calls=[];
+   invoke=async(command,args,timeout)=>{
+    if(command!=='mediaSearchConsoleVideos')return actual(command,args,timeout);
+    calls.push(args);
+    if(calls.length===1)throw Error('temporary fixture error');
+    return {appId:0,entry,entryKey:entry.key,bindingRevision:7,searchToken:'local-title-search',candidates:[]};
+   };
+   await searchSharedWallpaperVideos(captureSharedWallpaperWrite());
+   document.querySelector('[data-video-search-retry]').click();
+   for(let i=0;artworkTaskInFlight&&i<50;i++)await new Promise(resolve=>setTimeout(resolve,10));
+   $('#artwork-video-title-query').value='Exact typed title';
+   $('#artwork-video-title-form').dispatchEvent(new Event('submit',{cancelable:true}));
+   return calls.map(({query,useLocalTitleFallback})=>[query,useLocalTitleFallback]);
+  });
+  check(JSON.stringify(calls)===JSON.stringify([['Wrong scraped title',true],['Wrong scraped title',true],['Exact typed title',false]]),'initial or explicit title fallback ownership changed');
+ });
+
+ for(const outcome of ['valid','incomplete','removed','gallery-back','gallery-back-error'])await run('console video download receipt '+outcome,async()=>{
+  const result=await page.evaluate(async outcome=>{
+   const game=selectedActionGame,executable=game.primaryExecutable,key='exe-owned-console';
+   const entry={key,appId:0,executable,bindingRevision:7,wallpaperMode:'dynamic',assets:{},manualSlots:{},deletedSlots:{}};
+   game.gameMedia=entry;
+   snapshot.gameMedia.entries[key]=entry;
+   document.getElementById('identity-steam-id').value='';
+   const actual=invoke;
+   let downloads=0,searches=0,finish,feedback,backHeld;
+   invoke=async(command,args,timeout)=>{
+    if(command==='mediaSearchConsoleVideos'){searches++;return {appId:0,entry,entryKey:key,bindingRevision:7,searchToken:'owned-search',candidates:[{id:'owned-console-video',title:'Owned video',quality:'720p MP4'}]};}
+    if(command==='mediaDownloadConsoleVideo'){
+     downloads++;
+     if(outcome.startsWith('gallery-back'))await new Promise((resolve,reject)=>{finish=()=>outcome.endsWith('error')?reject(Error('fixture transfer failed')):resolve();});
+     if(outcome==='removed')snapshot.gameMedia.entries[key]={...entry,deleted:true,bindingRevision:9};
+     return {...entry,bindingRevision:8,dynamicReady:outcome!=='incomplete',assets:outcome==='incomplete'?{}:{dynamic:{kind:'video',id:'owned-video'}}};
+    }
+    return actual(command,args,timeout);
+   };
+   await searchSharedWallpaperVideos(captureSharedWallpaperWrite());
+   const candidate=document.querySelector('[data-video-candidate]');
+   if(!candidate)throw Error('console candidate not visible');
+   candidate.click();
+   if(finish){
+    document.getElementById('artwork-search-cancel').click();
+    backHeld=sharedWallpaperBusy&&document.getElementById('artwork-search-modal').classList.contains('hidden');
+    await searchSharedWallpaperVideos(captureSharedWallpaperWrite());
+    feedback=sharedWallpaperDownloadFeedback(entry,{},sharedWallpaperDownloadRequests.get(keyFor(game)));
+    finish();
+   }
+   for(let i=0;sharedWallpaperBusy&&i<50;i++)await new Promise(resolve=>setTimeout(resolve,10));
+   return {downloads,searches,backHeld,feedback,terminal:sharedWallpaperDownloadRequests.get(keyFor(game)),hidden:document.getElementById('artwork-search-modal').classList.contains('hidden'),summary:document.getElementById('artwork-search-summary').textContent,entry:snapshot.gameMedia.entries[key]};
+  },outcome);
+  check(result.downloads===1,'console candidate must dispatch one download');
+  if(outcome==='valid')check(result.hidden&&result.entry.assets.dynamic.id==='owned-video','valid console receipt did not settle and close');
+  if(outcome==='incomplete')check(!result.hidden&&result.entry.bindingRevision===7&&result.summary.includes('下载未返回'),'incomplete console receipt reported success');
+  if(outcome==='removed')check(!result.hidden&&result.entry.deleted&&result.summary.includes('请重新搜索'),'console receipt revived a removed record or reported success');
+  if(outcome.startsWith('gallery-back'))check(result.backHeld&&result.hidden&&result.searches===1&&result.feedback?.text==='正在下载动态壁纸…','return did not retain transfer progress or allowed search to supersede it');
+  if(outcome==='gallery-back')check(result.entry.assets.dynamic?.id==='owned-video'&&!result.terminal,'background console receipt did not settle');
+  if(outcome==='gallery-back-error')check(!result.entry.assets.dynamic&&result.terminal?.error==='fixture transfer failed','background failure did not stay with the original card');
+ });
+
  async function beginDraftVideoProbe(id='620'){
   await page.evaluate(id=>{
    const actual=invoke,state=__LIBRARY_H5_FIXTURE__.snapshot;
@@ -1734,6 +1806,49 @@ try{
   check(r.ok&&r.entry.playback.start===5&&r.entry.bindingRevision===r.native.bindingRevision+4&&native.playback.start===5&&!r.pending&&!r.busy,'late receipt left queued playback on a stale revision');
   check(r.requests.length===1&&r.calls.filter(x=>x.command==='mediaEdit'&&x.args.action==='playback').length===1,'queued playback was duplicated while rebasing the receipt');
  });
+ await run('queued playback cannot rebase over an external playback change',async()=>{
+  await beginWallpaperWriteFenceProbe();
+  await page.evaluate(()=>{
+   const p=wallpaperWriteFenceProbe;reverseChoose(5);
+   const fresh={...p.native,bindingRevision:p.native.bindingRevision+3,wallpaperMode:'dynamic',playback:{start:20,end:80,fit:'contain',startMode:'from-start'}};
+   __LIBRARY_H5_FIXTURE__.snapshot.gameMedia.entries[p.base.key]=structuredClone(fresh);
+   const next=structuredClone(snapshot);next.gameMedia.entries[p.base.key]=fresh;applyLibrarySnapshot(next,{deferRender:true});p.finish();
+  });
+  const r=await wallpaperWriteFenceResult();const stored=await page.evaluate(()=>__LIBRARY_H5_FIXTURE__.snapshot.gameMedia.entries['steam-570']);
+  progressMetrics.push({case:'queued-playback-external-conflict',r,stored});
+  check(r.ok&&!r.pending&&!r.busy&&r.calls.filter(x=>x.args.action==='playback').length===0,'conflicting queued value was submitted against the external revision');
+  check(r.entry.playback.start===20&&stored.playback.start===20&&stored.playback.fit==='contain'&&stored.playback.startMode==='from-start','external playback values were not preserved');
+ });
+ await run('playback receipt must echo exact values and the next revision',async()=>{
+  const rows=[];
+  for(const mismatch of ['values','revision','same revision already different']){
+   if(rows.length)await reset();await beginWallpaperModeReceiptProbe('playback');
+   await page.evaluate(mismatch=>{
+    const p=wallpaperModeReceiptProbe,realInvoke=invoke;
+    invoke=async(command,args={},timeout=0)=>{
+     if(command!=='mediaEdit'||args.action!=='playback')return realInvoke(command,args,timeout);
+     p.requests.push({args:structuredClone(args)});
+     const changed={...p.base,bindingRevision:p.base.bindingRevision+1,playback:{start:args.start,end:args.end,fit:args.fit}};
+     if(mismatch==='values')return {...changed,playback:{...changed.playback,end:90}};
+     if(mismatch==='revision')return {...changed,bindingRevision:p.base.bindingRevision};
+     snapshot.gameMedia.entries[p.base.key]={...changed,playback:{...changed.playback,start:20}};return changed;
+    };
+    p.result=updateSharedWallpaper('playback',{start:5,end:35,fit:'cover'});
+   },mismatch);
+   const row=await page.evaluate(async()=>{const p=wallpaperModeReceiptProbe;return {ok:await p.result,requests:p.requests.length,next:snapshot.gameMedia.entries[p.base.key].playback};});
+   rows.push({mismatch,...row});
+  }
+  progressMetrics.push({case:'playback-receipt-exact',rows});
+  check(rows.every(row=>!row.ok&&row.requests===1&&row.next.start===(row.mismatch==='same revision already different'?20:8)),'a mismatched playback receipt confirmed or overwrote the current values');
+ });
+ await run('rejected playback does not replay its dependent queued draft',async()=>{
+  await beginWallpaperModeReceiptProbe('playback');
+  await page.evaluate(()=>{reverseChoose(15);reverseChoose(5);wallpaperModeReceiptProbe.requests[0].reject(Error('media-edit-conflict'));});
+  await page.waitForFunction(()=>!sharedWallpaperBusy||wallpaperModeReceiptProbe.requests.length>1);
+  const r=await wallpaperModeReceiptResult();
+  progressMetrics.push({case:'playback-dependency-rejected',r});
+  check(!r.busy&&!r.pending&&r.requests.length===1&&r.entry.playback.start===8,'a selection based on the rejected playback was replayed');
+ });
  await run('first wallpaper edit can register a new entry before settling its receipt',async()=>{
   const r=await page.evaluate(async()=>{const key='steam-570';delete snapshot.gameMedia.entries[key];selectedActionGame.gameMedia=null;const ok=await updateSharedWallpaper('mode',{mode:'static'});return {ok,entry:snapshot.gameMedia.entries[key],selected:selectedActionGame.gameMedia,busy:sharedWallpaperBusy,creates:reverseIO.calls.filter(x=>x.command==='mediaCreate').length,writes:reverseIO.calls.filter(x=>x.command==='mediaEdit').length};});progressMetrics.push({case:'write-first-registration',r});
   check(r.ok&&r.entry.key==='steam-570'&&r.entry.wallpaperMode==='static'&&r.selected.key===r.entry.key&&r.creates===1&&r.writes===1&&!r.busy,'receipt guard prevented a legitimate first media registration');
@@ -2739,6 +2854,34 @@ try{
 
   check(result.original===result.after,'unchanged editor turned its suggested name or verified AppID into a manual override');
 
+ });
+
+ await run('empty Steam ID clear stays in the current draft until explicit save',async()=>{
+  const result=await page.evaluate(async()=>{
+   const game=structuredClone(editDraft.game),exe=normalizedUiPath(game.primaryExecutable),root=snapshot.dataRoot;
+   game.steam={};game.override={};closeEdit();openEdit(game);
+   const originalId=draftSteamId(),clear=$('#identity-steam-id-clear'),actual=invoke,calls=[];
+   invoke=async(command,args)=>{
+    if(!['saveEditor','clearManualSteamId','librarySelectionFeedback'].includes(command))return actual(command,args);
+    calls.push({command,args:structuredClone(args)});
+    if(calls.length===1)throw Error('fixture save rejection');
+    const next=structuredClone(snapshot);next.manualOverrides||={};next.manualOverrides.items||={};
+    next.manualOverrides.items[exe]={idCleared:true};return next;
+   };
+   clear.click();
+   const before={writes:calls.length,cleared:editDraft.game.override.idCleared,blank:!draftSteamId()};
+   snapshot.dataRoot='G:/Fixture/OtherClearRoot';
+   const wrongRoot=await persistEditDraft(),wrongRootWrites=calls.length;
+   snapshot.dataRoot=root;
+   const first=await persistEditDraft(),kept=editDraft.game.override.idCleared===true&&steamIdClearPending;
+   const retry=await persistEditDraft(),resaved=await persistEditDraft();
+   return {originalId,before,wrongRoot,wrongRootWrites,first,kept,retry,resaved,calls,exe,stored:snapshot.manualOverrides?.items?.[exe]};
+  });
+  check(!result.originalId&&result.before.cleared&&result.before.blank&&!result.before.writes,'First explicit clear did not stage an empty-ID tombstone');
+  check(!result.wrongRoot&&!result.wrongRootWrites&&!result.first&&result.kept,'Wrong root or refused save accepted the draft tombstone');
+  check(result.retry&&result.resaved&&result.stored?.idCleared===true&&result.calls.length===2&&result.calls.every(call=>
+    call.command==='saveEditor'&&call.args.operations.length===1&&call.args.operations[0].command==='clearManualSteamId'&&
+    normalizedForTest(call.args.operations[0].arguments.executable)===result.exe),'Explicit save did not own exactly one clear, or resave repeated it');
  });
 
  await run('explicitly accepting the displayed name remains a manual edit',async()=>{

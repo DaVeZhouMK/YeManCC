@@ -6,7 +6,7 @@ export const STALE_REVISION_FAULT=Object.freeze({
 });
 export const NATIVE_REVISION_FAULT=Object.freeze({
  id:'native-inbox-revision-guard-removed',source:'native/game_feedback_receipt.h',
- before:'sample.revision<=lastRevision_',after:'false /* private native source fault: accept stale revision */',
+ before:'sample.revision>lastRevision_',after:'true /* private native source fault: accept stale revision */',
  expectedAssertion:'actual-Inbox-rejects-replayed-revision-over-pipe'
 });
 function once(text,before,after){if(text.split(before).length!==2)throw Error('PRIVATE_SOURCE_FAULT_ANCHOR_DRIFT:'+before);return text.replace(before,after);}

@@ -35,9 +35,8 @@ struct ApplyResult {
     Snapshot state;
 };
 
-// Store only this scheme's setting. Policy-aware PowerWrite* may reject 1260
-// before touching the plan. A GPO can still control sign-in independently of
-// these saved indices; it is never edited or overridden here.
+// Both write paths target only this scheme's setting. The documented power
+// API can have different access permissions from direct registry editing.
 inline constexpr wchar_t SchemeKey[] =
     L"SYSTEM\\CurrentControlSet\\Control\\Power\\User\\PowerSchemes\\"
     L"1cb8b882-a900-4b9f-9bac-99d151e64441";
@@ -53,6 +52,17 @@ struct RegistryKey {
 // Bound each explicit native setting request through the adapter as well as
 // the outer transaction. Key cleanup remains unconditional after cancellation.
 inline void requireCurrent(const std::function<bool()>& current);
+template<class RegistryWrite, class PowerWrite>
+DWORD writePlanIndex(RegistryWrite registryWrite, PowerWrite powerWrite,
+                     const std::function<bool()>& current = {}) {
+    requireCurrent(current);
+    const DWORD error = registryWrite();
+    requireCurrent(current);
+    if (error != ERROR_ACCESS_DENIED) return error;
+    const DWORD fallback = powerWrite();
+    requireCurrent(current);
+    return fallback;
+}
 struct WindowsPowerApi {
     std::function<bool()> current_;
     explicit WindowsPowerApi(const std::function<bool()>& current = {}) : current_(current) {}
@@ -83,8 +93,14 @@ struct WindowsPowerApi {
         return inherited;
     }
     DWORD write(bool ac, DWORD value) {
-        requireCurrent(current_);
         if (value > 1) return ERROR_INVALID_DATA;
+        return writePlanIndex([&] { return writeRegistryIndex(ac, value); }, [&] {
+            return ac ? PowerWriteACValueIndex(nullptr, &Scheme, &Subgroup, &Setting, value)
+                      : PowerWriteDCValueIndex(nullptr, &Scheme, &Subgroup, &Setting, value);
+        }, current_);
+    }
+private:
+    DWORD writeRegistryIndex(bool ac, DWORD value) {
         RegistryKey scheme, setting;
         LONG error = RegOpenKeyExW(HKEY_LOCAL_MACHINE, SchemeKey, 0, KEY_READ, &scheme.value);
         requireCurrent(current_);
@@ -110,6 +126,7 @@ struct WindowsPowerApi {
         requireCurrent(current_);
         return written;
     }
+public:
     DWORD activeIsYeman(bool& yeman) {
         requireCurrent(current_);
         GUID* active = nullptr;
@@ -132,14 +149,14 @@ inline void requireCurrent(const std::function<bool()>& current) {
     if (current && !current()) throw std::runtime_error("BOOT_WAKE_PASSWORD_REQUEST_EXPIRED");
 }
 template<class Api>
-Snapshot read(Api& api, const std::function<bool()>& current = {}) {
+Snapshot read(Api& api, const std::function<bool()>& current = {}, DWORD maximum = 1) {
     Snapshot state;
     const auto readIndex = [&](bool ac, DWORD& value) {
         requireCurrent(current);const auto error=api.read(ac,value);requireCurrent(current);return error;
     };
     if ((state.error = readIndex(true, state.ac)) != ERROR_SUCCESS) return state;
     if ((state.error = readIndex(false, state.dc)) != ERROR_SUCCESS) return state;
-    if (state.ac > 1 || state.dc > 1) { state.error = ERROR_INVALID_DATA; return state; }
+    if (state.ac > maximum || state.dc > maximum) { state.error = ERROR_INVALID_DATA; return state; }
     state.known = true;
     return state;
 }
@@ -148,12 +165,13 @@ Snapshot read(Api& api, const std::function<bool()>& current = {}) {
 // once only when it is already active; another selected scheme is never replaced.
 // Reactivation is a separate receipt, not a reason to undo confirmed saved values.
 template<class Api>
-ApplyResult apply(Api& api, bool enabled, const std::function<bool()>& current = {}) {
+ApplyResult applyIndex(Api& api, DWORD desired, DWORD maximum, bool reapplyUnchanged,
+                       const std::function<bool()>& current = {}) {
     ApplyResult result;
-    const Snapshot before = read(api,current);
+    if (desired > maximum) { result.error = ERROR_INVALID_DATA; return result; }
+    const Snapshot before = read(api,current,maximum);
     result.state = before;
     if (!before.known) { result.error = before.error; return result; }
-    const DWORD desired = enabled ? 1 : 0;
     const auto writeIndex = [&](bool ac, DWORD value) {
         requireCurrent(current);const auto error=api.write(ac,value);requireCurrent(current);return error;
     };
@@ -161,13 +179,13 @@ ApplyResult apply(Api& api, bool enabled, const std::function<bool()>& current =
     auto fail = [&](DWORD error, const char* stage) {
         result.error = error;
         result.stage = stage;
-        result.state = read(api,current);
+        result.state = read(api,current,maximum);
         // A rejected first write normally changes nothing. Do not issue two
         // more denied writes and misreport that as a failed rollback.
         if (result.state.known && result.state.ac == before.ac && result.state.dc == before.dc) return result;
         const DWORD restoreAC = writeIndex(true, before.ac);
         const DWORD restoreDC = writeIndex(false, before.dc);
-        result.state = read(api,current);
+        result.state = read(api,current,maximum);
         result.rollbackOk = restoreAC == ERROR_SUCCESS && restoreDC == ERROR_SUCCESS && result.state.known &&
             result.state.ac == before.ac && result.state.dc == before.dc;
         return result;
@@ -179,13 +197,13 @@ ApplyResult apply(Api& api, bool enabled, const std::function<bool()>& current =
         result.changed = true;
         error = writeIndex(false, desired);
         if (error != ERROR_SUCCESS) return fail(error, "write-dc");
-        const auto stored = read(api,current);
+        const auto stored = read(api,current,maximum);
         if (!stored.known || stored.ac != desired || stored.dc != desired)
             return fail(stored.error ? stored.error : ERROR_INVALID_DATA, "readback");
     }
     bool active = false;
     requireCurrent(current);
-    result.reactivationError = api.activeIsYeman(active);
+    if (result.changed || reapplyUnchanged) result.reactivationError = api.activeIsYeman(active);
     requireCurrent(current);
     if (result.reactivationError == ERROR_SUCCESS && active) {
         requireCurrent(current);
@@ -193,12 +211,16 @@ ApplyResult apply(Api& api, bool enabled, const std::function<bool()>& current =
         requireCurrent(current);
         result.reactivated = result.reactivationError == ERROR_SUCCESS;
     }
-    const auto state = read(api,current);
+    const auto state = result.changed || reapplyUnchanged ? read(api,current,maximum) : before;
     if (!state.known || state.ac != desired || state.dc != desired)
         return fail(state.error ? state.error : ERROR_INVALID_DATA, "final-readback");
-    result.ok = true; // Confirms saved AC/DC, not effective Windows sign-in policy.
+    result.ok = true; // Confirms saved AC/DC; reactivation has its own receipt.
     result.stage = result.changed ? "complete" : "unchanged";
     result.state = state;
     return result;
+}
+template<class Api>
+ApplyResult apply(Api& api, bool enabled, const std::function<bool()>& current = {}) {
+    return applyIndex(api, enabled ? 1 : 0, 1, true, current);
 }
 } // namespace ymcc::sleep_wake_password

@@ -3,14 +3,33 @@ import fs from 'node:fs';import path from 'node:path';import {fileURLToPath} fro
 const entryStarted=Date.now();
 const repo=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..'),args=process.argv.slice(2);
 let prepareOnly=false,selectedCase=null;
-if(args.length<2||args[0]!=='--out'||!args[1]||args[1].startsWith('--'))throw Error('Usage --out isolated-evidence-directory [--case x2mini-owner] [--prepare-only]');
-for(let i=2;i<args.length;i++){
+const ephemeral=args[0]==='--ephemeral';
+if(!ephemeral&&(args.length<2||args[0]!=='--out'||!args[1]||args[1].startsWith('--')))throw Error('Usage --out isolated-evidence-directory [--case selector] [--prepare-only], or --ephemeral --case selector');
+for(let i=ephemeral?1:2;i<args.length;i++){
  if(args[i]==='--prepare-only'&&!prepareOnly)prepareOnly=true;
  else if(args[i]==='--case'&&selectedCase===null){selectedCase=args[++i];if(!['x2mini-owner','apex-discovery','aya-lifecycle','selector'].includes(selectedCase))throw Error('Unknown or empty --case');}
  else throw Error('Unknown, repeated or unsupported native lighting selection');
 }
 const sourceFile=path.resolve(process.env.YMCC_LIGHTING_MAIN_SOURCE||path.join(repo,'native/main.cpp'));
-const out=path.resolve(args[1]);if(selectedCase&&fs.existsSync(path.join(out,'selection.json')))throw Error('Existing directed attempt/evidence must not be overwritten');fs.mkdirSync(out,{recursive:true});const mainBytes=fs.readFileSync(sourceFile),main=mainBytes.toString('utf8').replace(/\r\n/g,'\n');
+if(ephemeral&&(selectedCase!=='selector'||prepareOnly))throw Error('--ephemeral requires --case selector without --prepare-only');
+let out;
+if(ephemeral){
+ const workspace=path.resolve(repo,'../../..'),temp=path.join(workspace,'Temp');
+ if(fs.realpathSync.native(temp).toLowerCase()!==temp.toLowerCase())throw Error('Scratch root redirects outside its workspace path');
+ out=fs.mkdtempSync(path.join(temp,'lighting-selector-'));
+ for(const key of ['TMP','TEMP','TMPDIR'])process.env[key]=out;
+ console.error('Scratch: '+out);
+}else{
+ out=path.resolve(args[1]);if(selectedCase&&fs.existsSync(path.join(out,'selection.json')))throw Error('Existing directed attempt/evidence must not be overwritten');fs.mkdirSync(out,{recursive:true});
+}
+const mainBytes=fs.readFileSync(sourceFile),main=mainBytes.toString('utf8').replace(/\r\n/g,'\n');
+function recycleSelectorScratch(){
+ if(fs.realpathSync.native(out).toLowerCase()!==out.toLowerCase())throw Error('Scratch directory redirected');
+ const files=fs.readdirSync(out).map(name=>{const full=path.join(out,name),stat=fs.lstatSync(full);if(!stat.isFile())throw Error('Unexpected scratch entry: '+name);return {full,bytes:stat.size};});
+ for(const file of files)fs.unlinkSync(file.full);
+ fs.rmdirSync(out);
+ return {files:files.length,bytes:files.reduce((total,file)=>total+file.bytes,0)};
+}
 const sha=p=>createHash('sha256').update(fs.readFileSync(p)).digest('hex'),sourceHash=createHash('sha256').update(mainBytes).digest('hex');
 const extractedFunctions=new Map(),includedSources=new Map();
 const compilerInputs=new Map(),dependencyReports=new Set();
@@ -116,7 +135,7 @@ struct Snapshot {Phase phase;std::uint64_t generation;bool writePending;Model re
 class WindowsTransport {
 public: Snapshot state{Phase::Live,7,true};bool has=true;bool clearPending=true;int pendingTicks=0;std::wstring path=L"path";int ticks=0;std::function<void(int)> afterTick;
 Snapshot snapshot()const{observeOwnerGetter();return state;}bool hasDevice()const{observeOwnerGetter();return has;}const std::wstring& devicePath()const{observeOwnerGetter();return path;}
-void tick(std::uint64_t,bool(*)(),bool(*)(const std::wstring&)){++ticks;if(afterTick)afterTick(ticks);if(clearPending)state.writePending=false;else if(pendingTicks>0&&--pendingTicks==0)state.writePending=false;}
+template<class Capture> void tick(std::uint64_t,bool(*)(),bool(*)(const std::wstring&),Capture){++ticks;if(afterTick)afterTick(ticks);if(clearPending)state.writePending=false;else if(pendingTicks>0&&--pendingTicks==0)state.writePending=false;}
 };}}
 static std::atomic<std::uint64_t> fakeNow{0};static std::uint64_t GetTickCount64(){return ++fakeNow;}
 static void Sleep(int ms){std::this_thread::sleep_for(std::chrono::milliseconds(ms>0?ms:1));}
@@ -147,6 +166,18 @@ static std::mutex g_legacyLightSetterDebtMx;static HANDLE g_legacyLightSetterRet
 static bool fakeRetiredSignaled=false;static int WaitForSingleObject(HANDLE,DWORD){return fakeRetiredSignaled?0:258;}
 static bool oxp3OwnerDenyWrite(){return false;}static bool oxp3OwnerDenyBind(const std::wstring&){return false;}
 `;
+const powerPort=String.raw`
+static std::uint64_t publicationRevision=1;
+struct PowerWriteAdmissionRejected {};
+class PowerPolicyWriteScope {
+    std::uint64_t revision;
+public:
+    explicit PowerPolicyWriteScope(const json& args):revision(args.value("powerPublicationRevision", 0ULL)) {
+        if(!args.contains("powerScope")||!publicationCurrent())throw PowerWriteAdmissionRejected{};
+    }
+    bool publicationCurrent() const noexcept {return revision==publicationRevision;}
+};
+`;
 let cpp=String.raw`#include <algorithm>
 #include <map>
 #include <deque>
@@ -160,11 +191,13 @@ let cpp=String.raw`#include <algorithm>
 #include <iostream>
 #include <chrono>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
 #include "json.hpp"
 using json=nlohmann::json;using BYTE=unsigned char;using DWORD=std::uint32_t;using ULONG=std::uint32_t;using HANDLE=std::intptr_t;using ULONGLONG=std::uint64_t;
+`+powerPort+String.raw`
 constexpr HANDLE INVALID_HANDLE_VALUE=-1;constexpr int FALSE=0;constexpr int TRUE=1;constexpr int WAIT_OBJECT_0=0;
 enum class YmccFamily {Unknown,OneXPlayer,MsiClaw,AsusRogAllyX,AsusRogAlly,AsusRogAllyClassic,AsusRogAllyXClassic,Ayanero};
 struct {std::string deviceClass;YmccFamily family=YmccFamily::Unknown;}g_machineIdentity;
@@ -172,20 +205,23 @@ struct {HANDLE auraControl=-1;ULONG auraFeatureLen=64;}g_rog;
 static std::mutex g_rogAuraMx;static constexpr BYTE kRogAuraReportId=0x5d;
 static std::vector<std::vector<BYTE>> rogPackets,rogFeatures,msiPackets;static std::vector<json> logs;
 static bool powerAllowed=true,writeOk=true,shortWrite=false,openOk=true;static int helperCalls=0,msiOpens=0,msiCloses=0,retiredCloses=0;
-static bool WriteFile(HANDLE,const void*data,DWORD size,DWORD*written,void*){const auto*p=static_cast<const BYTE*>(data);rogPackets.emplace_back(p,p+size);*written=writeOk?(shortWrite?size/2:size):0;return writeOk;}
+static bool replacePublicationOnPacket=false;
+static bool WriteFile(HANDLE,const void*data,DWORD size,DWORD*written,void*){const auto*p=static_cast<const BYTE*>(data);rogPackets.emplace_back(p,p+size);if(replacePublicationOnPacket)++publicationRevision;*written=writeOk?(shortWrite?size/2:size):0;return writeOk;}
 static bool HidD_SetFeature(HANDLE,void*data,ULONG size){const auto*p=static_cast<BYTE*>(data);rogFeatures.emplace_back(p,p+size);return writeOk&&!shortWrite;}
 struct MsiClawHidDiag {bool deviceFound=false;int devicesScanned=0,vendorMatches=0,openFailures=0;DWORD lastError=0;ULONG firmware=0x230;};
 struct MsiClawWriteResult {bool ok=false;DWORD written=0,lastError=0;};
 static HANDLE msiClawOpenCommandHid(MsiClawHidDiag& d){++msiOpens;d.deviceFound=true;return openOk?55:INVALID_HANDLE_VALUE;}
-static MsiClawWriteResult msiClawWriteFrame(HANDLE,const BYTE*data,DWORD size){msiPackets.emplace_back(data,data+size);return {writeOk&&!shortWrite,writeOk?(shortWrite?size/2:size):0,writeOk?0u:5u};}
+static MsiClawWriteResult msiClawWriteFrame(HANDLE,const BYTE*data,DWORD size){msiPackets.emplace_back(data,data+size);if(replacePublicationOnPacket)++publicationRevision;return {writeOk&&!shortWrite,writeOk?(shortWrite?size/2:size):0,writeOk?0u:5u};}
 static void CloseHandle(HANDLE handle){if(handle==88)++retiredCloses;if(handle==55){++msiCloses;return;}if(handle!=77&&handle!=88)throw std::runtime_error("unexpected close");}
 static void appendNativeLifecycleLog(const char*name,const json& row){logs.push_back({{"event",name},{"body",row}});}
 static const char* ymccFamilyName(YmccFamily family){return family==YmccFamily::Ayanero?"ayanero":"memory-identity";}
 static bool hardwareWriteAllowed(){return powerAllowed;}
 static std::function<void()> ayaHelperBeforeWrite;
 static json ayaLastHelper;
-static json ymccLightSetterApply(bool enabled,const std::string& mode,BYTE r,BYTE g,BYTE b,BYTE r2,BYTE g2,BYTE b2,int speed,int brightness,const std::string& preset,bool restoreOem=false){if(ayaHelperBeforeWrite)ayaHelperBeforeWrite();++helperCalls;ayaLastHelper={{"enabled",enabled},{"mode",mode},{"red",r},{"brightness",brightness},{"restoreOem",restoreOem}};return {{"ok",true},{"backend","hc-light-setter"},{"effectApplied",!restoreOem},{"brightnessApplied",!restoreOem},{"ownershipRequestCompleted",restoreOem}};}
-`+include('native/oem_lighting_operations.h')+include('native/oxp3_lighting_owner.h')+include('native/onex_x2_protocol.h')+ownerFakes+[
+static json ymccLightSetterApply(bool enabled,const std::string& mode,BYTE r,BYTE g,BYTE b,BYTE r2,BYTE g2,BYTE b2,int speed,int brightness,const std::string& preset,bool restoreOem=false,const PowerPolicyWriteScope* power=nullptr){if(ayaHelperBeforeWrite)ayaHelperBeforeWrite();if(power&&!power->publicationCurrent())return {{"ok",false},{"reason","power-transition"}};++helperCalls;ayaLastHelper={{"enabled",enabled},{"mode",mode},{"red",r},{"brightness",brightness},{"restoreOem",restoreOem}};return {{"ok",true},{"backend","hc-light-setter"},{"effectApplied",!restoreOem},{"brightnessApplied",!restoreOem},{"ownershipRequestCompleted",restoreOem}};}
+`+include('native/oem_lighting_operations.h')+include('native/oxp3_lighting_owner.h')+include('native/onex_x2_protocol.h')+include('native/sleep_power_state.h')+String.raw`
+static bool captureSharedPowerLifecycle(ymcc::sleeppower::SharedPowerV1&) noexcept;
+`+ownerFakes+[
  'static bool legacyLightSetterDebtClass(', 'static bool legacyLightSetterReapReturned()', 'static bool legacyLightSetterHasDebt()',
  'static bool onexX2OwnerWriteAllowed()','static bool onexX2OwnerBindAllowed('
 ].map(signature=>{const code=block(signature);return signature.startsWith('static bool legacyLightSetter')?code.replaceAll('nullptr','0'):code;}).join('\n')+'\n'+
@@ -324,6 +360,15 @@ reset();writeOk=false;auto failed=execute({{"mode","solid"}});check(failed.at("o
 reset();shortWrite=true;check(execute({{"mode","solid"}}).at("ok")==false,cls+":short-write-not-success");
 reset();auto off=execute({{"enabled",false}});check(off.at("ok")==true,cls+":off-consumed");if(ymcc::lighting::usesRogAura(cls))check(rogFeatures[0][4]==0&&rogPackets[0][4]==0,cls+":off-black-and-zero-brightness");else check(msiPackets[0][13]==0&&msiPackets[0][14]==0,cls+":off-black-and-zero-brightness");
 reset();auto ambient=execute({{"mode","ambilight"},{"color","#123456"},{"color2","#abcdef"}});check(ambient.at("ok")==true,cls+":ambilight-consumed");if(ymcc::lighting::usesRogAura(cls))check(rogPackets.size()==4&&rogPackets[0][2]==1&&rogPackets[3][2]==4,cls+":actual-four-zone-packets");else check(msiPackets[0][14]==0xab&&msiPackets[0][26]==0x12,cls+":actual-dual-color-zones");
+reset();json card={{"requestSource","feedback-card"},{"mode","solid"}};
+check(execute(card).at("reason")=="power-transition"&&quiet(),cls+":card-missing-ticket-zero-io");
+card["powerScope"]=json::array({7,9,1});card["powerPublicationRevision"]=publicationRevision-1;
+check(execute(card).at("reason")=="power-transition"&&quiet(),cls+":card-old-ticket-zero-io");
+card["powerPublicationRevision"]=publicationRevision;replacePublicationOnPacket=true;
+auto superseded=execute(card);replacePublicationOnPacket=false;
+check(superseded.at("ok")==false&&rogPackets.size()+msiPackets.size()==1&&rogFeatures.empty()&&helperCalls==0&&msiOpens==msiCloses,cls+":card-no-follow-on-after-publication-change");
+reset();card["powerPublicationRevision"]=publicationRevision;
+check(execute(card).at("ok")==true&&(ymcc::lighting::usesRogAura(cls)?rogPackets.size()==3&&rogFeatures.size()==1:msiPackets.size()==4&&msiCloses==1),cls+":card-current-ticket-completes");
 }
 reset();g_machineIdentity.deviceClass="Unreviewed.Vendor.ROGAlly";g_machineIdentity.family=YmccFamily::AsusRogAlly;g_rog.auraControl=17;check(execute({{"mode","solid"}}).at("ok")==false&&quiet(),"unregistered-model-with-cached-Aura-zero-io");
 }catch(const std::exception&e){failures.push_back(e.what());}
@@ -364,7 +409,7 @@ static DWORD GetLastError(){return 5;}
 const legacyHelper=block('static json ymccLightSetterApply('),legacyAdmissionStart=legacyHelper.indexOf('    const bool legacyReturnDebtRoute = '),legacyAdmissionEnd=legacyHelper.indexOf('    const bool independentCore = ',legacyAdmissionStart);
 if(legacyAdmissionStart<0||legacyAdmissionEnd<legacyAdmissionStart)throw Error('Legacy lighting actual admission boundary absent');
 const legacyAdmission='static json actualLegacyLightingAdmission(){\n'+legacyHelper.slice(legacyAdmissionStart,legacyAdmissionEnd)+'\nreturn json{{"ok",true}};\n}\n';
-cpp=cpp.replace('static json execute(const json& a)',include('native/sleep_power_state.h')+'\n'+include('native/aya_lighting_write_owner.h')+'\n'+ayaPorts+'\n'+block('static void superJoyLightingOwnerResume() noexcept {')+'\n'+ayaRuntime+'\nstatic void nativeAyaLightingRequestProjection() noexcept {}\n'+legacyAdmission+'static json execute(const json& a)');
+cpp=cpp.replace('static json execute(const json& a)',include('native/aya_lighting_write_owner.h')+'\n'+ayaPorts+'\n'+block('static void superJoyLightingOwnerResume() noexcept {')+'\n'+ayaRuntime+'\nstatic void nativeAyaLightingRequestProjection() noexcept {}\n'+legacyAdmission+'static json execute(const json& a)');
 if(selectedCase==='aya-lifecycle'||selectedCase==='selector'){
  if(selectedCase==='aya-lifecycle'){
   const baseEvent=block('static bool nativeLifecycleEventIsBase(const char* event) {');
@@ -458,7 +503,7 @@ json report={{"status",failures.empty()?"PASS":"FAIL"},{"cases",actual.size()},{
  const at=cpp.indexOf('int main(int argc,char**argv)');if(at<0)throw Error('Missing existing selector main');const candidate=selectedCase==='aya-lifecycle'?cpp.slice(0,at)+tests:cpp;
  const negative=candidate.replace('if(!poolSubmit([power,model=context.model,sequence,deferred]{nativeAyaLightingRunRestore(power,model,sequence,2,deferred.get());}))return false;','// negative: public Ready records progress without submitting its lighting request');const ownerNegative=candidate.replace('            superJoyLightingOwnerResume();','            (void)route; // negative: lighting still waits for input capture');if(selectedCase==='aya-lifecycle'&&negative===candidate)throw Error('Missing actual Ready request control');
  const sdkSessionBindings='#define WIN32_LEAN_AND_MEAN\n#define NOMINMAX\n#include <Windows.h>\n#include <wtsapi32.h>\n#pragma comment(lib,"Wtsapi32.lib")\n#include "json.hpp"\nusing json=nlohmann::json;\n'+include('native/aya_lighting_write_owner.h')+'\nstatic HWND g_hwnd=nullptr;\nstatic constexpr UINT WM_AYA_LIGHTING_ARM=WM_APP+829;\n'+ayaRuntime.slice(ayaRuntime.indexOf('static ymcc::ayaLighting::WriteOwner g_ayaLightingWrites;'),ayaRuntime.indexOf('static ymcc::ayaLighting::Context nativeAyaLightingContext()'))+'\nstatic ymcc::ayaLighting::Context nativeAyaLightingContext(){return {};}\nstatic void nativeAyaLightingRequestRestore(unsigned){}\nstatic void appendNativeLifecycleLog(const char*,const json&){}\n'+['static void nativeAyaLightingIdentityReady() {','static void nativeAyaLightingSessionArm(','static void nativeAyaLightingSessionStop('].map(block).join('\n')+'\nint main(){return 0;}\n';
- const tool='C:/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools/VC/Auxiliary/Build/vcvars64.bat',preamble=calibrationToolchainPreamble(tool),steps=[];
+ const tool='C:/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools/VC/Auxiliary/Build/vcvars64.bat',preamble=process.env.YMCC_LIGHTING_PRECONFIGURED_TOOLCHAIN==='1'?'@echo off\r\n':calibrationToolchainPreamble(tool),steps=[];
  const run=(exe,argv,label,exit=0)=>{const started=Date.now(),result=spawnSync(exe,argv,{cwd:out,encoding:'utf8',windowsHide:true,timeout:90000,maxBuffer:4*1024*1024});fs.writeFileSync(path.join(out,label+'.stdout.log'),result.stdout??'',{flag:'wx'});fs.writeFileSync(path.join(out,label+'.stderr.log'),result.stderr??'',{flag:'wx'});steps.push({label,exitCode:result.status,elapsedMs:Date.now()-started,error:result.error?String(result.error):null});if(result.status!==exit)throw Error(label+' wrong exit '+result.status);return result.stdout;};
  try{
   for(const [name,text]of selectedCase==='aya-lifecycle'?[['candidate',candidate],['missing-resume-negative',negative],['missing-owner-negative',ownerNegative],['windows-session-bindings',sdkSessionBindings]]:[['candidate',candidate]]){fs.writeFileSync(path.join(out,name+'.cpp'),text,{flag:'wx'});const recipe=path.join(out,name+'-build.cmd');fs.writeFileSync(recipe,preamble+`cl /nologo /std:c++20 /utf-8 /EHsc /MT /sourceDependencies "${out}/${name}.dependencies.json" "${out}/${name}.cpp" /I"${repo}/deps/json" /I"${repo}/native" /Fo"${out}/${name}.obj" /Fe"${out}/${name}.exe"\r\nexit /b %errorlevel%\r\n`,{flag:'wx'});run('cmd.exe',['/d','/c',recipe],name+'-compile');captureCompilerInputs();}
@@ -468,7 +513,10 @@ json report={{"status",failures.empty()?"PASS":"FAIL"},{"cases",actual.size()},{
   const ownerBad=selectedCase==='aya-lifecycle'?JSON.parse(run(path.join(out,'missing-owner-negative.exe'),[path.join(repo,'capabilities/hc-device-catalog.json')],'missing-owner-negative-execute',1)):null;if(ownerBad&&!ownerBad.failures.some(v=>v.startsWith('superjoy-independent-of-input-reader:')))throw Error('Missing lighting owner rearm was not detected');
   const fresh=fs.readFileSync(sourceFile,'utf8').replaceAll('\r\n','\n');if(!fresh.includes(ayaRuntime)||!fresh.includes(handler))throw Error('AYA compiled production scope changed');for(const input of compilerInputs.values())if(sha(input.path)!==input.sha256)throw Error('Actual compiler input changed');
   fs.writeFileSync(path.join(out,'native-compiler-inputs.json'),JSON.stringify({files:[...compilerInputs.values()],reports:[...dependencyReports]},null,2),{flag:'wx'});
-  fs.writeFileSync(path.join(out,'result.json'),JSON.stringify({...result,selector:selectedCase,sourceFile,sourceHash,semanticNegative:bad?{status:'EXPECTED_REJECTION',exitCode:1,failures:bad.failures}:null,ownerRearmNegative:ownerBad?{status:'EXPECTED_REJECTION',exitCode:1,failures:ownerBad.failures}:null,windowsSessionBindings:selectedCase==='aya-lifecycle'?'COMPILED_LINKED_NOT_EXECUTED':null,producer:{path:fileURLToPath(import.meta.url),sha256:sha(fileURLToPath(import.meta.url)),nodePath:process.execPath,nodeSha256:sha(process.execPath),toolchainPreambleSha256:sha(path.join(repo,'tools/fixtures/hc_reviewed_calibration/toolchain.mjs'))},steps,defaultExecuted:false,scope:'actual native setLed + AYA context/owner/worker/session wrappers; Windows notifications/settings/transport are memory ports',elapsedMs:Date.now()-entryStarted},null,2),{flag:'wx'});console.log(JSON.stringify({status:result.status,selector:selectedCase,cases:result.cases,checks:result.checks,semanticNegative:bad?.failures??null}));process.exit(0);
+  fs.writeFileSync(path.join(out,'result.json'),JSON.stringify({...result,selector:selectedCase,sourceFile,sourceHash,semanticNegative:bad?{status:'EXPECTED_REJECTION',exitCode:1,failures:bad.failures}:null,ownerRearmNegative:ownerBad?{status:'EXPECTED_REJECTION',exitCode:1,failures:ownerBad.failures}:null,windowsSessionBindings:selectedCase==='aya-lifecycle'?'COMPILED_LINKED_NOT_EXECUTED':null,producer:{path:fileURLToPath(import.meta.url),sha256:sha(fileURLToPath(import.meta.url)),nodePath:process.execPath,nodeSha256:sha(process.execPath),toolchainPreambleSha256:sha(path.join(repo,'tools/fixtures/hc_reviewed_calibration/toolchain.mjs'))},steps,defaultExecuted:false,scope:'actual native setLed + AYA context/owner/worker/session wrappers; Windows notifications/settings/transport are memory ports',elapsedMs:Date.now()-entryStarted},null,2),{flag:'wx'});
+  const summary={status:result.status,selector:selectedCase,cases:result.cases,checks:result.checks,semanticNegative:bad?.failures??null};
+  if(ephemeral)Object.assign(summary,{models:result.models,hardwareIo:result.hardwareIo,sourceHash,removedScratch:recycleSelectorScratch()});
+  console.log(JSON.stringify(summary));process.exit(0);
  }catch(error){fs.writeFileSync(path.join(out,'failure.json'),JSON.stringify({status:'FAIL',error:String(error.stack??error),steps,hardwareIo:false},null,2),{flag:'wx'});throw error;}
 }
 
@@ -872,7 +920,7 @@ static bool ParentHarnessReadFile(HANDLE h,LPVOID buf,DWORD n,LPDWORD read,LPOVE
     return ReadFile(h,buf,n,read,ov)!=FALSE;
 }
 #define ReadFile ParentHarnessReadFile
-`+parentApplyFn+String.raw`
+`+powerPort+parentApplyFn+String.raw`
 #undef ReadFile
 #undef ResumeThread
 static void resetOwner(){

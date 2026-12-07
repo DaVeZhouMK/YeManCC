@@ -5,6 +5,8 @@
 #include "custom_touch_glyphs.generated.h"
 #include "custom_touch_stick_artwork.h"
 #include <memory>
+#include <functional>
+#include <string_view>
 namespace ymcc::customtouch {
 inline constexpr UINT kEditorMessage=WM_APP+194;
 struct Item {
@@ -32,11 +34,18 @@ inline void setEditorTheme(const std::string& theme){
     else if(theme=="cyberpunk")editorColors={RGB(23,21,16),RGB(40,36,25),RGB(244,240,228),RGB(190,179,154),RGB(239,198,91),RGB(52,49,44)};
 }
 inline std::atomic<HWND> editorWindow{nullptr};
-inline unsigned long editorTicket=0;inline bool editorArming=true;inline WORD editorPrevious=0;inline int editorDirection=0;inline ULONGLONG editorRepeatAt=0;
+inline UINT_PTR editorTicket=0;inline bool editorArming=true;inline WORD editorPrevious=0;inline int editorDirection=0;inline ULONGLONG editorRepeatAt=0;
+inline sleeppower::SharedPowerV1 editorPower;
+inline std::function<bool()> editorAdmission;
+inline void (*editorFeedback)(std::wstring_view,const sleeppower::SharedPowerV1&)=nullptr;
+inline bool editorPowerCurrent(){return powerCurrent&&powerCurrent(editorPower)&&(!editorAdmission||editorAdmission());}
+inline void emitEditorFeedback(std::wstring_view cue,const sleeppower::SharedPowerV1& power){
+    if(editorFeedback&&powerCurrent&&powerCurrent(power))editorFeedback(cue,power);
+}
 inline Json originalPositions;
 inline RECT monitor{};inline unsigned long long refreshEpoch=0;
-inline DWORD error=0;inline std::string selected,dragId;inline UINT32 dragContact=0;inline POINT dragOffset{};
-inline bool (*save)(const Json&,const Json&)=nullptr;
+inline DWORD error=0;inline std::string selected,dragId;inline UINT32 dragContact=0;inline POINT dragOffset{};inline bool dragChanged=false;
+inline bool (*save)(const Json&,const Json&,const std::function<bool()>&)=nullptr;
 inline void (*changed)()=nullptr;inline void (*showOwner)(bool)=nullptr;
 inline bool (*resumeDisplayAfterEditing)()=nullptr;
 inline bool dryRun=false;
@@ -169,18 +178,31 @@ inline void labelSelection(){if(editorLabel){
     if(GetWindowRect(findWindow(selected),&r))text+=L"   X "+std::to_wstring(r.left-monitor.left)+L"   Y "+std::to_wstring(r.top-monitor.top);
     SetWindowTextW(editorLabel,text.c_str());InvalidateRect(editorLabel,nullptr,FALSE);
 }}
-inline void moveWindow(const std::string& id,LONG x,LONG y){
-    const HWND h=findWindow(id);RECT r{};if(!h||!GetWindowRect(h,&r))return;const LONG width=r.right-r.left,height=r.bottom-r.top;
+inline bool moveWindow(const std::string& id,LONG x,LONG y){
+    const HWND h=findWindow(id);RECT r{};if(!h||!IsWindowVisible(h)||!GetWindowRect(h,&r))return false;const LONG width=r.right-r.left,height=r.bottom-r.top;
     x=std::clamp(x,monitor.left,std::max(monitor.left,monitor.right-width));y=std::clamp(y,monitor.top,std::max(monitor.top,monitor.bottom-height));
+    const auto ticket=editorTicket;
+    if((x==r.left&&y==r.top)||!SetWindowPos(h,HWND_TOPMOST,x,y,0,0,SWP_NOSIZE|SWP_NOACTIVATE))return false;
+    if(ticket!=editorTicket||!editorPowerCurrent()||findWindow(id)!=h)return false;
     config["positions"][resolution(monitor)][id]={{"x",(double)(x-monitor.left)/std::max(1L,monitor.right-monitor.left)},{"y",(double)(y-monitor.top)/std::max(1L,monitor.bottom-monitor.top)}};
-    SetWindowPos(h,HWND_TOPMOST,x,y,0,0,SWP_NOSIZE|SWP_NOACTIVATE);
     using namespace ymcc::screenpads;for(int i=0;i<2;++i)if(h==windows[i])renderOutline(i,getConfig().transparency);
     for(int i=0;i<7;++i)if(h==buttonWindows[i])renderButton(i,getConfig().transparency);for(auto& item:items)if(h==item->window)draw(*item);
+    return true;
 }
 inline bool layoutPointer(HWND h,const char* id,UINT message,UINT32 contact,float x,float y,bool canceled){
-    if(!editing.load())return false;if(canceled){if(dragContact==contact){dragContact=0;dragId.clear();}return true;}
-    if(message==WM_POINTERDOWN){if(dragContact)return true;selected=id;dragId=id;dragContact=contact;dragOffset={(LONG)std::lround(x),(LONG)std::lround(y)};labelSelection();}
-    if(dragContact==contact&&dragId==id){if(message==WM_POINTERUPDATE){POINT p{(LONG)std::lround(x),(LONG)std::lround(y)};ClientToScreen(h,&p);moveWindow(id,p.x-dragOffset.x,p.y-dragOffset.y);}else if(message==WM_POINTERUP){dragContact=0;dragId.clear();}}
+    if(!editing.load())return false;
+    if(canceled||!editorWindow.load()||!editorPowerCurrent()){if(dragContact==contact){dragContact=0;dragId.clear();dragChanged=false;}return true;}
+    if(message==WM_POINTERDOWN){
+        if(dragContact||!IsWindowVisible(h)||findWindow(id)!=h)return true;
+        dragChanged=selected!=id;selected=id;dragId=id;dragContact=contact;dragOffset={(LONG)std::lround(x),(LONG)std::lround(y)};labelSelection();
+    }
+    if(dragContact==contact&&dragId==id){
+        if(message==WM_POINTERUPDATE){POINT p{(LONG)std::lround(x),(LONG)std::lround(y)};
+            if(ClientToScreen(h,&p)&&moveWindow(id,p.x-dragOffset.x,p.y-dragOffset.y))dragChanged=true;
+        }else if(message==WM_POINTERUP){
+            dragContact=0;dragId.clear();if(dragChanged)emitEditorFeedback(L"BasicNav",editorPower);dragChanged=false;
+        }
+    }
     return true;
 }
 inline bool itemWanted(const Item&);
@@ -379,34 +401,56 @@ inline void retireEditorToolbar(){
 }
 inline void refreshAfterEditing(){if(!resumeDisplayAfterEditing||!resumeDisplayAfterEditing())ymcc::screenpads::refresh();}
 inline bool finish(bool commit,bool restoreOwner=true){
-    if(!editing.load())return false;Json expected=config;expected["positions"]=originalPositions;
-    if(commit&&save&&!save(config,expected)){error=ERROR_WRITE_FAULT;if(editorLabel)SetWindowTextW(editorLabel,L"保存失败，请重试或取消");return false;}
+    if(!editing.load())return false;
+    const auto power=editorPower;
+    if(commit&&!editorPowerCurrent())return false;
+    if(commit&&config["positions"]!=originalPositions){
+        Json expected=config;expected["positions"]=originalPositions;
+        if(!save||!save(config,expected,editorPowerCurrent)){if(editorLabel&&editorPowerCurrent())SetWindowTextW(editorLabel,L"保存失败，请重试或取消");return false;}
+    }
     if(!commit)config["positions"]=originalPositions;
-    editing.store(false);editorWindow.store(nullptr);++editorTicket;dragContact=0;dragId.clear();release();
+    editing.store(false);editorAdmission={};editorWindow.store(nullptr);++editorTicket;dragContact=0;dragId.clear();dragChanged=false;release();
     retireEditorToolbar();editorLabel=nullptr;
-    refreshAfterEditing();if(restoreOwner&&showOwner)showOwner(true);if(changed)changed();return true;
-}
-inline void editorAction(const char* action){
-    if(!editing.load()||!action)return;const std::string value(action);const WPARAM code=value=="confirm"?1:value=="back"?2:value=="edit-game"?3:value=="page-prev"?4:value=="page-next"?5:value=="nav-left"?6:value=="nav-right"?7:value=="nav-up"?8:value=="nav-down"?9:0;
-    if(code)if(HWND h=editorWindow.load())PostMessageW(h,kEditorMessage,code,(LPARAM)editorTicket);
+    refreshAfterEditing();if(restoreOwner&&powerCurrent&&powerCurrent(power)&&showOwner)showOwner(true);if(changed)changed();return true;
 }
 inline void editorButtons(WORD buttons,short x,short y,ULONGLONG now){
-    if(!editing.load())return;
-    if(ymcc::screenpads::inputPowerAllowed&&!ymcc::screenpads::inputPowerAllowed())return;
+    const HWND h=editorWindow.load();if(!editing.load()||!h)return;
+    if(ymcc::screenpads::inputPowerAllowed&&!ymcc::screenpads::inputPowerAllowed()){editorArming=true;editorDirection=0;return;}
     if(editorArming){editorPrevious=buttons;if(!buttons&&std::abs((int)x)<14000&&std::abs((int)y)<14000)editorArming=false;return;}
     const WORD pressed=buttons&~editorPrevious;editorPrevious=buttons;
-    if(pressed&0x1000)editorAction("confirm");else if(pressed&0x2000)editorAction("back");
-    else if(pressed&0x4000)editorAction("edit-game");else if(pressed&0x0100)editorAction("page-prev");else if(pressed&0x0200)editorAction("page-next");
+    const WPARAM action=pressed&0x1000?1:pressed&0x2000?2:pressed&0x4000?3:pressed&0x0100?4:pressed&0x0200?5:0;
+    if(action){PostMessageW(h,kEditorMessage,action,(LPARAM)editorTicket);return;}
     const int direction=(buttons&4)||x< -14000?6:(buttons&8)||x>14000?7:(buttons&1)||y>14000?8:(buttons&2)||y< -14000?9:0;
-    if(direction&&(direction!=editorDirection||now>=editorRepeatAt)){if(HWND h=editorWindow.load())PostMessageW(h,kEditorMessage,direction,(LPARAM)editorTicket);editorRepeatAt=now+(direction!=editorDirection?300:90);}editorDirection=direction;
+    if(direction&&(direction!=editorDirection||now>=editorRepeatAt)){PostMessageW(h,kEditorMessage,direction,(LPARAM)editorTicket);editorRepeatAt=now+(direction!=editorDirection?300:90);}editorDirection=direction;
 }
 inline void editorCommand(unsigned command){
-    if(!editing.load())return;if(command==1){finish(true);return;}if(command==2){finish(false);return;}
-    if(command==3){config["positions"]=Json::object();ymcc::screenpads::refresh();return;}
-    std::vector<std::string> ids;for(const char* id:{"summon-y","pad-left","pad-right","native-steam","native-qam"})if(HWND h=findWindow(id))if(IsWindowVisible(h))ids.emplace_back(id);for(const auto& item:items)ids.push_back(item->id);if(ids.empty())return;
+    if(!editing.load()||!editorWindow.load()||command<1||command>9)return;
+    if(command!=2&&!editorPowerCurrent())return;
+    if(dragContact&&command!=2)return;
+    const auto power=editorPower;
+    if(command<=2){
+        const bool changed=command==1&&config["positions"]!=originalPositions;
+        const auto admission=editorAdmission;
+        if(finish(command==1)&&(!admission||admission()))emitEditorFeedback(changed?L"DefaultOk":L"HideModal",power);
+        return;
+    }
+    if(command==3){
+        const auto& positions=config["positions"];
+        if(std::none_of(positions.begin(),positions.end(),[](const Json& group){return !group.empty();}))return;
+        config["positions"]=Json::object();ymcc::screenpads::refresh();emitEditorFeedback(L"DefaultOk",power);return;
+    }
+    std::vector<std::string> ids;
+    const auto add=[&](const std::string& id){if(const HWND h=findWindow(id);h&&IsWindowVisible(h))ids.push_back(id);};
+    add("summon-y");add(ymcc::screenpads::getConfig().layout==ymcc::screenpads::Layout::Single?"pad-single":"pad-left");add("pad-right");
+    for(int i=1;i<7;++i)add(legacyId(i));for(const auto& item:items)add(item->id);if(ids.empty())return;
     auto found=std::find(ids.begin(),ids.end(),selected);size_t index=found==ids.end()?0:(size_t)std::distance(ids.begin(),found);
-    if(command==4||command==5){index=(index+ids.size()+(command==4?-1:1))%ids.size();selected=ids[index];labelSelection();return;}
-    selected=ids[index];RECT rect{};if(GetWindowRect(findWindow(selected),&rect))moveWindow(selected,rect.left+(command==6?-3:command==7?3:0),rect.top+(command==8?-3:command==9?3:0));labelSelection();
+    if(command==4||command==5){
+        if(found!=ids.end())index=command==4?(index?index-1:ids.size()-1):(index+1)%ids.size();
+        if(selected!=ids[index]){selected=ids[index];labelSelection();emitEditorFeedback(L"BasicNav",power);}return;
+    }
+    selected=ids[index];RECT rect{};
+    if(GetWindowRect(findWindow(selected),&rect)&&moveWindow(selected,rect.left+(command==6?-3:command==7?3:0),rect.top+(command==8?-3:command==9?3:0)))emitEditorFeedback(L"BasicNav",power);
+    labelSelection();
 }
 // The same YMCC tokens used by the reviewed preview, drawn on the existing UI thread.
 inline int editorLayoutDpi(const RECT& work,UINT dpi){return std::max(48,std::min((int)std::max(96u,dpi),MulDiv(std::max(1L,work.right-work.left-48),96,760)));}
@@ -442,7 +486,8 @@ inline void arrangeEditor(){
     InvalidateRect(toolbar,nullptr,TRUE);
 }
 inline LRESULT CALLBACK editorProc(HWND h,UINT message,WPARAM w,LPARAM l){
-    if(message==WM_COMMAND){editorCommand(LOWORD(w));return 0;}if(message==kEditorMessage){if((unsigned long)l==editorTicket)editorCommand((unsigned)w);return 0;}
+    if(message==WM_COMMAND){if(h==editorWindow.load()&&HIWORD(w)==BN_CLICKED&&l&&GetDlgItem(h,LOWORD(w))==(HWND)l)editorCommand(LOWORD(w));return 0;}
+    if(message==kEditorMessage){if(h==editorWindow.load()&&(UINT_PTR)l==editorTicket)editorCommand((unsigned)w);return 0;}
     if(message==WM_ERASEBKGND)return 1;
     if(message==WM_PRINTCLIENT){RECT r{};GetClientRect(h,&r);editorRoundBox((HDC)w,r,editorColors.panel,editorColors.line,MulDiv(20,editorDpi,96));return 0;}
     if(message==WM_PAINT){PAINTSTRUCT ps;HDC dc=BeginPaint(h,&ps);RECT r{};GetClientRect(h,&r);editorRoundBox(dc,r,editorColors.panel,editorColors.line,MulDiv(20,editorDpi,96));EndPaint(h,&ps);return 0;}
@@ -467,23 +512,33 @@ inline LRESULT CALLBACK editorProc(HWND h,UINT message,WPARAM w,LPARAM l){
         toolbar=nullptr;editorLabel=nullptr;
         if(editorFont)DeleteObject(editorFont);if(editorTitleFont)DeleteObject(editorTitleFont);editorFont=editorTitleFont=nullptr;
     }
-    if(message==WM_CLOSE){finish(false);return 0;}if(message==WM_KEYDOWN){const unsigned action=w==VK_RETURN?1:w==VK_ESCAPE?2:w=='R'?3:w==VK_PRIOR?4:w==VK_NEXT?5:w==VK_LEFT?6:w==VK_RIGHT?7:w==VK_UP?8:w==VK_DOWN?9:0;if(action){editorCommand(action);return 0;}}
+    if(message==WM_CLOSE){if(h==editorWindow.load())editorCommand(2);return 0;}
+    if(message==WM_KEYDOWN){const unsigned action=w==VK_RETURN?1:w==VK_ESCAPE?2:w=='R'?3:w==VK_PRIOR?4:w==VK_NEXT?5:w==VK_LEFT?6:w==VK_RIGHT?7:w==VK_UP?8:w==VK_DOWN?9:0;if(action){if(h==editorWindow.load())editorCommand(action);return 0;}}
     return DefWindowProcW(h,message,w,l);
 }
-inline bool begin(){
+inline bool begin(const sleeppower::SharedPowerV1* activation=nullptr,std::function<bool()> admission={}){
     if(!live.load()||editing.load()||ymcc::screenpads::inputTeardown||!ymcc::screenpads::sharedInputAllowed())return false;
+    if(!capturePower||!powerCurrent||!capturePower(editorPower)||(admission&&!admission()))return false;
+    editorAdmission=std::move(admission);
     originalPositions=config["positions"];ymcc::screenpads::release();editing.store(true);ymcc::screenpads::autoHideSync();ymcc::screenpads::refresh();++editorTicket;editorArming=true;editorPrevious=0;editorDirection=0;selected=config["keys"].empty()?"summon-y":config["keys"][0]["id"].get<std::string>();
     WNDCLASSW wc{};wc.lpfnWndProc=editorProc;wc.hInstance=ymcc::screenpads::instance;wc.lpszClassName=L"YeManCustomTouchEditor";wc.hCursor=LoadCursorW(nullptr,IDC_ARROW);
     if(!RegisterClassW(&wc)&&GetLastError()!=ERROR_CLASS_ALREADY_EXISTS){const auto failure=GetLastError();finish(false,false);error=failure;return false;}
     toolbar=CreateWindowExW(WS_EX_TOPMOST|WS_EX_TOOLWINDOW,wc.lpszClassName,L"调整触控位置",WS_POPUP,0,0,1,1,nullptr,nullptr,wc.hInstance,nullptr);
-    if(!toolbar){const DWORD failure=GetLastError();editing.store(false);refreshAfterEditing();error=failure;return false;}editorWindow.store(toolbar);
+    if(!toolbar){const DWORD failure=GetLastError();editing.store(false);editorAdmission={};refreshAfterEditing();error=failure;return false;}
     editorLabel=CreateWindowW(L"STATIC",L"",WS_CHILD|WS_VISIBLE|SS_OWNERDRAW,0,0,1,1,toolbar,(HMENU)(INT_PTR)100,wc.hInstance,nullptr);
     const wchar_t* labels[]={L"A 保存",L"B 取消",L"X 重置默认位置"};bool controlsReady=editorLabel!=nullptr;
     for(int i=0;i<3;++i)controlsReady=CreateWindowW(L"BUTTON",labels[i],WS_CHILD|WS_VISIBLE|WS_TABSTOP|BS_OWNERDRAW,0,0,1,1,toolbar,(HMENU)(INT_PTR)(i+1),wc.hInstance,nullptr)!=nullptr&&controlsReady;
     if(!controlsReady){const auto failure=GetLastError();finish(false,false);error=failure?failure:ERROR_NOT_ENOUGH_MEMORY;return false;}
-    arrangeEditor();labelSelection();if(showOwner)showOwner(false);ShowWindow(toolbar,SW_SHOWNORMAL);if(changed)changed();return true;
+    arrangeEditor();labelSelection();
+    if(!editorPowerCurrent()){finish(false,false);return false;}
+    if(showOwner)showOwner(false);
+    ShowWindow(toolbar,SW_SHOWNORMAL);
+    if(!toolbar||!IsWindowVisible(toolbar)||!editorPowerCurrent()){finish(false);return false;}
+    editorWindow.store(toolbar);
+    if(activation&&sleeppower::samePowerRevocation(*activation,editorPower))emitEditorFeedback(L"ShowModal",editorPower);
+    if(changed)changed();return true;
 }
-inline Json state(){const bool target=targetAllowed();bool ready=false;{std::lock_guard<std::mutex> lock(padMutex);ready=transportReady;}return {{"ok",error==0&&live.load()},{"scope","global"},{"config",config},{"editing",editing.load()},
+inline Json state(){const bool target=targetAllowed();bool ready=false;{std::lock_guard<std::mutex> lock(padMutex);ready=transportReady;}return {{"ok",error==0&&live.load()},{"scope","global"},{"config",config},{"editing",editing.load()},{"editorTicket",editing.load()?editorTicket:0},
     {"outputReady",target&&ready},{"settingsSaved",false},{"error",error},{"reason",error?"native-custom-touch-failed":""}};}
 inline bool configure(const Json& value){
     if(!live.load()||ymcc::screenpads::inputTeardown||editing.load())return false;Json next;if(!parse(value,defaults(),next))return false;

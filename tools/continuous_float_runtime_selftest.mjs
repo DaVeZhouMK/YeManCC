@@ -11,6 +11,8 @@ const {transformSync}=require('esbuild');
 const evaluatedInputs=new Map();
 const realMonitorDecoder=process.argv.includes('--real-monitor-decoder'),fixtureBirth=realMonitorDecoder?'134404274940949305':'birth';
 let intervalCallback=null;
+const windowTimers=new Map();let nextWindowTimer=0;
+const runWindowTimers=()=>{for(const [id,cb] of [...windowTimers]){if(windowTimers.delete(id)) cb();}};
 let now=100000,side='ac',game={pid:101,processCreated:fixtureBirth,name:'fixture.exe'},fps=60,low=60,cpuBusy=20,cpuValid=true,gpu=null,frameAt=null,packetPid=101,cpuFailure=false,tdpFailure=false;
 let fileWrites=[],fileRemoves=[],markerCost=null;
 let savedTdp=120,acceptedDelta=0,holdTdpDispatch=false,releaseTdpDispatch=null,rejectTdp=null,deferVendorOnce=false,releaseVendor=null;
@@ -24,7 +26,7 @@ function evaluate(file,imports={},suffix=''){
   if(process.argv.includes('--boot-performance-resident-only')){const directory=path.join(process.argv[2],'float-evaluated-inputs');fs.mkdirSync(directory,{recursive:true});const stem=path.join(directory,String(fs.readdirSync(directory).length/3).padStart(4,'0'));fs.writeFileSync(stem+'.input.ts',exactInput,{flag:'wx'});fs.writeFileSync(stem+'.output.cjs',transformed,{flag:'wx'});fs.writeFileSync(stem+'.mapping.json',JSON.stringify({file:path.resolve(file),suffix,loader:'ts',format:'cjs'}),{flag:'wx'});}
   vm.runInNewContext(transformed,
  {module,exports:module.exports,require:key=>{if(key in imports)return imports[key];throw Error('Unexpected dependency '+key)},console,structuredClone,Date:Clock,performance:{now:()=>now},
- setInterval:callback=>{intervalCallback=callback;return 1},clearInterval(){intervalCallback=null},setTimeout:()=>1,clearTimeout(){},window:{setTimeout:()=>1,clearTimeout(){}}});
+ setInterval:callback=>{intervalCallback=callback;return 1},clearInterval(){intervalCallback=null},setTimeout:()=>1,clearTimeout(){},window:{setTimeout(cb){const id=++nextWindowTimer;windowTimers.set(id,cb);return id;},clearTimeout(id){windowTimers.delete(id);}}});
  return module.exports;
 }
 const controlsIndex=process.argv.indexOf('--controls-source'),controlsSource=controlsIndex<0?'src/bridge/performanceControls.ts':process.argv[controlsIndex+1];
@@ -36,14 +38,19 @@ const snapshotSignals=fs.existsSync('src/bridge/monitorSnapshotSignals.ts')
  ? evaluate('src/bridge/monitorSnapshotSignals.ts',{'./monitorFrameTime':frameTime,'./monitorCoreTiles':evaluate('src/bridge/monitorCoreTiles.ts')}) : null;
 const capability={ready:true,selected:true,minPL1:2,maxPL1:150};
 const yeman={PW:{YEMAN:'fixture'},readTdp:async()=>{if(savedTdp==='throw')throw Error('settings unavailable');return savedTdp},detectPowerMode:async()=>side,detectPowerModeReliable:async()=>{sideProbes++;return side},
- getActiveScheme:async()=> 'fixture',setActiveScheme:async()=>{},detectVendor:async()=>{if(deferVendorOnce){deferVendorOnce=false;return new Promise(resolve=>{releaseVendor=resolve})}return 'amd'},getTdpHardwareMinimum:()=>2,getTdpHardwareMaximum:()=>150,
+ getActiveScheme:async()=> 'fixture',setActiveSchemeForPowerScope:async(_scheme,_scope,publication)=>{activationPublications.push(publication)},detectVendor:async()=>{if(deferVendorOnce){deferVendorOnce=false;return new Promise(resolve=>{releaseVendor=resolve})}return 'amd'},getTdpHardwareMinimum:()=>2,getTdpHardwareMaximum:()=>150,
  getTdpExecutionCapability:async()=>capability,resolveTdpTarget:w=>({intentW:w,effectiveW:Math.max(2,Math.min(150,w))}),clampTdp:w=>w,
- readPowerParams:async()=>({}),readRtssLimit:async()=>60,setRtssLimit:async()=>{},ensureTdpDaemon:async()=>{},
- applyFloatPowerParams:async value=>{parameterWrites.push(structuredClone(value));return !cpuFailure},
+ readPowerParams:async()=>({}),readRtssLimit:async()=>rtssRead ? rtssRead() : 60,setRtssLimit:async(target,current,_retired,scope,_reuse,publication)=>{
+  assert.equal(current(),true);rtssWrites.push({target,scope:[...(scope??[])],publication});await rtssHeldWrite?.();return current();
+ },ensureTdpDaemon:async()=>{},
+ applyFloatPowerParams:async(value,admission)=>{parameterWrites.push(structuredClone(value));if(holdCpu)await holdCpu(admission);return !cpuFailure},
  setTdp:async(s,w,opts)=>{if(holdTdpDispatch)await new Promise(resolve=>{releaseTdpDispatch=resolve});if(opts.isCurrent&&!opts.isCurrent())return false;tdpWrites.push({side:s,requested:w,at:now});if(holdTdp)await new Promise((resolve,reject)=>{releaseTdp=resolve;rejectTdp=reject});if(tdpFailure==='throw'||tdpFailure==='rollback-throw'&&tdpWrites.length>1)throw Error('transport rejected');if(tdpFailure===true||tdpFailure==='rollback-false'&&tdpWrites.length>1)return false;if(tdpFailure==='no-receipt')return true;opts.onAccepted?.(Math.min(w,acceptedCeiling)-acceptedDelta);return true}};
 const gameSource={read:()=>game},repository={getSettingsGeneration:()=>1,assertSettingsGeneration(){},readSettingsSection:async()=>({}),saveSettingsSection:async()=>{}};
 const sourceIndex=process.argv.indexOf('--autofloat-source'),runtimeSource=sourceIndex<0?'src/bridge/autofloat.ts':process.argv[sourceIndex+1];assert(sourceIndex<0||typeof runtimeSource==='string'&&path.isAbsolute(runtimeSource),'Explicit absolute float candidate');
 const controlPower=evaluate('src/bridge/powerLifecycleState.ts',{'./ipc':{invoke:async()=>null,on:()=>()=>{}}});
+let floatPower={phase:'ready',known:true,hardwareWritesAllowed:true,generation:1,suspendSerial:1,observedNotificationSequence:1,publicationRevision:1};
+let holdCpu=null,activationPublications=[];
+let rtssRead=null,rtssHeldWrite=null,rtssWrites=[];
 const controlFeedModule=evaluate('src/bridge/monitorControlFeed.ts',{'./monitorSnapshotSignals':snapshotSignals,'./powerLifecycleState':controlPower});
 // Optional original-case boundary extension: real Native-shaped envelope and
 // real monitorData payload/lifecycle admission, not the identity decoder below.
@@ -90,13 +97,16 @@ const monitorControlListeners=new Set();let monitorReads=0;
 const monitorSample=()=>monitorRead?monitorRead():({topActive:true,fpsActive:true,collectedAt:now,heartbeatAt:now,hwinfoOkAt:now,hwDown:false,top:{tdpW:packagePower,cpuPowerValid:powerValid,hwDown:monitorDown,displayedFramerate:{source:'hwinfo-displayed',fps,fps1:low,pid:packetPid,processCreated:fixtureBirth,game:'fixture.exe',observedAt:frameAt??now,validUntil:(frameAt??now)+5000,pollPeriodMs:1000},cpuUsageValid:cpuValid,cpuUsageTs:now,ts:hardwareAt??now,cpuUsage:cpuBusy,freqMhz:5000,cpuClockValid:true,gpuSelectionPresent:gpu!==null,gpuName:'Selected iGPU',gpuUsagePct:gpu},
  fps:{ts:frameAt??now,fps,fps1:low,gpu:95,game:'fixture.exe',pid:packetPid,processCreated:fixtureBirth,fpsSource:'hwinfo-presented',fpsObservedAt:frameAt??now,fpsValidUntil:now+5000,fpsPollPeriodMs:1000,fps1Source:'hwinfo-presented-1percent-low',fps1ObservedAt:frameAt??now,fps1ValidUntil:now+5000,fps1PollPeriodMs:1000,hardwareObservedAt:hardwareAt??now,hardwareValidUntil:now+5000,hardwarePollPeriodMs:1000}});
 async function publishMonitor(ms=1000,drain=true){now+=ms;const view=structuredClone(monitorSample());if(view?.top)view.top.ts=now;for(const listener of [...controlPackets])listener({nonce:controlNonce,observedAt:view?.fps?.hardwareObservedAt??view?.top?.ts,snapshot:structuredClone(view)});if(drain)await runtime.__test.drain();}
+const floatCpuReceipts=[];
 const runtime=evaluate(runtimeSource,{
+ './tdpStaticDiagnostics':{observePerformanceReceipt:(event,detail)=>floatCpuReceipts.push({event,detail})},
  './gamePolicyTarget':{getPolicyGame:()=>gameSource.read()},'./performanceControls':controls,'./monitorFpsHardware':fpsHardware,'./monitorFrameTime':frameTime,'./monitorSnapshotSignals':snapshotSignals,'./monitorControlFramerate':evaluate('src/bridge/monitorControlFramerate.ts'),
  './api':{fs:{writeTextFile:async(file)=>{fileWrites.push(file)},remove:async(file)=>{fileRemoves.push(file)}}},'./ipc':{invoke:async()=>true},'./yeman':yeman,
  './settingsRepository':repository,
+ './powerLifecycleState':{...controlPower,getSharedPowerLifecycle:()=>floatPower},
  './monitorData':{acquireMonitorDemand:()=>()=>{},monitorDemandConfirmed:()=>({fps:true}),monitorSnapshotEpoch:()=>1,setMonitorDataPowerControlDir(){},
  readMonitorSnapshot:async()=>{monitorReads++;return monitorSample()},subscribeMonitorControlSnapshot:listener=>{monitorControlListeners.add(listener);const stop=controlChannel.subscribe(listener);return()=>{monitorControlListeners.delete(listener);stop()}}},
-},'export const __test={tick,drain:async()=>{if(tickWork)await tickWork},applyTdpLimit,corruptBank:value=>{if(continuousOwner)continuousOwner.bank.tdp=value},settled:async()=>{await peripheralInit},bank:()=>continuousOwner?.bank,state:()=>continuousOwner?.state,vendor:()=>tdpVendor,force:state=>{if(continuousOwner){Object.assign(continuousOwner.state,state);if(state.watts!==undefined)tdpLimit=state.watts}}};');
+},'export const __test={tick,drain:async()=>{if(tickWork)await tickWork},applyCtl,applyTdpLimit,rtssSettled:()=>rtssSyncQueue,corruptBank:value=>{if(continuousOwner)continuousOwner.bank.tdp=value},settled:async()=>{await peripheralInit},bank:()=>continuousOwner?.bank,state:()=>continuousOwner?.state,vendor:()=>tdpVendor,force:state=>{if(continuousOwner){Object.assign(continuousOwner.state,state);if(state.watts!==undefined)tdpLimit=state.watts}}};');
 const cases=[],notRun=[];let failed=false;
 const filterIndex=process.argv.indexOf('--filter'),filter=filterIndex<0?null:process.argv[filterIndex+1];assert(filterIndex<0||filter,'--filter requires a case-name substring');
 async function check(name,run){if(failed||filter&&!name.includes(filter)){notRun.push(name);return;}try{await run();cases.push({name,pass:true})}catch(error){failed=true;cases.push({name,pass:false,error:error.stack})}}
@@ -246,6 +256,107 @@ await check('激进联合写入任一失败不记联合成功，CPU失败撤回�
   assert.equal(runtime.getFloatInfo().tdpApplied,30);assert.equal(runtime.__test.state().savingBackoff,true);assert(tdpWrites.every(w=>w.requested>=15&&w.requested<=30));
  }
 });
+function retireFloatPublication(){
+ floatPower={...floatPower,notificationPending:true,publicationRevision:floatPower.publicationRevision+1};
+ floatPower={...floatPower,notificationPending:false,publicationRevision:floatPower.publicationRevision+1};
+}
+await check('Float RTSS: late initialization read cannot write, fresh target carries new version',async()=>{
+ await runtime.disableFloat();resetState();runtime.setFloatRtssLinked(true);rtssWrites=[];
+ let release;rtssRead=()=>new Promise(resolve=>{release=resolve;});
+ const bank=controls.defaultContinuousBank('ac');bank.tdp=30;
+ await runtime.enableContinuousFloat(bank,'ac',60,async()=>true,async()=>{}, {requested:30,accepted:30});
+ try {
+  for(let n=0;n<100&&!release;n++)await Promise.resolve();assert.equal(typeof release,'function');
+  retireFloatPublication();release(60);await runtime.__test.settled();runWindowTimers();await runtime.__test.rtssSettled();assert.deepEqual(rtssWrites,[]);
+ } finally {rtssRead=null;release?.(60);}
+ await runtime.applyFloatSettings(65,'none','medium');runWindowTimers();await runtime.__test.rtssSettled();
+ assert.deepEqual(rtssWrites,[{target:65,scope:[1,1,1],publication:floatPower.publicationRevision}]);
+});
+await check('Float RTSS: debounce and detach retirement do not replay after Ready or relink',async()=>{
+ await start();rtssWrites=[];
+ await runtime.applyFloatSettings(65,'none','medium');retireFloatPublication();runWindowTimers();await runtime.__test.rtssSettled();
+ await runtime.applyFloatSettings(70,'none','medium');runtime.setFloatRtssLinked(false);runtime.setFloatRtssLinked(true);
+ runWindowTimers();await runtime.__test.rtssSettled();assert.deepEqual(rtssWrites,[]);
+ await runtime.applyFloatSettings(75,'none','medium');runWindowTimers();await runtime.__test.rtssSettled();
+ assert.deepEqual(rtssWrites,[{target:75,scope:[1,1,1],publication:floatPower.publicationRevision}]);
+});
+await check('Float RTSS: in-flight write settles, queued old unlock is discarded',async()=>{
+ await start();rtssWrites=[];
+ const original=floatPower.publicationRevision;let release;
+ rtssHeldWrite=()=>new Promise(resolve=>{release=resolve;});
+ try {
+  await runtime.applyFloatSettings(65,'none','medium');runWindowTimers();
+  for(let n=0;n<100&&!release;n++)await Promise.resolve();assert.equal(typeof release,'function');
+  const inFlight=runtime.__test.rtssSettled(), unlock=runtime.disableFloat({unlockRtss:true});
+  for(let n=0;n<100&&runtime.__test.rtssSettled()===inFlight;n++)await Promise.resolve();
+  assert.notEqual(runtime.__test.rtssSettled(),inFlight,'unlock must enter the queue before publication retirement');
+  retireFloatPublication();rtssHeldWrite=null;release();await unlock;
+  await runtime.disableFloat({unlockRtss:true});
+  assert.deepEqual(rtssWrites,[{target:65,scope:[1,1,1],publication:original},{target:0,scope:[1,1,1],publication:floatPower.publicationRevision}]);
+ } finally {rtssHeldWrite=null;release?.();}
+});
+await check('Float RTSS: a rejected in-flight write does not strand the latest queued target',async()=>{
+ await start();rtssWrites=[];
+ const publication=floatPower.publicationRevision;
+ let rejectWrite;
+ rtssHeldWrite=()=>new Promise((_resolve,reject)=>{rejectWrite=reject;});
+ try {
+  await runtime.applyFloatSettings(65,'none','medium');runWindowTimers();
+  for(let n=0;n<100&&!rejectWrite;n++)await Promise.resolve();
+  assert.equal(typeof rejectWrite,'function');
+  const first=runtime.__test.rtssSettled();
+  await runtime.applyFloatSettings(70,'none','medium');runWindowTimers();
+  const replaced=runtime.__test.rtssSettled();assert.notEqual(replaced,first);
+  await runtime.applyFloatSettings(75,'none','medium');runWindowTimers();
+  assert.notEqual(runtime.__test.rtssSettled(),replaced);
+  assert.deepEqual(rtssWrites,[{target:65,scope:[1,1,1],publication}]);
+  rtssHeldWrite=null;rejectWrite(Error('injected RTSS transport failure'));
+  await runtime.__test.rtssSettled();
+  assert.deepEqual(rtssWrites,[{target:65,scope:[1,1,1],publication},{target:75,scope:[1,1,1],publication}]);
+  assert.equal(windowTimers.size,0);
+ } finally {rtssHeldWrite=null;rejectWrite?.(Error('fixture cleanup'));await runtime.__test.rtssSettled();}
+});
+await check('Float publication: in-flight and replaced CPU requests do not take the new request receipt',async()=>{
+ await start();activationPublications=[];
+ let release,enter;const reached=new Promise(resolve=>{enter=resolve});
+ const original=floatPower.publicationRevision, dispatched=[];
+ holdCpu=async admission=>{dispatched.push(admission.power.publication);if(dispatched.length===1){enter();await new Promise(resolve=>{release=resolve});}};
+ try {
+  const inFlight=runtime.__test.applyCtl();await reached;
+  const queued=runtime.__test.applyCtl();retireFloatPublication();
+  const successor=runtime.__test.applyCtl();release();
+  assert.deepEqual(await Promise.all([inFlight,queued,successor]),[false,false,true]);
+  assert.deepEqual(dispatched,[original,floatPower.publicationRevision]);
+  assert.deepEqual(activationPublications,[floatPower.publicationRevision]);
+ } finally {holdCpu=null;release?.();}
+});
+await check('Float publication: retiring while TDP awaits its receipt stops CPU and activation',async()=>{
+ await start(50,30,'aggressive');activationPublications=[];
+ await step();holdTdp=true;const pending=step();
+ for(let n=0;n<100&&!releaseTdp;n++)await Promise.resolve();
+ try {assert.equal(typeof releaseTdp,'function');retireFloatPublication();}
+ finally {holdTdp=false;releaseTdp?.();}
+ await pending;
+ assert.deepEqual(tdpWrites.map(w=>w.requested),[26]);assert.equal(parameterWrites.length,0);
+ assert.deepEqual(activationPublications,[]);assert.equal(runtime.__test.state().watts,30);
+ assert.equal(await runtime.__test.applyCtl(),true);
+ assert.deepEqual(activationPublications,[floatPower.publicationRevision]);
+});
+await check('Float publication: old joint CPU failure cannot roll TDP back under new Ready',async()=>{
+ await start(50,30,'aggressive');activationPublications=[];
+ await step();const priorTrial=runtime.__test.state().trial;
+ let release;
+ holdCpu=()=>new Promise(resolve=>{release=resolve});cpuFailure=true;
+ const pending=step();
+ try {
+  for(let n=0;n<200&&!release;n++)await Promise.resolve();
+  assert.equal(typeof release,'function');retireFloatPublication();release();await pending;
+  assert.deepEqual(tdpWrites.map(w=>w.requested),[26]);assert.deepEqual(activationPublications,[]);
+  assert.equal(runtime.__test.state().trial,priorTrial);
+ } finally {holdCpu=null;cpuFailure=false;release?.();}
+ assert.equal(await runtime.__test.applyCtl(),true);
+ assert.deepEqual(activationPublications,[floatPower.publicationRevision]);
+});
 await check('TDP lifecycle: delayed correction keeps current float target and never restarts CPU or exceeds a lowered slider',async()=>{
  await start(0,15,'medium');runtime.__test.force({watts:12});parameterWrites=[];tdpWrites=[];
  assert.equal(await runtime.reassertContinuousFloatTdp(),true);assert.equal(tdpWrites.length,1);assert.equal(tdpWrites[0].requested,12);assert.equal(parameterWrites.length,0);
@@ -298,6 +409,19 @@ await check('TDP receipt callback observer failure cannot revoke accepted hardwa
  await start(50,35,'aggressive',false,120,()=>{throw Error('owned observer failure');});assert.equal(await runtime.__test.applyTdpLimit(35,true),35);assert.equal(runtime.getFloatInfo().tdpApplied,35);
 });
 await check('OEM回执直接作为启动基准，不再发一次120W请求',async()=>{await start();const i=runtime.getFloatInfo();assert.equal(i.tdpRequestedMax,120);assert.equal(i.tdpMax,35);assert.equal(i.tdpApplied,35);assert.equal(tdpWrites.length,0)});
+await check('浮动CPU回执只记录真实写入，监控样本是写入前证据',async()=>{
+ await start(50,35,'large');floatCpuReceipts.length=0;sideProbes=0;
+ for(let n=0;n<5;n++)await step();
+ assert.equal(floatCpuReceipts.length,1);assert.equal(parameterWrites.length,1);assert.equal(sideProbes,0);
+ const {event,detail}=floatCpuReceipts[0];
+ assert.equal(event,'performance.float-cpu');assert.equal(detail.maxMHz,parameterWrites[0].acFreq);
+ assert.equal(detail.observedCpuMHzBeforeWrite,5000);assert.equal(detail.cpuReceipt,'batch-ack');assert.equal(detail.activationReceipt,'command-ack');
+ for(let n=0;n<3;n++)await step();assert.equal(floatCpuReceipts.length,1);
+ await start(50,35,'large');floatCpuReceipts.length=0;cpuFailure=true;
+ for(let n=0;n<5;n++)await step();
+ assert.equal(floatCpuReceipts.length,1);assert.equal(floatCpuReceipts[0].detail.cpuReceipt,'batch-unconfirmed');
+ assert.equal(floatCpuReceipts[0].detail.activationReceipt,'not-requested');
+});
 await check('浮动CPU参数实际变化也不另发电源探测',async()=>{await start();sideProbes=0;for(let n=0;n<12;n++)await step();assert.ok(parameterWrites.length>0);assert.equal(sideProbes,0)});
 await check('全21档手动倾向直接决定CPU上限/积极性/睿频；不再全部不限频',()=>{
  const expected=[[0,0,100,true],[25,4000,78,true],[50,2900,55,true],[75,1900,33,false],[100,1200,10,false]];

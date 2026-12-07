@@ -12,8 +12,12 @@ namespace custom_steam_library {
 // Reuse the existing emulator catalog, exact observed program names and the
 // explicit SAK backend layout; generic emulator/PSP/Switch titles stay eligible.
 inline bool libraryLocalProgramExecutable(const std::wstring& executable) {
-    if (ymcc::gameApplications::classify(executable) == ymcc::gameApplications::Category::Emulator) return true;
     const auto name = ymcc::gameApplications::base(executable);
+    // Only the emulator result is used. Reuse this basename for both checks.
+    const auto& emulators = ymcc::gameApplications::emulators();
+    if (std::any_of(emulators.begin(), emulators.end(), [&](const auto& pattern) {
+        return ymcc::gameApplications::patternMatches(name, pattern);
+    })) return true;
     if (name == L"snes9x" || name == L"mesen-s" || name == L"nsemutools" ||
         name == L"hactoolnet" || name == L"nscb_mtp" || name == L"nscb" ||
         name == L"sak" || name == L"guiformat" || name == L"nx optimizer" ||

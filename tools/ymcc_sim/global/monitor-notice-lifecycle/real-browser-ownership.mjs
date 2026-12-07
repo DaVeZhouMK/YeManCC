@@ -4,10 +4,11 @@ import path from 'node:path';
 const pid = value => Number.isInteger(value) && value > 0 && value <= 0xffffffff;
 const time = value => typeof value === 'string' && /^[1-9][0-9]{16,19}$/.test(value);
 const key = value => path.win32.resolve(value).toLowerCase();
+const fullyQualified = value => typeof value === 'string' && path.win32.isAbsolute(value) && path.win32.parse(value).root.length > 1;
 
 // Both expected-failure arms still require a clean, independently owned runtime.
 export function validateBrowserOwnership(raw, launcher, runtimeRoot) {
-  assert(typeof runtimeRoot === 'string' && path.win32.isAbsolute(runtimeRoot), 'EXACT_RUNTIME_ROOT_REQUIRED');
+  assert(fullyQualified(runtimeRoot), 'EXACT_RUNTIME_ROOT_REQUIRED');
   assert.equal(launcher.workerAssignedBeforeResume, true, 'WORKER_JOB_ASSIGNMENT_REQUIRED');
   assert.equal(launcher.jobBreakawayDisabled, true, 'JOB_BREAKAWAY_MUST_BE_DISABLED');
   assert.equal(launcher.jobZeroBeforeClose, true, 'OBSERVED_JOB_ZERO_BEFORE_CLOSE_REQUIRED');
@@ -25,7 +26,7 @@ export function validateBrowserOwnership(raw, launcher, runtimeRoot) {
     assert(pid(browser.pid) && !seen.has(browser.pid), 'INVALID_OR_DUPLICATE_OWNED_BROWSER_PID');
     seen.add(browser.pid);
     assert(time(browser.startFileTimeUtc) && BigInt(browser.startFileTimeUtc) >= BigInt(worker.startFileTimeUtc), 'BROWSER_PREDATES_WORKER');
-    assert(typeof browser.image === 'string' && key(browser.image) === expected, 'BROWSER_RUNTIME_IMAGE_MISMATCH');
+    assert(fullyQualified(browser.image) && key(browser.image) === expected, 'BROWSER_RUNTIME_IMAGE_MISMATCH');
     assert(browser.inOwnedJob === true && browser.beforePageMapping === true && browser.exclusiveProfile === true, 'EARLY_BROWSER_JOB_OWNERSHIP_REQUIRED');
     assert.equal(browser.controllerParentDesktop, worker.desktopName, 'ACTUAL_CONTROLLER_PARENT_DESKTOP_MISMATCH');
   }

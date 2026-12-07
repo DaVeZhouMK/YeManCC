@@ -109,9 +109,45 @@ async function editPersonaThroughUi(page,mode,persona,softwareCheck=false){
  const dropdown=page.locator('[data-field="input.persona"] button');assert.equal(await dropdown.isEnabled(),true,'persona input locked');await focus(page,dropdown);await command(page,'confirm');await page.locator('[role="listbox"]').waitFor();
  const positions=await page.getByRole('option').evaluateAll((nodes,label)=>({current:nodes.findIndex(el=>el===document.activeElement),target:nodes.findIndex(el=>el.textContent.trim()===label)}),labels[persona]);assert(positions.current>=0&&positions.target>=0,'persona option is not reachable');
  for(let n=0;n<Math.abs(positions.target-positions.current);n++)await command(page,positions.target>positions.current?'nav-down':'nav-up');await command(page,'confirm');await page.locator('[role="listbox"]').waitFor({state:'detached'});assert.equal((await dropdown.innerText()).trim(),labels[persona]);
+ const mouse=page.locator('[data-field="input.mouse"] button');
+ const globalProfiles=()=>(({desktopMouseProfile,desktopMouseCustomProfiles})=>({desktopMouseProfile,desktopMouseCustomProfiles}))(active.read().gamepad);
+ const beforeProfiles=globalProfiles();
+ let mousePreset;
+ if(persona!=='steamdeck'){
+  await command(page,'nav-right');assert(await mouse.evaluate(el=>el===document.activeElement),'Right from persona must reach mouse');
+  await command(page,'nav-left');assert(await dropdown.evaluate(el=>el===document.activeElement),'Left from mouse must return to persona');
+  await command(page,'nav-right');await command(page,'confirm');await page.locator('[role="listbox"]').waitFor();
+  const label=softwareCheck&&mode!=='global'?'YMCC 鼠标':'自动';
+  const pos=await page.getByRole('option').evaluateAll((nodes,label)=>({current:nodes.findIndex(el=>el===document.activeElement),target:nodes.findIndex(el=>el.textContent.trim()===label)}),label);
+  assert(pos.current>=0&&pos.target>=0,'AUTO option is not reachable');
+  for(let n=0;n<Math.abs(pos.target-pos.current);n++)await command(page,pos.target>pos.current?'nav-down':'nav-up');
+  await command(page,'confirm');await page.locator('[role="listbox"]').waitFor({state:'detached'});assert.equal((await mouse.innerText()).trim(),label);
+  if(label==='YMCC 鼠标'){
+   const preset=page.locator('[data-field="input.desktopMousePreset"] button');
+   await command(page,'nav-down');assert(await preset.evaluate(el=>el===document.activeElement),'Down from mouse must reach mouse template');
+   await command(page,'nav-up');assert(await mouse.evaluate(el=>el===document.activeElement),'Up from template must return to mouse');
+   await command(page,'nav-down');await command(page,'confirm');await page.locator('[role="listbox"]').waitFor();
+   mousePreset=mode==='xbox'?2:3;
+   const positions=await page.getByRole('option').evaluateAll((nodes,preset)=>({current:nodes.findIndex(el=>el===document.activeElement),target:nodes.findIndex(el=>el.textContent.trim()===`自定义 ${preset-1}`)}),mousePreset);
+   assert(positions.current>=0&&positions.target>=0,'custom mouse template is not reachable');
+   for(let n=0;n<Math.abs(positions.target-positions.current);n++)await command(page,positions.target>positions.current?'nav-down':'nav-up');
+   await command(page,'confirm');await page.locator('[role="listbox"]').waitFor({state:'detached'});
+   assert.equal((await preset.innerText()).trim(),`自定义 ${mousePreset-1}`);
+  }
+ }
  const softwareOwner=softwareCheck?await editSoftwareOwner({page,mode,focus,command,read:active.read,ids}):null;
  const beforeRevision=active.read().extensions?.bootModes?.revision??0,save=page.locator('.boot-workbench-top button').filter({hasText:'保存预设'});await focus(page,save);await command(page,'confirm');await page.waitForFunction(revision=>window.__bootFileDocument?.revision>revision,beforeRevision);
- const saved=active.read().extensions.bootModes;assert.equal(active.a.model.resolveBootMode(saved,mode).input.persona,persona,'save replaced the chosen persona');await command(page,'back');await page.locator('.boot-workbench').waitFor({state:'detached'});
+ const saved=active.read().extensions.bootModes;assert.equal(active.a.model.resolveBootMode(saved,mode).input.persona,persona,'save replaced the chosen persona');
+ if(persona!=='steamdeck'){
+  assert.equal(active.a.model.resolveBootMode(saved,mode).input.mouse,mousePreset===undefined?'auto':'ymcc','save replaced the chosen mouse policy');
+  if(mousePreset!==undefined){
+   assert.equal(saved.scenes[mode].overrides.input.desktopMousePreset,mousePreset);
+   assert.equal(active.a.model.resolveBootMode(saved,'global').input.desktopMousePreset,undefined);
+   assert.deepEqual(globalProfiles(),beforeProfiles,'saving a scene changed the global mouse profiles');
+  }
+  if(mode==='global')assert.equal(active.read().gamepad.mouseMode,'auto','global policy was not saved to gamepad');
+ }
+ await command(page,'back');await page.locator('.boot-workbench').waitFor({state:'detached'});
  await focus(page,edit);await command(page,'confirm');await page.locator('.boot-workbench').waitFor();await focus(page,category);await command(page,'confirm');assert.equal((await page.locator('[data-field="input.persona"] button').innerText()).trim(),labels[persona],'reopening reset the saved persona');const software=softwareOwner?await verifySoftwareOwner({page,mode,owner:softwareOwner,saved:active.read().extensions.bootModes,focus,command,read:active.read}):undefined;await command(page,'back');await page.locator('.boot-workbench').waitFor({state:'detached'});
  return {changedThroughDropdown:true,savedOnce:true,reopened:true,persona,...(software?{software}:{})};
 }
@@ -288,6 +324,12 @@ try{
       active.a.ports.state.touch=structuredClone(bank.profiles);
      }
      const document=active.a.model.createBootModeDocument(await active.a.boot.captureBootModeSnapshot());document.current=c.source;document.boot=c.source;document.bootEnabled=true;
+     if(c.kind==='transition'&&!legacyOriginOnly){
+      const mouse={mouseMode:'auto',mouseBackend:'ymcc'};
+      await active.a.repository.updateSettings(s=>{Object.assign(s.gamepad,mouse);});
+      Object.assign(document.global.input,{mouse:'auto',mousePolicy:mouse.mouseMode,mouseBackend:mouse.mouseBackend});
+      entry.globalMouseBeforeSelection=mouse;
+     }
      const originalPerformance=structuredClone(legacyOriginOnly?seed.performance:document.global.performance);
      if(legacyOriginOnly){if(c.source!=='global'){const own=structuredClone(originalPerformance);own.controls.ac.tdpCeiling=55;own.schedule.controls.ac.tdpCeiling=55;document.scenes[c.source].overrides.performance=own;}delete document.global.performance;entry.legacyGlobalMissing=true;}
      if(c.custom){const module=c.target==='global'?document.global.input:(document.scenes[c.target].overrides.input??={});Object.assign(module,{persona:c.custom,mouse:c.custom==='steamdeck'?'steamdeck':'off',outputTarget:{...document.global.input.outputTarget,persona:c.custom,buttonMappingEnabled:c.custom!=='disabled'}});}
@@ -306,7 +348,7 @@ try{
       entry.savedTemplatesBeforeLiveEdit={global:structuredClone(templateView.global),scenes:structuredClone(templateView.scenes)};
       // Ordinary controller-page edit after a preset exists. It changes current
       // input only, and must never become mode 1's next-boot intent on editor open.
-      await active.a.repository.updateSettings(s=>{s.input.outputTarget={...s.input.outputTarget,persona:'steamdeck',buttonMappingEnabled:true};s.input.revision++;s.gamepad.mouseMode='on';});
+      await active.a.repository.updateSettings(s=>{s.input.outputTarget={...s.input.outputTarget,persona:'steamdeck',buttonMappingEnabled:true};s.input.revision++;if(legacyOriginOnly)s.gamepad.mouseMode='on';});
       entry.liveEditedPersona='steamdeck';
      }
      Object.assign(active.a.ports.settings,await active.a.repository.loadSettings());
@@ -328,6 +370,7 @@ try{
     }
     if(c.kind==='custom'||c.kind==='field-win5'&&c.custom){
      entry.realEdit=await editPersonaThroughUi(page,c.target,c.custom,c.kind==='custom');
+     if(c.kind==='custom')await active.a.repository.updateSettings(s=>{s.extensions.bootModes.futureMetadata={provider:'fixture-peer',entries:[null,{keep:false}]};});
      const actualSettings=await active.a.repository.loadSettings(),staleContext={input:structuredClone(actualSettings.input),extensions:structuredClone(actualSettings.extensions)};staleContext.input.revision++;
      const mouseBefore=JSON.stringify(active.a.ports.state.mouse),refused=await active.a.ports.setMouseModeEnabled(false,staleContext);
      assert(refused.ok===false&&refused.superseded===true&&refused.reason==='boot_request_expired','Authoritative file mirror must still reject a stale context');assert.equal(JSON.stringify(active.a.ports.state.mouse),mouseBefore,'Expired fixture owner changed mouse state');entry.expiredMouseContextRejected=true;
@@ -342,6 +385,7 @@ try{
     }
     await page.waitForFunction(mode=>window.__bootFileDocument?.boot===mode&&window.__bootFileDocument?.bootEnabled,c.target);
     const selected=active.read();assert.equal(selected.extensions.bootModes.boot,c.target);assert.equal(selected.extensions.bootModes.bootEnabled,true);assert.equal(selected.input.outputTarget.persona,currentPersona,'selection hot-applied the controller');assert.equal(selected.extensions.bootModes.current,before.extensions?.bootModes?.current||'global');assert.equal(await page.evaluate(()=>window.__bootFileCalls.filter(op=>op==='saveBootModes').length),entry.editorSavesBeforeSelection,'selection performed an extra editor save');
+    if(c.kind==='custom')assert.deepEqual(selected.extensions.bootModes.futureMetadata,{provider:'fixture-peer',entries:[null,{keep:false}]},'next-boot selection discarded mode metadata');
     const expectedHome=c.target==='global'?entry.homeBefore:c.target==='xbox'||c.target==='xbox-steam'?'Microsoft.GamingApp_8wekyb3d8bbwe!Microsoft.Xbox.App':'';assert.equal(active.a.ports.state.homeApp,expectedHome,'Windows home must be prepared immediately before the simulated reboot');assert.equal(active.a.ports.state.xbox,c.target==='global'?entry.xboxFlagBefore:c.target==='xbox'||c.target==='xbox-steam');assert.equal(active.a.ports.state.steam,c.target==='steam'||c.target==='xbox-steam','advanced .earlystart must be OFF for modes 1/2 and ON for 3/4');assert.equal(active.a.ports.state.earlyCommand.length>0,c.target==='steam'||c.target==='xbox-steam');entry.advancedStartup=active.a.ports.state.steam;entry.immediateHome=active.a.ports.state.homeApp;entry.immediateXboxFlag=active.a.ports.state.xbox;
     entry.savedPersona=selected.startupDesired.virtualGamepadPersona;entry.summary=await page.locator('.boot-summary').innerText();fs.copyFileSync(active.file,dir+'/selected-settings.json');
     const expected=c.custom??entry.requestedPersona;
@@ -376,6 +420,14 @@ try{
      };
     }
     await next.boot.restoreSelectedBootMode();const restored=active.read();assert.equal(restored.extensions.bootModes.current,c.target);assert.equal(restored.input.outputTarget.persona,expected);if(c.kind!=='absent')assert.deepEqual(restored.future,{sentinel:'keep'});entry.restoredPersona=restored.input.outputTarget.persona;
+    if(c.kind==='custom'){assert.deepEqual(restored.extensions.bootModes.futureMetadata,{provider:'fixture-peer',entries:[null,{keep:false}]},'startup restore discarded mode metadata');entry.opaqueMetadataPreserved=true;}
+    const sceneMousePreset=restored.extensions.bootModes.scenes[c.target]?.overrides.input?.desktopMousePreset;
+    if(sceneMousePreset!==undefined){
+     assert.equal(next.ports.state.mouse.desktopMousePreset,sceneMousePreset,'restored mode did not select the saved mouse template');
+     assert.deepEqual(restored.gamepad.desktopMouseProfile,selected.gamepad.desktopMouseProfile,'startup changed the global mouse template');
+     assert.deepEqual(restored.gamepad.desktopMouseCustomProfiles,selected.gamepad.desktopMouseCustomProfiles,'startup changed the custom slots');
+     entry.restoredMousePreset=sceneMousePreset;
+    }
     if(!c.custom&&(c.kind==='absent'||c.kind==='legacy'||c.kind==='field-win5')){assert.equal(expected,'disabled','fresh modes must not enable virtual output');entry.defaultVirtualOff=true;}
     if(steamTarget){
      const profile=restored.extensions.bootModes.scenes[c.target].overrides.touch.profiles.disabled;
@@ -389,6 +441,10 @@ try{
      entry.standaloneSteamKeysApplied=true;
     }
     if(entry.templatesBeforeSelection){assert.deepEqual({global:restored.extensions.bootModes.global,scenes:restored.extensions.bootModes.scenes},entry.templatesBeforeSelection,'startup imported current runtime values into stored mode templates');entry.templatesUnchangedThroughStartup=true;}
+    if(entry.globalMouseBeforeSelection){
+     assert.deepEqual({mouseMode:restored.gamepad.mouseMode,mouseBackend:restored.gamepad.mouseBackend},entry.globalMouseBeforeSelection,'startup overwrote the global mouse preference');
+     entry.globalMousePreserved=true;
+    }
     if(entry.sharedShortcutSaved){assert.equal(Object.hasOwn(restored.extensions.bootModes.global,'controller'),false);assert.deepEqual(restored.extensions.bootModeGlobalShortcutsBackup,entry.retiredShortcutBackup,'retired backup was duplicated or replaced');assert(restored.input.buttonMapping.rules.shortcutRules.some(r=>r.id===entry.sharedShortcutSaved));const effective=await native.invoke(active.file,{operation:'shortcutRules'});assert.equal(effective.rules.some(r=>r.id===entry.sharedShortcutSaved),true,'restart lost a shared global shortcut');entry.sharedShortcutSurvivedRestart=true;entry.nativeEffectiveRulesVerified=true;entry.noModeShortcutBackup=true;}
     const revision=restored.extensions.bootModes.revision;await next.boot.restoreSelectedBootMode();assert.equal(active.read().extensions.bootModes.revision,revision,'same boot restored more than once');const reopened=await active.startup('fixture-windows-boot-2','another-process-after-wake');assert.equal(reopened.ok,true);assert.equal(JSON.parse(reopened.content).input.outputTarget.persona,expected);
     fs.copyFileSync(active.file,dir+'/restored-settings.json');

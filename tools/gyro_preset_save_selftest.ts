@@ -12,4 +12,29 @@ await test('protected or unknown writes are not repeated',async()=>{for(const re
 await test('changing game lease during rebase cannot write the previous preset into another game',async()=>{let writes=0;await assert.rejects(saveGyroEditorPatch(editor(),{},()=>true,{read:async()=>({...editor(2),ownerEpoch:2,target:{...editor().target,exe:'other.exe',pid:77}}),save:async()=>{writes++;return conflict(2);}}),/编辑对象已变化/);assert.equal(writes,1);});
 await test('dedicated editor never falls back to global settings on a conflict',async()=>{let reads=0,writes=0;const e={...editor(),profile:{enabled:true} as GameInputEditor['profile']};const r=await saveGyroEditorPatch(e,{},()=>true,{read:async()=>{reads++;return editor(2);},save:async()=>{writes++;return conflict(2);}});assert.equal(reads,0);assert.equal(writes,1);assert.equal(r.result.ok,false);});
 await test('cancelled ownership after read cannot retry',async()=>{let current=true,writes=0;await assert.rejects(saveGyroEditorPatch(editor(),{},()=>current,{read:async()=>{current=false;return editor(2);},save:async()=>{writes++;return conflict(2);}}),/编辑对象已变化/);assert.equal(writes,1);});
+await test('same-field or array conflicts cannot promote a stale gyro draft',async()=>{
+ for(const key of ['virtualPadLink','motionSensitivityArray']){
+  const start=editor(),peer=editor(2);let writes=0;
+  peer.input.gyroMotion[key]=key==='virtualPadLink'?false:[[0,0],[1,2]];
+  await assert.rejects(saveGyroEditorPatch(start,{gyroMotion:{[key]:key==='virtualPadLink'?false:[[0,0],[1,1]]}},()=>true,{
+    read:async()=>peer,save:async()=>{writes++;return {...conflict(2),value:peer.input};}
+  }),/被其他操作更改/);
+  assert.equal(writes,1);assert.equal(start.input.revision,1);
+ }
+});
+await test('a different output field stays independent during a gyro retry',async()=>{
+ const start=editor(),peer=editor(2);peer.input.outputTarget.buttonMappingEnabled=!start.input.outputTarget.buttonMappingEnabled;
+ const observed:boolean[]=[];
+ const result=await saveGyroEditorPatch(start,{outputTarget:{gyroEnabled:true},gyroMotion:{enabled:true}},()=>true,{
+  read:async()=>peer,save:async current=>{observed.push(current.input.outputTarget.buttonMappingEnabled);return observed.length===1?conflict(2):ok(3);}
+ });
+ assert.equal(result.result.ok,true);assert.deepEqual(observed,[start.input.outputTarget.buttonMappingEnabled,peer.input.outputTarget.buttonMappingEnabled]);
+});
+await test('an overlapping second conflict remains a rejection, not a new editing baseline',async()=>{
+ const start=editor(),peer=editor(3);peer.input.gyroMotion.autoCalibrate=false;let writes=0;
+ await assert.rejects(saveGyroEditorPatch(start,{gyroMotion:{autoCalibrate:false}},()=>true,{
+  read:async()=>editor(2),save:async()=>++writes===1?conflict(2):{...conflict(3),value:peer.input}
+ }),/被其他操作更改/);
+ assert.equal(writes,2);assert.equal(start.input.revision,1);
+});
 console.log(`Gyro preset save selftest: ${checks}/${checks} passed`);

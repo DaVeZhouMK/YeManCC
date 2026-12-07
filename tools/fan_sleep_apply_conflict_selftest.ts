@@ -242,25 +242,34 @@ function sourceChecks(): number {
     'confirmed/bare suspend must only enqueue native Fan cleanup');
   assert(!suspendBody.includes('fanHostEmergencySuspend(') && !suspendBody.includes('WinHttpOpen('),
     'suspend callback must not perform synchronous HTTP cleanup');
-  assert(native.includes('SetSuspendState(mode==Mode::Hibernate ? TRUE : FALSE,FALSE,FALSE)') &&
-    native.includes('SendMessageTimeoutW(g_hwnd,WM_SYSCOMMAND,SC_MONITORPOWER,2,') &&
-    native.includes('sgMarkInternalSleepRequest') && native.includes('sgInternalSleepRequestMatches506'),
-    'programmatic sleep request must use the existing internal marker path');
+  const requestStart = native.indexOf('static SgSystemSleepRequestResult sgRequestSystemSleep(');
+  const requestEnd = native.indexOf('static json sgSleepEnvironmentSnapshot()', requestStart);
+  const retryStart = native.indexOf('static void sgDispatchSameModeRetry() {');
+  const retryEnd = native.indexOf('static void sgStartSleepRetry(', retryStart);
+  const requestBody = native.slice(requestStart, requestEnd);
+  const retryBody = native.slice(retryStart, retryEnd);
+  const marker = retryBody.indexOf('sgMarkInternalSleepRequest(kind)');
+  const dispatch = retryBody.indexOf('sgRequestSystemSleep(');
+  assert(requestStart >= 0 && requestEnd > requestStart && retryStart >= 0 && retryEnd > retryStart &&
+    marker >= 0 && dispatch > marker && /\bSetSuspendState\(\s*FALSE\s*,\s*FALSE\s*,\s*FALSE\s*\)/.test(requestBody) &&
+    /\binternalRequest506\s*=\s*sgInternalSleepRequestMatches506\(reason, eventFileTime\)/.test(native),
+    'automatic retry must mark its request before the shared sleep sender and correlate the 506 receipt');
   const powerStart = native.indexOf('case WM_POWERBROADCAST:');
   const trayStart = native.indexOf('case WM_TRAYICON:', powerStart);
   const powerBody = native.slice(powerStart, trayStart);
-  assert(powerStart >= 0 && trayStart > powerStart && !powerBody.includes('sgRequestSystemSleep('),
+  assert(powerStart >= 0 && trayStart > powerStart &&
+    !/\b(?:sgRequestSystemSleep|sgDispatchSameModeRetry|SetSuspendState)\s*\(/.test(powerBody),
     'programmatic SetSuspendState must not run synchronously in a power callback');
   // G7（FAN-926R 执行单 §3.3）**因本裁决改要求**：apply/applyPreset/resume 现在统一经
   // `mutateWithBoundedRetry`（先准入、再入队执行一次），入队动作落在该唯一执行器里
   // apply 本身不再是 async 的入队壳。R9 将成功写入与 owner 收敛放在同一队列
   // 操作内，避免 await 的微任务间隙让另一个 owner 重写。断言仍要求真实写入在队列内。
-  assert(lifecycle.includes('apply(nodes: readonly FanNode[]): Promise<FanState>'),
+  assert(/\bapply\(nodes:\s*readonly FanNode\[\](?:,\s*publishedWakeGeneration\?:\s*number)?\):\s*Promise<FanState>/.test(lifecycle),
     'the explicit curve apply entry must retain its Promise contract');
   assertSerializedRecoverySettlement(lifecycle);
   // G7 同上：applyPreset 与 apply 一样改为非 async 的准入执行壳（签名保持显式 Promise）。
   assert(lifecycle.includes('applyPreset(name:') && lifecycle.includes('async suspend()') &&
-    lifecycle.includes('async resume()') && lifecycle.includes('async close()'),
+    lifecycle.includes('async resume(') && lifecycle.includes('async close('),
     'preset and power lifecycle operations must be explicit methods');
   // YMCC native is the only Windows power-event ingress. FanHost consumes
   // authenticated, ordered transitions and must remain cancellable.
@@ -300,7 +309,8 @@ function sourceChecks(): number {
     !lifecycle.includes("private async runFanGuardOnce(source = 'timer', allowRecovery = false)") &&
     !lifecycle.includes('FAN_GUARD_RESUME_PENDING') &&
     !lifecycle.includes('this.adapter.resume(this.powerTransitionRequest') &&
-    app.includes('fanHostLifecycle.resume()') &&
+    app.includes('fanHostLifecycle.resumeAfterNativeReady(resumeGeneration, committedWake)') &&
+    !app.includes('fanHostLifecycle.resume()') &&
     !app.includes('fanHostLifecycle.notifyPowerSourceChanged(') &&
     fanView.includes('function onFanGuardState') &&
     fanView.includes("window.addEventListener('fan:guard-state'") &&

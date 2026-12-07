@@ -85,7 +85,9 @@ const owner=new LosslessStateOwner(async()=>{
     return invalidatedObservation;
   }
   const order=compareScope(value,scopeOf(power));
-  if(order>0)requestSharedPowerLifecycleReconcile('lossless-detect-new-scope');
+  if(order>0&&powerAtRead===watchPowerRevision)requestSharedPowerLifecycleScopedReadback([
+    value.powerGeneration,value.powerSuspendSerial,value.powerNotificationSequence,
+  ]);
   if(order===0&&powerAtRead===watchPowerRevision&&configurationAtRead===configurationRevision)recoverWatch(power);
   return order===0?value:invalidatedObservation;
 },()=>{
@@ -96,12 +98,12 @@ const owner=new LosslessStateOwner(async()=>{
     (power.admissionRevision??0)===observedAdmissionRevision&&compareScope(scopeOf(power),observedScope)===0;
 });
 let configured='',configurationRevision=0,watchPowerRevision=0,configuring=Promise.resolve();
-let watchRecoveryRevision=-1;
-let watchReply:{controller:AbortController;finalAttempt:boolean;readyConfirmed:boolean}|null=null;
-let watchRetry:ReturnType<typeof setTimeout>|null=null;
+let watchRecoveryRevision=-1,desiredWatch='';
+let watchReply:{controller:AbortController;readyConfirmed:boolean}|null=null;
+let watchRetry:{timer:ReturnType<typeof setTimeout>;readyConfirmed:boolean}|null=null;
 let residentStops:Array<()=>void>=[];
 function cancelWatchRetry(){
-  if(watchRetry!==null)clearTimeout(watchRetry);
+  if(watchRetry!==null)clearTimeout(watchRetry.timer);
   watchRetry=null;
 }
 function recoverWatch(power:NonNullable<ReturnType<typeof getSharedPowerLifecycle>>){
@@ -109,26 +111,31 @@ function recoverWatch(power:NonNullable<ReturnType<typeof getSharedPowerLifecycl
     compareScope(scopeOf(power),observedScope)!==0||(power.admissionRevision??0)!==observedAdmissionRevision||
     (!gamePresent&&!consumers)||watchRecoveryRevision===watchPowerRevision)return;
   if(configured!==''){
-    // A confirmation during the last timed attempt is only needed if that reply fails.
-    if(watchReply?.finalAttempt)watchReply.readyConfirmed=true;
+    // Keep early confirmation through the current registration and its timed retry.
+    if(watchRetry)watchRetry.readyConfirmed=true;
+    if(watchReply)watchReply.readyConfirmed=true;
     return;
   }
   // Both fresh read paths share one recovery attempt without renewing the timer.
   watchRecoveryRevision=watchPowerRevision;
   configure(true);
 }
-function configure(retrying=false){
+function configure(retrying=false,readyConfirmed=false){
   const active=!suspended&&(gamePresent||consumers>0),detailed=active&&consumers>0;
-  const key=String(active)+String(detailed);if(key===configured)return;
+  const key=String(active)+String(detailed);
+  // A different desired registration owns its own bounded recovery.
+  if(key!==desiredWatch){desiredWatch=key;watchRecoveryRevision=-1;}
+  if(key===configured)return;
   cancelWatchRetry();configured=key;
   // Native registers interest in WebView arrival order; only the obsolete
   // reply wait is cancelled, not the already posted command.
   const ticket=++configurationRevision;
   watchReply?.controller.abort();
+  // Ready can confirm this interest before its turn in the send queue.
+  const reply=watchReply={controller:new AbortController(),readyConfirmed};
   configuring=configuring.catch(()=>{}).then(async()=>{
     if(ticket!==configurationRevision)return;
     const powerAtSend=watchPowerRevision;
-    const reply=watchReply={controller:new AbortController(),finalAttempt:retrying,readyConfirmed:false};
     try { if(await losslessRuntime.watch(active,detailed,reply.controller.signal)===true)return; } catch { /* Reconcile below. */ }
     finally { if(watchReply===reply)watchReply=null; }
     if(ticket!==configurationRevision)return;
@@ -142,11 +149,11 @@ function configure(retrying=false){
     }
     // Native applies desired observation interest idempotently. Keep the request
     // in the same serial queue if it or its reply did not arrive.
-    const timer=setTimeout(()=>{
-      if(watchRetry!==timer||ticket!==configurationRevision||powerAtSend!==watchPowerRevision)return;
-      watchRetry=null;configured='';configure(true);
-    },500);
-    watchRetry=timer;
+    const retry={readyConfirmed:reply.readyConfirmed,timer:setTimeout(()=>{
+      if(watchRetry!==retry||ticket!==configurationRevision||powerAtSend!==watchPowerRevision)return;
+      watchRetry=null;configured='';configure(true,retry.readyConfirmed);
+    },500)};
+    watchRetry=retry;
   });
 }
 export function startLosslessRuntimeOwner():()=>void {
@@ -222,7 +229,7 @@ export function startLosslessRuntimeOwner():()=>void {
   requestSharedPowerLifecycleReconcile('lossless-runtime-owner');
   configure();}
   let stopped=false;
-  return ()=>{if(stopped)return;stopped=true;if(--resident)return;for(const stop of residentStops)stop();residentStops=[];gamePresent=false;suspended=true;observedScope=null;owner.invalidate(true);configure();};
+  return ()=>{if(stopped)return;stopped=true;if(--resident)return;++watchPowerRevision;for(const stop of residentStops)stop();residentStops=[];gamePresent=false;suspended=true;observedScope=null;owner.invalidate(true);configure();};
 }
 export function retainLosslessObservation():()=>void {
   consumers++;owner.invalidate();configure();let ended=false;

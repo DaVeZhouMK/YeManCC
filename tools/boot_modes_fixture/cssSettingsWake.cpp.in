@@ -19,9 +19,6 @@
 #include "input_startup_policy.h"
 #include "boot_mode_shortcuts.h"
 #include "boot_mode_preferences.h"
-#include "desktop_mouse_deck_proof.h"
-using DesktopMouseDeckChange=ymcc::desktopMouse::DeckProof::Change;
-static ymcc::desktopMouse::DeckProof g_desktopMouseDeckProof;
 using json=nlohmann::json;
 static void need(bool v,const std::string& why){if(!v)throw std::runtime_error(why);}
 struct ObservedEntryLock {std::unique_lock<std::mutex> lock;explicit ObservedEntryLock(std::mutex& mx):lock(mx){}};
@@ -46,7 +43,7 @@ static std::wstring fixtureSettingsMutexName(){return L"Local\\YMCC.CssOwner.Set
 // ORIGINAL_SERIAL_FENCE
 // ORIGINAL_FILE_IO
 // ORIGINAL_SETTINGS_GUARD
-struct InputHostTargetWriteGuard {bool admit(const json&,const json&,bool=false){return true;}void commit(){}};
+struct InputHostTargetWriteGuard {bool admit(const json&,const json&){return true;}void commit(){}};
 // ORIGINAL_SETTINGS_WRITERS
 // ORIGINAL_OWNER
 static struct {bool isolated=false;} g_aiFanMockSession;

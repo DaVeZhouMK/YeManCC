@@ -26,8 +26,9 @@ function prepare(t,{negative=false,editNative=()=>{},editManaged=()=>{},writeMan
  });
  const host={status:'OBSERVED',failure:null,processId:112,finalCleanupOk:true,hasController:false,hasContext:false,powerOwnershipAfterFinalCleanup:makePower()};
  const assertion='late ownership reply must not rebuild';
- const result={status:negative?'FAIL':'PASS',checks:1,assertionTrace:[{assertion,passed:!negative}],failures:negative?[{assertion}]:[],
-  cases:[{managedReceipt:{...structuredClone(host),nativeObservedProcessExit:true,nativeObservedExitCode:0,nativeObserverCloseSucceeded:true,nativeObserverCloseError:0}}]};
+ const owner='PS/exit';
+ const result={status:negative?'FAIL':'PASS',checks:1,assertionTrace:[{case:owner,assertion,passed:!negative,checkIndex:1}],failures:negative?[{case:owner,assertion}]:[],
+  cases:[{name:owner,managedReceipt:{...structuredClone(host),nativeObservedProcessExit:true,nativeObservedExitCode:0,nativeObserverCloseSucceeded:true,nativeObserverCloseError:0}}]};
  editNative(result);editManaged(host);
  const write=(name,value)=>fs.writeFileSync(path.join(dir,name),JSON.stringify(value),{flag:'wx'});
  write('fixture-result.json',result);
@@ -47,8 +48,26 @@ for(const [title,options,error] of [
  ['missing observer close',{editNative:r=>delete r.cases[0].managedReceipt.nativeObserverCloseSucceeded},/NATIVE_CHILD_NOT_RETURNED/],
  ['unreturned managed resource',{editNative:r=>r.cases[0].managedReceipt.hasContext=true,editManaged:host=>host.hasContext=true},/MANAGED_CHILD_NOT_RETURNED/],
  ['outstanding power borrower',{editNative:r=>r.cases[0].managedReceipt.powerOwnershipAfterFinalCleanup.currentBorrowers=1,editManaged:host=>host.powerOwnershipAfterFinalCleanup.currentBorrowers=1},/POWER_STILL_OWNED/],
+ ...[['retiredBorrowers',1],['pendingLocalReturns',1]].map(([field,value])=>[
+  `outstanding ${field}`,{
+   editNative:r=>r.cases[0].managedReceipt.powerOwnershipAfterFinalCleanup[field]=value,
+   editManaged:host=>host.powerOwnershipAfterFinalCleanup[field]=value,
+  },/POWER_STILL_OWNED/,
+ ]),
  ['incomplete assertion trace',{editNative:r=>r.assertionTrace.length=0},/ASSERTION_TRACE_INCOMPLETE/],
+ ['duplicate assertion index',{editNative:r=>{r.checks++;r.assertionTrace.push({...r.assertionTrace[0]});}},/ASSERTION_INDEX_MISMATCH/],
+ ['out-of-order assertion index',{editNative:r=>{r.checks++;r.assertionTrace.unshift({...r.assertionTrace[0],checkIndex:2});}},/ASSERTION_INDEX_MISMATCH/],
  ['wrong negative trace',{negative:true,editNative:r=>r.assertionTrace[0].assertion='another assertion'},/ASSERTION_TRACE_FAILURE_MISMATCH/],
+ ['wrong negative case',{negative:true,editNative:r=>r.failures[0].case='another case'},/ASSERTION_TRACE_FAILURE_MISMATCH/],
+ ['bootstrap failure attributed to the negative arm',{negative:true,editNative:r=>{
+  r.assertionTrace[0].case=r.failures[0].case='bootstrap';
+  r.assertionTrace.push({case:r.cases[0].name,assertion:'scenario ran',passed:true,checkIndex:2});
+  r.checks++;
+ }},/FAILURE_OWNER_MISMATCH/],
+ ['foreign positive assertion owner',{editNative:r=>r.assertionTrace[0].case='another case'},/ASSERTION_OWNER_MISMATCH/],
+ ['bootstrap checks without scenario checks',{editNative:r=>r.assertionTrace[0].case='bootstrap'},/ASSERTION_OWNER_MISMATCH/],
+ ['negative arm relabeled PASS',{negative:true,editNative:r=>r.status='PASS'},/ARM_VERDICT_MISMATCH/],
+ ['positive arm with a failed trace',{editNative:r=>{r.assertionTrace[0].passed=false;r.failures.push(r.assertionTrace[0]);}},/ARM_VERDICT_MISMATCH/],
 ])test(`PS exit rejects ${title}`,t=>{const {out,arm}=prepare(t,options);assert.throws(()=>bindPsExitArmEvidence(out,arm),error);});
 
 test('PS exit rejects a Native aggregate that differs from its original',t=>{

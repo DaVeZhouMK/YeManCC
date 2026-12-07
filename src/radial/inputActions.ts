@@ -4,10 +4,29 @@ import type { GameCustomProfile, PerformanceScheduleConfig } from '@/bridge/perf
 import type { DetectedGame } from '@/bridge/gamedetect';
 import type { MirrorMutationContext } from '@/bridge/deckyFanActions';
 import type { VirtualTargetPolicy } from '@/bridge/virtualTargetPolicy';
+import { canonicalizeInputConfiguration, projectInputConfiguration } from '@/bridge/inputConfigHash';
 import { RADIAL_INPUT_OPTIONS, emptyRadialInput, inputFieldsFor, type RadialInputFrame, type RadialInputGroup, type RadialInputIntent, type RadialInputField } from './input';
 export type RadialInputRead={policy:VirtualTargetPolicy|null;locked:boolean;busy:boolean}&(
  {scope:'global';global:GlobalMirrorRead}|{scope:'game';game:DetectedGame;entry:GameCustomProfile|undefined;schedule:PerformanceScheduleConfig;gyro:GameMirrorGyroDefaults;label:string});
 export interface RadialInputDeps {read:()=>Promise<RadialInputRead>;global:Parameters<typeof createGlobalMirrorActions>[0];game?:GameMirrorDeps;nextRevision:()=>string;}
+function sameInputCommit(accepted:GlobalMirrorRead['input'], current:GlobalMirrorRead['input']) {
+ if(accepted.revision!==current.revision)return false;
+ try{return canonicalizeInputConfiguration(projectInputConfiguration(accepted))===canonicalizeInputConfiguration(projectInputConfiguration(current));}
+ catch{return false;}
+}
+function savedInputChoice(input:GlobalMirrorRead['input'],before:GlobalMirrorRead['input'],intent:RadialInputIntent) {
+ const target=input.outputTarget,motion=input.gyroMotion;
+ if(input.revision!==before.revision+1||input.gameOverride!=null)return false;
+ if(intent.field==='padPersona'){
+  const enabled=intent.value!=='disabled';
+  const linkEnables=enabled&&before.gyroMotion?.virtualPadLink!==false&&!(before.outputTarget?.buttonMappingEnabled===true&&before.outputTarget.persona!=='disabled');
+  return target?.persona===intent.value&&target.buttonMappingEnabled===enabled&&
+   (enabled?(linkEnables?target.gyroEnabled===true&&motion?.enabled===true:true):target.gyroEnabled===false&&motion?.enabled===false);
+ }
+ const enabled=intent.field==='gyroPreset'||intent.value==='on';
+ return target?.gyroEnabled===enabled&&motion?.enabled===enabled&&(intent.field!=='gyroPreset'||
+  (motion.preset===intent.value&&motion.activePreset===intent.value&&motion.outputMode==='virtual-stick'));
+}
 export function createRadialInputActions(deps: RadialInputDeps) {
  const global = createGlobalMirrorActions({ ...deps.global, contextCurrent: deps.global.contextCurrent ?? (() => true) });
  let stopped = false, applying = false, fingerprint = '', frame = emptyRadialInput();
@@ -42,8 +61,20 @@ export function createRadialInputActions(deps: RadialInputDeps) {
     if (!control?.enabled || !control.choices.some(choice => choice.value === intent.value && choice.enabled)) throw Error('当前输入选项不可用');
     const relayContext = { ...context, revision: 0, gameIdentity: '', controlAdmission: { global: current.source.source } };
     // Keep the actual mutation with its owner until it settles; retire only reads.
-    const outcome = await global.execute({ field: intent.field, value: intent.value }, relayContext);
-    const refreshed = await read(context.settlementCheckpoint??context.checkpoint,context.readSettings); return { ...outcome, frame: refreshed.frame };
+    const commit:{value?:GlobalMirrorRead['input'];shortcutCleared?:boolean}={};
+    const changed=control.value!==intent.value;
+    const outcome = await global.execute({ field: intent.field, value: intent.value }, relayContext, changed?(value,shortcutCleared)=>{
+     commit.value=value;commit.shortcutCleared=shortcutCleared;
+    }:undefined);
+    const refreshed = await read(context.settlementCheckpoint??context.checkpoint,context.readSettings);
+    const selected=refreshed.frame.controls.find(control=>control.key===intent.field);
+    const feedbackProof=outcome.saved&&commit.value&&selected?.value===intent.value&&selected.enabled&&
+     selected.choices.some(choice=>choice.value===intent.value&&choice.enabled)&&
+     (intent.field!=='padPersona'||commit.shortcutCleared)&&savedInputChoice(commit.value,current.source.input,intent)&&
+     sameInputCommit(commit.value,refreshed.source.input)
+     ? intent.field==='gyroEnabled'?(intent.value==='on'?'input-gyro-on-saved':'input-gyro-off-saved'):'input-choice-saved'
+     : undefined;
+    return { ...outcome, frame: refreshed.frame, feedbackProof };
    } finally { applying = false; }
   },
   stop() { stopped = true; },

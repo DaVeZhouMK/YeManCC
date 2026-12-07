@@ -56,6 +56,14 @@ struct Pending {
     // Ordinary pending hints get one fixed window. Exact-flight suffixes never wait.
     unsigned long long notBeforeTick=0;
     std::shared_ptr<StartupCommandWait> startupCommand; // Never a tracker completion witness.
+    std::optional<Scope> startupLogRetryScope;
+    ymcc::steamgamefacts::StartupRemovalWatch startupLogRetryHold;
+};
+struct StartupLogGap {
+    Scope scope;
+    unsigned long long sequence=0,sourceRevision=0,openedAt=0,configEpoch=0,powerGeneration=0;
+    ymcc::steamgamefacts::StartupRemovalWatch awaitRemoval;
+    bool sourceProbeTried=false;
 };
 struct StartupFreshRequest final {
     const unsigned long long sequence,configEpoch,rulesEpoch,powerGeneration;
@@ -160,6 +168,8 @@ struct Control {
     std::shared_ptr<ActiveGroupRequest> activeGroupRequest;
     std::shared_ptr<StartupFreshRequest> startupFreshRequest;
     std::array<std::shared_ptr<StartupFreshWait>,2> startupFreshWaits;
+    std::optional<StartupLogGap> startupLogGap; // mx; latest unbound Startup only.
+    std::shared_ptr<const ymcc::steamgamefacts::SteamLogSourceView> gameLogNotice;
     unsigned long long sequence=0,observationSequence=0;std::uint64_t latestPower=0,deferredWake=0,capacityDeferredWake=0;
     Identity observedTarget{},observedSteam{};unsigned long long observedRules=0;
     bool targetObserved=false,steamObserved=false,bindingQualified=false;
@@ -296,6 +306,25 @@ static void compactStateResultCopy(json& value){
 }
 static void log(const std::shared_ptr<Control>& c,const char* event,json value){
     if(std::string_view(event)=="state"){
+        try{
+            constexpr auto marker="steamRecoveryWaitingRoutesV1";
+            const auto routes=value.find("dualRoutes"),reason=value.find("reason");
+            if(value.is_object()&&!value.contains(marker)&&!value.contains("steamRecoveryDualTerminalCopiesV1")&&
+                !value.contains("steamRecoveryTerminalCopyV1")&&!value.contains("steamRecoveryResultCopyV1")&&
+                value.value("schema",std::string{})=="ymcc.steam-original-recovery.v1"&&
+                value.value("phase",std::string{})=="waiting"&&value.contains("engineDispatched")&&
+                value.at("engineDispatched").is_boolean()&&value.at("engineDispatched")==false&&
+                reason!=value.end()&&reason->is_string()&&!reason->get_ref<const std::string&>().empty()&&
+                routes!=value.end()&&routes->is_array()&&routes->size()==2){
+                const auto expected=[&](const char* route){return json{{"route",route},{"phase","waiting"},
+                    {"reason",*reason},{"engineDispatched",false},{"result",nullptr},{"eventId",nullptr},
+                    {"terminalEvidence",nullptr},{"terminalEvidenceHistorical",false},{"lastResultState","no-current-result"}};};
+                if((*routes)[0]==expected("legacy-dynamic")&&(*routes)[1]==expected("semi-static")){
+                    value.emplace(marker,1);
+                    value.erase(routes);
+                }
+            }
+        }catch(...){}
         try{compactStateTerminalCopy(value);}catch(...){}
         try{compactStateDualTerminalCopies(value);}catch(...){}
         try{compactStateResultCopy(value);}catch(...){}
@@ -304,6 +333,7 @@ static void log(const std::shared_ptr<Control>& c,const char* event,json value){
         const auto path=yemancc_data_dir()+L"\\steam-original-recovery.jsonl";
         rotateOneLogFile(path,1024*1024);
         value["event"]=event;value["time"]=nativeLifecycleTimestamp();value["writerPid"]=GetCurrentProcessId();
+        value["writerProcessCreation100ns"]=ymcc::sleepfactlog::writerCreation100nsJson();
         std::ofstream f(fspath::path(path),std::ios::binary|std::ios::app);if(f)f<<value.dump()<<'\n';
     }catch(...){}
 }
@@ -344,7 +374,6 @@ static void publish(const std::shared_ptr<Control>& c,json value,const Pending* 
             auto receipt=routeLog==RouteStateLog::admission?routeAdmissionLogProjection(value):noUniqueGameRouteLogProjection(value);
             receipt["queuedTrigger"]=ymcc::steamOriginal::name(routeEvent->kind);
             receipt["queuedPowerGeneration"]=routeEvent->generation?json(std::to_string(routeEvent->generation)):json(nullptr);
-            receipt["writerProcessCreation100ns"]=ymcc::sleepfactlog::writerCreation100nsJson();
             log(c,"state",std::move(receipt));
             return;
         }catch(...){} // Fall back to the full state if projection cannot be prepared.
@@ -918,6 +947,7 @@ static void runRoute(const std::shared_ptr<Control>& c,Pending pending,const jso
         original.request?original.request->rulesEpoch:g_gameRulesEpoch.load()};
     if(continuation&&!(scope==continuation->scope))return;
     if(pending.startupCommand&&!(scope==pending.startupCommand->scope))return;
+    if(pending.startupLogRetryScope&&!(scope==*pending.startupLogRetryScope))return;
     if(!scope.valid()){c->ownsRunning=false;publish(c,{{"phase","waiting"},{"reason","unique-game-or-steam-unavailable"},{"currentBindingValid",false},
         {"nativeRunning",nullptr},{"lastResultHistorical",true},{"target",asJson(scope.game)},{"steam",asJson(scope.steam)}});return;}
     // A route owns only its own dispatch. Keep the original Wake available
@@ -984,7 +1014,8 @@ static void runRoute(const std::shared_ptr<Control>& c,Pending pending,const jso
     // Only the shared owner can mint the latter and keep its account/source current.
     const auto candidateHandoff=tracked.startupHandoff;
     const auto candidateHistoricalHandoff=tracked.historicalStartupHandoff;
-    const bool handoffAmbiguous=candidateHandoff&&candidateHistoricalHandoff;
+    const bool handoffAmbiguous=candidateHandoff&&candidateHistoricalHandoff&&
+        !ymcc::steamOriginalRecovery::equivalentStartupHandoffs(candidateHandoff,candidateHistoricalHandoff);
     const bool handoffDirectGap=tracked.complete&&tracked.binding.status=="unknown"&&tracked.gameId.empty()&&
         !tracked.binding.appid;
     bool handoffSelected=false;
@@ -996,7 +1027,7 @@ static void runRoute(const std::shared_ptr<Control>& c,Pending pending,const jso
              {game.pid,game.processCreated,game.path},scope.game.session,launch.fullGameId(),launch.appid()});
     }
     bool historicalHandoffSelected=false;
-    if(!handoffAmbiguous&&handoffDirectGap&&candidateHistoricalHandoff&&
+    if(!handoffAmbiguous&&!handoffSelected&&handoffDirectGap&&candidateHistoricalHandoff&&
         ymcc::steamOriginalRecovery::historicalStartupHandoffOwnerCurrent(candidateHistoricalHandoff,tracked.historicalStartupHandoffCurrent)){
         historicalHandoffSelected=ymcc::steamOriginalRecovery::historicalStartupHandoffMatches(candidateHistoricalHandoff,
             {{client.pid,client.created,client.root+L"\\steam.exe"},
@@ -1018,7 +1049,20 @@ static void runRoute(const std::shared_ptr<Control>& c,Pending pending,const jso
             expectedApp!=config.value("targetAppId",std::uint32_t{})))){
         if(mayWatchStartup&&freshCompletion.freshSourceBusy&&freshCompletion.witness)
             armStartupFreshCompletion(c,startupRequest,pending,route,scope,mayMutate,nativeReadScope,freshCompletion.witness);
-        c->ownsRunning=false;json refusal={{"phase","unqualified"},{"reason",handoffAmbiguous?"ambiguous-startup-handoff":tracked.complete?"exact-type2-gameid-not-bound":"shared-tracker-read-unavailable"},
+        if(pending.kind==Trigger::Startup&&!pending.startupLogRetryScope&&!continuation&&mayMutate&&handoffDirectGap&&
+            !candidateHandoff&&!candidateHistoricalHandoff){
+            const auto revision=tracked.log.value("sourceRevision",std::uint64_t{});
+            std::lock_guard<std::mutex> lock(c->mx);
+            if(revision&&!c->stop&&c->sequence==pending.sequence){
+                // Use the first route's revision: a directory event between
+                // the independently qualified routes must not be swallowed.
+                if(!c->startupLogGap||c->startupLogGap->sequence!=pending.sequence)
+                    c->startupLogGap=StartupLogGap{scope,pending.sequence,revision,GetTickCount64(),configEpoch,currentPowerGeneration(),tracked.startupRemovalWatch};
+                else if(tracked.startupRemovalWatch&&!c->startupLogGap->awaitRemoval)
+                    c->startupLogGap->awaitRemoval=tracked.startupRemovalWatch;
+            }
+        }
+        c->ownsRunning=false;json refusal={{"phase","unqualified"},{"reason",handoffAmbiguous?"ambiguous-startup-handoff":tracked.startupRemovalWatch?"awaiting-exact-startup-removal":tracked.complete?"exact-type2-gameid-not-bound":"shared-tracker-read-unavailable"},
             {"target",asJson(scope.game)},{"trackerGameId",tracked.gameId}};
         try{refusal["trackerRead"]={{"complete",tracked.complete},{"bindingStatus",tracked.binding.status},{"appid",tracked.binding.appid},
             {"log",tracked.log},{"nativePrimary",tracked.primary},
@@ -1428,15 +1472,73 @@ static void runOne(const std::shared_ptr<Control>& c,Pending pending,const json&
 }
 // Single existing worker only. All queue inspection remains under the original lock.
 // Any urgent item releases its FIFO predecessors; no reorder or suffix delay.
+static std::shared_ptr<const ymcc::steamgamefacts::SteamLogSourceView> readStartupRemovalSource(const Scope& scope){
+    const auto client=SleepSteamRecovery::session();
+    if(client.pid!=scope.steam.pid||client.created!=scope.steam.birth||
+        !ymcc::steamgamefacts::samePath(client.root+L"\\steam.exe",scope.steam.path))return {};
+    std::shared_ptr<const ymcc::steamgamefacts::SteamLogSourceView> notice;
+    (void)nativeSteamCaptureStartupLaunches(client,&notice);
+    return notice;
+}
 static bool takeNext(const std::shared_ptr<Control>& c,Pending& next){
     CommandRetirement retiredCommand;
     std::unique_lock<std::mutex> lock(c->mx);
+    const auto logRetryReady=[&]{return c->startupLogGap&&c->gameLogNotice&&
+        c->gameLogNotice->observation.sourceRevision>c->startupLogGap->sourceRevision;};
+    constexpr ULONGLONG removalFallbackMs=3000, gapLifetimeMs=15000;
+    const auto mayProbe=[&]{return c->startupLogGap&&c->startupLogGap->awaitRemoval&&!c->startupLogGap->sourceProbeTried;};
+    const auto probeDue=[&]{return mayProbe()&&GetTickCount64()-c->startupLogGap->openedAt>=removalFallbackMs;};
+    const auto ready=[&]{return c->stop||!c->pending.empty()||startupCommandNotifiedLocked(c)||logRetryReady()||probeDue();};
+    const auto current=[&](const StartupLogGap& gap){return c->sequence==gap.sequence&&c->sequence!=ULLONG_MAX&&c->enabled.load()&&!c->ownsRunning.load()&&
+        !c->startupCommandWait&&GetTickCount64()-gap.openedAt<gapLifetimeMs&&
+        g_powerLifecycle.load()==PowerLifecycle::Ready&&currentPowerGeneration()==gap.powerGeneration&&
+        g_sleepRecoveryAutoConfigEpoch.load()==gap.configEpoch&&g_gameRulesEpoch.load()==gap.scope.rulesEpoch;};
     for(;;){
-        c->cv.wait(lock,[&]{return c->stop||!c->pending.empty()||startupCommandNotifiedLocked(c);});
+        if(c->startupLogGap){
+            const auto elapsed=GetTickCount64()-c->startupLogGap->openedAt;
+            if(c->sequence!=c->startupLogGap->sequence||elapsed>=gapLifetimeMs)c->startupLogGap.reset();
+            else if(!ready()){
+                const auto deadline=mayProbe()?removalFallbackMs:gapLifetimeMs;
+                c->cv.wait_for(lock,std::chrono::milliseconds(elapsed<deadline?deadline-elapsed:0),ready);
+                continue;
+            }
+        }
+        c->cv.wait(lock,ready);
         if(c->stop)return false;
         if(c->pending.empty()){
-            lock.unlock();const bool ready=takeReadyStartupCommand(c,next);lock.lock();
-            if(ready)return true;
+            if(startupCommandNotifiedLocked(c)){
+                lock.unlock();const bool ready=takeReadyStartupCommand(c,next);lock.lock();
+                if(ready)return true;
+            }else if(logRetryReady()||probeDue()){
+                auto& armed=*c->startupLogGap;
+                if(!current(armed)){c->startupLogGap.reset();continue;}
+                const bool probe=!logRetryReady();
+                auto notice=probe?nullptr:c->gameLogNotice;
+                if(armed.awaitRemoval){
+                    // Use already-read directory evidence; an unrelated write
+                    // neither spends a retry nor extends the original deadline.
+                    if(probe)armed.sourceProbeTried=true;
+                    lock.unlock();bool removed=false;
+                    try{
+                        if(probe)notice=readStartupRemovalSource(armed.scope);
+                        removed=notice&&armed.awaitRemoval(*notice);
+                    }catch(...){}
+                    lock.lock();
+                    if(c->stop)return false;
+                    if(!removed){
+                        if(!probe)armed.sourceRevision=notice->observation.sourceRevision;
+                        continue;
+                    }
+                    if(!c->pending.empty()||startupCommandNotifiedLocked(c))continue;
+                }
+                auto gap=std::move(armed);c->startupLogGap.reset();
+                if(current(gap)){
+                    next=Pending{Trigger::Startup,0,++c->sequence};
+                    next.startupLogRetryScope=std::move(gap.scope);
+                    next.startupLogRetryHold=std::move(gap.awaitRemoval);
+                    return true;
+                }
+            }
             continue;
         }
         const auto& front=c->pending.front();
@@ -1677,6 +1779,14 @@ static void steamOriginalRecoveryObserveHint(){
     {std::lock_guard<std::mutex> lock(c->mx);if(c->stop)return;
         if(c->observationSequence!=ULLONG_MAX)++c->observationSequence;}
     if(c->observationEvent)SetEvent(c->observationEvent.get());
+}
+// Only the existing directory watcher advances this watermark. The worker
+// may re-read one exact unbound Startup, without refunding any admitted action.
+static void steamOriginalRecoveryGameLogChanged(std::shared_ptr<const ymcc::steamgamefacts::SteamLogSourceView> source){
+    const auto c=SteamOriginalRecovery::current();if(!c||!source||!source->observation.sourceRevision)return;
+    {std::lock_guard<std::mutex> lock(c->mx);if(c->stop||(c->gameLogNotice&&source->observation.sourceRevision<=c->gameLogNotice->observation.sourceRevision))return;
+        c->gameLogNotice.swap(source);}
+    c->cv.notify_all();
 }
 // Advisory from one already completed ordinary Steam UI read. Native flags,
 // reference/record/roles, account and action rights are re-read by the worker.

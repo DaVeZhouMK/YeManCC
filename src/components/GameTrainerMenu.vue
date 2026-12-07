@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { feedbackOnChange } from '@/bridge/keyFeedback';
+import { captureKeyFeedbackActivationPower, captureKeyFeedbackGamepadPower, captureKeyFeedbackPopupActivation, createPopupKeyFeedback, feedbackOnChange, sendKeyFeedback, type KeyFeedbackScope } from '@/bridge/keyFeedback';
 import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue';
 import AppIcon from '@/components/AppIcon.vue';
 import GameValueScanner from '@/components/GameValueScanner.vue';
@@ -7,19 +7,22 @@ import { isGameValueScanAvailable, getGameValueSessionTarget } from '@/bridge/ga
 import type { DetectedGame } from '@/bridge/gamedetect';
 import { captureAndLockGameTarget, type LockedGameTarget } from '@/bridge/gameQuickSession';
 import { focusGamepadElement, getGamepadPopupPlacement, getGamepadViewportSafeArea } from '@/gamepad/focus';
+import { topGamepadModal } from '@/gamepad/controlScope';
 import { openCheatEngine, openGameTrainerManager } from '@/bridge/gameTrainer';
 import { getUiSetting, loadUiSettings, setUiSettings } from '@/bridge/uiSettings';
 
-const props = defineProps<{ gameName: string; busy: boolean; hint: string; hasGame: boolean; game?: DetectedGame | null; message?: string; error?: string }>();
+const props = defineProps<{ gameName: string; busy: boolean; hint: string; hasGame: boolean; game?: DetectedGame | null; message?: string; error?: string; origin: KeyFeedbackScope | null }>();
 const emit = defineEmits<{
   (e: 'close'): void;
-  (e: 'launch'): void;
+  (e: 'launch', accepted: () => void): void;
   (e: 'status', value: { message?: string; error?: string }): void;
 }>();
 const panel = ref<HTMLElement | null>(null);
+const feedback = createPopupKeyFeedback();
 const items = ref<HTMLElement | null>(null);
 let menuResize: ResizeObserver | null = null;
 const scanTarget = ref<LockedGameTarget | null>(null);
+let scannerOpenFeedback: KeyFeedbackScope | null = null;
 const style = ref<Record<string, string>>({ position: 'fixed' });
 const autoEnabled = ref(getUiSetting('trainerAutoPrepare'));
 const saving = ref(false);
@@ -70,63 +73,111 @@ function anchorScrolled(event: Event): void {
   const target = event.target;
   if (anchor && (target === document || target instanceof Element && target.contains(anchor))) position();
 }
-function close(): void {
+function ownsPanel(): boolean {
+  return !closed && !scanTarget.value && !!panel.value && topGamepadModal(document) === panel.value;
+}
+function close(userDismissed = false, power: KeyFeedbackScope | null = null): void {
   if (closed) return;
+  const active = document.activeElement;
+  const restoreFocus = active === document.body || panel.value?.contains(active);
   closed = true;
+  feedback.close(userDismissed, power);
   emit('close');
-  void nextTick(() => { if (anchor?.isConnected) focusGamepadElement(anchor); });
+  void nextTick(() => {
+    if (!restoreFocus || !anchor?.isConnected || (document.activeElement !== document.body && document.activeElement !== active)) return;
+    const modal = topGamepadModal(document);
+    if (!modal || modal.contains(anchor)) focusGamepadElement(anchor);
+  });
+}
+function dismiss(event: MouseEvent): void {
+  if (ownsPanel()) close(true, captureKeyFeedbackPopupActivation(event));
 }
 function back(event: Event): void {
-  if (closed || scanTarget.value) return;
+  if (event.defaultPrevented || !ownsPanel()) return;
   event.preventDefault();
   event.stopImmediatePropagation();
-  close();
+  close(true, event instanceof KeyboardEvent ? captureKeyFeedbackActivationPower(event) : captureKeyFeedbackGamepadPower());
+}
+function pageCommand(event: Event): void {
+  if ((event as CustomEvent<{ action?: string }>).detail?.action === 'back') back(event);
 }
 function keydown(event: KeyboardEvent): void {
   if (event.key === 'Escape') back(event);
 }
 function syncSettings(): void { autoEnabled.value = getUiSetting('trainerAutoPrepare'); }
-async function toggleAuto(): Promise<void> {
-  if (saving.value) return;
+function toggleAuto(event: MouseEvent): void | Promise<void> {
+  if (saving.value || !ownsPanel()) return;
+  const desired = !autoEnabled.value;
+  return feedbackOnChange(event, 'switch', desired, () => autoEnabled.value, () => saveAuto(desired));
+}
+async function saveAuto(desired: boolean): Promise<void> {
   saving.value = true;
   try {
-    await setUiSettings({ trainerAutoPrepare: !autoEnabled.value });
+    await setUiSettings({ trainerAutoPrepare: desired });
+    if (closed) return;
     syncSettings();
     emit('status', { message: autoEnabled.value ? '已开启自动下载修改器' : '已关闭自动下载修改器，已下载文件仍可启动' });
-  } catch (error) { emit('status', { error: `修改自动下载设置失败：${(error as Error).message}` }); }
+  } catch (error) { if (!closed) emit('status', { error: `修改自动下载设置失败：${(error as Error).message}` }); }
   finally { saving.value = false; }
 }
-async function openManager(): Promise<void> {
-  if (opening.value) return;
+function actionFeedback(event: MouseEvent): () => void {
+  const origin = captureKeyFeedbackPopupActivation(event);
+  const button = event.currentTarget as HTMLElement;
+  let accepted = false;
+  return () => {
+    if (accepted) return;
+    accepted = true;
+    if (origin && ownsPanel()) sendKeyFeedback('DefaultOk', button, origin);
+  };
+}
+function launch(event: MouseEvent): void {
+  if (props.hasGame && ownsPanel()) emit('launch', actionFeedback(event));
+}
+async function openTool(event: MouseEvent, tool: 'manager' | 'ce'): Promise<void> {
+  if (opening.value || !ownsPanel()) return;
+  const accepted = actionFeedback(event);
   opening.value = true;
-  try { await openGameTrainerManager(); emit('status', { message: '已打开修改器管理器' }); close(); }
-  catch (error) { emit('status', { error: (error as Error).message }); }
+  try {
+    const confirmed = await (tool === 'manager' ? openGameTrainerManager() : openCheatEngine());
+    if (closed) return;
+    if (confirmed) accepted();
+    emit('status', { message: tool === 'manager' ? '已打开修改器管理器' : '已打开 Cheat Engine' });
+    close();
+  } catch (error) { if (!closed) emit('status', { error: (error as Error).message }); }
   finally { opening.value = false; }
 }
-async function openCe(): Promise<void> {
-  if (opening.value) return;
-  opening.value = true;
-  try { await openCheatEngine(); emit('status', { message: '已打开 Cheat Engine' }); close(); }
-  catch (error) { emit('status', { error: (error as Error).message }); }
-  finally { opening.value = false; }
-}
-async function openScanner(): Promise<void> {
-  if (opening.value || (!props.game && !getGameValueSessionTarget()) || !ceScanAvailable.value) return;
+async function openScanner(event: MouseEvent): Promise<void> {
+  if (opening.value || !ownsPanel() || (!props.game && !getGameValueSessionTarget()) || !ceScanAvailable.value) return;
+  const origin = captureKeyFeedbackPopupActivation(event);
   opening.value = true;
   try {
     const target = getGameValueSessionTarget() || await captureAndLockGameTarget(props.game);
+    if (!ownsPanel()) return;
     if (!target) throw new Error('当前游戏已退出，请重新获取游戏');
+    scannerOpenFeedback = origin;
     scanTarget.value = target;
-  } catch (error) { emit('status', { error: (error as Error).message }); }
+  } catch (error) { if (!closed) emit('status', { error: (error as Error).message }); }
   finally { opening.value = false; }
 }
-function closeScanner(): void { scanTarget.value = null; void nextTick(() => { position(); focusGamepadElement(panel.value?.querySelector<HTMLElement>('[data-trainer-value-scan]') || null); }); }
+function closeScanner(): void {
+  scannerOpenFeedback = null;
+  scanTarget.value = null;
+  void nextTick(() => {
+    if (!ownsPanel()) return;
+    position();
+    focusGamepadElement(panel.value?.querySelector<HTMLElement>('[data-trainer-value-scan]') ?? null);
+  });
+}
 onMounted(() => {
   anchor = document.querySelector<HTMLElement>('[data-gp-game-control="trainer-menu"]');
   position();
-  void nextTick(() => { position(); focusGamepadElement(panel.value?.querySelector<HTMLElement>('button:not(:disabled)') || null); });
-  // The production controller engine dispatches this event for native and browser B.
-  // Capture consumes it before the enclosing game menu can close as well.
+  void nextTick(() => {
+    if (!ownsPanel()) return;
+    focusGamepadElement(panel.value?.querySelector<HTMLElement>('button:not(:disabled)') ?? null);
+    feedback.show(panel.value, props.origin);
+  });
+  // Claim B before the enclosing game menu reserves the legacy back event.
+  window.addEventListener('gp:page-command', pageCommand);
   window.addEventListener('ipc:gamepad-back', back, true);
   window.addEventListener('keydown', keydown, true);
   menuResize = new ResizeObserver(position);
@@ -139,6 +190,9 @@ onMounted(() => {
   void isGameValueScanAvailable().then(value => { if (!closed) { ceScanAvailable.value = value; void nextTick(position); } }).catch(() => {});
 });
 onBeforeUnmount(() => {
+  closed = true;
+  feedback.close(false);
+  window.removeEventListener('gp:page-command', pageCommand);
   window.removeEventListener('ipc:gamepad-back', back, true);
   window.removeEventListener('keydown', keydown, true);
   menuResize?.disconnect(); menuResize = null;
@@ -150,23 +204,23 @@ onBeforeUnmount(() => {
 
 <template>
   <Teleport to="body">
-    <div v-show="!scanTarget" class="trainer-menu-shade" @click.self="close">
+    <div v-show="!scanTarget" class="trainer-menu-shade" @click.self="dismiss">
       <section ref="panel" class="trainer-menu" :style="style" data-gp-modal data-gp-scope="trainer-menu" data-gp-game-quick-dialog data-trainer-menu role="dialog" aria-modal="true" aria-label="游戏修改器菜单">
         <div class="trainer-menu-heading"><AppIcon name="gamepad" /><strong>游戏修改器</strong></div>
         <div ref="items" class="trainer-menu-items">
-        <button type="button" class="trainer-menu-action" data-gp-row="0" data-gp-col="0" :disabled="!hasGame" @click="emit('launch')">
+        <button type="button" class="trainer-menu-action" data-gp-row="0" data-gp-col="0" data-key-feedback-own-cue :disabled="!hasGame" @click="launch">
           <AppIcon :name="busy ? 'close' : 'play'" /><span><strong>{{ launchLabel }}</strong><small>{{ hint }}</small><small v-if="error || message" class="trainer-menu-result" :class="{ 'trainer-menu-error': error }" role="status" aria-live="polite">{{ error || message }}</small></span>
         </button>
-        <button type="button" class="trainer-menu-action" data-gp-row="1" data-gp-col="0" :disabled="opening" @click="openManager"><AppIcon name="folder" /><span><strong>打开修改器管理器</strong><small>Game Cheats Manager</small></span></button>
-        <button v-if="ceScanAvailable" type="button" class="trainer-menu-action" data-gp-row="2" data-gp-col="0" data-trainer-value-scan :disabled="(!game && !getGameValueSessionTarget()) || opening" @click="openScanner"><AppIcon name="search" /><span><strong>简单改数值</strong><small>填数字 · 变化一次 · 一起修改</small></span></button>
-        <button type="button" class="trainer-menu-action" data-gp-row="3" data-gp-col="0" data-trainer-ce :disabled="opening" @click="openCe"><AppIcon name="bolt" /><span><strong>启动 Cheat Engine</strong><small>与修改器管理器共用 CE 配置</small></span></button>
-        <button type="button" class="trainer-menu-action" data-gp-row="4" data-gp-col="0" :disabled="saving" :aria-pressed="autoEnabled" data-key-feedback-own-cue @click="feedbackOnChange($event, 'switch', !autoEnabled, () => autoEnabled, toggleAuto)"><AppIcon name="rotate" /><span><strong>{{ autoEnabled ? '关闭自动下载修改器' : '开启自动下载修改器' }}</strong><small>{{ autoEnabled ? '识别游戏后，在额度内后台下载' : '自动下载已关闭' }}</small></span></button>
+        <button type="button" class="trainer-menu-action" data-gp-row="1" data-gp-col="0" data-key-feedback-own-cue :disabled="opening" @click="openTool($event, 'manager')"><AppIcon name="folder" /><span><strong>打开修改器管理器</strong><small>Game Cheats Manager</small></span></button>
+        <button v-if="ceScanAvailable" type="button" class="trainer-menu-action" data-gp-row="2" data-gp-col="0" data-trainer-value-scan data-key-feedback-own-cue :disabled="(!game && !getGameValueSessionTarget()) || opening" @click="openScanner"><AppIcon name="search" /><span><strong>简单改数值</strong><small>填数字 · 变化一次 · 一起修改</small></span></button>
+        <button type="button" class="trainer-menu-action" data-gp-row="3" data-gp-col="0" data-trainer-ce data-key-feedback-own-cue :disabled="opening" @click="openTool($event, 'ce')"><AppIcon name="bolt" /><span><strong>启动 Cheat Engine</strong><small>与修改器管理器共用 CE 配置</small></span></button>
+        <button type="button" class="trainer-menu-action" data-gp-row="4" data-gp-col="0" :disabled="saving" :aria-pressed="autoEnabled" data-key-feedback-own-cue @click="toggleAuto"><AppIcon name="rotate" /><span><strong>{{ autoEnabled ? '关闭自动下载修改器' : '开启自动下载修改器' }}</strong><small>{{ autoEnabled ? '识别游戏后，在额度内后台下载' : '自动下载已关闭' }}</small></span></button>
         </div>
-        <button type="button" class="trainer-menu-cancel" data-gp-row="5" data-gp-col="0" @click="close"><span class="controller-key trainer-key-b" data-controller-key="B">B</span>关闭页面</button>
+        <button type="button" class="trainer-menu-cancel" data-gp-row="5" data-gp-col="0" data-key-feedback-own-cue @click="dismiss"><span class="controller-key trainer-key-b" data-controller-key="B">B</span>关闭页面</button>
       </section>
     </div>
   </Teleport>
-  <GameValueScanner v-if="scanTarget" :target="scanTarget" @close="closeScanner" />
+  <GameValueScanner v-if="scanTarget" :target="scanTarget" :open-feedback="scannerOpenFeedback" @close="closeScanner" />
 </template>
 
 <style scoped>

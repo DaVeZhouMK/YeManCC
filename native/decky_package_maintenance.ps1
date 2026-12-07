@@ -39,7 +39,10 @@ function Resolve-YmccDeckyPath([string]$Root, [string]$Relative='') {
   return $full
 }
 function Get-YmccDeckyHash([string]$Path) {
-  return (Get-FileHash -LiteralPath $Path -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
+  # Keep real sharing/lock HRESULTs available to the transaction and repair caller.
+  $stream=[IO.File]::Open($Path,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read)
+  try { return (Get-FileHash -InputStream $stream -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant() }
+  finally { $stream.Dispose() }
 }
 function Test-YmccDeckyOwnedFile([string]$Name) {
   # Historical receipt entries can retire only immutable code in our namespace.
@@ -347,8 +350,10 @@ function Invoke-YmccDeckyInstall($Plan, [string]$BackupRoot) {
     }
     return $transaction
   } catch {
-    $failure=$_.Exception.Message
-    try { Undo-YmccDeckyTransaction $transaction } catch { throw ($failure+'; Decky rollback: '+$_.Exception.Message) }
+    $failure=$_
+    try { Undo-YmccDeckyTransaction $transaction } catch {
+      throw [IO.IOException]::new(('DECKY_ROLLBACK_INCOMPLETE: '+$failure.Exception.Message+'; Decky rollback: '+$_.Exception.Message),$_.Exception)
+    }
     throw $failure
   }
 }

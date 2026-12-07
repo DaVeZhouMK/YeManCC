@@ -8,7 +8,7 @@ import { NoIoHost } from './fixtures/fan_no_io_host';
 const root=process.env.YMCC_FAN_HTTP_RECEIPT_EVIDENCE_DIR;
 assert(root,'explicit evidence root is required');
 const network=JSON.parse(fs.readFileSync(root+'/network-bound/results.json','utf8'));
-assert(network.ok&&network.checks===14);
+assert(network.ok&&network.selection==='all'&&network.checks===45);
 const adapter=new HttpFanApiAdapter('http://127.0.0.1:8765','fixture-session');
 const original=http.request;let response:HttpResponse,requests=0;
 http.request=async()=>{requests++;return response;};
@@ -24,6 +24,13 @@ async function main(){try{
  await check('recorded incomplete GET is an invalid observation',async()=>{response=row('partial','get');await rejects(()=>adapter.getState(),'FAN_API_RESPONSE_INVALID');});
  await check('recorded incomplete Close is not a successful cleanup receipt',async()=>{response=row('partial-close','close');await rejects(()=>adapter.close(),'FAN_HTTP_RESULT_UNKNOWN');});
  await check('recorded incomplete 401 retains auth status',async()=>{response=row('partial-denied');await rejects(()=>adapter.enable(curve,lease),undefined,401);});
+ for(const name of ['partial-conflict','untyped-conflict'])await check('recorded '+name+' acquire stays unknown',async()=>{
+  response=row(name,'acquire');const before=requests;
+  await rejects(()=>adapter.acquireControl(),'FAN_HTTP_RESULT_UNKNOWN',409);assert.equal(requests,before+1);
+ });
+ for(const [name,code] of [['public-conflict','FAN_PUBLIC_POWER_SUPERSEDED'],['lease-conflict','LEASE_INVALID']])await check('recorded '+name+' acquire retains exact refusal',async()=>{
+  response=row(name,'acquire');await rejects(()=>adapter.acquireControl(),code,409);
+ });
  await check('incomplete handshake is never a control gate',async()=>{response={status:200,headers:'',body:JSON.stringify({ok:true,supported:true,protocolVersion:2}),bodyComplete:false};await rejects(()=>adapter.handshake(),'FAN_API_RESPONSE_INVALID');});
  await check('legacy native without body marker remains compatible',async()=>{const {bodyComplete:ignored,...legacy}=row('normal');void ignored;response=legacy;assert.equal((await adapter.enable(curve,lease)).state,'Ready');});
  await check('malformed body marker cannot become proof',async()=>{response={...row('normal'),bodyComplete:'true' as unknown as boolean};await rejects(()=>adapter.enable(curve,lease),'FAN_HTTP_RESULT_UNKNOWN');});

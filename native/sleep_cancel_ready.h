@@ -7,7 +7,15 @@ namespace ymcc::sleeppower {
 // It never grants power, changes generation, handles delivery or starts work.
 class CancellationReady {
     std::atomic<std::uint64_t> revision_{0},generation_{0},through_{0},boundary_{0};
+    std::atomic<std::uint64_t> revokingEntry_{0};
 public:
+    bool observeRevokingKernelEntry(std::uint64_t at) noexcept {
+        auto prior=revokingEntry_.load(std::memory_order_acquire);
+        while(prior<at){
+            if(revokingEntry_.compare_exchange_weak(prior,at,std::memory_order_acq_rel))return true;
+        }
+        return false;
+    }
     bool bind(std::uint64_t generation,std::uint64_t through,std::uint64_t boundary) noexcept {
         if(!generation)return false;
         auto revision=revision_.load(std::memory_order_acquire);
@@ -38,6 +46,9 @@ public:
         const auto boundBoundary=boundary_.load(std::memory_order_acquire);
         if(before!=revision_.load(std::memory_order_acquire))return false;
         return generation!=boundGeneration||(entry<=through&&boundary==boundBoundary);
+    }
+    bool allowsCurrent(std::uint64_t generation,std::uint64_t boundary) const noexcept {
+        return allows(generation,revokingEntry_.load(std::memory_order_acquire),boundary);
     }
 };
 }

@@ -56,7 +56,7 @@ std::string fanRequestId(const char*){return "fixture-request";}
 template<class...Args>void fanHostNoteAuthRejected(Args&&...){authRejected++;}
 static std::string parseFanLeaseIdText(const std::string& s){const auto j=json::parse(s,nullptr,false);return j.is_object()?j.value("leaseId",std::string{}):std::string{};}
 bool isFanLeaseIdValid(const std::string& s){return ymcc::fan_response::leaseIdValid(s);}
-void fanLeaseKeepaliveArm(const std::string&,const char*,ULONGLONG){armed++;}
+void fanLeaseKeepaliveArm(const std::string&,const char*,ULONGLONG,const std::function<bool()>& commit){if(commit())armed++;}
 void fanLeaseKeepaliveDisarm(const char*){disarmed++;}
 void fanActivityObserve(const std::string& path,const std::string&,DWORD status,const std::string& body,const json* supplied,ULONGLONG){json fallback;const json* value=supplied;if(!value){fallback=json::parse(body,nullptr,false);value=&fallback;}if(ymcc::fan_response::accepted(path,status,*value))activityAccepted++;}
 static std::string fanApiPathFromObject(const std::wstring& p){auto s=W2U(p);const auto q=s.find('?');if(q!=std::string::npos)s.resize(q);return s;}
@@ -90,6 +90,12 @@ void appendNativeLifecycleLog(const char*,const json&){}
 template<class...Args>void traceLog(Args&&...){}
 void captureUpdateManifestAdmission(json&){}
 void captureUpdateDownloadAdmission(json&){}
+std::optional<int> customLibraryMutationKind(const std::string&,const json&){return {};}
+int customLibraryMutationDocument(){return 0;}
+std::uint64_t customLibraryMutationTicket(const json&){return 0;}
+struct {void* Get(){return nullptr;}} g_view;
+struct {bool queue(int,int,std::uint64_t,ULONGLONG){return false;}bool start(std::uint64_t,ULONGLONG){return false;}bool finish(std::uint64_t,const json&,bool=false){return false;}} g_customLibraryMutation;
+void sgQueueQuickGameHandoff(const json&,const json&,bool){}
 struct {std::uint64_t begin(const std::string&,ULONGLONG,ULONGLONG){return 0;}bool start(std::uint64_t,ULONGLONG){return false;}bool finish(std::uint64_t,const json&,bool=false){return false;}} g_manualResumeReceipts;
 constexpr ULONGLONG kManualResumeQueueMs=1;
 void sgFinishManualResumeFeedback(const json&,const json&,ULONGLONG,ULONGLONG){}
@@ -105,7 +111,7 @@ int main(int argc,char** argv){
  (void)&fanWritePowerTrackResume; // This entry does not queue a resume producer.
  // Positive writes have the same lease prerequisite as the real transport.
  g_fanWritePowerLease="fixture-lease-0001";
- if(mode=="heartbeat"||mode=="repeat") { FanHttpPowerAdmission seed; if(!seed.captureCurrent()||!fanWritePowerPrepare(seed,"/api/acquire-control",{}))return 8; }
+ if(mode=="heartbeat"||mode=="repeat"||kind=="shared-lease-replacement") { FanHttpPowerAdmission seed; if(!seed.captureCurrent()||!fanWritePowerPrepare(seed,"/api/acquire-control",{}))return 8; }
  if(kind=="cancel-body")stop=std::thread([]{Sleep(80);g_poolCancel=true;});
  if(kind=="shared-revoke-body")stop=std::thread([]{Sleep(80);g_sharedPowerRevocations.revoke();});
  const std::string endpoint=mode=="close"?"close":mode=="get"?"state":mode=="acquire"?"acquire-control":(mode=="heartbeat"||mode=="repeat")?"heartbeat":"enable";
@@ -131,7 +137,50 @@ int main(int argc,char** argv){
  if(receiver){fixtureReceive(args);if(fixtureQueued){if(kind=="receiver-async-queue"||kind.starts_with("receiver-async-write-retired")){g_sharedPowerRevocations.revoke();++sharedSerial;}fixtureQueued();}result=fixtureReceiverReply.contains("result")?fixtureReceiverReply["result"]:fixtureReceiverReply;}
  else
 #endif
- {const int count=mode=="repeat"?3:1;for(int i=0;i<count;++i){result=fixtureHandler(args);++calls;}}}
+ {const int count=mode=="repeat"?3:1;for(int i=0;i<count;++i){result=fixtureHandler(args);++calls;}}
+ if(kind=="shared-lease-replacement") {
+  json next=args;
+  next["url"]="http://127.0.0.1:"+std::to_string(actualPort)+"/api/heartbeat?kind="+kind;
+  next["body"]=R"({"leaseId":"fixture-lease-0002"})";
+  fanHttpCapturePowerAdmission(next);
+  try {result["nextStatus"]=fixtureHandler(next).at("status");}
+  catch(const std::exception& e){result["nextError"]=e.what();}
+ }
+ if(kind.starts_with("shared-returned-lease")) {
+  auto old=g_fanWritePower;
+  if(!old||!old->current())return 10;
+  const auto& b=old->scope->binding();
+  SettlementV1 returned;
+  returned.scope=b.scope;returned.request=b.request;
+  returned.provider=b.provider;returned.consumer=b.consumer;
+  returned.outcome=SettlementOutcome::Returned;returned.flags=AllReturned;
+  result["settled"]=provider.settle(old->heldHost->get(),returned);
+  result["oldCurrent"]=old->current();
+  json fresh=args;
+  fanHttpCapturePowerAdmission(fresh);
+  if(kind=="shared-returned-lease-new-suspend"){g_sharedPowerRevocations.revoke();++sharedSerial;}
+  try {result["nextStatus"]=fixtureHandler(fresh).at("status");}
+  catch(const std::exception& e){result["nextError"]=e.what();}
+  result["newScope"]=g_fanWritePower&&!sameKey(b.scope,g_fanWritePower->scope->binding().scope);
+  if(result.value("nextStatus",0)==200) {
+   json heartbeat=args;
+   heartbeat["url"]="http://127.0.0.1:"+std::to_string(actualPort)+"/api/heartbeat?kind="+kind;
+   fanHttpCapturePowerAdmission(heartbeat);
+   try {result["oldHeartbeatStatus"]=fixtureHandler(heartbeat).at("status");}
+   catch(const std::exception& e){result["oldHeartbeatError"]=e.what();}
+  }
+ }
+ if(kind.starts_with("shared-sealed-lease")) {
+  auto old=g_fanWritePower;
+  if(!old)return 11;
+  result["oldCurrent"]=old->current();
+  auto second=args;
+  fanHttpCapturePowerAdmission(second);
+  try {result["nextStatus"]=fixtureHandler(second).at("status");}
+  catch(const std::exception& e){result["nextError"]=e.what();}
+  result["settlementUnconfirmed"]=old->scope->lastSettlement()==SettlementOutcome::Unknown;
+ }
+ }
  catch(const std::exception& e){result={{"threw",true},{"error",e.what()}};}
  if(stop.joinable())stop.join();
  result["elapsed"]=GetTickCount64()-begin;result["headerConversions"]=headerConversions;result["displayObserved"]=displayObserved;result["activityAccepted"]=activityAccepted;result["armed"]=armed;result["disarmed"]=disarmed;result["authRejected"]=authRejected;

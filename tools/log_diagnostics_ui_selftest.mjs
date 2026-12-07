@@ -34,6 +34,9 @@ function fixture(handler) {
     module, exports: module.exports, ref, errMsg, Error, String, tdpDiagnosticDeliveryFailures: () => 0, tdpDiagnosticDeliveryEvidence: () => ({schema:1,inFlightRequests:0}),
     frontendDiagnosticDeliveryFailures: () => 0, frontendDiagnosticDeliveryEvidence: () => ({schema:1,failureCount:0,channels:[]}),
     getSharedPowerLifecycleDiagnostics: () => ({}),
+    captureKeyFeedbackPopupActivation: () => null, settingsFeedbackEpoch: 0,
+    takeOrdinaryExportReplyEvidence: () => null, rememberOrdinaryExportReply: () => {},
+    performance, settingsActive: ref(false), settingsSection: ref('diagnostics'),
     invoke: async (...args) => { calls.push(args); return handler(...args); },
     dialog: { message: async (...args) => { messages.push(args); throw new Error('Unexpected popup'); } },
   }, { filename: sourcePath });
@@ -51,6 +54,26 @@ try {
     const template = compileTemplate({ source: descriptor.template.content, filename: sourcePath, id: 'diagnostic-log-ui-selftest', compilerOptions: { bindingMetadata: script.bindings } });
     assert.deepEqual(template.errors, []);
   });
+  const exportFeedbackOnly = process.argv.includes('--export-feedback-only');
+  if (exportFeedbackOnly) {
+    for (const [name, extra, required, excluded] of [
+      ['legacy-reply', {}, [], ['日志快照异常', '刷新失败']],
+      ['zero-warnings', { snapshotWriterFlushFailures: 0 }, [], ['刷新失败']],
+      ['flush-failed-with-retained-bytes', { snapshotWriterFlushFailures: 1 },
+        ['1 个日志刷新失败，已保留可读取的内容', 'log-export-snapshot.json'], ['日志快照异常']],
+      ['independent-warnings', { snapshotBoundaryWarnings: 2, snapshotInspectionFailures: 3, snapshotWriterFlushFailures: 1 },
+        ['2 项日志快照异常', '3 项快照检查未完成', '1 个日志刷新失败'], []],
+    ]) await check(name, async () => {
+      const f = fixture(async () => ({ ...successfulArchive, ...extra }));
+      await f.exportAllLogs({ currentTarget: null });
+      assert(f.detailLogStatus.value.startsWith(exportText));
+      for (const text of required) assert(f.detailLogStatus.value.includes(text), text);
+      for (const text of excluded) assert(!f.detailLogStatus.value.includes(text), text);
+      assert.equal(f.calls[0][0], 'logs.exportAll');
+      assert.equal(f.detailLogBusy.value, false);
+      assert.equal(f.messages.length, 0);
+    });
+  } else {
   await check('no-explanation-and-export-status-below-buttons-with-fixed-export-label', () => {
     const card = descriptor.template.content.match(/<section\b[^>]*aria-label="诊断日志"[^>]*>([\s\S]*?)<\/section>/)?.[1];
     assert(card);
@@ -270,8 +293,7 @@ try {
     const f = fixture(async () => ({ ok: true, path: 'C:\\fixture\\export.zip', count: 4, snapshotBoundaryWarnings: 1 }));
     await f.exportAllLogs();
     assert(f.detailLogStatus.value.includes('已导出'));
-    assert(f.detailLogStatus.value.includes('快照半条尾记录'));
-    assert(f.detailLogStatus.value.includes('原始内容已保留'));
+    assert(f.detailLogStatus.value.includes('日志快照异常'));
     assert(f.detailLogStatus.value.includes('log-export-snapshot.json'));
     assert.equal(f.messages.length, 0);
   });
@@ -296,12 +318,14 @@ try {
     assert.equal(f.detailLogStatus.value, '');
     assert.equal(f.messages.length, 0);
   });
+  }
   await check('bound-view-unchanged-during-test', () => assert(bound.equals(fs.readFileSync(sourcePath))));
   const arg = process.argv.indexOf('--output-dir');
   const output = arg >= 0 ? path.resolve(process.argv[arg + 1]) : path.resolve(root, '../../Build/Validation/DiagnosticLogUI');
   fs.mkdirSync(output, { recursive: true });
   const report = {
-    suite: 'Diagnostic log UI no-popup inline export feedback', passed: passed.length, failures: 0, cases: passed,
+    suite: 'Diagnostic log UI no-popup inline export feedback', selection: exportFeedbackOnly ? 'export-feedback-only' : 'all',
+    passed: passed.length, failures: 0, cases: passed,
     sourcePath, sourceSha256: createHash('sha256').update(bound).digest('hex').toUpperCase(),
     scope: 'Compiled real Vue SFC and extracted production log handlers with fixture IPC/dialog',
     realProductOrHardwareExecuted: false, realUserSettingsRead: false, releasePackageRebuilt: false,

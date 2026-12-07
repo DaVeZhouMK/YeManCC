@@ -2,7 +2,12 @@
 import { nextTick, onMounted, onUnmounted, ref } from 'vue';
 import AppIcon from '@/components/AppIcon.vue';
 import { invoke, on } from '@/bridge/ipc';
+import {
+  captureKeyFeedbackAction, captureKeyFeedbackActivationPower, captureKeyFeedbackGamepadPower, sendKeyFeedback,
+  type KeyFeedbackScope,
+} from '@/bridge/keyFeedback';
 import { isUiVisible, onUiVisibilityChange } from '@/bridge/uiLifecycle';
+import { topGamepadModal } from '@/gamepad/controlScope';
 import { focusGamepadElement } from '@/gamepad/focus';
 import {
   createHidHideSetupPromptGate, HIDHIDE_INSTALLER_NAME,
@@ -30,11 +35,7 @@ function hasStartupReceipt(): boolean {
   return !!receipt?.generation && !!receipt.navigationId && receipt.navigationId !== '0';
 }
 function ownsTopModal(): boolean {
-  const modals = Array.from(document.querySelectorAll<HTMLElement>('[data-gp-modal]')).filter(el => {
-    const style = getComputedStyle(el), rect = el.getBoundingClientRect();
-    return style.display !== 'none' && style.visibility !== 'hidden' && rect.width > 0 && rect.height > 0;
-  });
-  return modals[modals.length - 1] === panel.value;
+  return panel.value !== null && topGamepadModal(document) === panel.value;
 }
 function focusConfirm(): void {
   void nextTick(() => {
@@ -56,27 +57,34 @@ function acceptState(state: HidHideSetupSnapshot): void {
   showWhenReady();
 }
 function onStartupReady(): void { ready = true; showWhenReady(); }
-function close(): void {
-  if (openingFolder.value) return;
+function close(dismissPower: KeyFeedbackScope | null = null): void {
+  if (!prompt.value || openingFolder.value) return;
+  const ownsFocus = isUiVisible() && ownsTopModal();
+  if (dismissPower && ownsFocus) sendKeyFeedback('HideModal', panel.value, dismissPower);
   gate.dismiss();
   prompt.value = null;
-  if (isUiVisible() && previousFocus?.isConnected) focusGamepadElement(previousFocus);
+  if (ownsFocus) focusGamepadElement(previousFocus);
+}
+function dismiss(event: MouseEvent | KeyboardEvent): void {
+  if (isUiVisible() && ownsTopModal()) close(captureKeyFeedbackActivationPower(event));
 }
 function onBack(event: Event): void {
   if (!prompt.value || !isUiVisible() || !ownsTopModal()) return;
   event.preventDefault();
-  close();
+  close(captureKeyFeedbackGamepadPower());
 }
-async function openDirectory(): Promise<void> {
-  if (!prompt.value || openingFolder.value) return;
+async function openDirectory(event: MouseEvent): Promise<void> {
+  if (!prompt.value || openingFolder.value || !isUiVisible() || !ownsTopModal()) return;
   const directory = prompt.value.directory;
+  const confirmFeedback = captureKeyFeedbackAction(event);
   openingFolder.value = true;
   error.value = '';
   try {
     // Only this folder action has the bounded wait; other shell.open callers are unchanged.
     const opened = await invoke<boolean>('shell.open', { url: directory }, { timeoutMs: 10000 });
     if (!mounted) return;
-    if (!opened) throw new Error('open failed');
+    if (opened !== true) throw new Error('open failed');
+    if (isUiVisible()) confirmFeedback?.();
     openingFolder.value = false;
     close();
   } catch {
@@ -119,15 +127,15 @@ onUnmounted(() => {
       <div v-if="prompt" class="hidhide-install-shade">
         <section ref="panel" class="reset-confirm" role="alertdialog" aria-modal="true"
           aria-labelledby="hidhide-install-title" aria-describedby="hidhide-install-description"
-          data-gp-modal data-gp-scope="hidhide-install" @pointerdown.stop @keydown.esc.prevent="close">
+          data-gp-modal data-gp-scope="hidhide-install" @pointerdown.stop @keydown.esc.prevent="dismiss">
           <div id="hidhide-install-title" class="rc-title"><AppIcon name="warning" />HidHide 自动安装未完成</div>
           <p id="hidhide-install-description" class="rc-desc">{{ prompt.description }}点击“确定”打开安装目录，运行 {{ HIDHIDE_INSTALLER_NAME }}，安装完成后按提示重启电脑。</p>
           <p class="rc-path">{{ prompt.directory }}</p>
           <p v-if="error" class="rc-error" role="status">{{ error }}</p>
           <div class="rc-actions" data-gp-group="hidhide-install-confirm">
-            <button type="button" data-gp-group="hidhide-install-confirm" :disabled="openingFolder" @click="close">取消</button>
+            <button type="button" data-gp-group="hidhide-install-confirm" data-key-feedback-own-cue :disabled="openingFolder" @click="dismiss">取消</button>
             <button ref="confirmButton" type="button" class="confirm" data-gp-group="hidhide-install-confirm"
-              :disabled="openingFolder" @click="openDirectory">{{ openingFolder ? '正在打开…' : '确定' }}</button>
+              data-key-feedback-own-cue :disabled="openingFolder" @click="openDirectory">{{ openingFolder ? '正在打开…' : '确定' }}</button>
           </div>
         </section>
       </div>

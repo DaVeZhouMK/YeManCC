@@ -696,6 +696,7 @@ static bool inputHostStart() {
     } nativeHandoffReturn;
     // The original donor-return guard must exist even when capture was refused.
     if(!startPower || !startPower->current())return false;
+    if(g_desktopMouseTakeover.view().pending())return false;
     // OEM-only collection is not permission to create a virtual target when
     // optional runtime initialization has not succeeded. Owned returns run.
     if (g_oemInputCaptureOnly.load(std::memory_order_acquire)) return false;
@@ -1087,7 +1088,7 @@ static bool inputHostStart() {
     // stop 撤销路线。此刻建立 DInput 路线，使下面的物理源准入落在 PID_1902 主游戏接口上。
     // 幂等（已 armed 早退）；非 Claw/未授权板号由 msiClawEnsureDInputRoute 内部早退，零模式写。
     if(!startPower->current())return false;
-    msiForceGamepadBeforeVirtualStart();
+    msiForceGamepadBeforeVirtualStart([&] { return startPower->current(); });
     if(!startPower->current())return false;
     ymStartEnsureRoute("main");
     if(!startPower->current())return false;
@@ -1400,6 +1401,7 @@ static bool inputHostStart() {
     const bool prepareAttempted = hello && msiSdFenceAdmission;
     const bool prepareSent = prepareAttempted && inputHostRequestLocked("PREPARE_TARGET", preparePayload, "target-prepared", static_cast<DWORD>(ymcc::inputHost::runtimeContract::prepareReceiptCeilingMs), &prepareReceipt);
     const bool prepared = prepareSent && g_msiSteamDeckReleaseFence.acceptPrepare(prepareReceipt);
+    if(prepared && inputHostBoundOrCurrentPersona()=="elite")inputHostTargetReturnAcceptEliteLocked(prepareReceipt);
     if(prepareSent && g_psEndpointOwnership.capable()) {
         g_psEndpointOwnership.accept(prepareReceipt);
         inputHostTargetReturnAcceptPsLocked(prepareReceipt);
@@ -1443,6 +1445,7 @@ static bool inputHostStart() {
         }
     }
     const bool neutralized = prepared && inputHostRequestLocked("SUBMIT_NEUTRAL", json::object(), "neutral-accepted", 2000);
+    if(prepared)inputHostTargetReturnRetryPsWitnessLocked();
     g_inputHostNeutralized = neutralized;
     if (neutralized) g_inputHostLifecycle = "neutralized";
     // Completed remote ownership remains with its original lifecycle. A late

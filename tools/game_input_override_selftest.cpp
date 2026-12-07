@@ -34,6 +34,31 @@ int main() {
         {
             ymcc::InputShortcutRuntime runtime;
             auto saved = base;
+            saved["outputTarget"]["persona"] = "elite";
+            saved["outputTarget"]["buttonMappingEnabled"] = true;
+            saved["gyroMotion"].update({{"outputMode", "virtual-stick"}, {"motionMode", "toggle"}, {"motionTrigger", "RT"}});
+            const auto expected = saved;
+            const auto action = ymcc::kInputShortcutGyroPower;
+            check(!runtime.toggle(base, "owner-session", action, "").ok && !runtime.active(), "gyro power cannot enable without output persona");
+            check(!runtime.toggle(saved, "owner-session", action, "fps").ok, "gyro power does not take a preset");
+            for (const char* preset : {"fps", "racing", "custom", "steam"}) {
+                saved["gyroMotion"]["activePreset"] = saved["gyroMotion"]["preset"] = preset;
+                const auto before = saved;
+                const auto on = runtime.toggle(saved, "owner-session", action, "");
+                const auto off = runtime.toggle(saved, "owner-session", action, "");
+                auto expectedMotion = before["gyroMotion"];
+                expectedMotion["enabled"] = true;
+                check(on.ok && on.enabled && on.effective["gyroMotion"] == expectedMotion &&
+                    on.effective["outputTarget"]["gyroEnabled"] == true, std::string(preset) + " gyro power keeps tuning and trigger");
+                check(off.ok && !off.enabled && off.effective == before && saved == before, std::string(preset) + " gyro power round trip leaves settings unchanged");
+            }
+            const auto context = ymcc::inputShortcutContext(saved, "owner-session");
+            check(!runtime.toggle(saved, "new-session", action, "", context).ok, "gyro power rejects stale owner context");
+            check(expected["outputTarget"] == saved["outputTarget"], "gyro power keeps the saved virtual controller");
+        }
+        {
+            ymcc::InputShortcutRuntime runtime;
+            auto saved = base;
             saved["gameOverride"] = overlay;
             check(!runtime.steamDeckTargetEnabled(saved, "owner-session"), "mouse guard ignores retired game overlay");
             saved["outputTarget"] = {{"persona", "steamdeck"}, {"gyroEnabled", true}};

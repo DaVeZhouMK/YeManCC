@@ -286,7 +286,7 @@ export function startGameValueSession(target: LockedGameTarget, options: { resta
   };
   const action = (async () => {
     check();
-    const powerGeneration = await assertTrainerPowerReady(lifecycleEpoch); check();
+    const powerGeneration = await assertTrainerPowerReady(lifecycleEpoch, undefined, true); check();
     phase = 'discovery';
     const availability = await probeGameValueScanAvailability();
     check();

@@ -65,18 +65,27 @@ async function taskDelete() {
   }
 }
 
-const logsText = computed(() =>
-  store.logs
+const logsText = computed<string>((previous) => {
+  if (tab.value !== 'log') return previous ?? '';
+  if (!store.logs.length) return '';
+  const formatter = new Intl.DateTimeFormat('zh-CN', {
+    hour: 'numeric', minute: 'numeric', second: 'numeric', hour12: false,
+  });
+  const formatTime = (timestamp: number) => {
+    const date = new Date(timestamp);
+    return Number.isNaN(date.valueOf()) ? date.toString() : formatter.format(date);
+  };
+  return store.logs
     .slice()
     .reverse()
     .map((l) => {
-      const t = new Date(l.ts).toLocaleTimeString('zh-CN', { hour12: false });
+      const t = formatTime(l.ts);
       const ok = l.ok ? 'OK' : 'ERR';
       const res = l.ok ? JSON.stringify(l.result) : l.error;
       return `${t} ${ok} ${l.cmd} ${JSON.stringify(l.args)} => ${res}`;
     })
-    .join('\n')
-);
+    .join('\n');
+});
 
 function onGamepadBack(e: Event): void {
   e.preventDefault();

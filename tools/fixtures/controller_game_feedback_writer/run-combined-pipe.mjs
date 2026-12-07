@@ -5,7 +5,7 @@ import {calibrationToolchainPreamble} from '../hc_reviewed_calibration/toolchain
 import {FIXTURE,HEADERS,REPO,WORKSPACE,need,inside,hash as sha,read,write,loadSourceSet,verifyManaged,once,digest} from './contract.mjs';
 import {prepareCombinedFixture} from './prepare-combined-fixture.mjs';
 import {SOURCE_FAULTS} from './faults.mjs';
-import {XBOX_NATIVE_FAULTS,steamNativeFaultsForCurrent} from './xbox-faults.mjs';
+import {xboxNativeFaultsForCurrent,steamNativeFaultsForCurrent} from './xbox-faults.mjs';
 import {xboxCombinedTests} from './prepare-xbox-fixture.mjs';
 import {recordNativeCompile} from '../controller_game_motor_pipe/native-stage-evidence.mjs';
 export function generateCombined({caseRoot,out,sourceSetFile,overrides={}}){
@@ -54,7 +54,8 @@ let code=fs.readFileSync(generated.template,'utf8');for(const[name,text]of Objec
 }
 export function runCombined({caseRoot,out,sourceSetFile,managedManifest,modes=['Release','Checked'],overrides={},expectedAssertion=null,compileOnly=false,frameControls=false,personaControlsOnly=false,steamProtocolControlsOnly=false,xboxProtocolControlsOnly=false}){
  const actual=loadSourceSet(sourceSetFile,caseRoot),steamFaults=steamNativeFaultsForCurrent(fs.readFileSync(actual.resolve('native/main.cpp'),'utf8'),fs.readFileSync(actual.resolve('native/game_feedback_receipt.h'),'utf8'));
- const fault=expectedAssertion?[...SOURCE_FAULTS,...steamFaults,...XBOX_NATIVE_FAULTS].find(f=>f.expected===expectedAssertion):null;
+ const xboxFaults=xboxNativeFaultsForCurrent(fs.readFileSync(actual.resolve('native/game_feedback_receipt.h'),'utf8'));
+ const fault=expectedAssertion?[...SOURCE_FAULTS,...steamFaults,...xboxFaults].find(f=>f.expected===expectedAssertion):null;
  if(expectedAssertion)need(fault,'UNKNOWN_NEGATIVE_ASSERTION');
  const overridden=Object.keys(overrides);
  if(overridden.length){
@@ -67,7 +68,7 @@ export function runCombined({caseRoot,out,sourceSetFile,managedManifest,modes=['
  need([frameControls,personaControlsOnly,steamProtocolControlsOnly,xboxProtocolControlsOnly].filter(Boolean).length<=1,'ONE_ADMISSION_CONTROL_GROUP_ONLY');
  need(!steamProtocolControlsOnly||!expectedAssertion||steamFaults.includes(fault),'STEAM_PROTOCOL_PRIVATE_FAULT_SCOPE');
  need(!(frameControls||personaControlsOnly)||(!expectedAssertion&&Object.keys(overrides).length===0),'ADMISSION_CONTROLS_REQUIRE_UNMUTATED_CURRENT_SOURCE');
- need(!xboxProtocolControlsOnly||!expectedAssertion||XBOX_NATIVE_FAULTS.includes(fault),'XBOX_PROTOCOL_PRIVATE_FAULT_SCOPE');
+ need(!xboxProtocolControlsOnly||!expectedAssertion||xboxFaults.includes(fault),'XBOX_PROTOCOL_PRIVATE_FAULT_SCOPE');
  const fixture=generateCombined({caseRoot,out,sourceSetFile,overrides});
  const managed=compileOnly||frameControls||personaControlsOnly||steamProtocolControlsOnly||xboxProtocolControlsOnly?null:verifyManaged(managedManifest,caseRoot);
  const {inc,sourceSet,inputs}=fixture,configurations=[];

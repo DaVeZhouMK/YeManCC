@@ -4,6 +4,8 @@ import Dropdown from './Dropdown.vue';
 import { getUiVisibilityState, onUiVisibilityChange } from '@/bridge/uiLifecycle';
 import { getSharedPowerLifecycle, onSharedPowerLifecycle, type SharedPowerLifecycleSnapshot } from '@/bridge/powerLifecycleState';
 import { onPowerSourceNotification } from '@/bridge/powerSource';
+import { captureKeyFeedbackAction } from '@/bridge/keyFeedback';
+import { gamepadTargetInCurrentLayer, isControlAvailable } from '@/gamepad/controlScope';
 import InlineIcon from './InlineIcon.vue';
 import { batteryCharge, batteryChargeOptions, batteryChargeStatus, type BatteryChargeReadSource, type BatteryChargeState } from '@/bridge/batteryCharge';
 const state = ref<BatteryChargeState | null>(null);
@@ -19,7 +21,7 @@ const powerPaused = ref(batteryPowerPaused(getSharedPowerLifecycle()));
 let readFailures = 0, refreshQueued = false, powerGeneration = 0;
 let readyReadRepairSpent = false;
 let powerSuspendSerial: number | undefined, powerNotificationSequence: number | undefined;
-let pendingRead: AbortController | undefined;
+let pendingRead: { controller: AbortController; confirmed?: SharedPowerLifecycleSnapshot } | undefined;
 let applyPreflightEpoch: number | undefined;
 let stopVisibility: (() => void) | undefined;
 let stopPower: (() => void) | undefined;
@@ -45,6 +47,19 @@ function accept(next: BatteryChargeState) {
   if (next.kind === 'software-bypass-threshold') mayRunSoftware.value = next.managed || (mayRunSoftware.value && !next.ok);
   else if (next.ok) mayRunSoftware.value = false;
   if (!dirty.value) selected.value = next.currentLimit ?? next.requestedLimit ?? '';
+}
+function sameChargeDevice(submitted: BatteryChargeState | null, next: BatteryChargeState) {
+  return !!submitted && next.model === submitted.model && next.family === submitted.family && next.kind === submitted.kind;
+}
+function confirmedApply(next: BatteryChargeState, submitted: BatteryChargeState | null, target: number, release: boolean) {
+  if (!next.ok || !next.supported || next.preferenceSaved !== true || next.requestedLimit !== target) return false;
+  const sameDevice = sameChargeDevice(submitted, next);
+  // BatteryHost checks the recovery owner even when the preceding transport read was unavailable.
+  if (release) return (sameDevice || (!submitted?.ok && !submitted?.model)) &&
+    next.kind === 'software-bypass-threshold' && !next.managed && next.verification === 'unmanaged';
+  if (!sameDevice || !next.managed) return false;
+  if (next.kind === 'software-bypass-threshold') return target < 100 && next.verification === 'software-active';
+  return next.verification === 'acknowledged' || (next.verification === 'readback' && next.currentLimit === target);
 }
 function stopTimer() { if (timer) clearTimeout(timer); timer = undefined; }
 function scheduleRead() {
@@ -73,11 +88,11 @@ function requestRead() {
 async function refresh(source: Extract<BatteryChargeReadSource, `settings-${string}`> = 'settings-edge') {
   if (!active || loading.value || applyBlocksRead()) return;
   const epoch = generation;
-  const owner = new AbortController();
+  const owner: NonNullable<typeof pendingRead> = { controller: new AbortController() };
   pendingRead = owner;
   refreshQueued = false; loading.value = true; stopTimer();
   try {
-    const next = await batteryCharge.get(owner.signal, source);
+    const next = await batteryCharge.get(owner.controller.signal, source);
     if (active && generation === epoch) {
       accept(next); error.value = preferenceWarning.value;
       // Known unsupported hardware stays idle. An unknown transport/host or a
@@ -95,14 +110,18 @@ async function refresh(source: Extract<BatteryChargeReadSource, `settings-${stri
       pendingRead = undefined;
       loading.value = false;
       if (active && generation !== epoch) requestRead();
-      else scheduleRead();
+      else if (!owner.confirmed || refreshQueued || !repairExhaustedRead(owner.confirmed)) scheduleRead();
     }
   }
 }
-async function apply() {
-  if (!canApply.value) return;
+async function apply(event: MouseEvent) {
+  const trigger = event.currentTarget;
+  if (!active || !canApply.value || !(trigger instanceof HTMLElement) ||
+      !isControlAvailable(trigger) || !gamepadTargetInCurrentLayer(trigger)) return;
+  const feedback = captureKeyFeedbackAction(event);
   const epoch = generation, target = Number(selected.value);
   const release = mayRunSoftware.value && target === 100;
+  const submitted = state.value;
   let fence = state.value?.fence ?? '';
   busy.value = true; stopTimer(); error.value = '';
   // Keep recovery available even if navigation hides the page before the write reply.
@@ -114,9 +133,11 @@ async function apply() {
       applyPreflightEpoch = epoch;
       const fresh = await batteryCharge.refresh();
       applyPreflightEpoch = undefined;
-      if (!active || generation !== epoch) return;
+      if (!active || generation !== epoch || !gamepadTargetInCurrentLayer(trigger)) return;
+      const sameDevice = sameChargeDevice(submitted, fresh);
+      if (!sameDevice) dirty.value = false;
       accept(fresh);
-      if (!fresh.ok || !fresh.supported || !fresh.choices.includes(target)) { error.value = '当前设置未确认'; return; }
+      if (!sameDevice || !fresh.ok || !fresh.supported || !fresh.choices.includes(target)) { error.value = '当前设置未确认'; return; }
       fence = fresh.fence;
     }
     const next = await (release ? batteryCharge.release() : batteryCharge.set(fence, target));
@@ -128,6 +149,7 @@ async function apply() {
         preferenceWarning.value = '设备充电设置已接受，但' + (next.preferenceReason || '开机全局充电偏好未保存');
         error.value = preferenceWarning.value;
       } else preferenceWarning.value = '';
+      if (feedback && confirmedApply(next, submitted, target, release)) feedback();
     }
   } catch (e) {
     if (active && generation === epoch) {
@@ -155,9 +177,22 @@ function retireRead() {
   const retired = pendingRead;
   pendingRead = undefined;
   loading.value = false;
-  retired.abort();
+  retired.controller.abort();
 }
 function appeared() { if (!active) activate(); else if (!loading.value && !busy.value) requestRead(); }
+function repairExhaustedRead(snapshot: SharedPowerLifecycleSnapshot) {
+  if (!active || powerPaused.value || batteryPowerPaused(snapshot) || busy.value || readyReadRepairSpent ||
+      snapshot.generation !== powerGeneration || snapshot.suspendSerial !== powerSuspendSerial ||
+      snapshot.observedNotificationSequence !== powerNotificationSequence) return false;
+  if (pendingRead) {
+    if (readFailures === retryDelays.length) pendingRead.confirmed = snapshot;
+    return false;
+  }
+  if (readFailures <= retryDelays.length) return false;
+  readyReadRepairSpent = true;
+  void refresh('settings-retry');
+  return true;
+}
 onMounted(() => {
   let observedPower='';
   let observedAdmissionRevision: number | undefined;
@@ -175,11 +210,7 @@ onMounted(() => {
       (pendingRead !== undefined || busy.value);
     powerNotificationSequence = sequence;
     if(next===observedPower&&!admissionChanged&&!retireNotificationWork){
-      if(notificationAdvanced&&active&&!powerPaused.value&&!busy.value&&!loading.value&&
-          readFailures>retryDelays.length&&!readyReadRepairSpent){
-        readyReadRepairSpent=true;
-        void refresh('settings-retry');
-      }
+      if(notificationAdvanced)repairExhaustedRead(snapshot);
       return;
     }
     observedPower=next;
@@ -190,7 +221,7 @@ onMounted(() => {
     powerPaused.value=batteryPowerPaused(snapshot);
     if(powerPaused.value||scopeChanged||admissionChanged||retireNotificationWork){suspend();retireRead();}
     if(!powerPaused.value)appeared();
-  }, { observeSuspendSerial: true, observeNotificationSequence: true });
+  }, { observeSuspendSerial: true, observeNotificationSequence: true, onReadyRecheck: repairExhaustedRead });
   stopVisibility = onUiVisibilityChange(({ documentVisible, nativeWindowVisible }) => {
     if (documentVisible && nativeWindowVisible) activate(); else suspend();
   });
@@ -216,7 +247,7 @@ onBeforeUnmount(() => {
     <div class="charge-controls">
       <Dropdown v-if="options.length" :model-value="selected" :options="options" :disabled="busy || loading || !canSelect" aria-label="充电上限档位" placeholder="请选择充电上限" @update:model-value="selected = $event; dirty = true" />
       <span class="charge-status" role="status" aria-live="polite">{{ error || (state ? batteryChargeStatus(state) : '当前读取中…') }}</span>
-      <button v-if="options.length" type="button" :disabled="!canApply" @click="apply()">{{ busy ? '正在应用…' : '应用' }}</button>
+      <button v-if="options.length" type="button" :disabled="!canApply" data-key-feedback-own-cue @click="apply">{{ busy ? '正在应用…' : '应用' }}</button>
     </div>
   </section>
 </template>

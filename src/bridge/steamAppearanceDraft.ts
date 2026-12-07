@@ -80,7 +80,7 @@ export function createAppearanceDraft(deps: Dependencies) {
   let phase: Phase = 'idle', message = '', saving = false, locked = false, sequence = 0, writeEpoch = 0;
   let boundTarget = '', dueAt = Infinity, timer: any = null, task: Promise<void> | null = null;
   let readTask: Promise<ReadResult> | null = null;
-  let reapply: symbol | undefined;
+  let reapply: { accepted?: () => void } | undefined;
   let readRequested = false, failed = false;
   let journalStatus: JournalStatus = deps.storage ? 'idle' : 'unavailable', journalMessage = '';
   let preferenceWarning = '';
@@ -302,7 +302,10 @@ export function createAppearanceDraft(deps: Dependencies) {
     // A live receipt can finish the request that started this batch, but not a
     // newer explicit reapply. A status-only or offline save is not a receipt.
     const confirmed = result.snapshot;
-    if (requestedReapply && reapply === requestedReapply && !pending() && hasCompleteRenderReceipt(result, confirmed)) reapply = undefined;
+    if (requestedReapply && reapply === requestedReapply && !pending() && hasCompleteRenderReceipt(result, confirmed)) {
+      reapply = undefined;
+      requestedReapply.accepted?.();
+    }
   }
   async function run() {
     saving = true; phase = 'saving'; ++writeEpoch; notify();
@@ -322,18 +325,24 @@ export function createAppearanceDraft(deps: Dependencies) {
       }
       if (pending() && !locked && deps.now() >= dueAt) await submit();
       if (reapply && !pending() && !locked) {
+        const requested = reapply;
         reapply = undefined;
         const epoch = writeEpoch, initial = snapshot, initialTarget = boundTarget;
-        let dispatchedReapply: symbol | undefined;
+        let dispatchedReapply: typeof requested | undefined;
         const result = await deps.refresh(() => { dispatchedReapply = reapply; }, initial);
         const confirmed = result.snapshot;
         if (confirmed) {
           receive(confirmed, false);
           // Only clicks already present at dispatch can share this full receipt.
           // A newer edit, click, target or Steam lifetime retains its own intent.
-          if (dispatchedReapply && reapply === dispatchedReapply && epoch === writeEpoch && !pending() &&
+          if (!locked && epoch === writeEpoch && !pending() &&
               initialTarget && target(confirmed) === initialTarget && initial?.steamPid && initial.steamBirth && initial.steamBirth !== '0' &&
-              confirmed.steamPid === initial.steamPid && confirmed.steamBirth === initial.steamBirth && hasCompleteRenderReceipt(result, confirmed)) reapply = undefined;
+              confirmed.steamPid === initial.steamPid && confirmed.steamBirth === initial.steamBirth && hasCompleteRenderReceipt(result, confirmed)) {
+            if (dispatchedReapply && reapply === dispatchedReapply) {
+              reapply = undefined;
+              dispatchedReapply.accepted?.();
+            } else if (!reapply) requested.accepted?.();
+          }
         } else receive(await deps.read(), false);
         phase = result.ok ? 'idle' : result.saved ? 'saved-unconfirmed' : 'error';
         message = result.message || (result.ok ? '已重新应用外观' : '重新应用未确认');
@@ -368,12 +377,20 @@ export function createAppearanceDraft(deps: Dependencies) {
     phase = pending() ? 'pending' : 'idle'; message = pending() ? '已选择 · 停止操作 3 秒后自动应用' : '选择与当前配置一致，无需提交';
     persist(true); notify(); schedule();
   }
-  async function flush(reapplyRequested = true) {
+  async function flush(reapplyRequested = true, accepted?: () => void) {
     if (locked) return Promise.resolve();
+    const origin = accepted && snapshot?.steamRunning && snapshot.steamPid && snapshot.steamBirth && snapshot.steamBirth !== '0'
+      ? { id: boundTarget, pid: snapshot.steamPid, birth: snapshot.steamBirth } : undefined;
     if (!snapshot || !boundTarget) await read();
     if (!snapshot || !boundTarget) { clearTimer(); phase = 'error'; message = '主题目录身份未知，未应用草稿'; notify(); return; }
     if (!pending() && Object.keys(preferenceRetry).length) preferenceRepair = true;
-    persist(true); failed = false; if (reapplyRequested) reapply = Symbol(); dueAt = deps.now(); clearTimer();
+    persist(true); failed = false;
+    if (reapplyRequested) {
+      reapply = { accepted: origin?.id && accepted ? () => {
+        if (boundTarget === origin.id && snapshot?.steamRunning && snapshot.steamPid === origin.pid && snapshot.steamBirth === origin.birth) accepted();
+      } : undefined };
+    }
+    dueAt = deps.now(); clearTimer();
     if (saving) { message = '已排队应用最新选择；开关仍可继续调整'; notify(); return task || Promise.resolve(); }
     return kick();
   }
@@ -399,6 +416,11 @@ export function createAppearanceDraft(deps: Dependencies) {
       preferenceResult(result, Object.fromEntries(result.snapshot?.themes.map(row => [row.name, row.configured]) || []));
       phase = result.ok && result.preferenceSaved !== false ? 'idle' : result.saved ? 'saved-unconfirmed' : 'error';
       message = result.message || (result.ok ? '已恢复外观' : '恢复外观未确认');
+      const confirmed = result.snapshot;
+      return result.ok && result.preferenceSaved !== false && !!confirmed && !!target(observed) &&
+        target(observed) === target(confirmed) && confirmed.steamRunning && confirmed.backendReady &&
+        confirmed.backendReloadRequired === false && confirmed.configuredMatchesBackend &&
+        confirmed.steamPid === observed?.steamPid && !!observed.steamPid && confirmed.steamBirth === observed.steamBirth && observed.steamBirth !== '0';
     } catch (error) { phase = 'error'; message = errorText(error); }
     finally { locked = false; saving = false; ++writeEpoch; notify(); if (readRequested) { readRequested = false; void read(); } }
   }

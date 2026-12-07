@@ -50,7 +50,57 @@ static void verifyLaunchScriptSync(const fs::path& game,const fs::path& exe,cons
         writeHostBytesAtomic(script,"WScript.Quit 7\r\n");
     }
     const auto original=readText(script), beforeConfig=readText(path);
-    if(variant=="bad-bat") {
+    if(variant=="launch-power-pre-activation") {
+        const auto before=std::distance(fs::directory_iterator(game),fs::directory_iterator{});
+        for(const auto* command:{"createLaunchFile","updateLaunchFile","deleteLaunchFile","saveLaunchConfiguration"}) {
+            const json batch={{"operations",json::array({{{"command",command},{"arguments",args(next)}}})}};
+            require(workspaceMediaNeedsAdmission(command)&&workspaceMediaCapturesPower(command)&&workspaceMediaCapturesPower("saveEditor",batch),
+                "Launch writes and launch-only editor batches must capture power");
+        }
+        require(!workspaceMediaCapturesPower("launchFileState")&&!workspaceMediaCapturesPower("editLaunchFile"),"Read-only launch operations should not require write power");
+        unsigned checks=0;
+        bool refused=false;
+        try { (void)writeWorkspaceLaunchScript(script,"replacement",true,std::nullopt,[&]{return ++checks==1;}); }
+        catch(const std::runtime_error& e) { refused=std::string_view(e.what())=="media-power-superseded"; }
+        require(refused&&checks==2&&readText(script)==original&&std::distance(fs::directory_iterator(game),fs::directory_iterator{})==before,
+            "Pre-activation revocation modified the script or left a staged backup");
+    } else if(variant=="launch-power-external-change") {
+        constexpr std::string_view external="fixture external edit";
+        bool injected=false;
+        bool refused=false;
+        try {
+            (void)workspaceLaunchFileActionWithAccounts("saveLaunchConfiguration",args(next),accounts,[&]{
+                if(readText(script)==original)return true;
+                writeHostBytes(script,external);
+                injected=true;
+                return false;
+            });
+        } catch(const std::runtime_error&) { refused=true; }
+        require(refused&&injected&&readText(script)==external&&readText(path)==beforeConfig,
+            "Rollback overrode an external edit or activated revoked configuration");
+    } else if(variant=="launch-power-rollback") {
+        const auto countFiles=[&]{return std::distance(fs::directory_iterator(game),fs::directory_iterator{});};
+        const auto beforeFiles=countFiles();
+        bool refusedBefore=false;
+        const auto beforeMove=[&]{return countFiles()==beforeFiles;};
+        try { workspaceLaunchFileActionWithAccounts("updateLaunchFile",args(next),accounts,beforeMove); }
+        catch(const std::runtime_error& e) { refusedBefore=std::string_view(e.what())=="media-power-superseded"; }
+        require(refusedBefore&&countFiles()==beforeFiles&&readText(script)==original&&readText(path)==beforeConfig,
+            "Revocation before script activation leaked staging files or changed the original");
+        unsigned revokedAfterScript=0;
+        bool refused=false;
+        const auto current=[&]{
+            if(readText(script)==original)return true;
+            ++revokedAfterScript;
+            return false;
+        };
+        try { workspaceLaunchFileActionWithAccounts("saveLaunchConfiguration",args(next),accounts,current); }
+        catch(const std::runtime_error& e) { refused=std::string_view(e.what())=="media-power-superseded"; }
+        require(refused&&revokedAfterScript==1&&readText(script)==original&&readText(path)==beforeConfig,
+            "Revocation after script activation did not roll back the owned script and preserve the config");
+        require(workspaceLaunchFileActionWithAccounts("saveLaunchConfiguration",args(next),accounts,[]{return true;}).at("scriptSync")=="updated"&&
+            readText(script)!=original&&readText(path)!=beforeConfig,"An explicit current save did not commit both launch changes");
+    } else if(variant=="bad-bat") {
         bool refused=false;
         try { action("saveLaunchConfiguration",next); } catch(const std::runtime_error&) { refused=true; }
         require(refused&&readText(script)==original&&readText(path)==beforeConfig,"Invalid BAT changed script or configuration");
@@ -354,7 +404,7 @@ static void verifyJoinedArtworkPreview(const fs::path& root, std::string_view sc
         writeFixtureJson(overrides,{{"items",items}});
         require(jsonStringOr(jsonObjectOr(project(),"tall"),"portableFile")==toUtf8(stale.wstring()),"Legacy-only artwork was not projected");
         fixtureFile(executable);
-        const auto receipt=executeWorkspaceCommand("saveArtworkOverride",{{"executable",exe},{"clearCover",true},{"deferSnapshot",true}});
+        const auto receipt=executeWorkspaceCommand("saveArtworkOverride",{{"executable",exe},{"clearCover",true},{"deferSnapshot",true}},nullptr,nullptr,{},[]{return true;});
         require(receipt.value("saved",false),"Explicit save did not accept the legacy-only record");
         auto persisted=readJson(overrides,json::object()).at("items");
         const auto& edit=persisted.at(key);
@@ -636,7 +686,7 @@ static void verifyNativeCoverTarget(const fs::path& root, std::string_view mode)
     try {
         if (mode == "wallpaper-rejected") {
             request["clearWallpaper"] = true;
-            executeWorkspaceCommand("saveArtworkOverride", request);
+            executeWorkspaceCommand("saveArtworkOverride",request,nullptr,nullptr,{},[]{return true;});
         } else {
             requireNativeCoverRecord(request);
         }
@@ -647,8 +697,96 @@ static void verifyNativeCoverTarget(const fs::path& root, std::string_view mode)
     require(!fs::exists(g_dataRoot / L"config" / L"manual-overrides.json"), "Rejected request wrote artwork overrides");
 }
 
+static int shortcutFixtureWorker(int argc,wchar_t** argv) {
+    const std::wstring_view command=argv[1];
+    const bool restore=command==L"--restore-steam-shortcut-lifetime"||command==L"--plan-restore-steam-shortcut-lifetime";
+    const bool commit=command==L"--apply-steam-shortcut-lifetime"||command==L"--restore-steam-shortcut-lifetime";
+    if(argc<7||std::wstring_view(argv[argc-2])!=L"--expected-shortcuts-vdf"||!fs::path(argv[argc-1]).is_absolute())return 8;
+    auto vdf=fs::path(argv[argc-1]);
+    argc-=2;
+    bool valid=argc==(restore?(commit?8:6):(commit?9:7))||(restore&&!commit&&argc==5);
+    valid=valid&&std::wstring_view(argv[2])==L"19627"&&std::wstring_view(argv[3])==L"3229614371"&&
+        std::wstring_view(argv[4])==std::to_wstring((uint64_t{3229614371}<<32)|0x02000000ull);
+    if(valid&&!restore)valid=fs::path(argv[5]).filename()==L"A game.exe"&&std::wstring_view(argv[6])==std::wstring(64,L'a');
+    if(valid&&commit)valid=std::wstring_view(argv[argc-2])==std::wstring(64,L'b')&&std::wstring_view(argv[argc-1])==L"--confirm-steam-closed";
+    if(!valid)return 7;
+    json result={{"appid",3229614371u},{"accountId",restore&&argc>=6&&std::wstring_view(argv[5])==L"2-2-2"?"99999":"19627"},
+        {"committed",commit},{"gameid",toUtf8(argv[4])},{"transactionId",restore&&!commit&&argc>=6?toUtf8(argv[5]):"1-2-3"}};
+    result[restore&&!commit?"currentSha256":"beforeSha256"]=std::string(64,'b');
+    if(restore&&!commit&&argc==6&&std::wstring_view(argv[5])==L"3-3-3")vdf.replace_filename(L"wrong.vdf");
+    result["shortcutsVdf"]=toUtf8(vdf.native());
+    if(commit)result["afterSha256"]=std::string(64,'c');
+    std::cout<<result.dump()<<'\n';return 0;
+}
+
 int wmain(int argc,wchar_t** argv){
+    if(argc>=2&&fs::path(argv[0]).filename()==L"SteamArtworkLab.exe"){
+        if(argc==6&&std::wstring_view(argv[1])==L"--wake-network-retries"&&
+            std::wstring_view(argv[4])==L"--workspace-network-power"){
+            const std::wstring_view key=argv[5];
+            if(key!=L"first"&&key!=L"replaced"&&key!=L"successor")return 93;
+            const auto dir=fs::path(argv[0]).parent_path()/L"wake";
+            std::ofstream(dir/L"launches.txt",std::ios::app|std::ios::binary)<<toUtf8(std::wstring(key))<<'\n';
+            if(key==L"first"){
+                fixtureFile(dir/L"entered");
+                const auto deadline=GetTickCount64()+4000;
+                while(!fs::exists(dir/L"release")&&GetTickCount64()<deadline)Sleep(10);
+                if(!fs::exists(dir/L"release"))return 94;
+            }
+            std::cout<<"media-power-superseded";
+            return ERROR_CANCELLED;
+        }
+        if(argc>=9&&std::wstring_view(argv[argc-2])==L"--workspace-manual-identify-power"){
+            const fs::path output=argv[2];
+            const auto jobs=fs::path(argv[0]).parent_path()/L"data"/L"cache"/L"jobs";
+            if(!output.is_absolute()||!samePath(output.parent_path().parent_path(),jobs)||
+                std::wstring_view(argv[argc-1]).empty())return 95;
+            fixtureFile(output/L"manual-worker-started");
+            Sleep(5000);
+            return 96;
+        }
+        if(argc==9&&std::wstring_view(argv[8])==L"--workspace-identity-search"){
+            const fs::path staged=argv[2];
+            const auto expected=fs::path(argv[0]).parent_path()/L"data"/L"cache"/L"jobs"/L"workspace-identity-search-pending";
+            const std::wstring_view query=argv[6];
+            if(!staged.is_absolute()||!samePath(staged.parent_path(),expected)||
+                std::wstring_view(argv[7])!=L"--metadata-only"||(query!=L"Slow identity"&&query!=L"Fresh identity"))return 93;
+            const auto tmp=staged/L"rounds.tmp";
+            std::ofstream(tmp,std::ios::binary)<<json{{"name",toUtf8(std::wstring(query))},{"provider","steam"},{"appId",570}}.dump();
+            fs::rename(tmp,staged/L"rounds.json");
+            if(query==L"Slow identity")Sleep(5000);
+            return 0;
+        }
+        const std::wstring_view command=argv[1];
+        if(command==L"--search-artwork"){
+            std::cout<<"ARTWORK_SEARCH_JSON: {\"candidates\":[]}\n";
+            return 0;
+        }
+        if(command==L"--download-artwork"&&argc==8&&std::wstring_view(argv[6])==L"--output"){
+            const fs::path staged=argv[7];
+            const std::wstring_view url=argv[3];
+            if(url.ends_with(L"/slow")){
+                auto fragment=staged;fragment+=L".yeman-tmp-fixture";
+                fixtureFile(fragment);
+                Sleep(5000);
+                return 92;
+            }
+            fixtureFile(staged);
+            std::cout<<"ARTWORK_DOWNLOAD_JSON: "<<json{{"path",toUtf8((url.ends_with(L"/wrong")?staged.parent_path()/L"other.jpg":staged).wstring())}}.dump()<<'\n';
+            return 0;
+        }
+    }
+    if(argc==4&&fs::path(argv[0]).filename()==L"SteamArtworkLab.exe"&&std::wstring_view(argv[1])==L"--download-console-wallpaper"){
+        const auto output=fs::path(argv[3]);
+        const auto expected=fs::path(argv[0]).parent_path()/L"data"/L"cache"/L"jobs"/L"console-video-search";
+        if(!output.is_absolute()||!samePath(output.parent_path(),expected)||output.extension()!=L".mp4"||std::wstring_view(argv[2])!=L"unicorn-overlord-atlus")return 90;
+        Sleep(2600);
+        const char mp4[]={0,0,0,16,'f','t','y','p','i','s','o','m',0,0,0,0};
+        std::ofstream file(output,std::ios::binary);file.write(mp4,sizeof(mp4));file.close();return file?0:91;
+    }
+    if(argc>=2&&fs::path(argv[0]).filename()==L"SteamArtworkLab.exe")return shortcutFixtureWorker(argc,argv);
     try{
+        const bool shortcutLifetime=argc==3&&std::wstring_view(argv[2])==L"--shortcut-lifetime";
         const bool launchPaths=argc==3&&std::wstring_view(argv[2])==L"--launch-script-path";
         const bool launchSync=argc==3&&std::wstring_view(argv[2])==L"--launch-script-sync";
         const bool launchRecovery=argc==3&&std::wstring_view(argv[2])==L"--launch-script-recovery";
@@ -661,14 +799,512 @@ int wmain(int argc,wchar_t** argv){
         const bool manualOriginal=argc==3&&std::wstring_view(argv[2])==L"--manual-original";
         const bool manualRecoveryConsumers=argc==3&&std::wstring_view(argv[2])==L"--manual-recovery-consumers";
         const bool nativeCoverTargets=argc==3&&std::wstring_view(argv[2])==L"--native-cover-targets";
-        require(argc==2||launchPaths||launchSync||launchRecovery||launchDelete||launchLegacyOwner||launchProspectiveOwner||joinedArtwork||previewReadiness||previewLandscape||manualOriginal||manualRecoveryConsumers||nativeCoverTargets,"Pass a new Build fixture root");const auto root=fs::absolute(argv[1]);
+        const bool consoleLocalTitle=argc==3&&std::wstring_view(argv[2])==L"--console-local-title";
+        const bool consoleTransferAdmission=argc==3&&std::wstring_view(argv[2])==L"--console-transfer-admission";
+        const bool mediaMaintenance=argc==3&&std::wstring_view(argv[2])==L"--media-maintenance-power";
+        const bool artworkIngress=argc==3&&std::wstring_view(argv[2])==L"--artwork-power-ingress";
+        const bool identityIngress=argc==3&&std::wstring_view(argv[2])==L"--identity-power-ingress";
+        const bool manualPower=argc==3&&std::wstring_view(argv[2])==L"--manual-identify-power";
+        const bool artworkSavePower=argc==3&&std::wstring_view(argv[2])==L"--artwork-save-power";
+        const bool networkWakePowerTest=argc==3&&std::wstring_view(argv[2])==L"--network-wake-power";
+        const bool artworkPower=artworkIngress||identityIngress||manualPower||artworkSavePower||networkWakePowerTest||(argc==3&&std::wstring_view(argv[2])==L"--artwork-power");
+        require(argc==2||shortcutLifetime||launchPaths||launchSync||launchRecovery||launchDelete||launchLegacyOwner||launchProspectiveOwner||joinedArtwork||previewReadiness||previewLandscape||manualOriginal||manualRecoveryConsumers||nativeCoverTargets||consoleLocalTitle||consoleTransferAdmission||mediaMaintenance||artworkPower,"Pass a new Build fixture root");const auto root=fs::absolute(argv[1]);
         const auto build=fs::absolute(fs::path(__FILE__).parent_path()/L".."/L".."/L".."/L"Build").lexically_normal();
         auto rootText=normalizedPathKey(root),buildText=normalizedPathKey(build);
         if(buildText.back()!=L'\\')buildText+=L"\\";
         require(rootText.starts_with(buildText)&&!fs::exists(root),"Unsafe/reused fixture root");fs::create_directories(root);
         json cases=json::array();
         auto test=[&](const char* name,const std::function<void()>& action){try{action();cases.push_back({{"name",name},{"passed",true}});}catch(const std::exception& e){cases.push_back({{"name",name},{"passed",false},{"error",e.what()}});}};
-        if (launchPaths || launchSync || launchRecovery || launchDelete || launchLegacyOwner || launchProspectiveOwner || joinedArtwork || previewReadiness || previewLandscape || manualOriginal || manualRecoveryConsumers || nativeCoverTargets) {
+        if(artworkPower){
+            g_labRoot=root;
+            g_dataRoot=root/L"data";
+            g_worker=root/L"SteamArtworkLab.exe";
+            fs::copy_file(fs::absolute(argv[0]),g_worker);
+            writeFixtureJson(g_dataRoot/L"fixture.json",json::object());
+            const auto executable=root/L"Game.exe";
+            fixtureFile(executable);
+            const auto cache=g_dataRoot/L"cache"/L"artwork-search";
+            const auto ready=[]{return true;};
+            if(networkWakePowerTest){
+                const auto wake=root/L"wake";
+                fs::create_directory(wake);
+                const auto launches=wake/L"launches.txt",release=wake/L"release",entered=wake/L"entered";
+                const auto drain=[] {
+                    for(;;){
+                        joinHostBackgroundTasks();
+                        std::lock_guard lock(g_hostThreadsMutex);
+                        if(g_hostThreads.empty())break;
+                    }
+                };
+                for(bool retain:{false,true})test(retain?"eligible wake successor retains its own key":"stale wake successor does not rerun",[&]{
+                    fs::remove(launches);fs::remove(release);fs::remove(entered);
+                    std::atomic<bool> current{true};
+                    struct DrainOnExit {
+                        const fs::path& release;const decltype(drain)& drainTasks;
+                        ~DrainOnExit(){try{fixtureFile(release);}catch(...){}drainTasks();}
+                    } guard{release,drain};
+                    startNetworkWakeTask(0,{});
+                    require(!g_networkWakeRunning.load()&&!fs::exists(launches),"unadmitted wake started");
+                    startNetworkWakeTask(0,{ready,ready,"first"});
+                    const auto deadline=GetTickCount64()+2500;
+                    while(!fs::exists(entered)&&GetTickCount64()<deadline)Sleep(10);
+                    require(fs::exists(entered)&&g_networkWakeRunning.load(),"original wake worker did not enter");
+                    startNetworkWakeTask(0,{ready,ready,"replaced"});
+                    const auto originalSuccessor=[&]{return current.load();};
+                    startNetworkWakeTask(0,{originalSuccessor,ready,"successor"});
+                    require(readText(launches)=="first\n","busy wake started a parallel worker");
+                    current=retain;
+                    fixtureFile(release);drain();
+                    require(readText(launches)==(retain?"first\nsuccessor\n":"first\n")&&
+                        !g_networkWakeRunning.load()&&g_networkWakeJobs.empty(),"wake lost, replayed or borrowed a publication");
+                });
+                const bool passed=std::all_of(cases.begin(),cases.end(),[](const auto& row){return row.at("passed")==true;});
+                std::cout<<json{{"allPassed",passed},{"cases",cases}}.dump(2)<<'\n';return passed?0:1;
+            }
+            const auto emptyCache=[&]{return !fs::exists(cache)||fs::is_empty(cache);};
+            const auto stageExists=[&](const wchar_t* file){
+                if(fs::exists(cache))for(const auto& entry:fs::directory_iterator(cache))
+                    if(entry.path().filename().wstring().starts_with(L".pending-")&&fs::exists(entry.path()/file))return true;
+                return false;
+            };
+            const auto search=[&](const std::function<bool()>& permit,const std::function<bool()>& worker){
+                return executeWorkspaceCommand("searchArtwork",{{"query","Fixture"}},nullptr,nullptr,{},permit,{},worker);
+            };
+            const auto transfer=[&](const char* url,const std::function<bool()>& permit,const std::function<bool()>& worker){
+                return executeWorkspaceCommand("downloadArtworkCandidate",{{"executable",toUtf8(executable.wstring())},{"url",url}},nullptr,nullptr,{},permit,{},worker);
+            };
+            const auto rejects=[](auto&& call,std::string_view reason){try{call();}catch(const std::exception& e){return reason==e.what();}return false;};
+            test("both commands require original admission",[&]{
+                require(workspaceMediaCapturesPower("searchArtwork")&&workspaceMediaCapturesPower("downloadArtworkCandidate")&&
+                    rejects([&]{search({},ready);},"media-power-superseded")&&
+                    rejects([&]{transfer("https://fixture/image",{},ready);},"media-power-superseded")&&emptyCache(),"command bypassed admission");
+            });
+            test("search checks worker and late result",[&]{
+                require(rejects([&]{search(ready,[]{return false;});},"media-power-superseded"),"search bypassed worker permit");
+                unsigned checks=0;
+                require(rejects([&]{search([&]{return ++checks==1;},ready);},"media-power-superseded"),"search returned late result");
+                require(search(ready,ready).at("candidates").is_array(),"ready search failed");
+            });
+            test("in-flight revocation removes worker-owned temporary",[&]{
+                bool observed=false;
+                const bool revoked=rejects([&]{transfer("https://fixture/slow",ready,[&]{
+                    observed=stageExists(L"candidate.jpg.yeman-tmp-fixture");return !observed;
+                });},"media-power-superseded");
+                std::lock_guard lock(g_activeProcessMutex);
+                require(revoked&&observed&&emptyCache()&&g_activeProcess==nullptr,"worker or temporary survived revocation");
+            });
+            test("commit rechecks the original permit and discards staged result",[&]{
+                bool observed=false;
+                require(rejects([&]{transfer("https://fixture/image",[&]{observed=stageExists(L"candidate.jpg");return !observed;},ready);},
+                    "media-power-superseded")&&observed&&emptyCache(),"late download published");
+            });
+            test("worker receipt must identify the staged file",[&]{
+                require(rejects([&]{transfer("https://fixture/wrong",ready,ready);},"artwork-stage-mismatch")&&emptyCache(),"wrong receipt published");
+            });
+            if(artworkSavePower)test("artwork save guards direct and composite publication",[&]{
+                const auto source=root/L"owned.png";
+                fixtureFile(source);
+                const auto overrides=g_dataRoot/L"config"/L"manual-overrides.json";
+                const auto assets=g_dataRoot/L"artwork"/L"overrides";
+                const json args={{"executable",toUtf8(executable.wstring())},{"coverPath",toUtf8(source.wstring())},{"deferSnapshot",true}};
+                const json batch={{"operations",json::array({{{"command","saveManualName"},{"arguments",{{"executable",args.at("executable")},{"name","must not save"}}}},
+                    {{"command","saveArtworkOverride"},{"arguments",args}}})}};
+                const auto save=[&](const std::function<bool()>& permit){
+                    return executeWorkspaceCommand("saveArtworkOverride",args,nullptr,nullptr,{},permit);
+                };
+                const auto emptyAssets=[&]{
+                    if(fs::exists(assets))for(const auto& entry:fs::recursive_directory_iterator(assets))if(entry.is_regular_file())return false;
+                    return true;
+                };
+                require(rejects([&]{save({});},"media-power-superseded")&&
+                    rejects([&]{executeWorkspaceCommand("saveEditor",batch);},"media-power-superseded")&&
+                    !fs::exists(overrides)&&emptyAssets(),"missing permit mutated artwork or editor state");
+                const auto before=readText(overrides);
+                bool staged=false;
+                require(rejects([&]{save([&]{
+                    if(fs::exists(overrides.parent_path()))for(const auto& entry:fs::directory_iterator(overrides.parent_path()))
+                        if(entry.path().filename().wstring().starts_with(L"manual-overrides.json.tmp-"))staged=true;
+                    return !staged;
+                });},"media-power-superseded")&&staged&&readText(overrides)==before&&emptyAssets(),"revoked save published configuration or left assets");
+                require(save(ready).at("saved")==true&&fs::is_regular_file(overrides)&&!emptyAssets(),"fresh artwork save failed");
+            });
+            if(manualPower)test("revoked enrichment preserves the committed manual selection",[&]{
+                writeFixtureJson(g_dataRoot/L"state"/L"library-scan.json",{{"games",json::array({
+                    {{"primaryExecutable",toUtf8(executable.wstring())},{"gameDirectory",toUtf8(root.wstring())}}
+                })}});
+                std::atomic<bool> current{true};
+                std::atomic<unsigned> workerChecksAfterRevocation{0};
+                const auto permit=[&]{return current.load();};
+                const auto worker=[&]{if(permit())return true;++workerChecksAfterRevocation;return false;};
+                const auto overrides=g_dataRoot/L"config"/L"manual-overrides.json";
+                const auto cache=g_dataRoot/L"cache"/L"identity";
+                const auto window=CreateWindowExW(0,L"STATIC",L"Manual identity fixture",0,0,0,0,0,HWND_MESSAGE,nullptr,GetModuleHandleW(nullptr),nullptr);
+                require(window!=nullptr,"result window unavailable");g_window=window;
+                struct Join {
+                    std::atomic<bool>& current;HWND window;
+                    ~Join(){current=false;joinHostBackgroundTasks();stopWorkspaceResultPosting(window);DestroyWindow(window);g_window=nullptr;g_shuttingDown=false;}
+                } join{current,window};
+                const auto receipt=executeWorkspaceCommand("identifyOne",
+                    {{"executable",toUtf8(executable.wstring())},{"manualName","Owned manual choice"},{"steamId","620"},{"deferSnapshot",true}},
+                    nullptr,nullptr,{},permit,"fixture-manual-publication",worker);
+                require(receipt.at("saved")==true,"manual selection did not commit");
+                const auto saved=readText(overrides);
+                const auto row=json::parse(saved).at("items").at(toUtf8(normalizedPathKey(executable)));
+                require(row.at("name")=="Owned manual choice"&&row.at("steamId")==620&&
+                    row.at("identityStatus")=="pending-network","explicit selection was not durable before enrichment");
+                const auto staged=[&]{
+                    std::error_code error;
+                    for(const auto& row:fs::recursive_directory_iterator(workspaceJobsRoot(),error))
+                        if(row.path().filename()==L"manual-worker-started")return true;
+                    return false;
+                };
+                const auto deadline=GetTickCount64()+2500;
+                while(!staged()&&GetTickCount64()<deadline)Sleep(10);
+                require(staged(),"manual fixture worker did not start");
+                current=false;
+                joinHostBackgroundTasks();
+                require(workerChecksAfterRevocation>0&&readText(overrides)==saved&&(!fs::exists(cache)||fs::is_empty(cache))&&
+                    g_manualIdentifyJobs.empty()&&!g_manualIdentifyRunning.load(),"revoked enrichment changed the choice or did not settle");
+                json events=json::array();MSG message{};
+                while(PeekMessageW(&message,window,WM_WORKSPACE_RESULT,WM_WORKSPACE_RESULT,PM_REMOVE)){
+                    std::unique_ptr<AsyncResult> reply(reinterpret_cast<AsyncResult*>(message.lParam));
+                    events.push_back(std::move(reply->message));
+                }
+                require(events.size()==2&&events[0].at("event")=="manual-identify-started"&&
+                    events[1].at("event")=="manual-identify-failed"&&events[0].at("jobId")==events[1].at("jobId")&&
+                    events[0].at("generation")==events[1].at("generation")&&
+                    (events[1].at("error")=="media-power-superseded"||events[1].at("error")=="media-power-transition"),
+                    "expected exactly one power failure for the original manual job");
+            });
+            if(artworkIngress||identityIngress)test(identityIngress?"identity ingress retires staged candidates without publishing":"host ingress retires the in-flight download on a new publication",[&]{
+                namespace power=custom_steam_library::workspacePower;
+                power::RecoveryBoundaryMirror owner;
+                std::atomic<uint64_t> revision{1};
+                struct Endpoint {
+                    power::RecoveryBoundaryMirror& owner;
+                    fs::path labRoot;
+                    DWORD parent;
+                    HWND window=nullptr;
+                    HANDLE mapping=nullptr;
+                    power::Snapshot* view=nullptr;
+                    bool attached=false;
+                    ~Endpoint(){
+                        joinHostBackgroundTasks();
+                        if(window){stopWorkspaceResultPosting(window);DestroyWindow(window);g_window=nullptr;g_shuttingDown=false;}
+                        if(attached)owner.detach(&view->boundary);
+                        if(view)UnmapViewOfFile(view);
+                        if(mapping)CloseHandle(mapping);
+                        g_labRoot=labRoot;g_launchOptions.parentPid=parent;
+                    }
+                } endpoint{owner,g_labRoot,g_launchOptions.parentPid};
+                g_labRoot=fs::absolute(argv[0]).parent_path();
+                const auto pid=GetCurrentProcessId();
+                g_launchOptions.parentPid=pid;
+                endpoint.window=CreateWindowExW(0,L"STATIC",L"Artwork ingress fixture",0,0,0,0,0,HWND_MESSAGE,nullptr,GetModuleHandleW(nullptr),nullptr);
+                require(endpoint.window!=nullptr,"result window unavailable");g_window=endpoint.window;
+                const auto name=L"Local\\YeManCC.RecoveryState."+std::to_wstring(pid);
+                endpoint.mapping=CreateFileMappingW(INVALID_HANDLE_VALUE,nullptr,PAGE_READWRITE,0,sizeof(power::Snapshot),name.c_str());
+                require(endpoint.mapping&&GetLastError()!=ERROR_ALREADY_EXISTS,"fixture mapping not fresh");
+                endpoint.view=static_cast<power::Snapshot*>(MapViewOfFile(endpoint.mapping,FILE_MAP_WRITE,0,0,sizeof(power::Snapshot)));
+                require(endpoint.view!=nullptr,"fixture mapping unavailable");
+                auto& view=*endpoint.view;
+                FILETIME born{},exited{},kernel{},user{};
+                require(GetProcessTimes(GetCurrentProcess(),&born,&exited,&kernel,&user)!=FALSE,"fixture birth unavailable");
+                view.magic=power::snapshotMagic;view.version=1;view.pid=pid;view.birth=(uint64_t{born.dwHighDateTime}<<32)|born.dwLowDateTime;
+                endpoint.attached=owner.attach(&view.boundary,&view.publication,&revision);
+                require(endpoint.attached,"fixture publisher unavailable");
+                const auto publish=[&]{
+                    auto* sequence=reinterpret_cast<volatile LONG*>(&view.sequence);
+                    InterlockedIncrement(sequence);
+                    view.heartbeat=GetTickCount64();view.projection={};
+                    view.projection.power.generation=1;view.projection.power.flags=power::kKnown|power::kHardwareAllowed;
+                    view.projection.power.publicationRevision=revision.load();view.boundary.publicationStamp=owner.sample();
+                    InterlockedIncrement(sequence);
+                };
+                if(identityIngress){
+                    const auto pending=workspaceJobsRoot()/L"workspace-identity-search-pending";
+                    const auto published=workspaceJobsRoot()/L"workspace-identity-search";
+                    const auto empty=[](const fs::path& dir){return !fs::exists(dir)||fs::is_empty(dir);};
+                    const auto searchIdentity=[&](uint64_t id,const char* query){
+                        beginCommand(id,"searchIdentity",{{"executable",toUtf8(executable.wstring())},{"query",query}});
+                    };
+                    const auto events=[&]{
+                        joinHostBackgroundTasks();
+                        json rows=json::array();
+                        MSG message{};
+                        while(PeekMessageW(&message,endpoint.window,WM_WORKSPACE_RESULT,WM_WORKSPACE_RESULT,PM_REMOVE)){
+                            std::unique_ptr<AsyncResult> reply(reinterpret_cast<AsyncResult*>(message.lParam));
+                            rows.push_back(std::move(reply->message));
+                        }
+                        return rows;
+                    };
+                    const auto terminal=[](const json& rows,const char* event,const char* query){
+                        require(rows.size()==2&&rows[0].at("event")=="identity-search-started"&&rows[1].at("event")==event,
+                            "expected exactly one start and one terminal event");
+                        require(rows[0].at("jobId")==rows[1].at("jobId")&&rows[0].at("generation")==rows[1].at("generation")&&
+                            rows[0].at("query")==query&&rows[1].at("query")==query,"terminal belongs to a different search");
+                        return rows[1];
+                    };
+                    searchIdentity(81003,"Slow identity");
+                    require(events().empty()&&empty(pending)&&empty(published),"unadmitted identity search started or wrote files");
+                    publish();
+                    const auto original=power::capture(pid,g_labRoot);
+                    require(original&&original->current(),"original fixture permit unavailable (run as YeManCC.exe)");
+                    searchIdentity(81004,"Slow identity");
+                    const auto staged=[&]{
+                        std::error_code error;
+                        for(const auto& row:fs::directory_iterator(pending,error)){
+                            if(fs::is_regular_file(row.path()/L"rounds.json",error))return true;
+                        }
+                        return false;
+                    };
+                    const auto deadline=GetTickCount64()+2500;
+                    while(!staged()&&GetTickCount64()<deadline)Sleep(10);
+                    require(staged(),"original identity worker did not stage a candidate");
+                    owner.advancePublication(revision);
+                    publish();
+                    require(!original->workerCurrent()&&power::capture(pid,g_labRoot),"replacement publication did not retire original permit");
+                    const auto old=terminal(events(),"identity-search-failed","Slow identity");
+                    require(old.at("error")=="media-power-superseded"&&empty(pending)&&empty(published),"old identity candidate escaped staging");
+                    searchIdentity(81005,"Fresh identity");
+                    const auto fresh=terminal(events(),"identity-search-complete","Fresh identity");
+                    const auto path=fs::path(toWide(fresh.at("outputDirectory").get<std::string>()));
+                    require(old.at("jobId")!=fresh.at("jobId")&&old.at("generation").get<uint64_t>()<fresh.at("generation").get<uint64_t>()&&
+                        fresh.at("candidates").size()==1&&fresh.at("candidates").at(0).at("name")=="Fresh identity"&&
+                        fresh.at("candidates").at(0).at("steamAppId")==570&&samePath(path.parent_path(),published)&&
+                        fs::is_regular_file(path/L"rounds.json")&&empty(pending)&&
+                        std::distance(fs::directory_iterator(published),fs::directory_iterator{})==1,"fresh result mixed with old files or events");
+                    return;
+                }
+                const auto request=[&](uint64_t id,const char* url){
+                    beginCommand(id,"downloadArtworkCandidate",{{"executable",toUtf8(executable.wstring())},{"url",url}});
+                };
+                const auto receipt=[&](uint64_t id){
+                    joinHostBackgroundTasks();
+                    MSG message{};
+                    require(PeekMessageW(&message,endpoint.window,WM_WORKSPACE_RESULT,WM_WORKSPACE_RESULT,PM_REMOVE)!=FALSE,"no terminal reply");
+                    std::unique_ptr<AsyncResult> reply(reinterpret_cast<AsyncResult*>(message.lParam));
+                    require(reply&&reply->message.at("id")==id,"terminal reply belongs to another request");
+                    require(!PeekMessageW(&message,endpoint.window,WM_WORKSPACE_RESULT,WM_WORKSPACE_RESULT,PM_NOREMOVE),"duplicate terminal reply");
+                    return std::move(reply->message);
+                };
+                publish();
+                const auto original=power::capture(pid,g_labRoot);
+                require(original&&original->current(),"original fixture permit unavailable (run as YeManCC.exe)");
+                request(81001,"https://fixture/slow");
+                const auto deadline=GetTickCount64()+2500;
+                while(!stageExists(L"candidate.jpg.yeman-tmp-fixture")&&GetTickCount64()<deadline)Sleep(10);
+                require(stageExists(L"candidate.jpg.yeman-tmp-fixture"),"original worker did not reach staging");
+                owner.advancePublication(revision);publish();
+                require(!original->workerCurrent()&&power::capture(pid,g_labRoot),"replacement publication did not retire original permit");
+                const auto old=receipt(81001);
+                require(old.at("ok")==false&&old.at("error")=="media-power-superseded"&&emptyCache(),"retired request published or left staging");
+                request(81002,"https://fixture/image");
+                const auto fresh=receipt(81002);
+                require(fresh.at("ok")==true,"explicit fresh request did not succeed");
+                const auto path=fs::path(toWide(fresh.at("result").at("path").get<std::string>()));
+                require(samePath(path.parent_path(),cache)&&fs::remove(path)&&emptyCache(),"fresh request staging cleanup failed");
+            });
+            test("ready download returns only the committed file",[&]{
+                const auto result=transfer("https://fixture/image",ready,ready);
+                const auto published=fs::path(toWide(result.at("path").get<std::string>()));
+                require(samePath(published.parent_path(),cache)&&readText(published)=="fixture; local only"&&
+                    std::distance(fs::directory_iterator(cache),fs::directory_iterator{})==1,"missing result or staging residue");
+            });
+            const bool passed=std::all_of(cases.begin(),cases.end(),[](const auto& row){return row.at("passed")==true;});
+            std::cout<<json{{"allPassed",passed},{"cases",cases}}.dump(2)<<'\n';return passed?0:1;
+        }
+        if(mediaMaintenance){
+            g_labRoot=root;
+            g_dataRoot=root/L"data";
+            writeFixtureJson(g_dataRoot/L"fixture.json",json::object());
+            ymcc::media::downloads::Queue queue(g_dataRoot);
+            const auto config=g_dataRoot/L"config";
+            const auto checkpoint=config/L"game-media-downloads.json";
+            const auto progress=config/L"game-media-download-progress.json";
+            const auto run=[](const char* cmd,const std::function<bool()>& current={},const json& args=json::object()){
+                return executeWorkspaceCommand(cmd,args,nullptr,nullptr,{},current);
+            };
+            const auto ready=[]{return true;};
+            bool staged=false;
+            const auto revokeAtCommit=[&]{
+                if(fs::exists(config))for(const auto& file:fs::directory_iterator(config))
+                    if(file.path().filename().wstring().starts_with(L"game-media-downloads.json.tmp."))staged=true;
+                return !staged;
+            };
+            test("admission classification",[&]{
+                require(workspaceMediaCapturesPower("state")&&workspaceMediaCapturesPower("mediaDownloadStatus")&&
+                    !workspaceMediaNeedsAdmission("state")&&!workspaceMediaNeedsAdmission("mediaDownloadStatus")&&
+                    workspaceMediaNeedsAdmission("mediaDownloadNow")&&!workspaceMediaCapturesPower("mediaDownloadCancel"),"wrong capture or admission");
+            });
+            test("no permit still reads both views",[&]{
+                require(run("state").at("mediaDownloads").contains("checkpointReadable")&&
+                    run("mediaDownloadStatus").contains("checkpointReadable"),"read-only views did not return a queue snapshot");
+                require(!fs::exists(checkpoint)&&!fs::exists(progress),"read-only views wrote the queue");
+            });
+            test("revoked state can read without consuming the startup attempt",[&]{
+                require(run("state",revokeAtCommit).contains("mediaDownloads")&&staged&&
+                    !fs::exists(checkpoint)&&!fs::exists(progress),"revoked state committed or did not reach staged write");
+            });
+            test("fresh state commits initial request exactly once",[&]{
+                run("state",ready);
+                const auto inventory=queue.document().at("inventoryRequestId").get<std::string>();
+                run("state",ready);
+                require(!inventory.empty()&&queue.document().at("inventoryRequestId")==inventory,"startup repeated or omitted");
+            });
+            test("status maintenance checks original permit at replacement",[&]{
+                auto status=ymcc::media::downloads::checkpoint::read(progress);
+                status.erase("summaryPolicyVersion");
+                ymcc::media::downloads::checkpoint::write(progress,status);
+                const auto old=readText(checkpoint),oldProgress=readText(progress);
+                run("mediaDownloadStatus");
+                require(readText(checkpoint)==old&&readText(progress)==oldProgress,"missing permit repaired progress");
+                staged=false;
+                require(run("mediaDownloadStatus",revokeAtCommit).contains("checkpointReadable"),"revoked status did not return a snapshot");
+                require(staged,"status did not reach the staged write");
+                require(readText(checkpoint)==old&&readText(progress)==oldProgress,"revoked status wrote durable changes");
+                run("mediaDownloadStatus",ready);
+                require(readText(checkpoint)!=old&&readText(progress)!=oldProgress,"fresh status did not repair projection");
+            });
+            test("manual request requires permit; no replay and exact cancellation",[&]{
+                bool denied=false;
+                try {run("mediaDownloadNow");}catch(const std::runtime_error& e){denied=std::string_view(e.what())=="media-power-superseded";}
+                require(denied,"missing permit started manual work");
+                const auto first=run("mediaDownloadNow",ready).at("manualReceipt").at("requestId").get<std::string>();
+                require(!run("mediaDownloadNow",ready).contains("manualReceipt"),"active request replayed");
+                require(run("mediaDownloadCancel",{},{{"expectedManualRequestId",first}}).at("manualReceipt").at("requestId")==first,"exact cancel failed without Ready");
+                const auto second=run("mediaDownloadNow",ready).at("manualReceipt").at("requestId").get<std::string>();
+                auto status=ymcc::media::downloads::checkpoint::read(progress);
+                status["manualRequestId"]=first;
+                ymcc::media::downloads::checkpoint::write(progress,status);
+                require(first!=second&&run("mediaDownloadCancel",{},{{"expectedManualRequestId",first}}).at("manualRequestId")==second&&
+                    !run("mediaDownloadCancel").contains("manualReceipt")&&queue.document().at("manualRequestId")==second&&
+                    queue.document().at("manualUntil").get<int64_t>()>ymcc::media::now(),"old or missing ID cancelled successor, or stale progress supplied ID");
+            });
+            const bool passed=std::all_of(cases.begin(),cases.end(),[](const auto& row){return row.at("passed")==true;});
+            std::cout<<json{{"allPassed",passed},{"cases",cases}}.dump(2)<<'\n';return passed?0:1;
+        }
+        if(shortcutLifetime) {
+            g_labRoot=root;g_dataRoot=root/L"data";g_worker=root/L"SteamArtworkLab.exe";
+            fs::copy_file(fs::absolute(argv[0]),g_worker);
+            auto manifest=json{{"packageId","custom-steam-library"},{"shortcutLifetimeLauncher","YeManSteamShortcut.exe"},
+                {"fileIndex",json::array({{{"path","YeManSteamShortcut.exe"},{"sha256",std::string(64,'a')}}})}};
+            const auto manifestPath=root/L"package-manifest.json";
+            writeFixtureJson(manifestPath,manifest);
+            const json request={{"accountId","19627"},{"appid","3229614371"},{"gameid",std::to_string((uint64_t{3229614371}<<32)|0x02000000ull)},
+                {"originalExecutable",toUtf8((root/L"A game.exe").native())},{"transactionId","1-2-3"},
+                {"currentSha256",std::string(64,'b')},{"steamClosedConfirmed",true},
+                {"shortcutsVdf",toUtf8((root/L"Steam"/L"userdata"/L"19627"/L"config"/L"shortcuts.vdf").native())}};
+            const auto mustReject=[&](const char* cmd,const json& args,std::string_view message){
+                try{executeWorkspaceCommand(cmd,args);}catch(const std::exception& e){require(e.what()==message,"Unexpected denial");return;}
+                throw std::runtime_error("Unexpectedly accepted request");
+            };
+            for(const auto* command:{"planSteamShortcutLifetime","applySteamShortcutLifetime","planRestoreSteamShortcutLifetime","restoreSteamShortcutLifetime"})
+                test(command,[&]{require(executeWorkspaceCommand(command,request).at("committed")==shortcutLifetimeWrite(command),"Wrong receipt");});
+            test("reject-foreign-worker-receipt",[&]{auto args=request;args["transactionId"]="2-2-2";mustReject("planRestoreSteamShortcutLifetime",args,"Steam shortcut result could not be verified; refresh before retrying");});
+            test("reject-foreign-shortcut-file-receipt",[&]{auto args=request;args["transactionId"]="3-3-3";mustReject("planRestoreSteamShortcutLifetime",args,"Steam shortcut result could not be verified; refresh before retrying");});
+            test("reject-missing-shortcut-file",[&]{auto args=request;args.erase("shortcutsVdf");mustReject("applySteamShortcutLifetime",args,"An exact Steam shortcut file is required");});
+            test("restore-lookup-does-not-need-a-session-ticket",[&]{auto args=request;args.erase("transactionId");
+                require(executeWorkspaceCommand("planRestoreSteamShortcutLifetime",args).at("transactionId")=="1-2-3","Restore lookup lost the completed ticket");
+                mustReject("restoreSteamShortcutLifetime",args,"Invalid Steam shortcut restoration receipt");});
+            test("reject-unconfirmed-write",[&]{auto args=request;args["steamClosedConfirmed"]=false;mustReject("applySteamShortcutLifetime",args,"Steam closure and a current shortcut preview are required");});
+            test("reject-truncated-game-id",[&]{auto args=request;args["gameid"]="3229614371";mustReject("planSteamShortcutLifetime",args,"Invalid Steam shortcut identity");});
+            test("restore-does-not-require-launcher-payload",[&]{manifest.erase("shortcutLifetimeLauncher");writeFixtureJson(manifestPath,manifest);mustReject("planSteamShortcutLifetime",request,"Steam shortcut launcher is not included in this package");
+                require(executeWorkspaceCommand("planRestoreSteamShortcutLifetime",request).at("committed")==false,"Restore preview depended on launcher");});
+            const bool passed=std::all_of(cases.begin(),cases.end(),[](const auto& row){return row.at("passed")==true;});
+            std::cout<<json{{"allPassed",passed},{"cases",cases},{"realSteamFilesModified",false},{"worker","inert process"}}.dump(2)<<'\n';return passed?0:1;
+        }
+        if (launchPaths || launchSync || launchRecovery || launchDelete || launchLegacyOwner || launchProspectiveOwner || joinedArtwork || previewReadiness || previewLandscape || manualOriginal || manualRecoveryConsumers || nativeCoverTargets || consoleLocalTitle || consoleTransferAdmission) {
+            const auto consoleCommand=[](const std::string& command,const json& args,const std::string& publication="fixture-ready",
+                const std::function<bool()>& worker={}){return executeWorkspaceCommand(command,args,nullptr,nullptr,{},[]{return true;},publication,worker);};
+            if(consoleTransferAdmission)for(const auto* raw:{"admitted-crosses-expiry","already-expired","replaced-token","revised-binding","removed-library-owner","changed-library-primary","draft-owner-became-ambiguous","power-old-token","power-before-resume","power-in-flight"})test(raw,[&]{
+                namespace media=ymcc::media;
+                const std::string_view mode(raw);
+                const auto fixture=root/toWide(raw);
+                g_dataRoot=fixture/L"data";g_labRoot=fixture;g_worker=fixture/L"SteamArtworkLab.exe";
+                fs::create_directories(g_dataRoot);
+                media::atomicWrite(g_dataRoot/L"data-root.json",{{"schemaVersion",2},{"dataRoot",toUtf8(g_dataRoot.wstring())},{"createdAt",uint64_t{1}}});
+                const auto exe=fixture/L"Unicorn Overlord.exe";fixtureFile(exe);
+                fs::copy_file(fs::absolute(argv[0]),g_worker);
+                const auto executable=toUtf8(exe.wstring());const json local={{"executable",executable}};
+                const auto scanPath=g_dataRoot/L"state"/L"library-scan.json";
+                const json row={{"gameDirectory",toUtf8(fixture.wstring())},{"primaryExecutable",executable},{"contentType","game"}};
+                const bool draft=mode=="draft-owner-became-ambiguous";
+                writeFixtureJson(scanPath,{{"games",draft?json::array():json::array({row})}});
+                const auto catalog=consoleCommand("mediaSearchConsoleVideos",{{"query","Unicorn Overlord"},{"executable",executable}});
+                const auto catalogPath=g_dataRoot/L"cache"/L"jobs"/L"console-video-search"/toWide(catalog.at("entryKey").get<std::string>()+".json");
+                auto edited=media::read(catalogPath);
+                require(edited.value("savedLibraryDirectory",std::string{})==(draft?std::string{}:toUtf8(fixture.wstring())),"Wrong saved library owner on candidate");
+                edited["createdAt"]=media::now()-(mode=="already-expired"?600100:598000);
+                if(mode=="replaced-token")edited["searchToken"]="foreign-token";
+                if(mode=="revised-binding")edited["bindingRevision"]=catalog.at("bindingRevision").get<uint64_t>()+1;
+                media::atomicWrite(catalogPath,edited);
+                const bool ownerChanged=mode=="removed-library-owner"||mode=="changed-library-primary"||draft;
+                if(draft)writeFixtureJson(scanPath,{{"games",json::array({row,row})}});
+                if(mode=="removed-library-owner")writeFixtureJson(scanPath,{{"games",json::array()}});
+                if(mode=="changed-library-primary"){
+                    auto replacement=row;replacement["primaryExecutable"]=toUtf8((fixture/L"Replacement.exe").wstring());
+                    writeFixtureJson(scanPath,{{"games",json::array({replacement})}});
+                }
+                const json request={{"executable",executable},{"bindingRevision",catalog.at("bindingRevision")},{"searchToken",catalog.at("searchToken")},{"candidateId","unicorn-overlord-atlus"}};
+                if(mode.starts_with("power-")){
+                    unsigned checks=0;
+                    const auto before=media::Store(g_dataRoot).snapshot();
+                    bool refused=false;
+                    try{consoleCommand("mediaDownloadConsoleVideo",request,mode=="power-old-token"?"new-ready":"fixture-ready",
+                        [&]{return ++checks<(mode=="power-before-resume"?2u:8u);});}
+                    catch(const std::exception& e){refused=std::string_view(e.what())=="media-power-superseded";}
+                    require(refused&&checks==(mode=="power-old-token"?0u:(mode=="power-before-resume"?2u:8u)),"Wrong worker revocation boundary");
+                    require(!g_activeProcess&&media::Store(g_dataRoot).snapshot()==before,"Revoked transfer changed Store or retained active process");
+                    for(const auto& file:fs::directory_iterator(catalogPath.parent_path()))require(file.path().extension()!=L".mp4","Revoked transfer retained staging");
+                    return;
+                }
+                if(mode=="admitted-crosses-expiry"){
+                    const auto receipt=consoleCommand("mediaDownloadConsoleVideo",request);
+                    require(media::now()-edited.at("createdAt").get<int64_t>()>600000,"Transfer did not cross expiry");
+                    require(receipt.at("bindingRevision")==catalog.at("bindingRevision").get<uint64_t>()+1&&receipt.at("assets").at("dynamic").at("kind")=="video","No matching publication receipt");
+                    return;
+                }
+                bool refused=false;
+                try{consoleCommand("mediaDownloadConsoleVideo",request);}catch(const std::exception& e){refused=std::string_view(e.what()).starts_with(ownerChanged?"游戏库记录已移除或变更":"Console video candidate expired");}
+                const auto current=media::Store(g_dataRoot).resolve(local);
+                require(refused&&!current.value("dynamicReady",false)&&current.at("bindingRevision")==catalog.at("bindingRevision"),"Invalid candidate reached publication");
+            });
+            if(consoleLocalTitle)for(const auto* raw:{"window-first-search","wrong-known-display-title","matching-display-alias","working-explicit-query","manual-no-rewrite","manual-foreign-title","shared-emulator","foreign-directory","outside-title-directory","duplicate-primary","steam-native","missing-primary","draft-explicit-query","known-outside-owner","known-duplicate-owner","known-native-owner"})test(raw,[&]{
+                const std::string_view mode(raw);
+                const auto fixture=root/toWide(raw);
+                g_dataRoot=fixture/L"data";
+                const auto games=fixture/L"Games", gameDirectory=games/(mode=="foreign-directory"?L"Gran Turismo 7":L"Unicorn Overlord PC");
+                const auto exe=(mode=="outside-title-directory"||mode=="known-outside-owner"?games/L"Unicorn Overlord PC other":gameDirectory)/L"Runtime"/(mode=="shared-emulator"?L"emulator.exe":L"Unicorn Overlord.exe");
+                if(mode!="missing-primary")fixtureFile(exe);
+                else fs::create_directories(exe.parent_path());
+                const auto exeText=toUtf8(exe.wstring());
+                const json row={{"gameDirectory",toUtf8(gameDirectory.wstring())},{"primaryExecutable",exeText},{"contentType","game"},{"steamNative",mode=="steam-native"||mode=="known-native-owner"}};
+                const bool draft=mode=="draft-explicit-query";
+                writeFixtureJson(g_dataRoot/L"state"/L"library-scan.json",{{"games",draft?json::array():mode=="duplicate-primary"||mode=="known-duplicate-owner"?json::array({row,row}):json::array({row})}});
+                const bool invalidOwner=mode.starts_with("known-");
+                const auto query=mode=="working-explicit-query"||mode=="matching-display-alias"||invalidOwner||draft?"Unicorn Overlord PC":
+                    mode=="wrong-known-display-title"||mode=="manual-foreign-title"?"Gran Turismo 7":"Scraped Wrong Title";
+                const json args={{"executable",exeText},{"query",query},{"useLocalTitleFallback",mode!="manual-no-rewrite"&&mode!="working-explicit-query"&&mode!="manual-foreign-title"}};
+                if(mode=="missing-primary"||mode=="manual-foreign-title"){
+                    try{consoleCommand("mediaSearchConsoleVideos",args);}catch(const std::exception& e){require(std::string_view(e.what()).find("独立启动程序")!=std::string_view::npos,"Invalid EXE was not refused at the media gate");return;}
+                    throw std::runtime_error("Foreign or missing EXE unexpectedly authorized");
+                }
+                if(invalidOwner){
+                    try{consoleCommand("mediaSearchConsoleVideos",args);}catch(const std::exception& e){require(std::string_view(e.what()).starts_with("游戏库记录已移除或变更"),"Invalid saved owner was not refused");return;}
+                    throw std::runtime_error("Invalid saved owner was accepted as a draft");
+                }
+                const auto result=consoleCommand("mediaSearchConsoleVideos",args);
+                if(mode=="window-first-search"||mode=="wrong-known-display-title"||mode=="matching-display-alias"||mode=="working-explicit-query"||draft){
+                    require(result.at("query")== (mode=="window-first-search"||mode=="wrong-known-display-title"?"Unicorn Overlord":query),"Wrong catalog query");
+                    const auto& candidates=result.at("candidates");
+                    require(result.at("appId")==0&&candidates.size()==2&&
+                        candidates[0].at("id")=="unicorn-overlord-playstation-preview"&&
+                        candidates[1].at("id")=="unicorn-overlord-atlus","Official preview did not precede the existing short fallback");
+                    const auto entry=result.at("entry");
+                    require(entry.at("executable")==exeText&&entry.at("key")==result.at("entryKey"),"Candidate belongs to another primary");
+                }else require(result.at("candidates").empty()&&result.at("query")==query&&!result.contains("searchToken"),"Unproven local title replaced the query");
+            });
             if(nativeCoverTargets)for(const auto* name:{"current","wrong-appid","wrong-directory","manifest-changed","unconfirmed","duplicate","wallpaper-rejected"})
                 test(name,[&]{verifyNativeCoverTarget(root/toWide(name),name);});
             if(manualRecoveryConsumers)for(const auto* name:{"local-current","local-clear","local-reselect","cached-clear","cached-plan-only","cached-long-only",
@@ -693,7 +1329,8 @@ int wmain(int argc,wchar_t** argv){
                     "wrong-account","multiple-paths","shared-with-other-game","same-path-multiple-accounts","no-account","ordinary-save","legacy-exact-owner-conflict"})
                 test(name,[&]{verifyLaunchScriptPath(root/toWide(name),name);});
             if(launchSync)for(const auto* name : {"auto-switch-bat","handwritten","marked-hand-edit","legacy-unknown",
-                    "confirmed-update","bad-bat","ordinary-keeps-vbs","legacy-auto-alias"})
+                    "confirmed-update","bad-bat","ordinary-keeps-vbs","legacy-auto-alias","launch-power-rollback",
+                    "launch-power-pre-activation","launch-power-external-change"})
                 test(name,[&]{verifyLaunchScriptPath(root/toWide(name),name,true);});
             if(launchRecovery)for(const auto* name : {"empty-wrapper","directory-wrapper","oversized-wrapper","locked-empty-wrapper"})
                 test(name,[&]{verifyLaunchScriptPath(root/toWide(name),name);});

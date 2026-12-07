@@ -12,7 +12,7 @@ export const TOOL_LIMIT=1024;
 export const PROTOTYPE_PATHS=Object.freeze(['native/main.cpp','native/game_feedback_source_ticket.h','native/game_feedback_dispatch.h']);
 export const HEADERS=Object.freeze([...new Set([...NATIVE_HEADERS,
  'native/game_feedback_source_ticket.h','native/game_feedback_dispatch.h','native/game_feedback_diagnostics.h',
- 'native/touch_haptic_dispatch.h','native/xinput_identity_refresh_policy.h','native/touch_feedback_lease.h',
+ 'native/touch_haptic_dispatch.h','native/xinput_identity_refresh_policy.h','native/touch_feedback_lease.h','native/gamepad_serial_job.h',
  'native/msi_virtual_report_diagnostic.h','capabilities/HcControllerInputCapabilityCatalog.h',
  'capabilities/HcControllerInputCapabilityCatalog.generated.h','tools/fixtures/xinput_feedback_msi_platform.inc'
 ])]);

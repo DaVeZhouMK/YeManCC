@@ -22,43 +22,82 @@ def static_wake_parser_binding(native_text,main_text):
             'namespace ymcc { namespace staticwake { namespace native {\n'+conversions+helpers+splitter+parser+'\n}}}\n')
 
 def capture_507_binding(source):
-    """Exact original constructor and ordinary emission, with journal IO omitted."""
+    """Exact original parse, completion observation and emission; unrelated callback work is omitted."""
     callback=source.index('static DWORD WINAPI sgKernelPowerEventCallback(')
-    prepare='    json residency;\n    if (leaving) {'
-    prepare_end='    // Observation failures must not prevent the original wake from reaching the window.'
+    prepare='    const bool originalTimeValid = eventFileTime != 0 && eventFileTime <= observedAt;'
+    parse='    json residency;\n    if(leaving){'
+    prepare_end='    if(replay&&continuingTransition)return ERROR_SUCCESS;'
+    complete='    // A confirmed completed session must revoke pending repair before journal'
+    complete_end='    // Observation failures must not prevent the original wake from reaching the window.'
     emit='    if (leaving && residency.is_object()) observe("residency-journal", [&] {'
-    emit_end='    if(leaving&&originalTimeValid)observe("long-screen-off-journal",[&]{'
+    emit_end='    if((leaving||entering)&&originalTimeValid)observe("long-screen-off-journal",[&]{'
+    if emit_end not in source:
+        emit_end='    if(leaving&&originalTimeValid)observe("long-screen-off-journal",[&]{'
     if emit_end not in source:
         emit_end='    observe("trace", [&] { traceLog("kernel power event id=%d reason=%s targetState=%d", eventId,'
-    assert all(source.count(anchor)==1 for anchor in [prepare,prepare_end,emit,emit_end]),'native507capture boundary changed'
-    first,last=source.index(prepare,callback),source.index(prepare_end,callback)
+    assert all(source.count(anchor)==1 for anchor in [prepare,parse,prepare_end,complete,complete_end,emit,emit_end]),'native507capture boundary changed'
+    validity=source.index(prepare,callback)
+    first,last=source.index(parse,callback),source.index(prepare_end,callback)
+    settlement,settlement_end=source.index(complete,callback),source.index(complete_end,callback)
     emission,finish=source.index(emit,callback),source.index(emit_end,callback)
     journal=source.index('sgRecordFact(',callback)
-    assert first<last<=journal<emission<finish,'native507 success must precede first journal'
-    construction=source[first:last];output=source[emission:finish]
+    assert validity<first<last<=settlement<settlement_end<=journal<emission<finish,'native507 success must precede first journal'
+    construction=source[first:last];completion=source[settlement:settlement_end];output=source[emission:finish]
     assert construction.count('ymcc::sleep_residency::makeEvidence(xml)')==1
-    assert construction.count('sgSleepTimeoutObserveCompleted(residency,eventFileTime,callbackGeneration,reason);')==1
+    assert 'if (leaving && originalTimeValid)' in completion
+    assert completion.count('sgSleepTimeoutObserveCompleted(residency,eventFileTime,callbackGeneration,reason);')==1
+    assert 'sgSleepTimeoutObserveCompleted(' not in construction and 'makeEvidence(' not in completion
     assert output.count('sgRecordFact("s0-low-power-residency", residency);')==1
     assert 'makeEvidence(' not in output and 'sgSleepTimeoutObserveCompleted(' not in output
-    hook=construction+'\n'+output
+    hook='\n'.join([source[validity:validity+len(prepare)],construction,completion,output])
     slices=[{'begin':len(source[:a].encode()),'end':len(source[:b].encode()),'sha256':hashlib.sha256(source[a:b].encode()).hexdigest()}
-            for a,b in [(first,last),(emission,finish)]]
+            for a,b in [(validity,validity+len(prepare)),(first,last),(settlement,settlement_end),(emission,finish)]]
     return hook,{'source':'native/main.cpp','normalization':'utf8-sig-universal-newlines','slices':slices,'separator':'\n',
                  'bodyAdaptations':0,'constructorExecutionsPer507':1,'journalAndUnrelatedCallbackBodyExcluded':True}
 
 started=time.perf_counter()
 p=argparse.ArgumentParser();p.add_argument('--output-dir',required=True)
+p.add_argument('--keep-build-files',action='store_true',help='retain EXE and OBJ after success or a source-drift-only rejection')
 p.add_argument('--component-scope',choices=['all','abnormal','timeout','late-wake','export','static-wake-schedule'],default='all')
 p.add_argument('--export-phase',choices=['query-output','query-finalization'],default=None)
 p.add_argument('--prepare-only',action='store_true')
 p.add_argument('--schedule-case',choices=["schedule-pool-exit-diag-active","schedule-pool-exit-diag-abandoned","schedule-pool-exit-diag-refusal-retry","schedule-pool-exit-crt-all-worker-handles","schedule-pool-exit-crt-first-direct","schedule-pool-exit-crt-empty-refusal-stop","schedule-pool-exit-crt-never-started-stop","schedule-pool-exit-crt-partial-wake","schedule-pool-exit-crt-partial-stop","schedule-pool-exit-crt-repeat-wake","schedule-pool-exit-crt-off-reenable","schedule-pool-exit-crt-tls-isolation","schedule-pool-exit-trace-format","schedule-pool-exit-trace-contention","schedule-pool-exit-timeout-retains","schedule-pool-exit-partial-actual-join","schedule-pool-exit-finite-complete","schedule-pool-exit-no-trace","schedule-pool-exit-infinite","schedule-pool-exit-idle-trace","schedule-pool-exit-empty-join",'schedule-pool-cold-off-reenable','schedule-pool-normal', 'schedule-pool-reserve-failure', 'schedule-pool-first-thread-failure', 'schedule-pool-partial-thread-failure', 'schedule-pool-partial-stop', 'schedule-pool-one-worker', 'schedule-pool-sixteen-workers', 'schedule-pool-worker-exception', 'schedule-pool-stop-drops-pending','schedule-admission-off-reenable','schedule-original', 'schedule-admission-normal', 'schedule-admission-queue-allocation', 'schedule-admission-queue-allocation-log-failure', 'schedule-admission-unavailable', 'schedule-admission-worker-log-failure', 'schedule-admission-worker-scan-failure', 'schedule-admission-stale-before-worker'],default=None)
 p.add_argument('--mutation',choices=['none','hardware-zero-confirmed','missing-as-zero','callback-success-ignored','accepted-s4-shutdown','terminal-cleanup-removed','stale-evidence-permitted','previous-session-health-permitted','owned-intent-veto-lost','owned-budget-refilled','etw-loss-counters-ignored','etw-post-query-veto-ignored','etw-post-query-freshness-ignored','etw-terminal-health-dropped','stale-scan-start-accepted','conservative-arm-regressed','conservative-owned-regressed','global-snapshot-failure-retried','wake-armed-locale-regressed','late-wake-monitor-sender'],default='none');args=p.parse_args()
 if args.export_phase is not None and (args.component_scope!='export' or args.mutation!='none' or args.prepare_only or args.schedule_case is not None):p.error('export phase requires exact export none scope')
+project=Path(__file__).resolve().parents[1]
+workspace=project.parents[2] if project.parent.name.lower()=='yemancc-source' and project.parents[1].name.lower()=='mainline' else project
+requested=Path(args.output_dir).absolute()
+parent=requested.parent.resolve()
+out=parent/requested.name
+if not parent.is_relative_to(workspace) or not requested.name or requested.name in ('.','..'):
+    p.error('output directory must be new and inside the workspace')
+if any(c in str(path) for path in [project,out] for c in '"%\r\n'):
+    p.error('unsupported command path')
+def reserve_output():
+    try:out.mkdir(parents=True)
+    except FileExistsError:p.error('output directory already exists')
+    for name in ('TEMP','TMP','TMPDIR','ESBUILD_TEMP_DIR'):
+        os.environ[name]=str(out)
+def cleanup_build_files(receipt,stem):
+    source_drift_only=(receipt['status']=='failed' and receipt.get('mutation')=='none' and
+        receipt.get('compileExit')==0 and receipt.get('runExit')==0 and
+        receipt.get('sourceIdentityStable') is False and bool(receipt.get('sourceDrift')))
+    if args.keep_build_files or (receipt['status']!='passed' and not source_drift_only):return
+    receipt['buildCleanupReason']='source-drift-only' if source_drift_only else 'passed'
+    for suffix in ('.exe','.obj'):
+        file=out/(stem+suffix)
+        try:
+            with file.open('rb') as data:sha=hashlib.file_digest(data,'sha256').hexdigest()
+            entry={'name':file.name,'bytes':file.stat().st_size,'sha256':sha}
+            file.unlink()
+            receipt.setdefault('removedBuildFiles',[]).append(entry)
+        except OSError as error:
+            receipt.setdefault('buildCleanupErrors',[]).append({'name':file.name,'error':str(error)})
 if args.component_scope=='static-wake-schedule':
     if args.mutation!='none':p.error('static schedule exact scope refuses unrelated mutations')
     import runpy
-    project=Path(__file__).resolve().parents[1]
-    raise SystemExit(runpy.run_path(str(project/'tools/fixtures/sleep_residency/static_wake_schedule_admission.py'))['run'](project,Path(os.path.abspath(args.output_dir)),args.schedule_case or 'schedule-original',args.prepare_only))
+    reserve_output()
+    raise SystemExit(runpy.run_path(str(project/'tools/fixtures/sleep_residency/static_wake_schedule_admission.py'))['run'](project,out,args.schedule_case or 'schedule-original',args.prepare_only,cleanup_build_files))
 if args.prepare_only or args.schedule_case is not None:p.error('schedule flags require exact static-wake-schedule scope')
 if args.component_scope=='export' and args.mutation!='none':p.error('export exact scope supports only the independent none group')
 if args.component_scope=='timeout' and args.mutation!='none':p.error('timeout exact scope supports only the independent none group')
@@ -66,15 +105,13 @@ if args.component_scope=='late-wake' and args.mutation not in ['none','late-wake
 if args.mutation=='late-wake-monitor-sender' and args.component_scope!='late-wake':p.error('monitor negative requires exact late-wake scope')
 late_enabled=args.component_scope=='late-wake' or (args.component_scope=='all' and args.mutation=='none')
 exact_scope=args.component_scope in ['timeout','late-wake','export']
-project=Path(__file__).resolve().parents[1];out=Path(os.path.abspath(args.output_dir));out.mkdir(parents=True,exist_ok=True)
-for path in [project,out]:
-    if any(c in str(path) for c in '"%\r\n'):raise SystemExit('Unsupported command path')
+reserve_output()
 cpp=project/'tools/sleep_residency_evidence_selftest.cpp'
 # Export-only helper and actual adapter are compiled in both scopes, same execution.
 export_inputs=[project/'native/sleep_export_diagnostics.h',project/'native/sleep_export_diagnostics_native.inc',project/'tools/fixtures/sleep_residency/sleep_export_harness.inc']
 export_inputs += [project/name for name in ['native/log_ai_index.h', 'native/screen_touchpad_log_scope.h', 'native/log_export_evidence.h', 'native/buffered_domain_log.h', 'native/log_jsonl_boundary.h', 'tools/input_pipe_test_allocation_fault.h']]
 export_inputs += [project/'native'/name for name in (
-    'oem_key_catalog_log.h','hidhide_snapshot_target_log.h','log_snapshot_state.h',
+    'oem_key_catalog_log.h','hidhide_snapshot_target_log.h','log_snapshot_state.h','log_frequency_policy.h',
     'gamepad_backend_cost_json.h','gamepad_backend_cost.h','ui_gamepad_cycle_log.h','input_idle_scope.h',
     'input_signal_activity_log_scope.h','input_edge_log_scope.h','input_source_readback_log_scope.h',
     'virtual_adaptation_journal_scope.h','common_frame_log_scope.h','native_process_cost.h','monitor_detail_log.h',
@@ -193,7 +230,7 @@ def timeout_slices(filename,names,kind,artifacts=None):
                 begin=source.index('    case WM_SG_S0_WAKE: {')+len('    case WM_SG_S0_WAKE: {')
                 end=source.index('    case WM_SG_S4_WAKE:',begin)
                 end=source.rfind('    }',begin,end)
-                assert source[begin:end].count('sgNoteExternalDeviceKernel507Reason5();')==1
+                assert source[begin:end].count('sgNoteExternalDeviceKernel507Reason5(eventFileTime);')==1
                 assert source[begin:end].count('if (w == 1)')==1
             else:
                 cb=source.index('static DWORD WINAPI sgKernelPowerEventCallback(')
@@ -204,7 +241,7 @@ def timeout_slices(filename,names,kind,artifacts=None):
                     begin=source.index('    if(leaving&&reason1) {',cb)
                     end=source.index('\n    }',begin)+6
                     callback=source[cb:source.index('\n}\n',cb)+3]
-                    delivery=cb+(callback.index('sgPostKernelWake(') if 'sgPostKernelWake(' in callback else callback.index('PostMessageW('))
+                    delivery=cb+(callback.index('sgPostKernelWake(g_hwnd,callbackGeneration,originalTimeValid?eventFileTime:0,WM_SG_S0_INTENT') if 'sgPostKernelWake(' in callback else callback.index('PostMessageW('))
                     assert end<source.index('sgRecordFact(',cb)<delivery,'manual callback highwater must precede log and UI'
         elif kind=='late-declaration':
             matches=list(re.finditer(r'^static [^\n]*\b'+re.escape(name)+r'\b[^;]*;',source,re.M))
@@ -223,10 +260,12 @@ def timeout_slices(filename,names,kind,artifacts=None):
                 anchor='    const bool hibernateWake = eventId == 107 &&'
                 local_begin=callback.index(anchor);local_end=callback.index(';',local_begin)+1
             else:
-                anchor='    if((hibernateWake || (leaving&&reason==20))&&eventFileTime)\n        sgSleepTimeoutRecordSystemSuccess(eventFileTime);'
+                anchor='    if((hibernateWake || (leaving&&reason==20))&&originalTimeValid)\n        sgSleepTimeoutRecordSystemSuccess(eventFileTime);'
                 assert callback.count(anchor)==1,'S4 original-time success callback hook missing or nonunique'
+                assert 'const bool originalTimeValid = eventFileTime != 0 && eventFileTime <= observedAt;' in callback
+                assert re.search(r'else if \(hibernateWake && originalTimeValid\)\s+sgPostKernelWake\([^;]*WM_SG_S4_WAKE',callback)
                 local_begin=callback.index(anchor);local_end=local_begin+len(anchor)
-                delivery=callback.index('sgPostKernelWake(') if 'sgPostKernelWake(' in callback else callback.index('PostMessageW(')
+                delivery=callback.index('sgPostKernelWake(g_hwnd,callbackGeneration,originalTimeValid?eventFileTime:0,WM_SG_S0_INTENT') if 'sgPostKernelWake(' in callback else callback.index('PostMessageW(')
                 assert callback.index('const ULONGLONG eventFileTime =')<local_begin<callback.index('sgRecordFact(')<delivery,'S4 success must precede log/UI using original event time'
             begin=callback_begin+local_begin;end=callback_begin+local_end
         elif name in ['SgSleepMode','SgRetryKind']:
@@ -273,12 +312,12 @@ if late_enabled:
                    'end':len(resume_source[:end].encode()),'sha256':hashlib.sha256(payload[:-1]).hexdigest()}]})
 timeout_slices('production_late_wake_s4_state.inc',['SgFailedS4Delivery-and-original-ingress'],'late-s4-state',late_artifacts)
 timeout_slices('production_late_wake_s4_veto.inc',['sgKernelEventSupersededByS4'],'function',late_artifacts)
-timeout_slices('production_late_wake_bindings.inc',['sgInternalSleepRequestMatches506','sgSleepTriggerOrigin','sgRefreshSleepTriggerOrigin','sgNonUserWakeGuardEnabled','sgExternalDeviceWakeIntentAge','sgClearUnexpectedWake','sgArmNonUserWakeGuard','sgEvaluateExternalDeviceWake','sgObserveNonUserWake','sgNoteExternalDeviceNodeChange','sgNoteExternalDeviceAcDcChange','sgNoteExternalDeviceKernel507Reason5','sgNoteExternalDeviceKernel507Reason7','sgEntryFailureWindowEligible','sgS0EntryFailureEligible','sgRenewCancellationReady'],'function',late_artifacts)
+timeout_slices('production_late_wake_bindings.inc',['sgInternalSleepRequestMatches506','sgSleepTriggerOrigin','sgRefreshSleepTriggerOrigin','sgNonUserWakeGuardEnabled','sgExternalDeviceWakeIntentAgeAt','sgExternalDeviceWakeIntentAge','sgClearUnexpectedWake','sgArmNonUserWakeGuard','sgEvaluateExternalDeviceWake','sgObserveNonUserWake','sgNoteExternalDeviceNodeChange','sgNoteExternalDeviceAcDcChange','sgNoteExternalDeviceKernel507Reason5','sgNoteExternalDeviceKernel507Reason7','sgEntryFailureWindowEligible','sgS0EntryFailureEligible','sgRenewCancellationReady'],'function',late_artifacts)
 timeout_slices('production_late_wake_message.inc',['WM_SG_S0_WAKE-complete-body'],'late-message',late_artifacts)
 timeout_slices('production_late_wake_manual_callback.inc',['manual507-time-qualification','manual507-callback-before-log-UI'],'late-manual',late_artifacts)
 late_binding={'sourcePath':'native/main.cpp','sourceSha256':source_hashes[project/'native/main.cpp'],'normalization':'utf8-sig-universal-newlines','artifacts':late_artifacts}
 if late_enabled:
-    decision_names=['sgNonUserWakeGuardEnabled','sgExternalDeviceWakeIntentAge','sgObserveNonUserWake','sgEvaluateExternalDeviceWake','sgRequestSystemSleep']
+    decision_names=['sgNonUserWakeGuardEnabled','sgExternalDeviceWakeIntentAgeAt','sgExternalDeviceWakeIntentAge','sgObserveNonUserWake','sgEvaluateExternalDeviceWake','sgRequestSystemSleep']
     snippets=[source.encode()[s['begin']:s['end']].decode() for a in [*timeout_artifacts,*late_artifacts] for s in a['slices'] if s['name'] in decision_names]
     assert len(snippets)==len(decision_names) and all('g_domainLogEnabled' not in s and 'sensorDetailLoggingGate' not in s and 'g_sgFactMonitorEnabled' not in s for s in snippets),'late detection/sender gained log-frequency precondition'
 
@@ -391,7 +430,7 @@ if late_enabled:export_define+=" /DYMCC_SLEEP_LATE_WAKE_ENABLE=1"
 if args.component_scope=="late-wake":export_define=" /DYMCC_SLEEP_LATE_WAKE_ENABLE=1 /DYMCC_SLEEP_LATE_WAKE_ONLY=1"
 if args.mutation=="late-wake-monitor-sender":export_define+=" /DYMCC_SLEEP_LATE_WAKE_MONITOR_MUTATION=1 /wd4505" # Exact one-case negative leaves other original static helpers unused; keep /WX and semantic checks.
 include_layout=' /I"native"' if export_layout else ''
-bat.write_text(toolchain.stdout+identity_commands+f'cl /nologo {export_define} /std:c++20 /utf-8 /EHsc /W4 /WX /MT /sourceDependencies "dependencies.json" /I"."{include_layout} "{cpp.name}" /Fo"selftest.obj" /Fe"selftest.exe" /link /VERBOSE:LIB\n',encoding='ascii')
+bat.write_text(toolchain.stdout+identity_commands+f'cl /nologo {export_define} /std:c++20 /utf-8 /EHsc /W4 /WX /MT /bigobj /sourceDependencies "dependencies.json" /I"."{include_layout} "{cpp.name}" /Fo"selftest.obj" /Fe"selftest.exe" /link /VERBOSE:LIB\n',encoding='ascii')
 prepared=time.perf_counter()
 compile_run=subprocess.run([os.environ.get('COMSPEC','cmd.exe'),'/d','/c',str(bat)],cwd=out,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,encoding='utf-8',errors='replace')
 (out/'compile.log').write_text(compile_run.stdout,encoding='utf-8');compiled=time.perf_counter()
@@ -447,6 +486,7 @@ receipt['timingsMs']={'prepare':round((prepared-started)*1000,2),'compile':round
 receipt['selection']={'componentScope':args.component_scope,'mutation':args.mutation,'timeoutExecutedOnce':args.mutation=='none' and args.component_scope not in ['late-wake','export'],'lateWakeExecutedOnce':late_enabled,'otherResidencyGroupsExecuted':not exact_scope}
 receipt['sourceDrift']=[{'path':str(f.relative_to(project)).replace('\\','/'),'before':value,'after':hashlib.sha256(f.read_bytes()).hexdigest()} for f,value in source_hashes.items() if hashlib.sha256(f.read_bytes()).hexdigest()!=value]
 receipt['scope']='Late-wake scope executes only new actual nonuser helpers/S0 branch/manual callback/shared sender with synthetic and owner-verified archived payload facts; no physical root-cause or logging writer acceptance. Actual timeout policy/native include and exact shared sender/retry/action slices execute in none only; original506Reason1 required, no PBT/idle substitute, elapsed policy not high-power proof; exact timeout scope excludes other residency groups. Actual completed507 accounting and conservative production entries; staged engine/ETW regressions historical-only; static costs/scheduling per declared scope; all Windows boundaries mocked; activity observer compiles/executes in none only, other mutations require same-run reference; export-only Windows transition adapter uses inert commands and owned local files; no physical CPU/sleep acceptance'
+cleanup_build_files(receipt,'selftest')
 (out/'receipt.json').write_text(json.dumps(receipt,ensure_ascii=False,indent=2)+'\n',encoding='utf-8')
 print(json.dumps({k:v for k,v in receipt.items() if k not in ['sourceInputs','compiledInputs','discoveredDependencies','toolInputs']},ensure_ascii=False,indent=2))
 raise SystemExit(0 if ok else 1)

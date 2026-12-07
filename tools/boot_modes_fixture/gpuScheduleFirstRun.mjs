@@ -27,12 +27,13 @@ async function nativeRun(out,mutate,selected){
 }
 export function actualGpuBridge(){const s=fs.readFileSync(path.join(repo,'src/bridge/yeman.ts'),'utf8'),ts=require('typescript'),ast=ts.createSourceFile('yeman.ts',s,ts.ScriptTarget.Latest,true),names=new Set(['GPU_SCHED_KEY','GPU_SCHED_VALUE','readHardwareGpuSchedule','writeHardwareGpuSchedule']);const nodes=ast.statements.filter(node=>ts.isFunctionDeclaration(node)?names.has(node.name?.text):ts.isVariableStatement(node)&&node.declarationList.declarations.some(d=>names.has(d.name.getText(ast))));assert.equal(nodes.length,4,'GPU bridge source declarations missing');return nodes.map(node=>node.getText(ast)).join('\n');}
 export async function bridgeRun(source=actualGpuBridge()){
- const cases=[];let value=2,ack=true,writes=[],reads=0,wrong=false,readError=false,writeError=false,osState,osQueryError=false,osQueries=[];
- const reset=()=>{value=2;ack=true;writes=[];reads=0;wrong=readError=writeError=osQueryError=false;osState={ok:true,enabled:false};osQueries=[];};
- const invoke=async(op,args)=>{assert.equal(op,'gpuSchedule.getState');assert.equal(JSON.stringify(args),'{}');osQueries.push({op,args});if(osQueryError)throw Error('fixture GPU state query denied');return osState;};
+ const cases=[];let value=2,ack=true,writes=[],reads=0,wrong=false,readError=false,writeError=false,osState,osQueryError=false,osQueries=[],ready=true,revokeOnAck=false;
+ const reset=()=>{value=2;ack=true;writes=[];reads=0;wrong=readError=writeError=osQueryError=revokeOnAck=false;ready=true;osState={ok:true,enabled:false};osQueries=[];};
+ const captureTaskBatchPower=()=>{const check=()=>{if(!ready)throw Error('GPU power retired');};check();return {powerScope:[4,6,9],publicationRevision:3,check,async confirm(){check();}};};
+ const invoke=async(op,args)=>{if(op==='gpuSchedule.setOverride'){const {enabled}=args;assert.equal(typeof enabled,'boolean');assert.equal(JSON.stringify(args),JSON.stringify({enabled,powerScope:[4,6,9],powerPublicationRevision:3}));const result=await registry.write('HKLM',String.raw`SYSTEM\CurrentControlSet\Control\GraphicsDrivers`,'HwSchMode',enabled?2:1);if(revokeOnAck)ready=false;return result;}assert.equal(op,'gpuSchedule.getState');assert.equal(JSON.stringify(args),'{}');osQueries.push({op,args});if(osQueryError)throw Error('fixture GPU state query denied');return osState;};
  const registry={async read(root,key,name){assert.equal(root,'HKLM');assert.equal(key,String.raw`SYSTEM\CurrentControlSet\Control\GraphicsDrivers`);assert.equal(name,'HwSchMode');reads++;if(readError)throw Error('read denied');return value;},async write(root,key,name,requested){assert.equal(root,'HKLM');assert.equal(key,String.raw`SYSTEM\CurrentControlSet\Control\GraphicsDrivers`);assert.equal(name,'HwSchMode');writes.push(requested);if(writeError)throw Error('write denied');if(ack&&!wrong)value=requested;return ack;}};
  const compiled=require('esbuild').transformSync(source.replaceAll('export async','async')+'\nglobalThis.gpu={readHardwareGpuSchedule,writeHardwareGpuSchedule}',{loader:'ts',target:'es2022'}).code;
- const context=vm.createContext({registry,invoke});vm.runInContext(compiled,context);const b=context.gpu;
+ const context=vm.createContext({registry,invoke,captureTaskBatchPower});vm.runInContext(compiled,context);const b=context.gpu;
  const check=async(name,run)=>{reset();try{await run();cases.push({name,ok:true});}catch(error){cases.push({name,ok:false,error:String(error)});}};
  for(const [v,expected]of [[2,true],[1,false],[0,false],[null,false],[undefined,false],[3,false]])await check('read '+String(v)+' is '+String(expected)+' without write',async()=>{value=v;assert.equal(await b.readHardwareGpuSchedule(),expected);assert.equal(reads,1);assert.equal(osQueries.length,v===2||v===1?0:1);assert.equal(writes.length,0);});
  await check('unset override reads Windows ON once without write',async()=>{value=null;osState={ok:true,enabled:true};assert.equal(await b.readHardwareGpuSchedule(),true);assert.equal(reads,1);assert.equal(osQueries.length,1);assert.equal(writes.length,0);});
@@ -47,6 +48,8 @@ export async function bridgeRun(source=actualGpuBridge()){
  await check('write ACK with wrong readback rejected',async()=>{wrong=true;assert.equal(await b.writeHardwareGpuSchedule(false),false);assert.equal(reads,1);assert.equal(osQueries.length,0);});
  await check('write permission rejection propagates',async()=>{writeError=true;await assert.rejects(b.writeHardwareGpuSchedule(false));assert.equal(reads,0);assert.equal(osQueries.length,0);});
  await check('readback permission rejection propagates',async()=>{readError=true;await assert.rejects(b.writeHardwareGpuSchedule(false));assert.equal(reads,1);assert.equal(osQueries.length,0);});
+ await check('power not ready does not dispatch',async()=>{ready=false;await assert.rejects(b.writeHardwareGpuSchedule(false),/GPU power retired/);assert.equal(writes.length,0);});
+ await check('late committed ACK is not confirmed or replayed',async()=>{revokeOnAck=true;await assert.rejects(b.writeHardwareGpuSchedule(false),/GPU power retired/);assert.deepEqual(writes,[1]);assert.equal(value,1);assert.equal(reads,0);});
  return {cases,passed:cases.filter(c=>c.ok).length,failed:cases.filter(c=>!c.ok).length,actualProductionBridgeExtracted:true,realRegistryWrites:0};
 }
 export async function runGpuScheduleFirstRun(out,args=[]){
@@ -59,7 +62,7 @@ export async function runGpuScheduleFirstRun(out,args=[]){
    report.negative={};
    const disabled=await nativeRun(path.join(out,'negative-remove388'),{header:s=>s.replace('sku=="388"','false')},'CPU identity: AMD Ryzen AI Max+ 388 w/ Radeon 8060S');assert.equal(disabled.failed,1,'removed 388 was not detected');report.negative.removed388=disabled;
    const guard=await nativeRun(path.join(out,'negative-existing-guard'),{native:s=>s.replace('mainExists||backupExists','mainExists&&backupExists')},'388 existing backup error isolation guard 1');assert.equal(guard.failed,1,'existing backup overwrite was not detected');report.negative.existingBackupOverwrite=guard;
-   const unchecked=await bridgeRun(actualGpuBridge().replace(/return Number\(await registry\.read\('HKLM', GPU_SCHED_KEY, GPU_SCHED_VALUE\)\) === requested;/,'return true;'));
+   const unchecked=await bridgeRun(actualGpuBridge().replace('if (Number(current) !== requested) return false;',''));
    assert(unchecked.cases.some(c=>c.name==='write ACK with wrong readback rejected'&&!c.ok),'omitted readback was not detected');report.negative.missingManualReadback=unchecked;
   }
   if(!args.includes('--native-only')&&!args.includes('--no-ui')){const {runGpuScheduleBrowser}=await import('./gpuScheduleBrowser.mjs');report.ui=await runGpuScheduleBrowser(path.join(out,'ui'));}

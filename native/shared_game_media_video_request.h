@@ -20,7 +20,8 @@ inline void requireVideoIdentity(const Store& store,const Json& entry,const Json
 }
 
 inline Json selectVideoForDownload(const fs::path& root,const Json& request,
-                                  const std::function<bool()>& cancelled={}){
+                                  const std::function<bool()>& cancelled,
+                                  const std::function<bool()>& powerCurrent,const std::string& publicationKey){
     // Store and Queue use this same recursive cross-process mutex. No worker
     // or competing editor may see a half-admitted choice during this request.
     Lock lock(root);Store store(root);downloads::Queue queue(root);
@@ -59,10 +60,18 @@ inline Json selectVideoForDownload(const fs::path& root,const Json& request,
        std::find(document["manualTargets"].begin(),document["manualTargets"].end(),key)==document["manualTargets"].end()&&
        document["manualTargets"].size()>=24)
         throw std::runtime_error("media-download-selection-limit");
-    if(cancelled&&cancelled())throw std::runtime_error("media-download-cancelled");
+    const auto current=[&]{if(cancelled&&cancelled())throw std::runtime_error("media-download-cancelled");return true;};
+    current();
     if(!retry){
+        const auto admit=[&]{
+            current();
+            if(publicationKey.empty()||stringField(catalog,"nativePowerPublication")!=publicationKey||!powerCurrent||!powerCurrent())
+                throw std::runtime_error("media-power-superseded");
+            return true;
+        };
+        admit();
         entry["action"]="select-video";entry["slot"]="dynamic";entry["selectedVideo"]=selected;
-        entry=store.edit(entry);
+        entry=store.edit(entry,admit);
     }else if(jobs.contains(key)&&jobs[key].value("requestBindingRevision",uint64_t{0})==revision&&
              jobs[key].value("selectedVideo",Json::object())==selected){
         // A lost response must not restart a completed transfer or reset its
@@ -72,17 +81,19 @@ inline Json selectVideoForDownload(const fs::path& root,const Json& request,
             throw std::runtime_error("下载请求已取消，请重新搜索后选择");
         if(accepted||stringField(jobs[key],"state")=="done")return entry;
     }
+    // The exact choice is already durable. Settle its queue receipt without
+    // borrowing a newer Ready; actual download launches have their own gate.
     // AppID-only admission is already used for official Steam media. Keep
     // the EXE on its existing Store binding; automatic inventory still uses
     // strict EXE identity verification in Queue::enqueue.
     Json target={{"appId",entry["appId"]},{"verified",true},{"name",stringField(entry,"name")},
                  {"sourceTier",3},{"catalogSource","manual-video-selection"}};
-    queue.enqueue(Json::array({target}));
+    queue.enqueue(Json::array({target}),{},Json::object(),Json::object(),nullptr,current);
     const auto admitted=queue.document().value("jobs",Json::object()).value(key,Json::object());
     if(admitted.value("requestBindingRevision",uint64_t{0})!=entry.value("bindingRevision",uint64_t{0})||
        admitted.value("selectedVideo",Json::object())!=selected)
         throw std::runtime_error("media-download-target-unavailable");
-    queue.requestSupplement(true,key);
+    queue.requestSupplement(true,key,current);
     return entry;
 }
 } // namespace ymcc::media

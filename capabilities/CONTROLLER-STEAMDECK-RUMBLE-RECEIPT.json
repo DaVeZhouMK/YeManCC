@@ -46,6 +46,15 @@
     "gainMeaning": "Retained raw protocol; frozen classic motor adaptation ignores intensity and gain",
     "zeroPairMeansStop": true
   },
+  "additionalWireVariant": {
+    "rumbleType": 1,
+    "requiredCommandPayloadLength": 9,
+    "otherWireFieldsAndMotorNormalizationUnchanged": true,
+    "evidenceRepository": "hhd-dev/hhd",
+    "evidenceCommit": "144dd638dc50aa214939fe17c1983895556e0468",
+    "evidenceFile": "src/hhd/controller/virtual/sd/__init__.py",
+    "fieldAcceptance": false
+  },
   "primaryProtocolEvidence": {
     "sdkSourceCommit": "30b8faf0f7de746f249edc5f1520eaa0440965cf",
     "sdkSourceFiles": [

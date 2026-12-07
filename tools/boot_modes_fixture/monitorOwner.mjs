@@ -20,6 +20,7 @@ export async function runMonitorOwner(out,args=[]){
  export async function loadSettings(){state.ownerReads++;return structuredClone(state.settings);}
  export async function readSettingsSection(name){return structuredClone(state.settings[name]);}
  export async function updateSettings(mutator,options={}){if(options.bootContext)assertBootPreferenceOwner(state.settings,options);const doc=structuredClone(state.settings);mutator(doc);state.settings=doc;state.effects.push('settings-save');await state.hook('post-save');return structuredClone(doc);}
+ export async function updateSettingsWithReceipt(mutator,select){return select(await updateSettings(mutator));}
  export async function saveSettingsSection(){throw Error('Unexpected section writer');}
  export const deckySidebar={get:async()=>({steamKnown:true,steamRunning:true})};
  const steamState=()=>({ok:true,available:true,pending:false,applicationConfirmed:true,via:'live',liveConfirmed:true,position:0,detail:1,scale:1,saturation:1,opacity:1});

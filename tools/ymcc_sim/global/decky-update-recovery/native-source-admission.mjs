@@ -47,6 +47,13 @@ export function deckyReadyFixtureDelivery(ready){
   'inline void productionCommittedReady(){(void)deckySidebarRecheckPublicReady(fixtureDeckyPower(currentPowerGeneration()));}\n';
 }
 
+export function assertNativeModeCoverage(outputs,modes){
+ const generatedModes=new Set([...outputs.keys()].filter(name=>name.endsWith('.cpp')).map(name=>name.slice(0,-4)));
+ const registered=new Set(modes);
+ const missingModes=modes.filter(mode=>!generatedModes.has(mode)),unregisteredModes=[...generatedModes].filter(mode=>!registered.has(mode));
+ if(missingModes.length||unregisteredModes.length||registered.size!==modes.length)
+  throw Error('Native mode coverage mismatch: '+JSON.stringify({missingModes,unregisteredModes,registeredModes:modes}));
+}
 export function prepareNativeSource({main,template,repairHeader,automaticHeader,mainSha256}){
  const outputs=new Map();
  // Each required slot must be filled exactly once before any producer starts.
@@ -104,16 +111,24 @@ export function prepareNativeSource({main,template,repairHeader,automaticHeader,
  const phaseGuards=[
   [/if \(generation == 0 \|\| generation != currentPowerGeneration\(\) \|\|\s*(g_powerLifecycle\.load\(std::memory_order_acquire\)[ \t]*!=[ \t]*PowerLifecycle::Ready)\) return 0;/g,'false','entry'],
   [/if \((g_powerLifecycle\.load\(std::memory_order_acquire\)[ \t]*==[ \t]*PowerLifecycle::Ready)\) \{\s*fanout\.active=true;/g,'true','fanout'],
-  [/if\(g_exitRequested\.load\(std::memory_order_acquire\)\|\|generation!=currentPowerGeneration\(\)\|\|\s*(g_powerLifecycle\.load\(std::memory_order_acquire\)[ \t]*!=[ \t]*PowerLifecycle::Ready)\)return false;/g,'false','dispatch']
+  [/if\((g_exitRequested\.load\(std::memory_order_acquire\)|exiting\(\))\|\|generation!=currentPowerGeneration\(\)\|\|\s*(g_powerLifecycle\.load\(std::memory_order_acquire\)[ \t]*!=[ \t]*PowerLifecycle::Ready)\)return false;/g,'false','dispatch']
  ];
  const edits=phaseGuards.map(([guard,replacement,label])=>{
   const matches=[...wakeBody.matchAll(guard)];
   if(matches.length!==1)throw Error('Review unique native wake power '+label+' mutation anchor');
-  const [statement,predicate]=matches[0];
+  const statement=matches[0][0],predicate=matches[0].at(-1);
+  if(label==='dispatch'&&matches[0][1]==='exiting()'){
+   const owner='const auto exiting=[] { return g_nativeQuitPosted||g_exitRequested.load(std::memory_order_acquire); };';
+   if(wakeBody.indexOf(owner)<0||wakeBody.indexOf(owner)!==wakeBody.lastIndexOf(owner)||wakeBody.indexOf(owner)>matches[0].index)
+    throw Error('Review native wake power dispatch exit owner');
+  }
   return {at:matches[0].index+statement.indexOf(predicate),length:predicate.length,replacement};
  }).sort((a,b)=>b.at-a.at);
  const readyChecks=[...wakeBody.matchAll(wakeReady)];
- if(readyChecks.length!==edits.length||readyChecks.some(match=>!edits.some(edit=>edit.at===match.index)))
+ // The reentrant redelivery check is not an admission gate of this mutation.
+ const redelivery=[...wakeBody.matchAll(/if\(g_powerResumeCommitRedelivery\.load\(std::memory_order_acquire\)!=current\|\|\s*(g_powerLifecycle\.load\(std::memory_order_acquire\)[ \t]*!=[ \t]*PowerLifecycle::Ready)\)return;\s*sleepPowerArmRedelivery\(h\);/g)];
+ const retained=redelivery.map(match=>match.index+match[0].indexOf(match[1]));
+ if(retained.length>1||readyChecks.length!==edits.length+retained.length||readyChecks.some(match=>!edits.some(edit=>edit.at===match.index)&&!retained.includes(match.index)))
   throw Error('Review native wake power phase predicate set');
  let noPowerBody=wakeBody;
  for(const {at,length,replacement} of edits)noPowerBody=noPowerBody.slice(0,at)+replacement+noPowerBody.slice(at+length);
@@ -179,6 +194,16 @@ export function prepareCommittedDeliverySource({main,template}){
  const completionEnd=uniqueAnchor(main,'        } sharedPowerDeliveryCompletion{h,powerReceipt};','ordered power completion instance');
  if(!(broadcast<claimEnd&&claimEnd<completion&&completion<completionEnd))throw Error('Ordered power delivery extraction mismatched');
  parts.POWER_BROADCAST=bind('powerBroadcastClaim',main.indexOf('\n',claimStart)+1,claimEnd)+'\n'+bind('powerBroadcastCompletion',completion,main.indexOf('\n',completionEnd));
+ if(parts.POWER_BROADCAST.includes('sgArmS4WakeRedelivery(')){
+  parts.MESSAGES+='\n#define YMCC_FIXTURE_KERNEL_WAKE_ON_SUSPEND_COMPLETION 1';
+  const armSignature=main.includes('static bool sgArmS4WakeRedelivery(')?'bool':'void';
+  parts.DELIVERY+='\n'+fragment('armKernelWakeAfterSuspend',`static ${armSignature} sgArmS4WakeRedelivery(HWND window) {`);
+ }
+ if(template.includes('@@KERNEL_WAKE_OWNER_HINT@@')){
+  const at=uniqueAnchor(main,'if(!w&&!l){','kernel wake owner hint');
+  const block=cppBlock(main,main.indexOf('{',at),'kernel wake owner hint');
+  parts.KERNEL_WAKE_OWNER_HINT=bind('kernelWakeOwnerHint',at,block.end);
+ }
  const suspendEnum=uniqueAnchor(main,'enum class SgSuspendAdmissionKind {','shared suspend admission enum'),suspendStruct=uniqueAnchor(main,'struct SgSuspendAdmission {','shared suspend admission');
  const suspendStructEnd=cppBlock(main,main.indexOf('{',suspendStruct),'shared suspend admission').end;
  parts.SUSPEND_ADMISSION=bind('suspendAdmissionTypes',suspendEnum,suspendStructEnd+1)+'\n'+fragment('suspendAdmission','static SgSuspendAdmission sgAdmitSuspendNotification(')+'\n'+fragment('suspendIgnore','static bool sgIgnoreLateSuspendNotification(');
@@ -255,11 +280,15 @@ export function prepareSharedPowerRevocationSource({main,template,remoteProvider
   throw Error('Review unmatched production NonReady store');
  const functions=boundPhaseRows.map(({row,id})=>{let end=row.index+row[0].length;const tail=main.slice(end).match(/^\r?\n[ \t]*(?:g_sharedPowerRevocations\.revoke|revokeSharedPowerMirrors)\(\);/);if(tail)end+=tail[0].length;const code=bind('nonReady'+id,row.index,end);return 'static void phaseHook'+id+'(){\n'+code+'\n}';});
  parts.PHASE_HOOKS=functions.join('\n')+'\nstatic const std::vector<std::pair<unsigned,void(*)()>> phaseHookFunctions{'+boundPhaseRows.map(({id})=>'{'+id+',&phaseHook'+id+'}').join(',')+'};';
- const normalAt=uniqueAnchor(main,'if (!g_exitRequested.compare_exchange_strong(expected, true)) return;','normal exit CAS');
- let normalEnd=normalAt+'if (!g_exitRequested.compare_exchange_strong(expected, true)) return;'.length;const normalTail=main.slice(normalEnd).match(/^\r?\n[ \t]*(?:g_sharedPowerRevocations\.close|closeSharedPowerMirrors)\(\);/);if(normalTail)normalEnd+=normalTail[0].length;
- const fallbackAt=uniqueAnchor(main,'if(g_exitRequested.compare_exchange_strong(expected,true)){','fallback exit CAS');
- let fallbackEnd=fallbackAt+'if(g_exitRequested.compare_exchange_strong(expected,true)){'.length;const fallbackTail=main.slice(fallbackEnd).match(/^\r?\n[ \t]*(?:g_sharedPowerRevocations\.close|closeSharedPowerMirrors)\(\);/);if(fallbackTail)fallbackEnd+=fallbackTail[0].length;
- parts.EXIT_HOOKS='static void actualNormalExitFence(){bool expected=false;'+bind('normalExitFence',normalAt,normalEnd)+'\n}\nstatic void actualFallbackExitFence(){bool expected=false;'+bind('fallbackExitFence',fallbackAt,fallbackEnd)+'\n}}';
+ const exitFence=(name,anchor)=>{
+  const at=uniqueAnchor(main,anchor,name),end=at+anchor.length;
+  const tail=main.slice(end).match(/^(?:\r?\n[ \t]*mousePolicyRequestStopForExit\(\);)?\r?\n[ \t]*(?:g_sharedPowerRevocations\.close|closeSharedPowerMirrors)\(\);/);
+  return bind(name,at,end+(tail?.[0].length??0));
+ };
+ const normalFence=exitFence('normalExitFence','if (!g_exitRequested.compare_exchange_strong(expected, true)) return;');
+ const fallbackFence=exitFence('fallbackExitFence','if(g_exitRequested.compare_exchange_strong(expected,true)){');
+ const mouseExitStub=[normalFence,fallbackFence].some(code=>code.includes('mousePolicyRequestStopForExit();'))?'static void mousePolicyRequestStopForExit() noexcept {}\n':'';
+ parts.EXIT_HOOKS=mouseExitStub+'static void actualNormalExitFence(){bool expected=false;'+normalFence+'\n}\nstatic void actualFallbackExitFence(){bool expected=false;'+fallbackFence+'\n}}';
  parts.REMOTE_PROVIDER_INCLUDE='';
  if(remoteProvider){
   const provider=fragment('nativeRemoteProvider','[[maybe_unused]] static ymcc::sleeppower::remote::NativeProvider& sharedNativeRemotePowerProvider() noexcept');
@@ -295,7 +324,7 @@ export function prepareSharedPowerProjectionSource({main,template,msiHeader,reco
  const tagged=main.includes('static void sleepPowerProjectionPostConsumed(WPARAM receipt) {');
  const delegate=tagged?windowCase.replace('sleepPowerProjectionPostConsumed(w);',''):windowCase;
  if(tagged&&!windowCase.includes('sleepPowerProjectionPostConsumed(w);'))throw Error('Projection window post receipt missing');
- if(main.includes('static void projectSharedPowerLifecycle(HWND window) {')&&!/^\{\s*projectSharedPowerLifecycle\(h\);\s*(?:inputCaptureSensorThreadRecoverReturned\(h\);\s*)?return 0;\s*\}$/.test(delegate))throw Error('Projection window delegate changed');
+ if(main.includes('static void projectSharedPowerLifecycle(HWND window) {')&&!/^\{\s*(?:retireShowingFileDialog\(h\);\s*)?projectSharedPowerLifecycle\(h\);\s*(?:inputCaptureSensorThreadRecoverReturned\(h\);\s*)?return 0;\s*\}$/.test(delegate))throw Error('Projection window delegate changed');
  const timerAt=uniqueAnchor(main,'if(w==kSleepPowerRedeliveryTimer){','current projection timer'),timerBlock=cppBlock(main,main.indexOf('{',timerAt),'current projection timer'),timer=main.slice(timerAt,timerBlock.end);extraction.timer={begin:timerAt,end:timerBlock.end,sha256:crypto.createHash('sha256').update(timer).digest('hex')};
  const classificationExtract=(name,anchor)=>{const at=uniqueAnchor(classificationSource,anchor,name),block=cppBlock(classificationSource,classificationSource.indexOf('{',at),name),code=classificationSource.slice(at,block.end);extraction[name]={begin:at,end:block.end,sha256:crypto.createHash('sha256').update(code).digest('hex'),source:'native/sleep_resume_classification_native.inc'};return code;};
  const classificationState=classificationExtract('classificationState','struct SgResumeClassificationState {')+';\nstatic SgResumeClassificationState g_sgResumeClassification;\nstatic std::atomic<unsigned long long> g_sgWakeClassificationBlockedGeneration{0};\nstatic bool sgResumeClassificationOwned(unsigned long long);\nstatic void sgCompleteSharedWakeClassification(unsigned long long);\n';
@@ -305,7 +334,7 @@ export function prepareSharedPowerProjectionSource({main,template,msiHeader,reco
  extraction.classificationFinishDeclaration={begin:finishDeclarationAt,end:finishDeclarationAt+finishDeclaration.length,sha256:crypto.createHash('sha256').update(finishDeclaration).digest('hex'),source:'native/main.cpp'};
  const classification=classificationState+finishDeclaration+'\n'+['sharedSleepWakeClassified','sgBlockSharedWakeClassification','sgResumeClassificationOwned','sgCompleteSharedWakeClassification','sgStopResumeClassificationWait','sgFinishResumeClassification'].map(name=>classificationExtract(name,'static '+(name==='sharedSleepWakeClassified'||name==='sgResumeClassificationOwned'?'bool ':'void ')+name+'(')).join('\n');
  const recoveryExtract=(source,name,anchor)=>{const at=uniqueAnchor(source,anchor,name),block=cppBlock(source,source.indexOf('{',at),name),code=source.slice(at,block.end);extraction[name]={begin:at,end:block.end,sha256:crypto.createHash('sha256').update(code).digest('hex'),source:source===recoveryRuntime?'native/steam_original_recovery_runtime.h':'native/sleep_recovery_auto.h'};return code;};
- const recoveryConsumerCode='namespace SteamOriginalRecovery {\n'+recoveryExtract(recoveryRuntime,'recoveryControl','struct Control {')+';\n'+recoveryExtract(recoveryRuntime,'recoveryEnqueue','static void enqueue(')+'\n}\n'+recoveryExtract(recoveryRuntime,'recoveryReady','static void steamOriginalRecoveryPowerReady(')+'\n'+'[[maybe_unused]] '+recoveryExtract(recoveryAuto,'recoveryNotify','static void sleepRecoveryAutoPowerReady(');
+ const recoveryConsumerCode='namespace SteamOriginalRecovery {\n'+recoveryExtract(recoveryRuntime,'recoveryStartupLogGap','struct StartupLogGap {')+';\n'+recoveryExtract(recoveryRuntime,'recoveryControl','struct Control {')+';\n'+recoveryExtract(recoveryRuntime,'recoveryEnqueue','static void enqueue(')+'\n}\n'+recoveryExtract(recoveryRuntime,'recoveryReady','static void steamOriginalRecoveryPowerReady(')+'\n'+'[[maybe_unused]] '+recoveryExtract(recoveryAuto,'recoveryNotify','static void sleepRecoveryAutoPowerReady(');
  const selectorRows=[...recoveryRuntime.matchAll(/^\s*if\(c->startupPending&&pending\.kind!=Trigger::SuspendCapture&&pending\.kind!=Trigger::Wake\)pending\.kind=Trigger::Startup;\r?$/gm)];
  let recoverySelector;
  if(selectorRows.length===1){recoverySelector=selectorRows[0][0].trim();extraction.recoveryStartupSelector={source:'native/steam_original_recovery_runtime.h',kind:'original-startup-pending-line',begin:selectorRows[0].index,end:selectorRows[0].index+selectorRows[0][0].length,sha256:crypto.createHash('sha256').update(recoverySelector).digest('hex')};}
@@ -331,6 +360,7 @@ export function prepareSharedPowerProjectionSource({main,template,msiHeader,reco
  if(main.includes('static bool ipc_emit_shared_power_fact('))
   parts.PROJECTION=fn('sharedPowerIpc','static bool ipc_emit_shared_power_fact(')+'\n'+parts.PROJECTION;
  includeS4Redelivery(main,timer,parts,fn,template);
+ if(template.includes('@@OWNER_EVENT_REPLAY@@'))parts.OWNER_EVENT_REPLAY=fn('ownerEventReplay','static void sleepPowerReplayWindowDelivery(');
  if(template.includes('@@CANCELLATION_READY_READBACK@@'))parts.CANCELLATION_READY_READBACK=[
   fn('originalSleepEntryWatermark','static void sgPublishSleepEventTime('),
   fn('renewCancellationReady','static bool sgRenewCancellationReady('),
@@ -435,7 +465,7 @@ export function prepareSharedPowerProjectionSource({main,template,msiHeader,reco
  }
  if(template.includes('@@POWER_SOURCE_SCOPED_WIRE@@')){
   parts.POWER_SOURCE_SCOPED_WIRE=[line('#define TIMER_ID_ACDC '),line('#define ACDC_DEBOUNCE_MS '),line('#define ACDC_BURST_MS '),line('#define ACDC_BURST_LIMIT '),
-   fn('powerSourceScopedWire','static void emitScopedPowerSource('),fn('powerSourceAccept','static bool acceptAcDcSource('),
+   fn('powerSourceEdgeWire','static bool ipc_emit_power_source_edge('),fn('powerSourceScopedWire','static bool emitScopedPowerSource('),fn('powerSourceAccept','static bool acceptAcDcSource('),
    fn('powerSourceReceipt','static void publishPowerSourceReceipt(HWND h, const char* source) {').replace('static void publishPowerSourceReceipt(', 'static void productionPublishPowerSourceReceipt(')].join('\n');
  }
  if(template.includes('@@POWER_SOURCE_SNAPSHOT@@')){

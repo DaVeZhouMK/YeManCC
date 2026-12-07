@@ -44,8 +44,9 @@ const api=`const f=()=>window.__fixture;export const fs={exists:async()=>true};e
  if(action==='Refresh'){f().refreshes++;result={ok:!f().failRefresh,message:f().failRefresh?'重新应用失败':'已重新提交外观，无需重启 Steam',snapshot:structuredClone(f().snapshot)};if(f().refreshWithoutSnapshot){const row=f().snapshot.themes.find(r=>r.name==='Round');row.configured=false;f().configs.Round.active=false;f().snapshot.revision=(++f().revision).toString(16).padStart(64,'0');result={ok:false,message:'fixture unconfirmed refresh'};}}
  if(action==='ScopedRefresh'){
   const request=JSON.parse(atob(args[args.indexOf('-Payload')+1]));
+  if(f().holdScopedRefresh)await new Promise(resolve=>{f().releaseScopedRefresh=()=>{delete f().releaseScopedRefresh;resolve();};});
   if(request.targetId!==f().snapshot.targetId)result={ok:false,message:'主题目录已变化'};
-  else {f().refreshes++;result={ok:true,saved:true,renderConfirmed:true,renderContextsComplete:true,snapshot:structuredClone(f().snapshot),message:'已重新应用，各主题样式已确认'};}
+  else {f().refreshes++;const confirmed=!f().failScopedRefresh;result={ok:confirmed,saved:true,renderConfirmed:confirmed,renderContextsComplete:confirmed,snapshot:structuredClone(f().snapshot),message:confirmed?'已重新应用，各主题样式已确认':'已保存，画面未确认'};}
  }
  if(action==='Reconcile'){
   const payload=JSON.parse(new TextDecoder().decode(Uint8Array.from(atob(args[args.indexOf('-Payload')+1]),c=>c.charCodeAt(0))));
@@ -75,10 +76,19 @@ const mocks={
 };
 mocks['@/router']=`export const ROUTES=[{path:'/steam',title:'Steam 大屏'}];`;
 mocks['@/bridge/yeman']+='export const getShortcutRecordingState=async()=>({enabled:false});';
+mocks['@/bridge/yeman']+='export const syncSummonShortcutRules=async()=>{throw Error("unexpected shortcut sync in appearance fixture")};';
 mocks['@/bridge/performanceSchedule']=`export const loadPerformanceSchedule=async()=>({});`;
-const entry=`import {createApp,ref}from 'vue';import Page from './src/views/SteamView.vue';import {testMoveFocus,testFocusables}from '@/gamepad/engine';import{focusGamepadElement}from './src/gamepad/focus.ts';import {steamAppearance,validAppearanceSnapshot}from './src/bridge/steamAppearance.ts';import {steamAppearanceDraft}from './src/bridge/steamAppearanceDraft.ts';
+const entry=`import {createApp,ref}from 'vue';import Page from './src/views/SteamView.vue';import {testMoveFocus,testFocusables,testNativeAction}from '@/gamepad/engine';import{focusGamepadElement}from './src/gamepad/focus.ts';import {steamAppearance,validAppearanceSnapshot}from './src/bridge/steamAppearance.ts';import {steamAppearanceDraft}from './src/bridge/steamAppearanceDraft.ts';import {bindKeyFeedbackDocument,readKeyFeedback,withKeyFeedbackInputPower,captureKeyFeedbackPower}from '@/bridge/keyFeedback';
 window.__fixture={calls:[],applyRequests:[],refreshes:0,hiddenCalls:0,busyReads:0,revision:1,presets:[],defaults:${JSON.stringify(configs)},configs:${JSON.stringify(configs)},snapshot:{packAvailable:true,packPrepared:true,controlProtocol:2,packRepairRequired:false,backendReloadRequired:false,canRestore:true,foreignActiveCount:0,revision:'1'.padStart(64,'0'),linked:true,backendReady:true,backendProcessCount:2,steamRunning:true,configuredMatchesBackend:true,note:'',themes:${JSON.stringify(themeNames.map(name=>({name,installed:true,configured:true,backendEnabled:true,parameterCount:Object.keys(configs[name]).length-1,error:''})))}}};
 window.__fixture.snapshot.targetId='a'.repeat(16);
+if(new URLSearchParams(location.search).has('keyFeedback')){
+ window.__appearanceFeedback={sounds:[],power:{phase:'ready',known:true,generation:3,suspendSerial:2,observedNotificationSequence:10,publicationRevision:10,notificationPending:false,hardwareWritesAllowed:true,inputReady:true},scope:captureKeyFeedbackPower};
+ bindKeyFeedbackDocument('appearance-feedback',readKeyFeedback({sound:true}));
+ window.__appearanceFeedback.input=(action,stamp=[3,2,10])=>{
+  window.__appearanceFeedback.sounds.length=0;
+  withKeyFeedbackInputPower(stamp,undefined,()=>testNativeAction({},action));
+ };
+}
 const app=createApp(Page);app.provide('globalRefreshKey',ref(0));app.mount('#app');window.__unmount=()=>app.unmount();window.__move=testMoveFocus;window.__focus=focusGamepadElement;window.__focusables=testFocusables;window.__service=steamAppearance;window.__draft=steamAppearanceDraft;window.__valid=validAppearanceSnapshot;
 // Preview-only adapter: production spatial navigation and actual controls, memory RPC only.
 function previewConfirm(){if(!document.activeElement?.closest('#app,.appearance-editor')){const first=testFocusables()[0];if(first)focusGamepadElement(first);}document.activeElement?.click?.();}
@@ -92,14 +102,152 @@ const styles=[];const built=await build({stdin:{contents:entry,resolveDir:root,l
  builder.onLoad({filter:/\.(?:ts|vue|png|svg|css)$/},args=>{if(args.namespace!=='fixture'&&args.path.startsWith(root+path.sep)&&!args.path.includes(path.sep+'node_modules'+path.sep))sourceHashes[path.relative(root,args.path).replaceAll('\\','/')]=sourceHash(args.path);return undefined;});
  builder.onResolve({filter:/.*/},args=>args.path==='./settingsRepository'&&args.importer.endsWith('steamAppearance.ts')?{path:'@/bridge/appearancePreferenceRepositoryFixture',namespace:'fixture'}:args.path==='./ipc'&&args.importer.endsWith('steamAppearance.ts')?{path:'@/bridge/idlePolicyFixture',namespace:'fixture'}:args.path==='./api'&&args.importer.endsWith('steamAppearance.ts')?{path:'@/bridge/api',namespace:'fixture'}:args.path in mocks?{path:args.path,namespace:'fixture'}:undefined);
  builder.onLoad({filter:/.*/,namespace:'fixture'},args=>({contents:mocks[args.path],loader:'ts',resolveDir:root}));
- builder.onLoad({filter:/[\\/]gamepad[\\/]engine\.ts$/},args=>({contents:fs.readFileSync(args.path,'utf8')+'\nexport const testMoveFocus=moveFocus;export const testFocusables=focusables;',loader:'ts',resolveDir:path.dirname(args.path)}));
+ builder.onLoad({filter:/[\\/]gamepad[\\/]engine\.ts$/},args=>({contents:fs.readFileSync(args.path,'utf8')+'\nexport const testMoveFocus=moveFocus;export const testFocusables=focusables;export const testNativeAction=dispatchNativeUiAction;',loader:'ts',resolveDir:path.dirname(args.path)}));
+ builder.onLoad({filter:/[\\/]bridge[\\/]ipc\.ts$/},args=>({contents:fs.readFileSync(args.path,'utf8')
+  .replace('data: unknown = {}): void {','data: unknown = {}): void {\n  if(event === "keyFeedback.sound") (window as any).__appearanceFeedback?.sounds.push(data);')
+  .replace('return new Promise<T>((resolve, reject) => {','if(cmd === "power.lifecycle" && (window as any).__appearanceFeedback) return Promise.resolve({ ...(window as any).__appearanceFeedback.power });\n  return new Promise<T>((resolve, reject) => {'),loader:'ts',resolveDir:path.dirname(args.path)}));
  builder.onLoad({filter:/\.vue$/},args=>{const {descriptor,errors}=parse(fs.readFileSync(args.path,'utf8'),{filename:args.path});assert.deepEqual(errors,[]);const id='data-v-'+createHash('sha256').update(args.path).digest('hex').slice(0,8),script=compileScript(descriptor,{id,inlineTemplate:true});for(const style of descriptor.styles){const compiled=compileStyle({source:style.content,filename:args.path,id,scoped:style.scoped});assert.deepEqual(compiled.errors,[]);styles.push(compiled.code);}return{contents:script.content.replace('export default','const _component=')+'\n_component.__scopeId='+JSON.stringify(id)+';export default _component;',loader:'ts',resolveDir:path.dirname(args.path)}});
 }}]});
 const css=fs.readFileSync('src/styles/tokens.css','utf8')+'\n'+fs.readFileSync('src/styles/gamepad.css','utf8')+'\n'+styles.join('\n');
 const html='<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>YMCC · Steam 外观预览</title><style>'+css+'\nbody{margin:0;background:var(--bg-solid);color:var(--text);font-family:system-ui}#app{max-width:720px;box-sizing:border-box;margin:auto;padding:20px}.preview-header{max-width:680px;margin:20px auto 0;color:var(--text-dim);font-size:12px;padding:0 20px}button{font-family:inherit}</style><div class="preview-header">YMCC / Steam 大屏 · 可交互预览（不会修改实际 Steam）</div><main id="app"></main><script src="fixture.js"></script></html>';
 fs.writeFileSync(path.join(out,'index.html'),html);fs.writeFileSync(path.join(out,'fixture.js'),built.outputFiles[0].text);
 const server=createServer((request,response)=>{response.setHeader('Content-Type',request.url?.endsWith('fixture.js')?'text/javascript':'text/html; charset=utf-8');response.end(request.url?.endsWith('fixture.js')?built.outputFiles[0].text:html)});await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
-let browser,activePage;const cases=[],screenshots=[],pageErrors=[];
+let browser,activePage;const cases=[],screenshots=[],pageErrors=[],cardLayerResults=[];
+async function appearanceCardLayerFeedback(page,height){
+ await page.goto('http://127.0.0.1:'+server.address().port+'/?keyFeedback=1');
+ await page.waitForFunction(()=>window.__appearanceFeedback.scope()?.[0]===3&&document.querySelector('.appearance-status-dot.ready'));
+ await page.evaluate(async()=>{
+  Object.assign(window.__fixture.snapshot,{refreshScopeProtocol:1,applyScopeProtocol:1,presetScopeProtocol:1,steamPid:42,steamBirth:'100',packOwned:true});
+  await window.__draft.read();
+ });
+ const apply=page.getByRole('button',{name:'重新应用',exact:true}),edit=page.getByRole('button',{name:'编辑外观'});
+ const editor=page.getByRole('dialog',{name:'定制你的大屏界面'});
+ const cover=()=>page.evaluate(()=>{
+  const modal=document.createElement('div');modal.id='appearance-test-cover';modal.dataset.gpModal='';
+  modal.style.cssText='position:fixed;inset:0;z-index:99999';modal.textContent='cover';document.body.append(modal);
+ });
+ const reveal=()=>page.locator('#appearance-test-cover').evaluate(el=>el.remove());
+ const count=()=>page.evaluate(()=>window.__fixture.calls.filter(row=>row.action==='ScopedRefresh').length);
+ const ready=()=>page.waitForFunction(()=>!window.__draft.getViewState().saving&&!window.__draft.getViewState().locked);
+ const clear=()=>page.evaluate(()=>{window.__appearanceFeedback.sounds.length=0;});
+ const cues=()=>page.evaluate(()=>window.__appearanceFeedback.sounds.map(sound=>sound.cue));
+
+ const start=await count();
+ await apply.focus();await cover();await page.keyboard.press('Enter');await ready();
+ const coveredDispatches=(await count())-start,coveredCues=await cues();
+ await reveal();await clear();
+ await edit.focus();await cover();await page.keyboard.press('Space');
+ const coveredEditorOpened=await editor.count();
+ await reveal();
+ if(coveredEditorOpened){await editor.getByRole('button',{name:/^返回/}).click();await editor.waitFor({state:'detached'});}
+
+ await apply.focus();
+ await page.evaluate(()=>{window.__fixture.holdScopedRefresh=true;window.__appearanceFeedback.input('confirm');});
+ await page.waitForFunction(()=>typeof window.__fixture.releaseScopedRefresh==='function');
+ const pendingCues=await cues();
+ await cover();
+ await page.evaluate(()=>{window.__fixture.holdScopedRefresh=false;window.__fixture.releaseScopedRefresh();});
+ await ready();
+ const coveredReceiptCues=await cues();
+ await reveal();await clear();
+ const postCoverStart=await count();
+ await apply.tap();await ready();
+ cardLayerResults.push({height,coveredDispatches,coveredCues,coveredEditorOpened,pendingCues,coveredReceiptCues,
+  visibleDispatches:(await count())-postCoverStart,visibleCues:await cues()});
+}
+async function appearanceFeedback(page){
+ await page.goto('http://127.0.0.1:'+server.address().port+'/?keyFeedback=1');
+ await page.waitForFunction(()=>window.__appearanceFeedback.scope()?.[0]===3&&document.querySelector('.appearance-status-dot.ready'));
+ await page.evaluate(async()=>{
+  Object.assign(window.__fixture.snapshot,{refreshScopeProtocol:1,applyScopeProtocol:1,presetScopeProtocol:1,steamPid:42,steamBirth:'100',packOwned:true});
+  await window.__draft.read();
+ });
+ const sounds=()=>page.evaluate(()=>window.__appearanceFeedback.sounds.slice());
+ const input=(action,stamp)=>page.evaluate(({action,stamp})=>window.__appearanceFeedback.input(action,stamp),{action,stamp});
+ const expect=async(...cues)=>assert.deepEqual(await sounds(),cues.map(cue=>({cue,document:'appearance-feedback',power:[3,2,10]})));
+ const entry=page.getByRole('button',{name:'编辑外观'}),panel=page.getByRole('dialog',{name:'定制你的大屏界面'});
+ const reset=panel.getByRole('button',{name:'恢复预设',exact:true});
+ const dialog=page.getByRole('alertdialog',{name:'恢复外观'});
+ const opened=()=>page.waitForFunction(()=>document.activeElement?.getAttribute('aria-label')==='首页布局');
+ const open=async()=>{await entry.focus();await input('confirm');await opened();await expect('ShowModal');};
+ const appReady=()=>page.waitForFunction(()=>!window.__draft.getViewState().saving&&!window.__draft.getViewState().locked);
+ const count=()=>page.evaluate(()=>window.__fixture.calls.filter(row=>row.action==='ScopedRefresh').length);
+ const hold=()=>page.evaluate(()=>{window.__fixture.holdScopedRefresh=true;});
+ const held=()=>page.waitForFunction(()=>typeof window.__fixture.releaseScopedRefresh==='function');
+ const release=()=>page.evaluate(()=>{window.__fixture.holdScopedRefresh=false;window.__fixture.releaseScopedRefresh();});
+ await open();
+ await input('nav-right');await expect('BasicNav');
+ assert.equal(await page.evaluate(()=>document.activeElement?.getAttribute('aria-label')),'文字居中');
+ await input('confirm');await expect('ToggleOff');
+ assert.equal(await panel.getByRole('switch',{name:'文字居中'}).getAttribute('aria-checked'),'false');
+ await page.evaluate(()=>window.__appearanceFeedback.sounds.length=0);
+ await page.evaluate(()=>window.__draft.flush(false));await expect();
+
+ await reset.focus();await input('confirm');await dialog.waitFor();await expect('ShowModal');
+ const before=await count();
+ await input('edit-game');await expect();assert.equal(await count(),before);
+ assert.equal(await dialog.count(),1);
+ await input('back');await dialog.waitFor({state:'detached'});await expect('HideModal');
+ assert.equal(await reset.evaluate(el=>el===document.activeElement),true);
+ await hold();await input('edit-game');await held();await expect();
+ await release();await appReady();await expect('DefaultOk');assert.equal(await count(),before+1);
+
+ await page.evaluate(()=>{window.__fixture.failScopedRefresh=true;});
+ await panel.locator('.appearance-apply').focus();await input('confirm');await appReady();await expect();
+ await page.evaluate(()=>{window.__fixture.failScopedRefresh=false;});
+ await hold();await input('edit-game');await held();
+ await input('edit-game');await expect();
+ await release();await appReady();await expect('DefaultOk');assert.equal(await count(),before+4,'A second Y after dispatch must retain its own request, without two confirmed cues');
+
+ await hold();await input('edit-game',[2,2,9]);await held();await release();await appReady();await expect();
+ await hold();await input('edit-game');await held();
+ await page.evaluate(()=>{window.__fixture.snapshot.targetId='b'.repeat(16);});
+ await release();await appReady();await expect();
+ await page.evaluate(async()=>{window.__fixture.snapshot.targetId='a'.repeat(16);await window.__draft.read();});
+ await hold();await input('edit-game');await held();
+ await input('back');await panel.waitFor({state:'detached'});await expect('HideModal');
+ await release();await appReady();await expect('HideModal');
+ assert.equal(await entry.evaluate(el=>el===document.activeElement),true);
+
+ await open();
+ await reset.focus();await input('confirm');await dialog.waitFor();await expect('ShowModal');
+ const accepted=dialog.getByRole('button',{name:'恢复 YMCC 预设'});
+ await accepted.focus();await input('confirm');await dialog.waitFor({state:'detached'});await appReady();
+ await expect('DefaultOk');
+ await input('back',[2,2,9]);await panel.waitFor({state:'detached'});await expect();
+ await entry.evaluate(el=>el.click());await opened();await expect();
+ await input('back');await panel.waitFor({state:'detached'});await expect();
+
+ await open();
+ const backButton=panel.locator('.appearance-back'),refreshButton=panel.locator('.appearance-apply');
+ await page.evaluate(()=>window.__appearanceFeedback.sounds.length=0);
+ await backButton.evaluate(el=>{
+  el.click();
+  const layer=document.createElement('section');layer.id='appearance-new-owner';layer.dataset.gpModal='appearance-new-owner';
+  layer.style.cssText='position:fixed;inset:0;z-index:99999';
+  const next=layer.appendChild(document.createElement('button'));next.textContent='New layer';
+  document.body.append(layer);next.focus();
+ });
+ await panel.waitFor({state:'detached'});
+ const newOwner=page.locator('#appearance-new-owner');
+ assert.equal(await newOwner.getByRole('button').evaluate(el=>document.activeElement===el),true,'Closing the editor must not replace newer modal focus');
+ await expect();await newOwner.evaluate(el=>el.remove());
+
+ await open();
+ const beforeInert=await count();
+ await page.evaluate(()=>window.__appearanceFeedback.sounds.length=0);
+ await refreshButton.evaluate(el=>{
+  el.parentElement.inert=true;
+  el.click();
+ });
+ await appReady();assert.equal(await count(),beforeInert,'A retired header button must not dispatch refresh');
+ await backButton.evaluate(el=>el.click());assert.equal(await panel.count(),1,'A retired header button must not close the editor');
+ await expect();
+ await refreshButton.evaluate(el=>{el.parentElement.inert=false;});
+ await refreshButton.tap();await appReady();await expect('DefaultOk');
+ assert.equal(await count(),beforeInert+1,'A fresh touch dispatches exactly once');
+ await input('back');await panel.waitFor({state:'detached'});await expect('HideModal');
+}
 try{
  browser=await chromium.launch({headless:true,executablePath:'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'});const page=await browser.newPage({viewport:{width:720,height:900}});activePage=page;page.on('pageerror',error=>pageErrors.push(error.message));await page.goto('http://127.0.0.1:'+server.address().port);await page.waitForFunction(()=>document.querySelector('.appearance-master')?.disabled===false);
  assert.equal(await page.locator('.appearance-theme-switch').count(),0);assert.equal(await page.locator('.appearance-count').textContent(),'7 / 7');assert.equal(await page.locator('.steam-appearance-card input[type=range]').count(),0);cases.push('Actual Steam page has one compact summary card and no inline parameter sliders or theme list');
@@ -260,6 +408,19 @@ try{
  assert.match(await page.locator('.appearance-editor').getByRole('status').innerText(),/各主题样式已确认/);
  cases.push('Ready Vue switch changes immediately, waits for the debounce, then submits and confirms with one scoped helper');
  await page.evaluate(()=>window.__unmount());assert.equal(await page.locator('.appearance-editor').count(),0);assert.deepEqual(pageErrors,[]);cases.push('Unmount cleans up teleported editor and no runtime errors were emitted');
+ for(const height of [720,800]){
+  const feedbackPage=await browser.newPage({viewport:{width:1280,height},hasTouch:true});activePage=feedbackPage;
+  feedbackPage.on('pageerror',error=>pageErrors.push(error.message));
+  await appearanceFeedback(feedbackPage);
+  cases.push('1280x'+height+': admitted controller dispatch owns direction, A, B and Y; only current applied receipts sound');
+  await appearanceCardLayerFeedback(feedbackPage,height);
+  await feedbackPage.close();
+ }
+ const errorsByCardLayer=cardLayerResults.filter(row=>row.coveredDispatches||row.coveredEditorOpened||row.coveredCues.length||
+  row.pendingCues.length||row.coveredReceiptCues.length||row.visibleDispatches!==1||row.visibleCues.join()!=='DefaultOk');
+ fs.writeFileSync(path.join(out,'appearance-card-layer-result.json'),JSON.stringify({ok:!errorsByCardLayer.length,cardLayerResults,errorsByCardLayer,sourceHashes},null,2));
+ assert.deepEqual(errorsByCardLayer,[],'Steam appearance card actions and cues must belong to the current layer');
+ assert.deepEqual(pageErrors,[]);
  const sourceChanges=Object.keys(sourceHashes).filter(file=>sourceHash(file)!==sourceHashes[file]);assert.deepEqual(sourceChanges,[]);
  fs.writeFileSync(path.join(out,'browser-result.json'),JSON.stringify({ok:true,scope:'Actual SteamView, Vue components, typed service, global preference helper and production spatial navigation; memory native/transaction adapter; no physical controller or live-Steam claim',cases,screenshots,pageErrors,sourceHashes,sourceChanges},null,2));console.log('PASS: '+cases.length+' browser/service/controller checks');console.log(screenshots.join('\n'));
 }catch(error){console.error('BROWSER ERRORS',pageErrors);if(activePage){console.error(await activePage.locator('body').innerText());await activePage.screenshot({path:path.join(out,'failed.png')});}throw error;}finally{await browser?.close();await new Promise(resolve=>server.close(resolve))}

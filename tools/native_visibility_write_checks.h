@@ -193,6 +193,32 @@ static std::pair<unsigned,unsigned> nativeVisibilityWriteChecks(const char* sele
     check("issued root returned; unissued reserved leaf never authorizes unhide",msiNativeForegroundDurableReturn(returned)&&!session->record()->nativeVisibility);
     check("schema2 retained to prevent old-log remigration",session->record()->schemaVersion==kVisibilitySchemaVersion);
     session.reset();msiNativeForegroundClearLeaseLocked();check("settled owner clears without a competing Session",!lease.active&&!lease.nativeVisibilitySession);
+    for(const bool mayHaveIssued:{false,true}){
+        lease.profile=ymcc::nativeForeground::Profile::Gpd;lease.root=root;
+        lease.locations={L"PCIROOT(0)#PCI(0100)#USBROOT(0)#USB(1)"};
+        if(!msiNativeForegroundDurableHide(source,{root,hid},before))return {checks,failures+1};
+        if(mayHaveIssued && !msiNativeForegroundBeforeHideDispatch(root))return {checks,failures+1};
+        auto owner=lease.nativeVisibilitySession;
+        unsigned reads=0,writes=0,refreshes=0;
+        g_msiNativeForegroundTestIo.snapshot=[&](auto&){++reads;return false;};
+        g_msiNativeForegroundTestIo.visibility=[&](const auto&,bool){++writes;return false;};
+        g_msiNativeForegroundTestIo.cloak=[&](bool){++writes;return false;};
+        g_msiForegroundTestIo.locations=[&](const auto&){++refreshes;return std::vector<std::wstring>{};};
+        const bool retired=msiNativeForegroundRestoreLocked("fixture-owner-retired-before-hide");
+        if(mayHaveIssued){
+            check("an issued mark without a local owned entry still requires readback",!retired && reads==1 && writes==0 && refreshes==0 &&
+                lease.active && owner->record()->nativeVisibility && owner->record()->nativeVisibility->paths.size()==2);
+        }else{
+            check("retiring only reserved paths needs no visibility query write or device refresh",retired && reads==0 && writes==0 && refreshes==0 &&
+                !lease.active && !owner->record()->nativeVisibility && !owner->record()->active);
+        }
+        if(lease.active){
+            if(!msiNativeForegroundDurableReturn(before))return {checks,failures+1};
+            msiNativeForegroundClearLeaseLocked();
+        }
+        g_msiNativeForegroundTestIo.snapshot={};g_msiNativeForegroundTestIo.visibility={};g_msiNativeForegroundTestIo.cloak={};
+        g_msiForegroundTestIo.locations={};
+    }
     lease.profile=ymcc::nativeForeground::Profile::Gpd;lease.root=root;lease.locations={L"PCIROOT(0)#PCI(0100)#USBROOT(0)#USB(1)"};
     check("next native period reserves on the same durable file",msiNativeForegroundDurableHide(source,{root},before));
     session=lease.nativeVisibilitySession;if(!session)return {checks,failures+1};

@@ -15,6 +15,7 @@
 #include <cwctype>
 #include "json.hpp"
 #include "update_config_state.h"
+#include "update_helper_startup.h"
 namespace ymcc::updaterecovery {
 using Json = nlohmann::json;
 inline std::string utf8(const std::wstring& s) {
@@ -35,6 +36,7 @@ inline uint64_t filetime(FILETIME t){return (static_cast<uint64_t>(t.dwHighDateT
 inline int64_t now(){FILETIME t{};GetSystemTimeAsFileTime(&t);return static_cast<int64_t>(filetime(t)/10000)-11644473600000LL;}
 inline bool validSha(const std::string& s){return s.size()==64&&std::all_of(s.begin(),s.end(),[](unsigned char c){return isxdigit(c)!=0;});}
 inline bool unfinished(const Json& j){try{auto p=j.value("phase",std::string{});return p=="authorized"||p=="preparing"||p=="applying"||p=="repair-required";}catch(...){return false;}}
+inline bool committedRepairPending(const Json& j){try{return j.value("phase",std::string{})=="committed"&&j.value("repairPending",false);}catch(...){return false;}}
 inline bool same(const std::string& a,const std::string& b){return _stricmp(a.c_str(),b.c_str())==0;}
 // A protected ACL establishes origin, not JSON validity. Keep the byte and
 // field contracts strict before any phase or process identity is consumed.
@@ -50,6 +52,9 @@ inline bool journalValid(const Json& j){try{
     for(const auto* key:{"operationId","version","sha256","exePath","powerControl","phase"})if(!j.contains(key)||!text(j[key],key==std::string("operationId")?128:32768)||j[key].get_ref<const std::string&>().empty())return false;
     if(!version(j["version"].get<std::string>())||!validSha(j["sha256"].get<std::string>())||normalized(wide(j["exePath"].get<std::string>())).empty()||normalized(wide(j["powerControl"].get<std::string>())).empty())return false;
     const auto phase=j["phase"].get<std::string>();if(phase!="authorized"&&phase!="preparing"&&phase!="applying"&&phase!="repair-required"&&phase!="committed"&&phase!="rolled-back"&&phase!="failed")return false;
+    if(j.contains("repairPending")&&(phase!="committed"||!j["repairPending"].is_boolean()))return false;
+    if(j.contains("rollbackBaselineUnverified")&&(!j["rollbackBaselineUnverified"].is_boolean()||phase=="committed"||(!j["rollbackBaselineUnverified"].get<bool>()&&phase!="repair-required")))return false;
+    if(j.contains("ordinaryUndoId")&&(phase=="committed"||!text(j["ordinaryUndoId"],32)||j["ordinaryUndoId"].get_ref<const std::string&>().size()!=32||!std::all_of(j["ordinaryUndoId"].get_ref<const std::string&>().begin(),j["ordinaryUndoId"].get_ref<const std::string&>().end(),[](char c){return (c>='0'&&c<='9')||(c>='a'&&c<='f');})))return false;
     for(const auto* key:{"authorizedAt","updatedAt"})if(j.contains(key)&&!integer(j[key]))return false;
     for(const auto* key:{"launcherPid","helperPid"})if(j.contains(key)&&!integer(j[key],MAXDWORD))return false;
     for(const auto* key:{"launcherCreation","helperCreation"})if(j.contains(key)&&(!text(j[key],20)||j[key].get_ref<const std::string&>().empty()||!std::all_of(j[key].get_ref<const std::string&>().begin(),j[key].get_ref<const std::string&>().end(),[](char c){return c>='0'&&c<='9';})))return false;
@@ -65,7 +70,7 @@ inline bool matches(const Json& j,const std::wstring& exe,const std::wstring& pc
     }catch(...){return false;}
 }
 inline bool authorizes(const Json& j,const std::wstring& exe,const std::wstring& pc,const std::string& version,const std::string& sha){
-    return matches(j,exe,pc)&&unfinished(j)&&j.value("version",std::string{})==version&&same(j.value("sha256",std::string{}),sha);
+    return matches(j,exe,pc)&&(unfinished(j)||committedRepairPending(j))&&j.value("version",std::string{})==version&&same(j.value("sha256",std::string{}),sha);
 }
 inline bool liveProcess(const Json& j,const char* prefix){
     try{
@@ -79,10 +84,10 @@ inline bool liveProcess(const Json& j,const char* prefix){
     }catch(...){return false;}
 }
 inline bool live(const Json& j){
-    if(!unfinished(j))return false;
+    if(!unfinished(j)&&!committedRepairPending(j))return false;
     if(liveProcess(j,"helper"))return true;
     try { const auto age=now()-j.value("authorizedAt",int64_t{});
-    return j.value("phase",std::string{})=="authorized"&&age>=0&&age<15000&&liveProcess(j,"launcher"); }catch(...){return false;}
+    return j.value("phase",std::string{})=="authorized"&&age>=0&&age<ymcc::update_helper::launcherLeaseMs&&liveProcess(j,"launcher"); }catch(...){return false;}
 }
 inline bool sidIs(PSID sid,WELL_KNOWN_SID_TYPE kind){return sid&&IsWellKnownSid(sid,kind);}
 inline bool protectedDescriptor(PSECURITY_DESCRIPTOR sd,bool usersReadExecute=false){
@@ -135,7 +140,37 @@ inline Json readAt(const std::wstring& root,const std::wstring& path){
         auto result=ymcc::updateconfig::parse(text);return journalValid(result)?result:Json::object();
     }catch(...){return Json::object();}
 }
-inline Json read(const std::wstring& exe,const std::wstring& pc){try{auto root=directory();auto j=readAt(root,pathFor(root,exe));return matches(j,exe,pc)?j:Json::object();}catch(...){return Json::object();}}
+inline Json priorCommittedRepair(const Json& j){
+    const auto phase=j.value("phase",std::string{});
+    const bool unclaimed=phase=="authorized"&&!j.contains("helperPid");
+    const bool rolledBack=phase=="repair-required"&&j.contains("rollbackBaselineUnverified")&&!j.value("rollbackBaselineUnverified",true);
+    if((!unclaimed&&!rolledBack)||j.contains("ordinaryUndoId")||j.value("rollbackBaselineUnverified",false))return Json::object();
+    const auto prior=j.find("priorCommittedRepair");
+    if(prior==j.end()||!prior->is_object()||prior->size()!=3||!prior->contains("version")||
+        !prior->contains("sha256")||!prior->contains("operationId"))return Json::object();
+    Json restored={{"schema",1},{"owner","YMCC.FullInstall"},{"phase","committed"},{"repairPending",true},
+        {"exePath",j.at("exePath")},{"powerControl",j.at("powerControl")},
+        {"version",prior->at("version")},{"sha256",prior->at("sha256")},{"operationId",prior->at("operationId")}};
+    return journalValid(restored)?restored:Json::object();
+}
+inline Json readBoundJournalAt(const std::wstring& root,const std::wstring& exe,const std::wstring& pc){
+    auto j=readAt(root,pathFor(root,exe));
+    return matches(j,exe,pc)?j:Json::object();
+}
+inline Json effectiveJournal(Json j){
+    // Never switch the displayed repair while its replacement still owns the install.
+    if(j.contains("priorCommittedRepair")&&!liveProcess(j,"helper")&&
+        (j.value("phase",std::string{})!="authorized"||!liveProcess(j,"launcher"))){
+        auto prior=priorCommittedRepair(j);
+        if(!prior.empty())return prior;
+    }
+    return j;
+}
+inline Json readForInstallAt(const std::wstring& root,const std::wstring& exe,const std::wstring& pc){
+    return effectiveJournal(readBoundJournalAt(root,exe,pc));
+}
+inline Json read(const std::wstring& exe,const std::wstring& pc){try{return readForInstallAt(directory(),exe,pc);}catch(...){return Json::object();}}
+inline Json readBoundJournal(const std::wstring& exe,const std::wstring& pc){try{return readBoundJournalAt(directory(),exe,pc);}catch(...){return Json::object();}}
 inline ymcc::updateconfig::Image readInstallTrace(const std::wstring& exe) noexcept {
     try { return ymcc::updateconfig::read(pathFor(directory(),exe)+L".install-trace.json",4096); }
     catch (...) { return {}; }
@@ -148,40 +183,13 @@ inline bool writeProtectedFile(const std::wstring& path,const std::string& bytes
     struct Close{HANDLE value;~Close(){CloseHandle(value);}} close{h};DWORD written=0;
     return secureHandle(h)&&WriteFile(h,bytes.data(),static_cast<DWORD>(bytes.size()),&written,nullptr)&&written==bytes.size()&&FlushFileBuffers(h);
 }
-inline std::wstring writeAt(const std::wstring& root,const std::wstring& exe,const std::wstring& pc,const std::string& id,const std::string& version,const std::string& sha){
-    if(id.empty()||id.size()>128||id.find('\0')!=std::string::npos||!validSha(sha)||!ymcc::updateconfig::version(version)||normalized(exe).empty()||normalized(pc).empty())throw std::runtime_error("UPDATE_RECOVERY_ID_INVALID");
-    // The user-authorized incoming installation is the new baseline. Legacy
-    // journals cannot veto it; an actually active installer still owns the lock.
-    struct MaintenanceLease{
-        HANDLE handle=nullptr;bool held=false;
-        MaintenanceLease(){handle=CreateMutexW(nullptr,FALSE,L"Global\\YeManCC.ModuleMaintenance");if(!handle)throw std::runtime_error("UPDATE_RECOVERY_MAINTENANCE_UNAVAILABLE");
-            const auto wait=WaitForSingleObject(handle,0);held=wait==WAIT_OBJECT_0||wait==WAIT_ABANDONED;if(!held){CloseHandle(handle);handle=nullptr;throw std::runtime_error("UPDATE_RECOVERY_INSTALLER_ACTIVE");}}
-        ~MaintenanceLease(){if(handle){if(held)ReleaseMutex(handle);CloseHandle(handle);}}
-    } maintenance;
-    const auto retire=[](const std::wstring& old){const auto retired=old+L".ymcc-retired-"+ymcc::updateconfig::suffix();
-        for(unsigned attempt=0;attempt<6;++attempt){if(MoveFileExW(old.c_str(),retired.c_str(),MOVEFILE_WRITE_THROUGH))return;
-            const auto error=GetLastError();if((error!=ERROR_SHARING_VIOLATION&&error!=ERROR_LOCK_VIOLATION&&error!=ERROR_ACCESS_DENIED)||attempt==5)throw std::runtime_error("UPDATE_RECOVERY_LEGACY_PATH_BUSY");Sleep(50);}};
-    if(normalized(root).empty()||std::filesystem::path(root).parent_path().empty()||!ymcc::updateconfig::ordinaryParents(std::filesystem::path(root)))throw std::runtime_error("UPDATE_RECOVERY_PATH_UNSAFE");
-    if(!secureDirectory(root,true)){
-        if(GetFileAttributesW(root.c_str())!=INVALID_FILE_ATTRIBUTES)retire(root);
-        if(!secureDirectory(root,true))throw std::runtime_error("UPDATE_RECOVERY_DIRECTORY_NOT_PROTECTED");
-    }
-    const auto path=pathFor(root,exe);
-    const auto flags=GetFileAttributesW(path.c_str());
-    if(flags!=INVALID_FILE_ATTRIBUTES&&(flags&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT)))retire(path);
-    auto before=ymcc::updateconfig::read(path,65536);
-    for(unsigned attempt=0;before.kind==ymcc::updateconfig::Kind::unavailable&&attempt<5;++attempt){Sleep(50);before=ymcc::updateconfig::read(path,65536);}
-    if(before.kind==ymcc::updateconfig::Kind::unavailable)throw std::runtime_error("UPDATE_RECOVERY_SOURCE_UNAVAILABLE");
-    if(before.kind!=ymcc::updateconfig::Kind::missing&&(before.info.dwFileAttributes&FILE_ATTRIBUTE_READONLY)){
-        if(!SetFileAttributesW(path.c_str(),before.info.dwFileAttributes&~FILE_ATTRIBUTE_READONLY))throw std::runtime_error("UPDATE_RECOVERY_LEGACY_ATTRIBUTES_UNAVAILABLE");
-    }
-    if(before.kind==ymcc::updateconfig::Kind::ready&&matches(before.value,exe,pc)&&readAt(root,path)==before.value&&live(before.value))throw std::runtime_error("UPDATE_RECOVERY_INSTALLER_ACTIVE");
-    Json j={{"schema",1},{"owner","YMCC.FullInstall"},{"phase","authorized"},{"operationId",id},{"version",version},{"sha256",sha},
-        {"exePath",utf8(normalized(exe))},{"powerControl",utf8(normalized(pc))},{"authorizedAt",now()},{"launcherPid",GetCurrentProcessId()},{"launcherImage",utf8(exe)}};
-    FILETIME c{},e{},k{},u{};if(!GetProcessTimes(GetCurrentProcess(),&c,&e,&k,&u))throw std::runtime_error("UPDATE_RECOVERY_LAUNCHER_UNKNOWN");j["launcherCreation"]=std::to_string(filetime(c));
-    // Never merge historical fields or require a historical preimage backup.
-    // Corrupt/oversized/future records are overwritten only by this fresh,
-    // protected authorization for the verified incoming package.
+struct MaintenanceLease{
+    HANDLE handle=nullptr;bool held=false;
+    MaintenanceLease(){handle=CreateMutexW(nullptr,FALSE,L"Global\\YeManCC.ModuleMaintenance");if(!handle)throw std::runtime_error("UPDATE_RECOVERY_MAINTENANCE_UNAVAILABLE");
+        const auto wait=WaitForSingleObject(handle,0);held=wait==WAIT_OBJECT_0||wait==WAIT_ABANDONED;if(!held){CloseHandle(handle);handle=nullptr;throw std::runtime_error("UPDATE_RECOVERY_INSTALLER_ACTIVE");}}
+    ~MaintenanceLease(){if(handle){if(held)ReleaseMutex(handle);CloseHandle(handle);}}
+};
+inline void publishJournal(const std::wstring& root,const std::wstring& path,const ymcc::updateconfig::Image& before,const Json& j){
     if(!journalValid(j))throw std::runtime_error("UPDATE_RECOVERY_ID_INVALID");const auto text=j.dump();if(text.size()>65536)throw std::runtime_error("UPDATE_RECOVERY_JOURNAL_TOO_LARGE");
     const auto temp=path+L".tmp-"+ymcc::updateconfig::suffix();
     bool ok=writeProtectedFile(temp,text);
@@ -201,6 +209,79 @@ inline std::wstring writeAt(const std::wstring& root,const std::wstring& exe,con
     }
     if(!ok){DeleteFileW(temp.c_str());throw std::runtime_error("UPDATE_RECOVERY_COMMIT_FAILED");}
     if(readAt(root,path)!=j||ymcc::updateconfig::read(path,65536).raw!=text)throw std::runtime_error("UPDATE_RECOVERY_READBACK_FAILED");
+}
+// Caller must know that it never started a helper or observed a nonzero exit.
+// Keep the journal usable for a same-version repair and preserve older undo facts.
+inline bool releaseUnclaimedLauncherAt(const std::wstring& root, const std::wstring& exe, const std::wstring& pc,
+                                       const std::string& operationId) noexcept {
+    try {
+        MaintenanceLease maintenance;
+        const auto path = pathFor(root, exe);
+        if (!ymcc::updateconfig::ordinaryParents(std::filesystem::path(path))) return false;
+        const auto before = ymcc::updateconfig::read(path, 65536);
+        if (before.kind != ymcc::updateconfig::Kind::ready) return false;
+        auto journal = readAt(root, path);
+        if (journal != before.value || !matches(journal, exe, pc) ||
+            journal.value("operationId", std::string{}) != operationId ||
+            journal.value("phase", std::string{}) != "authorized" || journal.contains("helperPid") ||
+            journal.value("launcherPid", 0u) != GetCurrentProcessId() || !liveProcess(journal, "launcher")) return false;
+        auto prior=priorCommittedRepair(journal);
+        if(!prior.empty())journal=std::move(prior);
+        else{
+            journal.erase("launcherPid");
+            journal.erase("launcherCreation");
+            journal.erase("launcherImage");
+        }
+        publishJournal(root, path, before, journal);
+        return true;
+    } catch (...) { return false; }
+}
+inline bool releaseUnclaimedLauncher(const std::wstring& exe, const std::wstring& pc,
+                                     const std::string& operationId) noexcept {
+    try { return releaseUnclaimedLauncherAt(directory(), exe, pc, operationId); }
+    catch (...) { return false; }
+}
+inline std::wstring writeAt(const std::wstring& root,const std::wstring& exe,const std::wstring& pc,const std::string& id,const std::string& version,const std::string& sha){
+    if(id.empty()||id.size()>128||id.find('\0')!=std::string::npos||!validSha(sha)||!ymcc::updateconfig::version(version)||normalized(exe).empty()||normalized(pc).empty())throw std::runtime_error("UPDATE_RECOVERY_ID_INVALID");
+    // The user-authorized incoming installation is the new baseline. Legacy
+    // journals cannot veto it; an actually active installer still owns the lock.
+    MaintenanceLease maintenance;
+    const auto retire=[](const std::wstring& old){const auto retired=old+L".ymcc-retired-"+ymcc::updateconfig::suffix();
+        for(unsigned attempt=0;attempt<6;++attempt){if(MoveFileExW(old.c_str(),retired.c_str(),MOVEFILE_WRITE_THROUGH))return;
+            const auto error=GetLastError();if((error!=ERROR_SHARING_VIOLATION&&error!=ERROR_LOCK_VIOLATION&&error!=ERROR_ACCESS_DENIED)||attempt==5)throw std::runtime_error("UPDATE_RECOVERY_LEGACY_PATH_BUSY");Sleep(50);}};
+    if(normalized(root).empty()||std::filesystem::path(root).parent_path().empty()||!ymcc::updateconfig::ordinaryParents(std::filesystem::path(root)))throw std::runtime_error("UPDATE_RECOVERY_PATH_UNSAFE");
+    if(!secureDirectory(root,true)){
+        if(GetFileAttributesW(root.c_str())!=INVALID_FILE_ATTRIBUTES)retire(root);
+        if(!secureDirectory(root,true))throw std::runtime_error("UPDATE_RECOVERY_DIRECTORY_NOT_PROTECTED");
+    }
+    const auto path=pathFor(root,exe);
+    const auto flags=GetFileAttributesW(path.c_str());
+    if(flags!=INVALID_FILE_ATTRIBUTES&&(flags&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT)))retire(path);
+    auto before=ymcc::updateconfig::read(path,65536);
+    for(unsigned attempt=0;before.kind==ymcc::updateconfig::Kind::unavailable&&attempt<5;++attempt){Sleep(50);before=ymcc::updateconfig::read(path,65536);}
+    if(before.kind==ymcc::updateconfig::Kind::unavailable)throw std::runtime_error("UPDATE_RECOVERY_SOURCE_UNAVAILABLE");
+    if(before.kind!=ymcc::updateconfig::Kind::missing&&(before.info.dwFileAttributes&FILE_ATTRIBUTE_READONLY)){
+        if(!SetFileAttributesW(path.c_str(),before.info.dwFileAttributes&~FILE_ATTRIBUTE_READONLY))throw std::runtime_error("UPDATE_RECOVERY_LEGACY_ATTRIBUTES_UNAVAILABLE");
+    }
+    const bool trustedBefore=before.kind==ymcc::updateconfig::Kind::ready&&matches(before.value,exe,pc)&&readAt(root,path)==before.value;
+    if(trustedBefore&&live(before.value))throw std::runtime_error("UPDATE_RECOVERY_INSTALLER_ACTIVE");
+    Json j={{"schema",1},{"owner","YMCC.FullInstall"},{"phase","authorized"},{"operationId",id},{"version",version},{"sha256",sha},
+        {"exePath",utf8(normalized(exe))},{"powerControl",utf8(normalized(pc))},{"authorizedAt",now()},{"launcherPid",GetCurrentProcessId()},{"launcherImage",utf8(exe)}};
+    FILETIME c{},e{},k{},u{};if(!GetProcessTimes(GetCurrentProcess(),&c,&e,&k,&u))throw std::runtime_error("UPDATE_RECOVERY_LAUNCHER_UNKNOWN");j["launcherCreation"]=std::to_string(filetime(c));
+    // Carry the negative rollback fact and the bounded undo ID from this
+    // protected installation only, never a historical path or package field.
+    // Older failure journals lack an explicit clean rollback result.
+    if(trustedBefore){
+        const auto phase=before.value.value("phase",std::string{});
+        if(phase=="applying"||before.value.value("rollbackBaselineUnverified",phase=="repair-required"))j["rollbackBaselineUnverified"]=true;
+        if(before.value.contains("ordinaryUndoId"))j["ordinaryUndoId"]=before.value["ordinaryUndoId"];
+        const auto prior=committedRepairPending(before.value)?before.value:priorCommittedRepair(before.value);
+        if(!prior.empty())j["priorCommittedRepair"]={{"version",prior["version"]},{"sha256",prior["sha256"]},{"operationId",prior["operationId"]}};
+    }
+    // Never merge arbitrary historical fields or require a preimage backup.
+    // Corrupt/oversized/future records are overwritten only by this fresh,
+    // protected authorization for the verified incoming package.
+    publishJournal(root,path,before,j);
     return path;
 }
 inline std::wstring write(const std::wstring& exe,const std::wstring& pc,const std::string& id,const std::string& version,const std::string& sha){return writeAt(directory(),exe,pc,id,version,sha);}

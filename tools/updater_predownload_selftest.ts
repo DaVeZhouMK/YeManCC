@@ -12,10 +12,14 @@ function fixture(initial: Partial<PredownloadPolicy> = {}) {
   const timers = new Map<number, { at: number; fn: () => void }>(); let timerId = 0;
   let hasPackage = false, checkFail = false, prepareFail = false, cacheMissing = false, noticeAvailable = true, ackFail = false;
   let pendingCheck: (() => Promise<void>) | null = null, pendingPrepare: (() => Promise<void>) | null = null;
-  let powerScope = 0, pendingSchedule: (() => Promise<void>) | null = null, pendingNotice: (() => Promise<void>) | null = null;
+  let powerScope = 0, publication = 1, pendingSchedule: (() => Promise<void>) | null = null, pendingNotice: (() => Promise<void>) | null = null;
   const scheduler = createUpdatePredownloadScheduler({
     now: () => now, online: () => online, canRun:()=>!gameRunning,
     capturePolicyScope: () => { const scope = powerScope; return () => scope === powerScope; },
+    captureWritePermit: () => {
+      const scope = powerScope, version = publication;
+      return { wire: { powerScope: [1, 0, scope], powerPublicationRevision: version }, current: () => powerScope === scope && publication === version };
+    },
     timer: (fn, ms) => { const id = ++timerId; timers.set(id, { at: now + ms, fn }); return id; },
     clearTimer: id => { timers.delete(id as number); },
     readPolicy: async () => ({ ...policy }), setEnabled: async enabled => ({ ...(policy = { ...policy, enabled }) }),
@@ -60,12 +64,35 @@ function fixture(initial: Partial<PredownloadPolicy> = {}) {
     noticeAvailable(value: boolean) { noticeAvailable = value; }, ackFails(value: boolean) { ackFail = value; },
     holdCheck(fn: () => Promise<void>) { pendingCheck = fn; }, holdPrepare(fn: () => Promise<void>) { pendingPrepare = fn; },
     advancePower() { ++powerScope; scheduler.wake(); },
+    advancePublication() { ++publication; },
     holdReadyStep(step: 'schedule' | 'notice', fn: (() => Promise<void>) | null) {
       if (step === 'schedule') pendingSchedule = fn; else pendingNotice = fn;
     },
   };
 }
 const idleTimersOnly=process.argv.includes('--idle-timers');
+if (!idleTimersOnly) {
+  const f=fixture();
+  let release!:()=>void, enter!:()=>void;
+  const entered=new Promise<void>(resolve=>{enter=resolve;}), held=new Promise<void>(resolve=>{release=resolve;});
+  f.holdCheck(()=>{enter();return held;});
+  const work=f.scheduler.run();await entered;f.advancePublication();release();await work;
+  check('metadata advance cannot authorize a previous round schedule or notice',()=>{
+    assert.equal(f.calls.schedule,0);assert.equal(f.calls.notice,0);
+  });
+  await f.scheduler.run();
+  check('a new round owns its schedule and notice',()=>{assert.equal(f.calls.schedule,1);assert.equal(f.calls.notice,1);});
+}
+if (!idleTimersOnly) {
+  const f=fixture({enabled:false});f.savedReady();
+  let release!:()=>void, enter!:()=>void;
+  const entered=new Promise<void>(resolve=>{enter=resolve;}), held=new Promise<void>(resolve=>{release=resolve;});
+  f.holdReadyStep('notice',()=>{enter();return held;});
+  const work=f.scheduler.run();await entered;f.advancePower();release();await work;
+  check('late accepted popup cannot persist using the retired permit',()=>{assert.equal(f.calls.notice,1);assert.equal(f.calls.ack,0);});
+  await f.scheduler.run();
+  check('new Ready persists an accepted popup without showing it again',()=>{assert.equal(f.calls.notice,1);assert.equal(f.calls.ack,1);});
+}
 if(!idleTimersOnly){
 for (const failure of [false, true]) {
   const f = fixture();
@@ -140,7 +167,7 @@ for (const step of ['schedule', 'notice'] as const) {
   await f.scheduler.run();
   await f.scheduler.run();
   check('current power scope recovers the ready notice after '+step+' without downloading again', () => {
-    assert.equal(f.calls.notice, notices + 1);
+    assert.equal(f.calls.notice, notices + (step === 'schedule' ? 1 : 0));
     assert.equal(f.calls.ack, 1);
     assert.equal(f.calls.download, 1);
   });

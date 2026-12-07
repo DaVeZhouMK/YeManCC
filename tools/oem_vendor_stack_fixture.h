@@ -28,6 +28,27 @@ enum class PowerLifecycle { Ready, Suspending, Suspended, Resuming };
 static std::atomic<PowerLifecycle> g_powerLifecycle{PowerLifecycle::Ready};
 static std::atomic<unsigned long long> g_powerGeneration{1};
 static unsigned long long currentPowerGeneration() { return g_powerGeneration.load(); }
+static std::uint64_t fixtureSuspendSerial = 0, fixturePowerSequence = 0, fixturePowerRevision = 0;
+namespace ymcc::sleeppower {
+struct SharedPowerV1 { std::uint64_t generation, suspendSerial, observedNotificationSequence; };
+}
+static bool captureSharedPowerLifecycle(ymcc::sleeppower::SharedPowerV1& p) {
+    if (g_powerLifecycle != PowerLifecycle::Ready) return false;
+    p = {currentPowerGeneration(), fixtureSuspendSerial, fixturePowerSequence};
+    return true;
+}
+static bool sharedPowerLifecycleCurrent(const ymcc::sleeppower::SharedPowerV1& p) {
+    return g_powerLifecycle == PowerLifecycle::Ready && p.generation == currentPowerGeneration() &&
+        p.suspendSerial == fixtureSuspendSerial && p.observedNotificationSequence == fixturePowerSequence;
+}
+static auto observeSharedPowerRevocation(const ymcc::sleeppower::SharedPowerV1&) {
+    struct Registration {
+        std::uint64_t revision;
+        explicit operator bool() const { return true; }
+        bool cancelled() const { return revision != fixturePowerRevision; }
+    };
+    return Registration{fixturePowerRevision};
+}
 static unsigned wakeInputResumes = 0;
 static void inputCaptureResumeSensorsForPower(bool) { ++wakeInputResumes; }
 static void sgRecordFact(const char*, const json&) {}

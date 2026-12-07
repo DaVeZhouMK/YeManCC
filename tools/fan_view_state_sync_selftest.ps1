@@ -54,7 +54,7 @@ if ($adoptionBody.Contains('fanHostLifecycle.apply(') -or
 # FAN-932 §3.2: the fan page mirrors the boot/wake preference, but it is a settings
 # mirror only - it must never become a start path nor touch the lifecycle.
 Assert-Contains $source 'async function onFanBootAutoStartToggle(' 'the fan page preference mirror exists'
-Assert-Contains $source "saveSettingsSection('startupDesired', { fanControl: v })" 'the mirror persists the shared preference'
+Assert-Contains $source 'saveFanBootPreference(prev, v)' 'the mirror compares and persists the shared preference'
 $mirrorStart = $source.IndexOf('async function onFanBootAutoStartToggle(')
 $mirrorEnd = $source.IndexOf('const enableStageText = computed(', $mirrorStart)
 if ($mirrorStart -lt 0 -or $mirrorEnd -le $mirrorStart) { throw 'FanView state-sync check failed: preference mirror boundary missing' }

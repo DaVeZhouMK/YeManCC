@@ -2,10 +2,10 @@ import fs from 'node:fs';import path from 'node:path';import crypto from 'node:c
 import {calibrationToolchainPreamble} from './fixtures/hc_reviewed_calibration/toolchain.mjs';import {extract} from './fixtures/legion_motion_consumer/extract_main.mjs';
 const root=process.cwd(),args=process.argv.slice(2);if(args.length!==2||args[0]!=='--out'||!path.isAbsolute(args[1]))throw Error('Use --out absolute-new-directory');const out=args[1];if(fs.existsSync(out))throw Error('Existing evidence');fs.mkdirSync(out,{recursive:true});
 const hash=b=>crypto.createHash('sha256').update(b).digest('hex'),inputs=[],seen=new Set();
-function copy(file,copyAs){file=path.resolve(file);if(seen.has(file))return;seen.add(file);const bytes=fs.readFileSync(file),destination=path.join(out,'source',copyAs||path.relative(root,file));fs.mkdirSync(path.dirname(destination),{recursive:true});fs.writeFileSync(destination,bytes);inputs.push({path:file,frozen:destination,sha256:hash(bytes)});for(const [,include] of bytes.toString('utf8').matchAll(/^\s*#include\s+"([^"]+)"/gm)){if(['surface-consumers.inc','editor-width-consumers.inc','summon-consumer.inc','finalize-consumer.inc','public-power-consumers.inc','window-overlay-prelude.inc','overlay-input-consumer.inc'].includes(include))continue;const found=[path.join(path.dirname(file),include),path.join(root,'native',include),path.join(root,'deps/json',include)].find(f=>fs.existsSync(f));if(!found)throw Error('Missing include '+include);copy(found);}}
+function copy(file,copyAs){file=path.resolve(file);if(seen.has(file))return;seen.add(file);const bytes=fs.readFileSync(file),destination=path.join(out,'source',copyAs||path.relative(root,file));fs.mkdirSync(path.dirname(destination),{recursive:true});fs.writeFileSync(destination,bytes);inputs.push({path:file,frozen:destination,sha256:hash(bytes)});for(const [,include] of bytes.toString('utf8').matchAll(/^\s*#include\s+"([^"]+)"/gm)){if(['surface-consumers.inc','editor-width-consumers.inc','summon-consumer.inc','finalize-consumer.inc','public-power-consumers.inc','window-overlay-prelude.inc','overlay-input-consumer.inc','window-feedback-consumer.inc','overlay-syscommand-dispatch.inc'].includes(include))continue;const found=[path.join(path.dirname(file),include),path.join(root,'native',include),path.join(root,'deps/json',include)].find(f=>fs.existsSync(f));if(!found)throw Error('Missing include '+include);copy(found);}}
 copy(path.join(root,'tools/fixtures/game_overlay_surface_storm_win32.cpp'));copy(path.join(root,'deps/json/json.hpp'));
 const file=path.join(root,'native/game_overlay_surface.h'),bytes=fs.readFileSync(file),source=bytes.toString('utf8');fs.writeFileSync(path.join(out,'surface.source.h'),bytes);
-const symbols=['gameOverlaySurfacePeerOccluded','gameOverlaySurfaceRestore','gameOverlaySurfacePrepareMainShow','gameOverlaySurfaceProc','gameOverlayMainPresented','gameOverlaySurfaceShow','gameOverlaySurfaceControllerClosed'];
+const symbols=['gameOverlaySurfaceDismiss','gameOverlaySurfacePeerOccluded','gameOverlaySurfaceRestore','gameOverlaySurfacePrepareMainShow','gameOverlaySurfaceProc','gameOverlayMainPresented','gameOverlaySurfaceShow','gameOverlaySurfaceControllerClosed'];
 const consumers=symbols.map(name=>extract(source,name));fs.writeFileSync(path.join(out,'surface-consumers.inc'),consumers.map(c=>c.code).join('\n'));fs.writeFileSync(path.join(out,'inputs.json'),JSON.stringify({headers:inputs,surface:{path:file,sha256:hash(bytes)},consumers:consumers.map(({code,...v})=>v)},null,2));
 const mainFile=path.join(root,'native/main.cpp'),main=fs.readFileSync(mainFile),mainText=main.toString('utf8');
 const {code:inputCode,...inputConsumer}=extract(mainText,'gameOverlayInputEligible');
@@ -19,7 +19,13 @@ fs.writeFileSync(path.join(out,'editor-width-consumers.inc'),widthCode);
 fs.writeFileSync(path.join(out,'editor-width-input.json'),JSON.stringify({path:mainFile,sourceSha256:hash(main),sliceSha256:hash(widthCode)},null,2));
 const waitState=mainText.match(/^struct PendingShortcutSummon \{[\s\S]*?^static std::optional<PendingShortcutSummon> g_pendingShortcutSummon;/m)?.[0];
 if(!waitState)throw Error('Missing actual pending summon state');
-const summon=['readShortcutWindowVisibility','shortcutSummonRenderBusy','shortcutSummonPendingCurrent','shortcutSummonWaitForRender','shortcutSummonClearRenderWait','nativeYmccShortcutSummon','replayShortcutSummonAfterRender'].map(name=>extract(mainText,name));
+const hapticStart=mainText.indexOf('struct WindowKeySource {');
+const hapticEnd=mainText.indexOf('static void gamepadEmitUiAction(',hapticStart);
+if(hapticStart<0||hapticEnd<=hapticStart)throw Error('Missing native window feedback owner');
+const hapticCode=mainText.slice(hapticStart,hapticEnd);
+fs.writeFileSync(path.join(out,'window-feedback-consumer.inc'),hapticCode);
+fs.writeFileSync(path.join(out,'window-feedback-input.json'),JSON.stringify({sourceSha256:hash(main),sliceSha256:hash(hapticCode)},null,2));
+const summon=['readShortcutWindowVisibility','shortcutSummonRenderBusy','shortcutSummonPendingCurrent','shortcutSummonWaitForRender','shortcutSummonClearRenderWait','focusBeginReturnToPreviousWindow','nativeYmccShortcutSummon','replayShortcutSummonAfterRender'].map(name=>extract(mainText,name));
 fs.writeFileSync(path.join(out,'summon-consumer.inc'),[waitState,...summon.map(c=>c.code)].join('\n'));
 fs.writeFileSync(path.join(out,'summon-input.json'),JSON.stringify({path:mainFile,sourceSha256:hash(main),waitStateSha256:hash(waitState),consumers:summon.map(({code,...v})=>v),routeAdmissionAndIsolation:'declared ports; original summon handler and actual Carrier/surface functions executed'},null,2));
 const {code:finalizeCode,...finalize}=extract(mainText,'finalizeWebViewRenderReady');
@@ -33,6 +39,10 @@ if(start<0||end<=start||window.indexOf('    const bool overlayStateMessage =',st
 const prelude=window.slice(start,end);
 fs.writeFileSync(path.join(out,'window-overlay-prelude.inc'),prelude);
 fs.writeFileSync(path.join(out,'window-overlay-input.json'),JSON.stringify({sourceSha256:hash(main),preludeSha256:hash(prelude),scope:'WndProc overlay prelude before ordered power dispatch'},null,2));
+const sysStart=window.search(/    case WM_SYSCOMMAND:\r?\n        if\(\(w&0xFFF0\)==SC_MINIMIZE\)taskViewInvalidateHandover\(\);/);
+const sysEnd=window.indexOf('        if ((w & 0xFFF0) == SC_MINIMIZE && g_focusSession.lightNoGame)',sysStart);
+if(sysStart<0||sysEnd<=sysStart)throw Error('Missing native minimize dispatch');
+fs.writeFileSync(path.join(out,'overlay-syscommand-dispatch.inc'),window.slice(sysStart,sysEnd));
 const setup='C:/Program Files (x86)/Microsoft Visual Studio/2022/BuildTools/VC/Auxiliary/Build/vcvars64.bat',exe=path.join(out,'surface.exe'),driver=path.join(out,'compile.cmd');
 fs.writeFileSync(driver,calibrationToolchainPreamble(setup)+`cl /nologo /EHsc /std:c++20 /utf-8 /O1 /DNOMINMAX /DUNICODE /D_UNICODE /I"${out}" /I"${path.join(out,'source/native')}" /I"${path.join(out,'source/deps/json')}" "${path.join(out,'source/tools/fixtures/game_overlay_surface_storm_win32.cpp')}" /Fe:"${exe}" /Fo:"${path.join(out,'surface.obj')}" /link user32.lib comctl32.lib gdi32.lib dwmapi.lib shell32.lib\r\nexit /b %errorlevel%\r\n`);
 const built=spawnSync(process.env.ComSpec||'cmd.exe',['/d','/c',driver],{cwd:out,encoding:'utf8',timeout:90000,windowsHide:true});fs.writeFileSync(path.join(out,'compile.log'),(built.stdout||'')+(built.stderr||''));if(built.status!==0)throw Error('Compile failed: '+fs.readFileSync(path.join(out,'compile.log'),'utf8'));

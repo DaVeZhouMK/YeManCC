@@ -50,6 +50,7 @@ static bool psRetiredReturnProvenLocked() {
     if(!g_psEndpointOwnership.retirementRequired())return true;
     const auto debt=g_psEndpointOwnership.retirement();
     if(g_inputHostProcess||!debt.owner.epoch||debt.owner.epoch!=g_inputHostEpoch||debt.owner.runId!=g_inputHostRunId)return false;
+    if(!ymcc::inputHost::targetReturnRuntime::win5PsRuntimeAbsenceMaySettle(debt))return false;
     if(inputHostTargetReturnPsLifetimeProvenLocked(debt))return true;
     bool absent=false;const char* basis="profile-negative-census";const char* verdict="unknown";
     bool rootQueried=false;CONFIGRET rootQuery=CR_SUCCESS;

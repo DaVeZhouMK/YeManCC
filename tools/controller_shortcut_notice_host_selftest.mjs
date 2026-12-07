@@ -1,0 +1,54 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import {createRequire} from 'node:module';
+import {createHash} from 'node:crypto';
+import {createMemoryHost} from './ymcc_sim/global/monitor-notice-lifecycle/memory-boundary.mjs';
+
+const root=path.resolve(import.meta.dirname,'..');
+const [option,out,...extra]=process.argv.slice(2);
+assert(option==='--out'&&out&&path.isAbsolute(out)&&!extra.length&&!fs.existsSync(out),'Use --out with an absolute, new directory');
+fs.mkdirSync(out,{recursive:true});
+const require=createRequire(path.join(root,'package.json'));
+const {outputFiles,metafile}=await require('esbuild').build({
+ stdin:{resolveDir:root,loader:'ts',contents:`
+  export {startMonitorNoticeHost} from './src/bridge/monitorNoticeHost';
+  export {SHORTCUT_FEEDBACK_EVENT} from './src/bridge/shortcutActionFeedback';
+  export {setLogSink} from './src/bridge/ipc';
+  export {getSharedPowerLifecycleDiagnostics} from './src/bridge/powerLifecycleState';
+  export {CONTROLLER_SHORTCUT_ACTIONS,NATIVE_DEFAULT_SHORTCUTS} from './src/bridge/controllerShortcutRules';`},
+ absWorkingDir:root,bundle:true,write:false,platform:'browser',format:'iife',globalName:'NoticeLifecycleActual',target:'es2022',metafile:true,
+});
+const h=createMemoryHost(outputFiles[0].text);
+const frames=id=>h.trace.filter(e=>e.type==='native.request'&&e.cmd==='monitorNotice.frame'&&(!id||e.args.frame.feedback.id===id));
+const actionIds=[...new Set([
+ ...h.api.NATIVE_DEFAULT_SHORTCUTS.map(row=>row.actionId),
+ ...h.api.CONTROLLER_SHORTCUT_ACTIONS.filter(row=>row.available||row.id==='radial.summon').map(row=>row.id.startsWith('keyboard.')?'keyboard.sequence':row.id),
+])].sort();
+assert(actionIds.includes('keyboard.sequence')&&actionIds.includes('mouse.toggle')&&actionIds.includes('window.summon'));
+const checks=[];
+try {
+ await h.ready();
+ for(const actionId of actionIds)for(const state of ['applied','pending','failed']){
+  const value=h.feedback({actionId,state,value:undefined});await h.clock.flush();
+  const posts=frames(value.id);assert.equal(posts.length,1,`${actionId}/${state}`);
+  assert.equal(posts[0].args.frame.feedback.actionId,actionId);
+  assert.equal(posts[0].args.frame.feedback.state,state);
+  h.emit(h.api.SHORTCUT_FEEDBACK_EVENT,value);await h.clock.flush();
+  assert.equal(frames(value.id).length,1,`${actionId}/${state} duplicate`);
+  checks.push({actionId,state,posted:1});
+ }
+ const before=frames().length;
+ h.host.update({...h.preferences,popupEnabled:false});await h.clock.flush();
+ h.feedback({actionId:'window.summon'});await h.clock.flush();
+ assert.equal(frames().length,before,'disabled popup setting must be respected');
+}finally{
+ h.stop();await h.lateReplies();await h.clock.advance(12000);
+ fs.writeFileSync(path.join(out,'trace.json'),JSON.stringify(h.trace,null,2));
+}
+const remaining=h.snapshot().remainingOwnedResources;
+assert(Object.values(remaining).every(count=>count===0),'notice host must release resources');
+const files=[...Object.keys(metafile.inputs),path.relative(root,import.meta.filename),'tools/ymcc_sim/global/monitor-notice-lifecycle/memory-boundary.mjs'];
+const sourceHashes=Object.fromEntries(files.filter(file=>fs.existsSync(path.resolve(root,file))).map(file=>[file,createHash('sha256').update(fs.readFileSync(path.resolve(root,file))).digest('hex')]));
+fs.writeFileSync(path.join(out,'RESULT.json'),JSON.stringify({pass:true,actionIds,checks,remaining,sourceHashes,scope:'Production notice host, native frame arguments and editor action catalog; emulated WebView/native window boundary, no physical input'},null,2));
+console.log(`Notice host: ${checks.length} outcome cases across ${actionIds.length} shortcut actions passed`);

@@ -29,6 +29,7 @@ function Resolve-RTSS {
 }
 
 $rtss = Resolve-RTSS
+& (Join-Path $PSScriptRoot 'RTSS-InjectionBlacklist.ps1') -RtssDirectory $rtss.Dir
 $GlobalPath = Join-Path $rtss.Dir 'Profiles\Global'
 $DllPath    = Join-Path $rtss.Dir 'RTSSHooks64.dll'
 

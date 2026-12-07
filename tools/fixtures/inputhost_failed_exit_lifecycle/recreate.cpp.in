@@ -1,0 +1,46 @@
+#include <atomic>
+#include <functional>
+#include <iostream>
+#include <mutex>
+#include <string>
+#include "json.hpp"
+using json=nlohmann::json;
+using DWORD=unsigned long;
+using ULONGLONG=unsigned long long;
+using InputHostMutex=std::mutex;
+static InputHostMutex g_inputHostMx;
+static unsigned long long g_inputHostSwitchRecoveryStartRequestId=0,g_inputHostSwitchRecoveryStartPower=0,g_inputHostSwitchRecoveryStartDeadline=0,g_inputHostEpoch=3;
+static std::atomic<bool> g_externalPriorityVirtualSuspended=false,g_inputHostRequestedPersonaMatchesBound=true,g_inputHostPowerAdmissionRevoked=false;
+static int g_inputHostProcess=1,g_inputHostRecreatedWakePowerProof=0,g_inputHostKeptTupleWakeProof=0;
+static bool g_inputHostHello=true,g_inputHostTransportFault=false,g_inputHostPrepared=false,g_inputHostNeutralized=false,g_inputHostActive=false;
+static std::string g_inputHostLifecycle="active",g_inputHostRunId="private";
+static struct {bool enabled=true,virtualTargetEnabled=true;} g_realStickTest;
+static struct {struct View{unsigned long long requestId;}; View view(unsigned long long){return {0};}} g_virtualStartProtection;
+static unsigned long long inputHostStartProtectionNow(){return 1;} static unsigned long long currentPowerGeneration(){return 1;}
+static ULONGLONG GetTickCount64(){return 1;} static bool inputHostExitFenceRaised(){return false;} static bool sgVirtualWriterAllowedNow(){return true;}
+static constexpr DWORD kWakeRecreateTimeoutMs=100;
+struct InputHostRecreateWrite{bool issued=false;};
+struct Pin{bool valid;int generation;const char* reason;const char* rootInstanceId;};
+static struct {void replacementRequested(){} bool capable(){return false;} void accept(const json&){} Pin snapshot(){return {false,0,"",""};}} g_psEndpointOwnership;
+static bool pinAccepted=true;
+static struct {void replacementRequested(){} bool acceptPrepare(const json&){return pinAccepted;} bool required(){return false;} const char* reason(){return "";} json ownedTargets(){return json::array();}} g_msiSteamDeckReleaseFence;
+static bool recreateOk=false,neutralOk=false;static int recreateCalls=0,neutralCalls=0;
+static bool inputHostRequestLocked(const char* cmd,const json&,const char*,DWORD,json* receipt=nullptr){if(std::string(cmd)=="RECREATE_TARGET"){++recreateCalls;*receipt={{"status",recreateOk?"target-prepared":"recreate-rejected"}};return recreateOk;}if(std::string(cmd)!="SUBMIT_NEUTRAL")throw 1;++neutralCalls;return neutralOk;}
+static bool inputHostRequestPreparedLocked(const char*,const json&,const char*,DWORD,json*,void*,void*,void*,void*,bool,void*,bool,void*,InputHostRecreateWrite*){throw 2;}
+static void appendNativeLifecycleLog(const char*,const json&){} static void inputHostTargetReturnAcceptPsLocked(const json&){} static void inputHostTargetReturnAcceptedRecreateLocked(const json&){}
+static void hidHideInvalidateRawInputIdentityCache(){} static void xinputSlotsMarkDiscoveryDirty(){}
+static void inputHostLogRecreateResult(bool,const char*,const char*,ULONGLONG,const std::string&,bool,bool,ULONGLONG,const std::string&,const json&){}
+#include "recreate.inc"
+int main(){int failures=0;auto run=[&](const char* name,bool before,bool recreate,bool neutral,bool expectedReturn,bool expectedPrepared){g_inputHostPrepared=before;g_inputHostActive=g_inputHostNeutralized=true;recreateOk=recreate;neutralOk=neutral;recreateCalls=neutralCalls=0;bool ownedNegative=false;auto ok=inputHostRecreatePreparedTarget(&ownedNegative);const bool pass=ok==expectedReturn&&g_inputHostPrepared==expectedPrepared&&g_inputHostNeutralized==expectedReturn&&!g_inputHostActive&&recreateCalls==1&&neutralCalls==int(recreate)&&ownedNegative==!recreate;std::cout<<(pass?"PASS ":"FAIL ")<<name<<'\n';failures+=!pass;};run("RECREATE-failure-retains-accepted-ownership",true,false,false,false,true);run("RECREATE-failure-does-not-invent-ownership",false,false,false,false,false);run("RECREATE-success-prepares-and-neutralizes",false,true,true,true,true);run("RECREATE-neutral-failure-keeps-ownership",true,true,false,false,true);
+ auto guard=[&](const char* name,bool pin,bool allowNeutral){
+  g_inputHostPrepared=false;g_inputHostActive=g_inputHostNeutralized=true;
+  recreateOk=neutralOk=true;pinAccepted=pin;recreateCalls=neutralCalls=0;
+  int neutralAdmissionChecks=0;bool ownedNegative=true;
+  const bool ok=inputHostRecreatePreparedTarget(&ownedNegative,{},[&]{++neutralAdmissionChecks;return allowNeutral;});
+  const bool pass=!ok&&g_inputHostPrepared&&!g_inputHostNeutralized&&!g_inputHostActive&&
+      recreateCalls==1&&neutralCalls==0&&neutralAdmissionChecks==int(pin)&&!ownedNegative;
+  std::cout<<(pass?"PASS ":"FAIL ")<<name<<'\n';failures+=!pass;
+ };
+ guard("RECREATE-accepted-target-with-unproven-pin-must-not-send-neutral",false,true);
+ guard("RECREATE-revoked-neutral-retains-accepted-target-without-write",true,false);
+ return failures?1:0;}

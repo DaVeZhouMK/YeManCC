@@ -3,8 +3,9 @@ import path from 'node:path';
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
 import {pathToFileURL} from 'node:url';
-import {begin,source,generated,verify,receipt,sha,save,readJson,run,inside} from '../../../fixtures/radial_private/scope.mjs';
+import {begin,source,generated,verify,receipt,sha,save,run,inside} from '../../../fixtures/radial_private/scope.mjs';
 import {MODULE,NATIVE_ID,NATIVE_INPUTS,NATIVE_QUOTE_SOURCES} from './native-adapter.mjs';
+import {deadlineKey,stageBudget} from './native-budget.mjs';
 
 const CASE_IDS=Object.freeze([
  'retirement-before-create-revokes-native-admission-without-a-window',
@@ -55,6 +56,10 @@ export function validateNativeResult(raw,execution,mutation=null){
  return {failedCaseIds:failed.map(row=>row.id),counts:raw.counts,remainingOwnedWindows:raw.remainingOwnedWindows,controllerLive:raw.controllerLive,unownedDestroyAttempts:raw.unownedDestroyAttempts};
 }
 function pin(file){return {path:file,sha256:sha(file)};}
+function readPinnedJson(file){
+ const bytes=fs.readFileSync(file);
+ return {value:JSON.parse(bytes.toString('utf8').replace(/^\ufeff/,'')),pin:{path:file,sha256:createHash('sha256').update(bytes).digest('hex')}};
+}
 function ownedFile(root,file){assert(inside(root,file)&&inside(fs.realpathSync(root),fs.realpathSync(file)),'RUN_EVIDENCE_ESCAPE');return file;}
 function validateReceipt(scope,dir,state,graph){
  const main=path.join(scope.repo,'native/main.cpp'),slice=state.exactHandlerSlice,helper=state.exactDiagnosticHelperSlice;
@@ -119,16 +124,20 @@ export async function main(args=process.argv.slice(2)){
    // Keep the original MSVC TEMP/response path below its legacy GUID-temp limit.
    const name=mutation??'positive',leaf=mutation===null?'p':mutation==='skip-retired-create-admission'?'r':'d',dir=path.join(out,leaf),startedAt=new Date().toISOString();
    const command=[process.execPath,path.join(repo,MODULE,'native-lease-selftest.mjs'),'--out',dir,...(mutation?['--mutation',mutation]:[])];
-   let child;try{child=await run(command[0],command.slice(1),{cwd:repo,windowsHide:true,timeout:180000,maxBuffer:8e6});}catch(error){child=error;}
+   const now=Date.now(),timeoutMs=stageBudget(180000,process.env[deadlineKey],now),executionStart=performance.now();
+   let child;try{child=await run(command[0],command.slice(1),{cwd:repo,env:{...process.env,[deadlineKey]:String(now+timeoutMs)},windowsHide:true,timeout:timeoutMs,maxBuffer:8e6});}catch(error){child=error;}
+   const elapsedMs=performance.now()-executionStart;
    const log=path.join(out,name+'.log');fs.writeFileSync(log,(child.stdout??'')+(child.stderr??''));
-   const execution={exitCode:child instanceof Error?(Number.isInteger(child.code)?child.code:null):0,signal:child.signal??null,killed:child.killed??false};
+   const execution={exitCode:child instanceof Error?(Number.isInteger(child.code)?child.code:null):0,signal:child.signal??null,killed:child.killed??false,
+    timeoutMs,elapsedMs,errorCode:typeof child.code==='string'?child.code:null};
    const row={name,mutation,command,startedAt,finishedAt:new Date().toISOString(),selftestExecution:execution,log:pin(log)};result.nativeRuns.push(row);
    assert.equal(execution.exitCode,0,'ORIGINAL_SELFTEST_FAILED:'+name);assert.equal(execution.signal,null);assert.equal(execution.killed,false);
    const stateFile=ownedFile(dir,path.join(dir,'NATIVE-LEASE-PROCESS.json')),rawFile=ownedFile(dir,path.join(dir,'native-result.json'));
-   const state=readJson(stateFile),raw=readJson(rawFile),graphFile=ownedFile(dir,path.join(dir,'native-build-graph.json')),graph=readJson(graphFile);
-   row.originalProcess=pin(stateFile);row.originalResult=pin(rawFile);row.nativeBuildGraph=pin(graphFile);row.originalNativeStatus=raw.status;row.nativeExecution=state.execution;
+   const {value:state,pin:statePin}=readPinnedJson(stateFile),{value:raw,pin:rawPin}=readPinnedJson(rawFile);
+   const graphFile=ownedFile(dir,path.join(dir,'native-build-graph.json')),{value:graph,pin:graphPin}=readPinnedJson(graphFile);
+   row.originalProcess=statePin;row.originalResult=rawPin;row.nativeBuildGraph=graphPin;row.originalNativeStatus=raw.status;row.nativeExecution=state.execution;
    assert.equal(state.status,mutation?NEGATIVE_STATUS:POSITIVE_STATUS,'ORIGINAL_SELFTEST_STATUS');
-   assert.equal(state.result.path,rawFile);assert.equal(state.result.sha256,sha(rawFile));
+   assert.equal(state.result.path,rawFile);assert.equal(state.result.sha256,rawPin.sha256);
    validateReceipt(scope,dir,state,graph);
    if(mutation){
     const original=path.join(repo,'native/monitor_desktop_hud.h'),changed=ownedFile(dir,state.mutation.changed.path),text=fs.readFileSync(original,'utf8'),needle=MUTATIONS[mutation].needle;
@@ -140,8 +149,11 @@ export async function main(args=process.argv.slice(2)){
    row.observations=validateNativeResult(raw,state.execution,mutation);
    if(mutation)assert.deepEqual(state.expectedNegativeFailures,row.observations.failedCaseIds);
    row.toolProof=state.toolProof;row.executable=state.exe;row.exactHandlerSlice=state.exactHandlerSlice;
+   for(const [observed,role] of [[statePin,'unchanged original selftest process receipt'],[rawPin,'unchanged original native result; negative FAIL retained'],[graphPin,'original compiler input/link graph'],[row.log,'actual original selftest stdout/stderr']]){
+    const recorded=generated(scope,observed.path,role);
+    assert.equal(recorded.sha256,observed.sha256,'NATIVE_RECEIPT_CHANGED_AFTER_OBSERVATION:'+observed.path);
+   }
    result.cases.push({id:mutation?'exact-negative-mask-'+mutation:'original-native-positive10',passed:true});
-   for(const [file,role] of [[stateFile,'unchanged original selftest process receipt'],[rawFile,'unchanged original native result; negative FAIL retained'],[graphFile,'original compiler input/link graph'],[log,'actual original selftest stdout/stderr']])generated(scope,file,role);
   }
   result.toolProof=verify(scope);result.status='PASS';result.exitCode=0;
  }catch(error){result.error=String(error.stack??error);result.cases.push({id:'native-global-contract',passed:false});}

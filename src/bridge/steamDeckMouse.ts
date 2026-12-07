@@ -1,4 +1,5 @@
-import { invoke } from './ipc';
+import { invoke, isNativeRuntime } from './ipc';
+import { getSharedPowerLifecycle, sharedPowerWriteScope } from './powerLifecycleState';
 
 export interface SteamDeckMouseState {
   ok: boolean;
@@ -15,17 +16,21 @@ export interface SteamDeckMouseState {
   error?: string;
 }
 export const STEAM_DECK_MOUSE_DEFAULT = 100;
-export function steamDeckMouseGet(): Promise<SteamDeckMouseState> {
-  return invoke<SteamDeckMouseState>('steam.settings.get',{scope:'mouse'},{timeoutMs:30000});
+export function steamDeckMouseGet(signal?: AbortSignal): Promise<SteamDeckMouseState> {
+  return invoke<SteamDeckMouseState>('steam.settings.get',{scope:'mouse'},{timeoutMs:30000,signal});
 }
-export function steamDeckMouseSet(percent: number): Promise<SteamDeckMouseState> {
+export function steamDeckMouseSet(percent: number, signal?: AbortSignal): Promise<SteamDeckMouseState> {
   if (!Number.isInteger(percent) || percent < 1 || percent > 300) {
     return Promise.reject(new Error('灵敏度必须为 1%–300% 的整数'));
   }
-  return invoke<SteamDeckMouseState>('steam.settings.set',{mousePercent:percent},{timeoutMs:30000});
+  const power=getSharedPowerLifecycle();
+  const scope=power?.scopeReadbackPending?null:sharedPowerWriteScope(power);
+  if(isNativeRuntime===true&&!scope)return Promise.reject(new Error(steamDeckMouseMessage('steam-mouse-power-expired')));
+  return invoke<SteamDeckMouseState>('steam.settings.set',{mousePercent:percent,...(scope?{powerScope:scope}:{})},{timeoutMs:30000,signal});
 }
 export function steamDeckMouseMessage(reason?: string): string {
   switch (reason) {
+    case 'steam-mouse-power-expired': return '电源状态已改变，未确认本次灵敏度修改。';
     case 'steam-not-found': return '未找到 Steam 安装目录。';
     case 'steam-account-not-found': return '请先登录 Steam，再重新打开鼠标模式设置。';
     case 'desktop-autosave-not-selected': return '尚未确认 SteamDeck 桌面自定义布局。请在 Steam 桌面布局中调整并保存一次右摇杆灵敏度，然后刷新。';

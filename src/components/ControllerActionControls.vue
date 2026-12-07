@@ -1,10 +1,10 @@
 <script setup lang="ts">
 import SwitchControl from './SwitchControl.vue';
-withDefaults(defineProps<{ name: string; enabled: boolean; disabled?: boolean }>(), { disabled: false });
+import type { KeyFeedbackSwitchCommit } from '@/bridge/keyFeedback';
+withDefaults(defineProps<{ name: string; enabled: boolean; disabled?: boolean; commitToggle: KeyFeedbackSwitchCommit }>(), { disabled: false });
 const emit = defineEmits<{
-  (event: 'toggle'): void;
-  (event: 'remove'): void;
-  (event: 'cancel'): void;
+  (event: 'remove', activation: MouseEvent): void;
+  (event: 'cancel', activation: MouseEvent): void;
 }>();
 </script>
 
@@ -12,11 +12,11 @@ const emit = defineEmits<{
   <div class="action-controls" :aria-label="`${name}的动作操作`" @click.stop>
     <div class="action-enable-row">
       <span>启用动作</span>
-      <SwitchControl :model-value="enabled" :label="`${name}：启用动作`" :disabled="disabled" @update:model-value="emit('toggle')" />
+      <SwitchControl :model-value="enabled" :label="`${name}：启用动作`" :disabled="disabled" :commit="commitToggle" />
     </div>
     <div class="action-control-buttons">
-      <button type="button" class="action-delete" :disabled="disabled" @click="emit('remove')">删除动作</button>
-      <button type="button" class="action-manage-cancel" :aria-label="`取消${name}的动作操作`" :disabled="disabled" @click="emit('cancel')"><strong class="action-cancel-key" aria-hidden="true">B</strong> 取消</button>
+      <button type="button" class="action-delete" :disabled="disabled" data-key-feedback-own-cue @click="emit('remove', $event)">删除动作</button>
+      <button type="button" class="action-manage-cancel" data-key-feedback-own-cue :aria-label="`取消${name}的动作操作`" :disabled="disabled" @click="emit('cancel', $event)"><strong class="action-cancel-key" aria-hidden="true">B</strong> 取消</button>
     </div>
   </div>
 </template>

@@ -2,6 +2,9 @@
 import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref } from 'vue';
 import Dropdown from './Dropdown.vue';
 import { probeCcd, setCcdMode, type CcdProbe, type CcdSetReceipt } from '@/bridge/cpuctl';
+import { captureKeyFeedbackAction, feedbackOnGamepadReturn } from '@/bridge/keyFeedback';
+import { focusGamepadElement } from '@/gamepad/focus';
+import { isControlAvailable, openGamepadDropdown, topGamepadModal } from '@/gamepad/controlScope';
 
 const root = ref<HTMLElement | null>(null);
 const capability = ref<CcdProbe | null>(null);
@@ -19,7 +22,8 @@ const options = computed(() => [
 ]);
 const dirty = computed(() => draft.value !== baseline.value);
 const canApply = computed(() => visible.value && !busy.value && typeof draft.value === 'number' &&
-  options.value.some(option => option.value === draft.value));
+  options.value.some(option => option.value === draft.value) &&
+  (dirty.value || receipt.value?.applicationState !== 'applied'));
 const requested = computed(() => options.value.find(option => option.value === baseline.value)?.label ?? '尚未提交');
 const unconfirmedText = computed(() => {
   const a = receipt.value?.affected;
@@ -53,15 +57,40 @@ async function activate() {
   } catch { /* An unknown capability has no Settings control. */ }
 }
 function suspend() { active = false; ++generation; capability.value = null; }
-function cancel() { if (!busy.value) draft.value = baseline.value; }
-function back(event: Event) {
-  if (!active || busy.value || event.defaultPrevented || !dirty.value || !root.value?.contains(document.activeElement) ||
-      document.querySelector('.dd-open,[data-gp-modal]')) return;
-  if (event instanceof KeyboardEvent && event.key !== 'Escape') return;
-  event.preventDefault(); cancel();
+function chooseDraft(value: string | number, accepted: () => void) {
+  if (!active || busy.value || draft.value === value || !options.value.some(option => option.value === value)) return;
+  draft.value = value;
+  accepted();
 }
-async function apply() {
-  if (!canApply.value) return;
+function ownsAction(event: MouseEvent): boolean {
+  const panel = root.value, target = event.currentTarget, modal = topGamepadModal(document);
+  return active && !!panel && (!modal || modal.contains(panel)) && !openGamepadDropdown(modal) &&
+    target instanceof HTMLElement && panel.contains(target) && isControlAvailable(target);
+}
+function cancel(event: MouseEvent) {
+  if (busy.value || !dirty.value || !ownsAction(event)) return;
+  const confirm = captureKeyFeedbackAction(event);
+  draft.value = baseline.value;
+  confirm?.();
+}
+function back(event: Event) {
+  const modal = topGamepadModal(document);
+  if (!active || busy.value || event.defaultPrevented || !dirty.value || !root.value?.contains(document.activeElement) ||
+      (modal && !modal.contains(root.value)) || openGamepadDropdown(modal)) return;
+  if (event instanceof KeyboardEvent && event.key !== 'Escape') return;
+  event.preventDefault();
+  draft.value = baseline.value;
+  if (event.type === 'gp:page-command') {
+    const range = root.value.querySelector<HTMLButtonElement>('button[data-gp-dropdown]');
+    feedbackOnGamepadReturn(range, target => focusGamepadElement(target, { scroll: 'preserve' }));
+  }
+}
+function pageCommand(event: Event) {
+  if ((event as CustomEvent<{action?: string}>).detail?.action === 'back') back(event);
+}
+async function apply(event: MouseEvent) {
+  if (!canApply.value || !ownsAction(event)) return;
+  const confirm = captureKeyFeedbackAction(event);
   const epoch = generation, mode = Number(draft.value);
   busy.value = true; error.value = ''; receipt.value = null;
   try {
@@ -69,12 +98,13 @@ async function apply() {
     if (!active || epoch !== generation) return;
     if (!result.ok || !result.receipt) { error.value = result.msg || 'CCD 请求未取得接受回执'; return; }
     receipt.value = result.receipt; baseline.value = mode;
+    if (result.receipt.applicationState === 'applied' && confirm && !openGamepadDropdown(topGamepadModal(document))) confirm();
   } catch (e) {
     if (active && epoch === generation) error.value = (e as Error).message || 'CCD 请求失败';
   } finally { if (active && epoch === generation) busy.value = false; }
 }
 onMounted(() => {
-  window.addEventListener('ipc:gamepad-back', back, true);
+  window.addEventListener('gp:page-command', pageCommand);
   window.addEventListener('keydown', back, true);
   void activate();
 });
@@ -82,7 +112,7 @@ onActivated(() => { void activate(); });
 onDeactivated(suspend);
 onBeforeUnmount(() => {
   suspend();
-  window.removeEventListener('ipc:gamepad-back', back, true);
+  window.removeEventListener('gp:page-command', pageCommand);
   window.removeEventListener('keydown', back, true);
 });
 </script>
@@ -92,9 +122,9 @@ onBeforeUnmount(() => {
     <div class="cpu-setting-heading"><h3 class="card-title">CCD 调度</h3><span>进程范围</span></div>
     <p class="cpu-setting-hint">按 L3 缓存域限制可管理进程的调度范围，不等同固件关闭或物理断电。当前游戏的专属 CPU 策略优先。</p>
     <div class="cpu-setting-controls">
-      <Dropdown :model-value="draft" :options="options" :disabled="busy" placeholder="请选择范围" aria-label="CCD 调度范围" @update:model-value="value => draft = value" />
-      <button type="button" :disabled="!canApply" data-cpu-apply="ccd" @click="apply">{{ busy ? '提交中' : '应用' }}</button>
-      <button type="button" :disabled="busy || !dirty" @click="cancel">取消</button>
+      <Dropdown :model-value="draft" :options="options" :disabled="busy" placeholder="请选择范围" aria-label="CCD 调度范围" :commit="chooseDraft" />
+      <button type="button" :disabled="!canApply" data-cpu-apply="ccd" data-key-feedback-own-cue @click="apply">{{ busy ? '提交中' : '应用' }}</button>
+      <button type="button" :disabled="busy || !dirty" data-key-feedback-own-cue @click="cancel">取消</button>
     </div>
     <div class="cpu-setting-status" role="status" aria-live="polite">
       <span>上次请求：{{ requested }}</span><span>{{ resultText }}</span>

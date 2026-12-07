@@ -12,20 +12,43 @@ static void check(bool ok, const char* message) {
 
 static DWORD run(const fs::path& program, std::wstring args, const fs::path& cwd) {
     args = L"\"" + program.native() + L"\" " + args;
+    auto name = L"YMCC-LaunchFixture-" + std::to_wstring(GetCurrentProcessId());
+    HDESK desktop = CreateDesktopW(name.c_str(), nullptr, nullptr, 0, GENERIC_ALL, nullptr);
+    check(desktop != nullptr, "create private launch desktop");
+    HANDLE job = CreateJobObjectW(nullptr, nullptr);
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
     STARTUPINFOW si{sizeof(si)};
+    si.lpDesktop = name.data();
     PROCESS_INFORMATION pi{};
-    check(CreateProcessW(program.c_str(), args.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr,
-                         cwd.c_str(), &si, &pi) != FALSE, "create fixture process");
-    CloseHandle(pi.hThread);
-    const auto result = WaitForSingleObject(pi.hProcess, 10000);
+    const bool created = job && SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits, sizeof(limits)) &&
+        CreateProcessW(program.c_str(), args.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW | CREATE_SUSPENDED,
+                       nullptr, cwd.c_str(), &si, &pi);
+    const bool started = created && AssignProcessToJobObject(job, pi.hProcess) && ResumeThread(pi.hThread) != DWORD(-1);
     DWORD status = 0;
-    const bool exited = result == WAIT_OBJECT_0 && GetExitCodeProcess(pi.hProcess, &status);
-    if (result == WAIT_TIMEOUT) {
-        TerminateProcess(pi.hProcess, 254);
-        WaitForSingleObject(pi.hProcess, 1000);
+    const auto deadline = GetTickCount64() + 10000;
+    const bool exited = started && WaitForSingleObject(pi.hProcess, 10000) == WAIT_OBJECT_0 &&
+        GetExitCodeProcess(pi.hProcess, &status);
+    JOBOBJECT_BASIC_ACCOUNTING_INFORMATION accounting{};
+    bool drained = false;
+    while (exited && QueryInformationJobObject(job, JobObjectBasicAccountingInformation,
+                                              &accounting, sizeof(accounting), nullptr)) {
+        if (accounting.ActiveProcesses == 0) { drained = true; break; }
+        if (GetTickCount64() >= deadline) break;
+        Sleep(10);
     }
-    CloseHandle(pi.hProcess);
-    check(exited, "fixture process must finish in bounded time");
+    if (created) {
+        if (!started) TerminateProcess(pi.hProcess, 254);
+        CloseHandle(pi.hThread);
+    }
+    if (job) CloseHandle(job);
+    if (created) {
+        WaitForSingleObject(pi.hProcess, 1000);
+        CloseHandle(pi.hProcess);
+    }
+    CloseDesktop(desktop);
+    check(started, "start fixture process in the private desktop and job");
+    check(drained, "fixture process and descendants must finish in bounded time");
     return status;
 }
 
@@ -193,6 +216,22 @@ int wmain(int argc, wchar_t** argv) try {
         writeScript(script, launch::scriptBytes(config));
         check(run(wscript, options, scope) == 37 && fs::exists(nested / L"fixture-receipt.txt"),
               "automatic VBS uses the selected launch script's directory, waits and propagates its result");
+        check(fs::remove(nested / L"fixture-receipt.txt"), "clear receipt from direct VBS arm");
+        std::ofstream batch(nested / L"Start Target.bat", std::ios::binary);
+        batch << "@echo off\r\n\".\\Real Game.exe\"\r\nexit /b %errorlevel%\r\n";
+        batch.close();
+        check(batch.good(), "write chained BAT fixture");
+        std::ofstream chainedScript(external, std::ios::binary | std::ios::trunc);
+        chainedScript << "Option Explicit\r\nDim runner, status\r\n"
+            "Set runner = CreateObject(\"WScript.Shell\")\r\n"
+            "status = runner.Run(Chr(34) & runner.ExpandEnvironmentStrings(\"%ComSpec%\") & Chr(34) & \" /d /c call \" & Chr(34) & \".\\Start Target.bat\" & Chr(34), 0, True)\r\n"
+            "WScript.Quit status\r\n";
+        chainedScript.close();
+        check(chainedScript.good(), "write VBS-to-BAT fixture");
+        const auto chainStatus = run(wscript, options, scope);
+        std::cout << "VBS-to-BAT exit=" << chainStatus << '\n';
+        check(chainStatus == 37 && fs::exists(nested / L"fixture-receipt.txt"),
+              "VBS-to-BAT chain reaches the configured EXE and propagates its result");
         std::cout << "PASS automatic-vbs-entry\n";
         return 0;
     }

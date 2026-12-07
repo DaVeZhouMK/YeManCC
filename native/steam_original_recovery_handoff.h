@@ -66,6 +66,33 @@ inline bool historicalStartupHandoffMatches(
             evidence->fullGameId()==target.fullGameId && evidence->appid()==target.appid;
     } catch(...) { return false; }
 }
+// Two issuers can observe the same exact handoff after the launcher exits.
+// Coalesce only facts from the same fresh source and the same OS instances.
+inline bool equivalentStartupHandoffs(
+    const std::shared_ptr<const steamgamefacts::StartupHandoffEvidence>& launchEvidence,
+    const std::shared_ptr<const steamgamefacts::HistoricalStartupHandoffEvidence>& historicalEvidence) noexcept {
+    try {
+        if (!launchEvidence || !historicalEvidence) return false;
+        const auto& launch = launchEvidence->launch();
+        const auto& relation = launchEvidence->relation();
+        const auto& historical = historicalEvidence->historicalParent();
+        if (!launch || !relation || !historical || !launch->launcher() ||
+            !relation->child() || !historical->child()) return false;
+        const auto& launcher = launch->launcher()->witness();
+        const auto& child = relation->child()->witness();
+        const auto& historicalChild = historical->child()->witness();
+        return launch->steam() == historicalEvidence->steam() &&
+            launchEvidence->freshSourceRevision() == historicalEvidence->sourceRevision() &&
+            launch->sourceLine() == historicalEvidence->sourceLine() &&
+            launch->exactLine() == historicalEvidence->exactLine() &&
+            launch->fullGameId() == historicalEvidence->fullGameId() &&
+            launch->appid() == historicalEvidence->appid() &&
+            launchEvidence->launcherRemoved() == historicalEvidence->launcherRemoved() &&
+            launcher.pid == historical->parentPid() && launcher.created == historical->parentCreated() &&
+            child.pid == historicalChild.pid && child.created == historicalChild.created &&
+            steamgamefacts::samePath(child.image, historicalChild.image);
+    } catch (...) { return false; }
+}
 inline bool historicalStartupHandoffOwnerCurrent(
     const std::shared_ptr<const steamgamefacts::HistoricalStartupHandoffEvidence>& evidence,
     const std::function<bool()>& ownerCurrent) noexcept {

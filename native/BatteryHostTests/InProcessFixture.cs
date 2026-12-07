@@ -119,6 +119,54 @@ internal static class InProcessFixture
 
     public static void Run()
     {
+        Test("display fences expire on coalesced public notifications, without replaying display writes",()=>
+        {
+            var display=new DisplayPort();var battery=new Rig("ayaneo-cec-bypass");var clock=new Clock();
+            var snapshot=new SharedSystemPowerV1{Size=48,Version=1,Generation=4,SuspendSerial=2,PublicationRevision=1,ObservedNotificationSequence=8,Flags=3};
+            NativeSystemPowerReader.Callback reader=(ref SharedSystemPowerV1 value,uint bytes)=>{Check(bytes==48);value=snapshot;return 1;};
+            string pointer=((ulong)Marshal.GetFunctionPointerForDelegate(reader)).ToString(System.Globalization.CultureInfo.InvariantCulture);
+            NativePowerReader.Callback powerReader=()=>0;
+            string powerPointer=((ulong)Marshal.GetFunctionPointerForDelegate(powerReader)).ToString(System.Globalization.CultureInfo.InvariantCulture);
+            var pending=new Queue<Action>();int ownersClosed=0;
+            var runtime=new InProcessRuntime(useSharedSystemPower:true,queueSystemPower:pending.Enqueue,
+                acquireOwner:()=>new Token(()=>ownersClosed++),schedule:clock.Schedule,subscribe:(_,_)=>new Token(),
+                createPowerDomains:(_,_,ready,_)=>new HostDomainRouter(()=>throw new Exception("unexpected battery"),
+                    domainReady=>new SecondaryDisplayController(new Identity("AYANEO","FLIP DS","","","",2,80),battery.Store,_=>display,domainReady),ready));
+            JsonElement DisplayCall(string op,string? fence=null,int? target=null)
+            {
+                var envelope=new {powerRoot=@"C:\fixture\PowerControl",stateRoot=@"C:\fixture\State",nativePowerReader=powerPointer,nativeSystemPowerReader=pointer,request=Request(op,fence,target)};
+                using var result=JsonDocument.Parse(runtime.Invoke(JsonSerializer.SerializeToUtf8Bytes(envelope,Policy.Json)));
+                return result.RootElement.Clone();
+            }
+            try
+            {
+                var first=DisplayCall("secondaryDisplay.get");Check(Ok(first),first.ToString());
+                while(pending.Count!=0)pending.Dequeue()();
+                snapshot.PublicationRevision++;
+                Check(Ok(DisplayCall("secondaryDisplay.set",Fence(first),60))&&display.Raw==153,
+                    "revision-only publication invalidated a current reading");
+                foreach(bool tickFirst in new[]{false,true})
+                {
+                    var read=DisplayCall("secondaryDisplay.get");Check(Ok(read));
+                    int reads=display.Reads,writes=display.Writes;
+                    snapshot.ObservedNotificationSequence++;snapshot.PublicationRevision++;
+                    if(tickFirst)clock.Advance(60000);
+                    Check(pending.Count==0&&display.Reads==reads&&display.Writes==writes,"readback issued unsolicited display I/O");
+                    Check(!Ok(DisplayCall("secondaryDisplay.toggle",Fence(read)))&&display.Reads==reads&&display.Writes==writes,
+                        "a pre-notification display fence wrote in the newer public scope");
+                    var fresh=DisplayCall("secondaryDisplay.get");Check(Ok(fresh));
+                    Check(Ok(DisplayCall("secondaryDisplay.toggle",Fence(fresh)))&&display.Writes==writes+2,
+                        "a fresh display operation did not recover exactly once");
+                    runtime.NotifySystemPower();while(pending.Count!=0)pending.Dequeue()();
+                    Check(display.Writes==writes+2,"late publication replayed a display action");
+                }
+            }
+            finally
+            {
+                Check(Ok(DisplayCall("shutdown"))&&ownersClosed==1&&clock.Stops==1&&pending.Count==0,"display shutdown retained the shared owner");
+                GC.KeepAlive(reader);GC.KeepAlive(powerReader);
+            }
+        });
         Test("pure hello, malformed input and validation create no owner/domain/timer",()=>
         {
             using var h=new Harness();
@@ -210,6 +258,7 @@ internal static class InProcessFixture
             }
             finally{block.Block=false;block.Continue.Set();}
             Check(operation.Wait(TimeSpan.FromSeconds(1)),"fixture operation stuck");
+            Error(operation.Result); // An admitted read must not publish after the terminal seal.
             Check(SpinWait.SpinUntil(()=>h.OwnerStops==1,1000),"lease released before/without cleanup");
             Check(h.Battery.Device.Raw==0xaa&&Ok(h.Stop()));
         });

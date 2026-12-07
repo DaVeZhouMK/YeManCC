@@ -373,11 +373,11 @@ function makeMissedEdgeFixture(adapter: FakeAdapter, wakeGeneration: number) {
  * 建立原控制意图 → 代次前进 → 真实 suspending 边界 → suspend（清 lease，保留恢复曲线）
  * → 睡眠期 Host Close/OEM 恢复确认。**故意省略** resuming/resume-ready 两个唤醒边沿。
  */
-async function enterPostSleepStaleSuspended(lifecycle: FanHostLifecycle, adapter: FakeAdapter): Promise<void> {
+async function enterPostSleepStaleSuspended(lifecycle: FanHostLifecycle, adapter: FakeAdapter, generation = 2): Promise<void> {
   await lifecycle.start();
   await lifecycle.applyPreset('balanced', CURVE);
-  lifecycle.setPowerGeneration(2);
-  lifecycle.observePowerBoundary('suspending', 2);
+  lifecycle.setPowerGeneration(generation);
+  lifecycle.observePowerBoundary('suspending', generation);
   await lifecycle.suspend();
   assert(lifecycle.state === 'suspended', 'fixture must reach suspended before the missed wake edge');
   adapter.markSleepClosedSuspended();
@@ -554,7 +554,7 @@ class CancelHeartbeatAdapter extends FakeAdapter {
 type CaseResult = { name: string; ok: boolean; detail?: string };
 const runT4Only = process.argv[2] === '--t4-only';
 const runCommittedWakeOnly = process.argv[2] === '--committed-wake-only';
-if (process.argv.length > (runT4Only || runCommittedWakeOnly ? 3 : 2)) throw new Error('Unknown continuous-recovery fixture selection');
+if (typeof YMCC_DIRECTED_FAN_IMPORT === 'undefined' && process.argv.length > (runT4Only || runCommittedWakeOnly ? 3 : 2)) throw new Error('Unknown continuous-recovery fixture selection');
 let selectedPasses = 0;
 async function runCase(name: string, fn: () => Promise<void>): Promise<void> {
   if (runT4Only && !/^T4[abc](?: |-|$)/.test(name)) return;
@@ -1886,7 +1886,35 @@ async function main(): Promise<void> {
   console.log(`FAN-938 R5 ${scope}: ${selectedPasses} PASS`);
 }
 
-void main().catch((error: unknown) => {
+export async function createDirectedFanWakeOwner(generation: number) {
+  const adapter = new FakeAdapter();
+  let native = nativeState(generation, 'suspended', true, false);
+  const lifecycle = makeLifecycle(adapter, async () => native);
+  try {
+    await enterPostSleepStaleSuspended(lifecycle, adapter, generation);
+    adapter.enableCalls = 0;
+    return {
+      lifecycle,
+      commit: () => { native = nativeState(generation, 'ready', true, true); },
+      writes: () => adapter.enableCalls,
+      adapterCalls: () => [...adapter.calls],
+      async restored() {
+        await waitFor(() => lifecycle.controlReady && adapter.enableCalls > 0, 2000, 'App-driven Fan restore');
+        assert(adapter.enableCalls === 1 && adapter.calls.filter(call => call === 'resume').length === 1,
+          'expected one Host resume and one remembered curve restore');
+        assert(adapter.remoteOpenCalled && JSON.stringify(adapter.enableNodes) === JSON.stringify(CURVE), 'remembered curve was not restored');
+        return [...adapter.calls];
+      },
+      close: () => lifecycle.close(),
+    };
+  } catch (error) {
+    await closeQuietly(lifecycle);
+    throw error;
+  }
+}
+
+declare const YMCC_DIRECTED_FAN_IMPORT: boolean;
+if (typeof YMCC_DIRECTED_FAN_IMPORT === 'undefined') void main().catch((error: unknown) => {
   const detail = error instanceof Error ? error.message : String(error);
   console.error(`FAN-938 R5 ${runT4Only ? 'T4-only' : 'full suite'}: FAIL\n${detail}`);
   process.exitCode = 1;

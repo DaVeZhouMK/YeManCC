@@ -1270,6 +1270,7 @@ class Runtime {
                         boundStarted=bindingBegan;boundIntent=intent;boundGeneration=binding.generation;boundPid=binding.processId;
 
                     }catch(...){/* Unknown freshness follows normal recovery. */}
+                    if(failure.empty()&&context)connectionFallback.retainedBindingReady(bindingBegan);
 
 #endif
 
@@ -1655,7 +1656,7 @@ class Runtime {
                                 {"reason",ownedBindingCleanupError_.load()==ERROR_SUCCESS?"owned-loader-returned":"owned-binding-cleanup-pending"}});
                             publish("reconnecting","global-connection-recovery");
                         }
-                        else connectionFallback.failed(Action::recycle,GetTickCount64()); // No owned service to restart: do not wait20s.
+                        else connectionFallback.noOwnedLoader(GetTickCount64(),!health.transportConnected);
                     }
                     if((action==Action::rebuild||action==Action::reopen)&&(config_.connectionStep||config_.connectionStepReserved)){
                         // A retained watch is not an owned Loader. Leave this
@@ -1735,8 +1736,10 @@ class Runtime {
             // Pending mode reads and valid retained bindings keep their wait.
             if(!process&&!admission.allowed&&!admission.retryable)
                 connectionFallback.failed(ConnectionRecoveryWindow::Action::reconnect,GetTickCount64());
-            if(!process&&(admission.bindingOnly||(!admission.allowed&&!admission.retryable)))
-                connectionFallback.failed(ConnectionRecoveryWindow::Action::recycle,GetTickCount64());
+            if(!process&&(admission.bindingOnly||(!admission.allowed&&!admission.retryable))){
+                if(admission.allowed&&admission.bindingOnly)connectionFallback.retainedOnlyAdmission(GetTickCount64());
+                else connectionFallback.failed(ConnectionRecoveryWindow::Action::recycle,GetTickCount64());
+            }
             bool preparationRan=false;
             // One preparation per enable/committed Ready, even when Steam is explicitly absent.
             // Unknown presence waits for the existing observer. A live retained

@@ -159,6 +159,12 @@ export async function createMirrorHostFixture({initial={version:1,entries:{},rts
   modules['./frameRateLimits']={...modules['./frameRateLimits'],...frameOwner,loadGlobalFrameRates:rtssReader?(...args)=>frameOwner.loadGlobalFrameRates(...args):()=>frameOwner.loadGlobalFrameRates()};}
  if(monitorOwner){if(typeof monitorOwner.readMonitorOutputPreferences!=='function')throw Error('Invalid shared monitor reader');modules['./monitorOutput']={...modules['./monitorOutput'],readMonitorOutputPreferences:(...args)=>monitorOwner.readMonitorOutputPreferences(...args)};}
  if(fanOwner){modules['./fanHost']={fanHostLifecycle:fanOwner.lifecycle};modules['./fanFeature']={...fanOwner.featureBindings,getFanSelectedPreset:fanOwner.featureBindings.getFanSelectedPreset||(()=>fanOwner.featureBindings.getFanFeatureSettings().preset),saveFanCurve:async(...args)=>{counts.fanSaves++;return fanOwner.featureBindings.saveFanCurve(...args);}};}
+ const fanFeature=modules['./fanFeature'];
+ fanFeature.saveFanPresetSelection ??= async preset => {
+  const curve=fanFeature.getFanPresetCurve(preset);
+  await fanFeature.saveFanCurve(curve,preset);
+  return structuredClone(curve);
+ };
  modules['./losslessRuntimeState']={retainLosslessObservation:()=>()=>{},readLosslessProgram:async()=>{
   await readHooks.losslessProgram?.();
   return losslessOwner?losslessOwner.readLosslessProgram():structuredClone(state.losslessProgram??{known:true,running:state.lossless.running});
@@ -187,12 +193,13 @@ export async function createMirrorHostFixture({initial={version:1,entries:{},rts
 // Original speed owner + original API. Only the declared file/game/native ports
 // are inert. The native wait/possible effect are modeled, never Win32 acceptance.
 export function createMirrorSpeedMemoryOwner({game,power,peer,afterDispatch=async()=>{},beforeLogWrite=async()=>{}}){
+ class FixtureIpcRemoteError extends Error {}
  const documents=new Map(),requests=[],gameObservers=new Set(),wakeObservers=new Map();let dispatches=0;
- const loadSource=(name,deps)=>load(fs.readFileSync(path.join(root,'src/bridge',name+'.ts'),'utf8'),deps);
+ const loadSource=(name,deps)=>load(fs.readFileSync(path.join(root,'src/bridge',name+'.ts'),'utf8'),deps,{AbortController});
  const powerModule=loadSource('powerLifecycleState',{'./ipc':{invoke:()=>{throw Error('Use the speed fixture power port');}}});
  const powerSource=powerModule.createSharedPowerLifecycleSource({read:async()=>structuredClone(power()),listen:()=>()=>{},clock:{setTimeout:()=>{throw Error('Unexpected power retry in finish-only fixture');},clearTimeout:()=>{}}});
  const nativeState=()=>{const p=power(),q=peer();return {...q,active:q.active===true,connected:q.connected===true,powerGeneration:p.generation,hardwareWritesAllowed:p.phase==='ready'&&p.hardwareWritesAllowed===true,owner:'YMCC-native',pid:777};};
- const api=loadSource('api',{'./steamInstallationFacts':loadSource('steamInstallationFacts'),'./bootModeGlobalPreferences':{captureBootPreferenceWrite:()=>{throw Error('Unexpected speed fixture preference write');}},'./ipc':{invoke:async(command,args)=>{
+ const api=loadSource('api',{'../bug-report/client':{captureBug:()=>{throw Error('Unexpected speed fixture diagnostic capture');}},'../bug-report/availability':{BUG_REPORTING_AVAILABLE:false},'./steamInstallationFacts':loadSource('steamInstallationFacts'),'./bootModeGlobalPreferences':{captureBootPreferenceWrite:()=>{throw Error('Unexpected speed fixture preference write');}},'./ipc':{invoke:async(command,args)=>{
   if(command==='power.lifecycle')return structuredClone(power());
   if(command==='fs.exists')return documents.has(args.path)||args.path.toLowerCase().includes('\\openspeedy\\');
   if(command==='fs.readTextFile'){if(!documents.has(args.path))throw Error('Undeclared speed fixture read');return documents.get(args.path);}
@@ -203,6 +210,6 @@ export function createMirrorSpeedMemoryOwner({game,power,peer,afterDispatch=asyn
   requests.push({expectedPowerGeneration:args.expectedPowerGeneration,expectedMirrorPeer:structuredClone(expected)});dispatches++;
   await afterDispatch();return {exitCode:0,stdout:'RESULT:ok',stderr:''};
  }}});
- const owner=loadSource('speedhack',{'./api':api,'./powerLifecycleState':{...powerSource,isSharedPowerLifecycleAdmitted:powerModule.isSharedPowerLifecycleAdmitted,onSharedPowerLifecycle:(callback,options)=>{const stop=powerSource.onSharedPowerLifecycle(callback,options);wakeObservers.set(callback,stop);return()=>{stop();wakeObservers.delete(callback);};}},'./gamedetect':{detectGame:async()=>structuredClone(game()),getCurrentGame:()=>game(),isGameStatusCurrent:()=>true,subscribeGameTargetReadiness:()=>()=>{},subscribeGameStatus:callback=>{gameObservers.add(callback);return()=>gameObservers.delete(callback);}}});
+ const owner=loadSource('speedhack',{'./api':api,'./ipc':{IpcRemoteError:FixtureIpcRemoteError,on:event=>{if(event!=='shell.cleanupReceiptChanged')throw Error('Unexpected speed fixture subscription: '+event);return()=>{};}},'./powerLifecycleState':{...powerSource,isSharedPowerLifecycleAdmitted:powerModule.isSharedPowerLifecycleAdmitted,onSharedPowerLifecycle:(callback,options)=>{const stop=powerSource.onSharedPowerLifecycle(callback,options);wakeObservers.set(callback,stop);return()=>{stop();wakeObservers.delete(callback);};}},'./gamedetect':{detectGame:async()=>structuredClone(game()),getCurrentGame:()=>game(),isGameStatusCurrent:()=>true,subscribeGameTargetReadiness:()=>()=>{},subscribeGameStatus:callback=>{gameObservers.add(callback);return()=>gameObservers.delete(callback);}}});
  return {owner,nativeState,disposeExternalPorts:()=>{gameObservers.clear();for(const stop of wakeObservers.values())stop();wakeObservers.clear();},stats:()=>({dispatches,requests:structuredClone(requests),activeGameObservers:gameObservers.size,activeWakeObservers:wakeObservers.size,realFileWrites:0,realShellExecutions:0,realInjection:0})};
 }

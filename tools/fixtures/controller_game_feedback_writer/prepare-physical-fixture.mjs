@@ -45,7 +45,9 @@ static void nativeSubmitGameFeedbackFrame(const InputFrameSubmission&,bool);
 // This combined writer owns enabled tickets/Inbox/worker state. Place that same
 // environment before the actual command gates, instead of the standalone memory leaf.
 template=once(template,'#include "xinput_identity_feedback_game_memory.inc"',prelude,'writer-enabled-game-context');
-template=template.replace('static bool gamepadSerialStartLocked(){return true;}',`static std::optional<ymcc::touchhaptic::Dispatch::Ticket> g_gamepadSerialHaptic;static std::deque<std::function<void()>> g_gamepadSerialQ;static std::thread g_gamepadSerialThread;static bool g_gamepadSerialStarted=false;
+template=template.replace('static bool gamepadSerialStartLocked(){return true;}',`#include "gamepad_serial_job.h"
+static std::optional<ymcc::touchhaptic::Dispatch::Ticket> g_gamepadSerialHaptic;static std::deque<ymcc::gamepad_serial::Job> g_gamepadSerialQ;static std::thread g_gamepadSerialThread;static bool g_gamepadSerialStarted=false;
+static void reportDiscardedMouseShortcut(std::uint64_t,std::uint64_t) noexcept { std::terminate(); } // This fixture only enqueues ordinary jobs.
 using HRESULT=int;static constexpr int COINIT_MULTITHREADED=0;static int CoInitializeEx(void*,int){return 0;}static bool SUCCEEDED(int value){return value>=0;}static void CoUninitialize(){}static void ymccLogThreadRole(const char*){}
 static void nativeRunTouchHapticTicket(const ymcc::touchhaptic::Dispatch::Ticket&,bool){}
 static void nativeRunGameFeedbackWork(const ymcc::game_feedback::Dispatch::Work&);

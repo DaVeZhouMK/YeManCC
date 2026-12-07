@@ -8,6 +8,20 @@ const evidence=process.argv[2] && path.resolve(process.argv[2]);
 if(!evidence)throw Error('Usage: node tools/gamepad_ui_release_gate.mjs <evidence-directory>');
 const read=name=>JSON.parse(fs.readFileSync(path.join(evidence,name),'utf8').replace(/^\uFEFF/,''));
 const sha=file=>createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+if(process.argv.includes('--desktop-mouse')){
+ const report=read('browser-result.json');
+ const cases=[{width:1280,height:720,passed:true},{width:1280,height:800,passed:true}];
+ if(JSON.stringify(report.cases)!==JSON.stringify(cases)||!/^[0-9a-f]{64}$/.test(report.jsSha256??''))throw Error('Desktop mouse editor viewport results missing');
+ for(const item of cases)if(sha(path.join(evidence,`mouse-editor-${item.width}x${item.height}.png`))!==report.screenshotHashes?.[item.height])throw Error('Desktop mouse viewport changed');
+ const sources=new Map(Object.entries(report.sources??{}).map(([file,digest])=>[path.normalize(file).toLowerCase(),digest]));
+ for(const file of ['src/components/ControllerShortcutsCard.vue','src/components/DesktopMouseProfile.vue','src/components/MouseModeSettings.vue','src/bridge/desktopMouseProfile.ts','src/components/Dropdown.vue','src/components/Slider.vue','src/gamepad/engine.ts','src/gamepad/focus.ts','src/gamepad/spatial.ts','tools/desktop_mouse_browser_selftest.mjs']){
+  if(!sources.has(path.resolve(root,file).toLowerCase()))throw Error('Desktop mouse product or fixture source missing: '+file);
+ }
+ for(const [file,digest] of Object.entries(report.sources))if(sha(file)!==digest)throw Error('Desktop mouse source changed: '+file);
+ const result={pass:true,scope:'desktop-mouse-editor',fullUiAccepted:false,physicalController:false,installedApplication:false,cases,sourceFiles:sources.size,reportSha256:sha(path.join(evidence,'browser-result.json'))};
+ fs.writeFileSync(path.join(evidence,'desktop-mouse-release-gate.json'),JSON.stringify(result,null,2)+'\n',{flag:'wx'});
+ console.log(JSON.stringify(result));process.exit(0);
+}
 // Existing boot-mode component consumer. No new test ID or default parent gate.
 if(process.argv.includes('--boot-modes')){
  const report=read('boot-modes-browser.json');

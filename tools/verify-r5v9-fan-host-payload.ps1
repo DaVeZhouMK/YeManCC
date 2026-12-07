@@ -36,12 +36,12 @@ $ErrorActionPreference = 'Stop'
 # Recompute-and-refill after any change, never hand-edit.
 $expected = [ordered]@{
   'YeManFanHost.exe' = '5E628D76AC13DD47FF846C4888322339DD15CA2D6F4A17491185B1F49EE21AE6'
-  'YeManFanHost.dll' = 'D212346352F64CF29E7D5E5DBF912E39B1766A4C503CDC7E5D6DCF2AA140922C'
+  'YeManFanHost.dll' = '5A4CD0AB0E34DED4254C67708A417A5BC1BEB336567314A0CFB4A97B3284384E'
 }
 # Keep this file pure ASCII: PS 5.1 misdecodes non-ASCII scripts without BOM
 # and drops the next statement (verified 2026-09-11); additionally the
 # build-workspace pre-gate auto-verifies this chain.
-$expectedManifestSha256 = 'e4057d2960714512a2c8c01c701d4b63d9ce167b943cdf3f20ea7ca2508635f0'
+$expectedManifestSha256 = '10c154144190e3ac31923bfaf278f9006b5d328bdd100c5762a226c4a2a0166d'
 # Installed artifact98/d8: exact fixed fan-batch C# inputs and two projects; broader39-source archive is independently pinned.
 $compiledSourcePins = [ordered]@{
   'capabilities/AsusFanCapabilitySession.cs' = '305b947ba9d2f24748459e2ceba48ab6e762b50f766fac02a457ef267f8bc549'
@@ -64,9 +64,9 @@ $compiledSourcePins = [ordered]@{
   'FanLab/real-host/FanProfileReturnState.cs' = '906d0f2e641b90a5936840959787a54e9da82205cc160bd16588142a57c46145'
   'FanLab/real-host/FanRemoteControlPower.cs' = '6bcf84878eb98618763ecf21503396bcdbbae5a04819364cabb73b3dd154c265'
   'FanLab/real-host/FanRemotePowerContext.cs' = '921416c7163e63de73aa4150516db4a9b08b8beef7b512fb21d741c69103c48b'
-  'FanLab/real-host/FanRemotePowerIntake.cs' = '0d88139d4c72f4cbd5052bd0504d541b041a8b0e001159bc8f7ebf2f858d8e73'
-  'FanLab/real-host/FanRemotePowerScope.cs' = 'bbfee67bcc884e3ee93434fba9b4d9dbca53b3f3f8dcf05decfc9dced0876286'
-  'FanLab/real-host/FanRemotePowerSettlement.cs' = '72755d00204baa0e4096d3e06d67cf70338d6efb2f7c77a79fe0370d55b7a6e2'
+  'FanLab/real-host/FanRemotePowerIntake.cs' = '4bcdbdf7733f240a812b488beabbe35199e1015984c555d578b3fe83f09bf10e'
+  'FanLab/real-host/FanRemotePowerScope.cs' = '58b90252648f3990fc922ed4d02745cfea6243a596764e17a822fe6f4bd3d427'
+  'FanLab/real-host/FanRemotePowerSettlement.cs' = '7c010443816f632850bf3505740614cf333af79aef91cbd0586885ae30bfc401'
   'FanLab/real-host/G1FanContractAdapter.cs' = '8bfca4361e8f45fc2f3dac6f9265af93a91a7e8641115073d819582b0fe73b59'
   'FanLab/real-host/HostProcessLifetime.cs' = 'bbbb1b224508b32b394c384a87c3c8472ea5a8d0d51386f8677fcab896831040'
   'FanLab/real-host/MiniAmdFanContractAdapter.cs' = 'b36988fe0201f628be43d63585abeaef5dfe210ecda5e233ecf77d968d861eca'
@@ -81,7 +81,7 @@ $compiledSourcePins = [ordered]@{
   'FanLab/real-host/PinnedSourceFanSelection.cs' = '628b0cf4d338cb2ec3b41d4b628c583a7d068aa5a23abc589e6cef7ab1680b8a'
   'FanLab/real-host/PinnedSourceFanTransports.cs' = '119c09c24493edb32f9f10ff1b672e8f1588a118dce77cd1af9bb460604b5c7a'
   'FanLab/real-host/PinnedUmaEcFanTransport.cs' = '1f2f32091472402ccd97afffcb9541f3b05d9eefcd51e5c39e9494aff7bc81ba'
-  'FanLab/real-host/Program.cs' = 'a338d9e6f94bda21b0b6a18673845f862c46818389a8408a3bbcfeb78a6bdf5a'
+  'FanLab/real-host/Program.cs' = '5b304fb2cdf9f48ab096f998d29a65a1b4a4654e31c71bfb0ae134d317f9b91f'
   'FanLab/real-host/Section18CandidateFakes.cs' = 'ef35d49c85f1ff17a3be2452e7227fa5c4a13096d0afc2ff7463d313647bd7c6'
   'FanLab/real-host/Section18CandidateLifecycle.cs' = '10d8841234bebe348d5b3d4c7d98a50ea2c869b51828077d9cc287fad7a556ca'
   'FanLab/real-host/Section19CandidateLifecycle.cs' = '4715f9d7722d8b73c9f95cd7a5ee46c136e5d3265e5e4ba5d05efab99e453272'
@@ -92,7 +92,7 @@ $compiledSourcePins = [ordered]@{
   'FanLab/real-host/YeManFanHost.csproj' = '62da1b6f23c44c8ccdecafaf0ca1e0f28dc3de88723573c8ffc249eb356020c4'
   'FanLab/RuntimeDependencyContract.cs' = '2b4c7769abb6ba97c3ffe2baae474aea27aa92a3b019ee291a98ba14b97af16b'
   'native/ProcessEfficiency.cs' = '4d59a116497f00a161e61790eba9c48ceb6e196c512f5e97e8f7ec255187d60c'
-  'native/SharedSleepPower/RemoteNativePowerClient.cs' = 'ac38b92351519583c0446baf606e3e3db4b50d63d78e8a3ee0873ce2dfbb5d64'
+  'native/SharedSleepPower/RemoteNativePowerClient.cs' = '98292e1473efe5a595a1e79742f20730e7bc851cea4667771c6ff58d16690a39'
   'native/SharedSleepPower/RemotePowerContracts.cs' = 'd4b9e2242a3b7a36a70233abae34eff0156bb3fa5c33977bb1752d410095c41c'
 }
 $payloadInput = if ([string]::IsNullOrWhiteSpace($PayloadRoot)) {
@@ -112,9 +112,9 @@ function Get-Sha256([string]$Path) {
 
 # Select exact approved component sources independently of unfinished live development.
 $liveProjectRoot = [IO.Path]::GetFullPath((Split-Path -Parent $PSScriptRoot)).TrimEnd('\')
-$componentSourceBundleRelative = 'deps/fan-host-source/candidate-gpd-winmax3-20261127'
-$componentSourceBundleManifestSha256 = '7ae28da84eef7d86696ff7328dd4862541b4817240b90c4cae5d062319650867'
-$componentBackendSha256 = 'dc121bf8995219cdb9abf6b5c8664c26f1825b437febc553e59a917c0d042500'
+$componentSourceBundleRelative = 'deps/fan-host-source/candidate-win5-lease-20261202'
+$componentSourceBundleManifestSha256 = '0359465e1362569235fe10ea7b1349bd9007d91c216aac2ae79c0ab02330a9f1'
+$componentBackendSha256 = '512a1038213662248b00376e71552871e12b3f2daaa1f3f47c95ff2edd141d10'
 $selectedSourceRoot = if ([string]::IsNullOrWhiteSpace($SourceRoot)) { Join-Path $liveProjectRoot ($componentSourceBundleRelative + '/source') } else { $SourceRoot }
 $sourceBundleVerifier = Join-Path $PSScriptRoot 'hc-device-runtime/verify-host-source-bundle.ps1'
 if (-not (Test-Path -LiteralPath $sourceBundleVerifier -PathType Leaf)) { throw 'FAN_HOST_SOURCE_BUNDLE_VERIFIER_UNAVAILABLE' }

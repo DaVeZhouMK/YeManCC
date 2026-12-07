@@ -261,6 +261,56 @@ static void injectedGamepadEventContext() {
     bad.foreground={};EdgeForegroundOps changed;changed.change=true;ie::captureInjectedGamepadForeground(bad,changed);check(bad.foreground.before!=bad.foreground.after,"window race hidden");
     check(ie::capacity==256&&sizeof(ie::Event)<=160,"existing recorder storage bound unexpectedly expanded");
 }
+static void steadyKeyStateLedgerCopies() {
+    using namespace ymcc::inputActivityLogScope;
+    ia::Snapshot snapshot{};snapshot.enabled=true;snapshot.totalRows=3;
+    FakeOps ops;
+    json row={{"configChanged",false},{"keyStateEvidence",ke::toJson(ke::capture(true,snapshot,ops),false)}};
+    for(const auto& field:keyStateLedgerCopies)row[field.outer]=row["keyStateEvidence"][field.nested];
+    auto compact=row;compactSteadyKeyStateLedger(compact);
+    auto& nested=compact.at("keyStateEvidence");
+    check(nested.at(KeyStateLedgerMarker)==1,"steady typed ledger marked");
+    nested.erase(KeyStateLedgerMarker);
+    for(const auto& field:keyStateLedgerCopies){
+        check(!nested.contains(field.nested),"only exact duplicate ledger value was eliminated");
+        nested[field.nested]=compact[field.outer];
+    }
+    check(compact==row,"all fields restore verbatim from their own activity row");
+    auto verifyInline=[](json boundary) {
+        const auto before=boundary;
+        compactSteadyKeyStateLedger(boundary);
+        check(before==boundary,"boundary or conflict retains full original ledger");
+    };
+    compact=row;compact["configChanged"]=true;verifyInline(compact);
+    compact=row;compact["keyStateEvidence"]["selectionPerformed"]=false;verifyInline(compact);
+    compact=row;compact["keyStateEvidence"]["callingThreadQueueReadOk"]=false;verifyInline(compact);
+    compact=row;compact["totalRows"]=7u;verifyInline(compact);
+    compact=row;compact["droppedOverflow"]=compact["keyStateEvidence"]["upstreamDroppedOverflow"]=1u;verifyInline(compact);
+    compact=row;compact.erase("totalRows");verifyInline(compact);
+    row.update(activityProofDefaults());
+    row["schemaVersion"]=ActivityRowSchema;
+    row[SchemaField]=Schema;
+    compact=row;compactSteadyKeyStateLedger(compact);
+    check(compact.at(ActivityProofMarker)==1,"steady activity flags have an explicit marker");
+    const auto once=compact;
+    compactSteadyKeyStateLedger(compact);
+    check(compact==once,"activity encoding is idempotent");
+    compact.erase(ActivityProofMarker);
+    for(const auto& flag:activityProofFlags)
+        check(!compact.contains(flag.field),"no inline proof field overlaps the marker");
+    compact.update(activityProofDefaults());
+    auto& compactLedger=compact.at("keyStateEvidence");
+    compactLedger.erase(KeyStateLedgerMarker);
+    for(const auto& field:keyStateLedgerCopies)compactLedger[field.nested]=compact[field.outer];
+    check(compact==row,"activity proof defaults and ledger restore the same row");
+    compact=row;compact["configChanged"]=true;verifyInline(compact);
+    compact=row;compact["downstreamDeliveryProven"]=true;compactSteadyKeyStateLedger(compact);
+    check(!compact.contains(ActivityProofMarker)&&compact.at("downstreamDeliveryProven")==true,"conflicting proof is kept inline");
+    compact=row;compact["batchCountersModulo64Bit"]=1;compactSteadyKeyStateLedger(compact);
+    check(!compact.contains(ActivityProofMarker)&&compact.at("batchCountersModulo64Bit").is_number_integer(),"non-boolean flag is kept inline");
+    compact=row;compact["schemaVersion"]=2;compactSteadyKeyStateLedger(compact);
+    check(!compact.contains(ActivityProofMarker)&&compact.contains("emptyIsAbsenceProof"),"unknown activity schema is not packed");
+}
 static void run(const char* name,void(*test)()) {
     const auto before=checks;
     try { test(); cases.push_back({{"case",name},{"pass",true},{"checks",checks-before}}); }
@@ -283,6 +333,7 @@ int main() {
     run("all-proof-limits-and-no-row-identity-retention",noProofClaimsOrIdentityRetention);
     run("actual-C6-held-age-and-nonattribution-boundaries",injectedGamepadHoldEvidence);
     run("injected-gamepad-callback-context-and-zero-ops-exclusions",injectedGamepadEventContext);
+    run("steady-key-state-ledger-copies-and-full-boundary-records",steadyKeyStateLedgerCopies);
     bool pass=true; for(const auto& row:cases) if(!row["pass"].get<bool>())pass=false;
     std::cout<<json({{"pass",pass},{"checks",checks},{"cases",cases},{"actualOSInput",false},{"productExecuted",false},{"allOpsInMemory",true},{"windowsOpsInvoked",false},{"selectionAllocations",0},{"candidateCapacity",16},{"retainedRowCapacity",64}}).dump(2)<<'\n';
     return pass?0:1;

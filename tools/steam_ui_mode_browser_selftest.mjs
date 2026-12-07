@@ -2,7 +2,29 @@ import assert from 'node:assert/strict';import fs from 'node:fs';import path fro
 const root=process.cwd(),require=createRequire(path.join(root,'package.json'));const {parse,compileScript,compileStyle}=require('vue/compiler-sfc');const {chromium}=createRequire('C:/Users/DaVe/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules/_mode-test.cjs')('playwright');
 const out=path.resolve(process.argv[2]||'G:/YeManCC-Work/Deliverables/Steam-Mode-Switch-20261011/validation/browser');fs.mkdirSync(out,{recursive:true});
 const wakeOnly=process.argv[3]==='--wake-only';
-const ipc=`export async function invoke(cmd,args,{signal}={}){const f=window.fixture;if(cmd==='power.lifecycle'){f.powerReads=(f.powerReads||0)+1;const state=f.power;if(f.holdPower)await new Promise(resolve=>f.releasePower=resolve);return state}if(cmd==='steam.uiState'){
+const linkedRecoveryOnly=process.argv[3]==='--linked-recovery-only';
+const linkedIpc=`
+ if(cmd==='steam.links.config.get'){
+  f.linkedReads=(f.linkedReads||0)+1;
+  const fail=f.failLinkedRead;
+  if(f.holdLinkedRead){f.holdLinkedRead=false;await new Promise(resolve=>f.releaseLinkedRead=resolve)}
+  if(fail)throw Error('fixture linked read failed');
+  if(args.afterPowerScope)f.afterPowerScope=args.afterPowerScope;
+  if(args.afterRequestId){f.afterRequestId=args.afterRequestId;if(args.afterRequestId!==f.editId)return {ok:false};if(f.requestRunning)return {ok:false,editRequestPending:args.afterRequestId};}
+  return {ok:true,editScopeRetired:!!args.afterPowerScope&&!f.withholdRetirement,
+   editRequestSettled:args.afterRequestId,
+   fixed:{steamscale:{enabled:false,token:'a'},steamcheat:{enabled:false,token:'b'}},custom:[]};
+ }
+ if(cmd==='steam.links.config.edit'){
+  f.linkedEdits=(f.linkedEdits||0)+1;
+  if(f.dropSameScopeEdit){f.editId=args.requestId;if(timeoutMs>0)throw Error('IPC timeout');return new Promise(()=>{});}
+  if(f.holdEditReply)return new Promise((resolve,reject)=>{
+   f.releaseEditReply=resolve;
+   signal?.addEventListener('abort',()=>reject(Error('IPC request retired')),{once:true});
+  });
+  f.failLinkedRead=true;return {status:'unconfirmed'};
+ }`;
+const ipc=`export async function invoke(cmd,args,{signal,timeoutMs}={}){const f=window.fixture;if(cmd==='power.lifecycle'){f.powerReads=(f.powerReads||0)+1;const state=f.power;if(f.holdPower)await new Promise(resolve=>f.releasePower=resolve);return state}if(cmd==='steam.uiState'){
  f.reads++;if(f.fail)throw Error('fixture timeout');
  const receipt={known:true,running:f.running,mode:f.running?f.mode:'stopped',pid:f.running?(f.pid??123):0,birth:f.running?(f.birth??'456'):'0',reason:''};
  if(f.holdStatus)await new Promise((resolve,reject)=>{
@@ -14,7 +36,7 @@ const ipc=`export async function invoke(cmd,args,{signal}={}){const f=window.fix
 }if(cmd==='steam.ui.showBigPicture'){f.shows=(f.shows||0)+1;f.showArgs=args;return {ok:true}}if(cmd==='steam.uiMode.set'){f.requests.push(args);if(f.holdSwitch)await new Promise(resolve=>window.releaseSwitch=resolve);if(f.switchFail)throw Error('fixture switch failed');if(!f.unconfirmed){f.mode=args.mode;window.dispatchEvent(new Event('ipc:steam.uiStateChanged'));}return {ok:true}}throw Error('unexpected IPC '+cmd)}export function on(event,handler){const notify=e=>handler(e.detail,e);window.addEventListener('ipc:'+event,notify);return()=>window.removeEventListener('ipc:'+event,notify)}`;
 const mocks={
  '@/bridge/yeman':`export const STEAM_ADDONS=[];export const steamAddonExists=async()=>false,steamAddonSet=async()=>{},steamCustomAddonAdd=async()=>({}),steamCustomAddonRemove=async()=>{},steamCustomAddonSet=async()=>{},steamCustomAddons=async()=>[],steamExeExists=async()=>true,steamRunning=async()=>window.fixture.running;export async function launchSteam(){window.fixture.launches++;window.fixture.running=true;window.fixture.mode=window.fixture.launchMode};export async function launchSteamAddon(){window.fixture.launches++};export async function steamStop(){window.fixture.stops++}`,
- '@/bridge/api':`export const dialog={openFile:async()=>null},shell={execute:async()=>{throw Error('unexpected shell')}}`,
+ '@/bridge/api':`export const dialog={openFile:async()=>window.fixture.picked??null},shell={execute:async()=>{throw Error('unexpected shell')}}`,
  '@/bridge/uiLifecycle':`export const isUiVisible=()=>window.fixture.visible!==false&&window.fixture.inputReady!==false;export const getUiVisibilityState=()=>({documentVisible:window.fixture.visible!==false,nativeWindowVisible:true,powerReady:window.fixture.inputReady!==false});export const onUiVisibilityChange=()=>()=>{}`,
  '@/bridge/deckySidebar':`export const deckySidebar={get:async()=>({enabled:true,revision:1,phase:'ready'}),subscribe:()=>()=>{},setEnabled:async()=>({enabled:true,revision:2,phase:'ready'})};export const deckySidebarCanRepair=()=>false,deckyConnectionSummary=()=>'',deckySidebarDescription=()=>'',deckySidebarSetupFailure=()=>''`,
  '@/bridge/steamAppearance':`export const steamAppearance={start:async()=>({backendReady:true})}`,
@@ -28,13 +50,108 @@ const mocks={
 };
 const styles=[];const entry=`import {createApp} from 'vue';import Steam from './src/views/SteamView.vue';import {onSharedPowerLifecycle} from './src/bridge/powerLifecycleState';if (${wakeOnly}) onSharedPowerLifecycle(state=>{const f=window.fixture;if(!f.readmit||state.hardwareWritesAllowed!==false)return;const detail=f.readmit;f.readmit=null;f.power=detail;window.dispatchEvent(new CustomEvent('ipc:power.lifecycleChanged',{detail}));});createApp(Steam).mount('#app');`;
 const result=await build({stdin:{contents:entry,loader:'ts',resolveDir:root},bundle:true,write:false,platform:'browser',format:'iife',loader:{'.png':'dataurl','.svg':'dataurl'},alias:{'@':path.join(root,'src')},define:{'process.env.NODE_ENV':'"production"'},plugins:[{name:'mode-fixture',setup(b){
- b.onResolve({filter:/.*/},a=>a.path==='./ipc'&&/[/\\](steamUi|powerLifecycleState)\.ts$/.test(a.importer)?{path:'ipc',namespace:'fixture'}:a.path==='./yeman'&&a.importer.endsWith('steamUi.ts')?{path:'@/bridge/yeman',namespace:'fixture'}:a.path in mocks?{path:a.path,namespace:'fixture'}:undefined);
- b.onLoad({filter:/.*/,namespace:'fixture'},a=>({contents:a.path==='ipc'?ipc:mocks[a.path],loader:'ts'}));
+ b.onResolve({filter:/.*/},a=>a.path==='./ipc'&&/[/\\](steamUi|powerLifecycleState|steamLinkedConfig)\.ts$/.test(a.importer)?{path:'ipc',namespace:'fixture'}:a.path==='./yeman'&&a.importer.endsWith('steamUi.ts')?{path:'@/bridge/yeman',namespace:'fixture'}:a.path in mocks?{path:a.path,namespace:'fixture'}:undefined);
+ b.onLoad({filter:/.*/,namespace:'fixture'},a=>({contents:a.path==='ipc'?ipc.replace('const f=window.fixture;',`const f=window.fixture;${linkedIpc}`):mocks[a.path],loader:'ts'}));
  b.onLoad({filter:/\.vue$/},a=>{const {descriptor,errors}=parse(fs.readFileSync(a.path,'utf8'),{filename:a.path});assert.equal(errors.length,0);const id='data-v-mode',code=compileScript(descriptor,{id,inlineTemplate:true});for(const style of descriptor.styles){styles.push(compileStyle({source:style.content,filename:a.path,id,scoped:style.scoped}).code)}return {contents:code.content.replace('export default','const c=')+`;c.__scopeId=${JSON.stringify(id)};export default c;`,loader:'ts',resolveDir:path.dirname(a.path)}})
  }}]});
 const css=fs.readFileSync('src/styles/tokens.css','utf8')+'\n'+fs.readFileSync('src/styles/integratedConsole.css','utf8')+'\n'+styles.join('\n')+'\nbody{margin:0;padding:12px;background:#0b0e13;color:#f2f4fa;font-family:Segoe UI,sans-serif}button{font-family:inherit}.page{display:grid;gap:12px}.card{padding:14px;border-radius:14px;background:#141b26}.card-title{margin:0 0 10px}';
 const html=`<!doctype html><html><head><meta charset='utf-8'><style>${css}</style></head><body><div id='app'></div><script>window.fixture={running:true,mode:'desktop',launchMode:'desktop',reads:0,requests:[],launches:0,stops:0,fail:false,switchFail:false,power:{generation:2,phase:'ready',known:true,hardwareWritesAllowed:true,resumeReady:false,publicationRevision:1}};</script><script src='/fixture.js'></script></body></html>`;
 const server=createServer((req,res)=>{res.setHeader('Content-Type',req.url==='/fixture.js'?'text/javascript':'text/html;charset=utf-8');res.end(req.url==='/fixture.js'?result.outputFiles[0].text:html)});await new Promise(r=>server.listen(0,'127.0.0.1',r));
+if(linkedRecoveryOnly){
+ let browser;const cases=[];
+ try{
+  browser=await chromium.launch({headless:true,executablePath:'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'});
+  for(const order of ['late','early','superseded','lost-edit-reply','ready-before-edit-reply','same-scope-lost-edit-reply','same-scope-both-notices-lost','same-scope-retry-exhausted','same-scope-retry-superseded']){
+  const page=await browser.newPage();const errors=[];page.on('pageerror',error=>errors.push(error.message));
+  await page.goto('http://127.0.0.1:'+server.address().port);
+  const addon=page.getByRole('button',{name:'添加程序'});
+  await page.getByRole('button',{name:'联动与状态',exact:true}).click();
+  await page.evaluate(()=>{const f=window.fixture;f.picked='C:/fixture/program.exe';f.power={...f.power,suspendSerial:2,observedNotificationSequence:3,publicationRevision:2};window.dispatchEvent(new CustomEvent('ipc:power.lifecycleChanged',{detail:f.power}));});
+  await page.waitForFunction(()=>window.fixture.linkedReads===1&&!document.querySelector('.add-addon-btn')?.disabled);
+  if(order!=='late')await page.evaluate(()=>{window.fixture.holdLinkedRead=true;});
+  if(order==='lost-edit-reply')await page.evaluate(()=>{window.fixture.holdEditReply=true;window.fixture.holdLinkedRead=false;});
+  if(order==='ready-before-edit-reply')await page.evaluate(()=>{window.fixture.holdEditReply=true;window.fixture.holdLinkedRead=false;});
+  if(order.startsWith('same-scope-'))await page.evaluate(()=>{const f=window.fixture;f.dropSameScopeEdit=true;f.holdLinkedRead=false;f.requestRunning=true;});
+  await addon.click();
+  if(order.startsWith('same-scope-')){
+   await page.waitForFunction(()=>window.fixture.linkedReads===2,null,{timeout:3500});
+   assert.equal(await addon.isEnabled(),false,'running edit must not unlock the page');
+   if(order==='same-scope-retry-exhausted'||order==='same-scope-retry-superseded'){
+    const held=order==='same-scope-retry-superseded';
+    if(held)await page.evaluate(()=>{const f=window.fixture;f.power={...f.power,phase:'suspended',hardwareWritesAllowed:false,generation:3,suspendSerial:3,observedNotificationSequence:4,publicationRevision:3};window.dispatchEvent(new CustomEvent('ipc:power.lifecycleChanged',{detail:f.power}));});
+    else await page.waitForFunction(()=>window.fixture.linkedReads===5,null,{timeout:10000});
+    await new Promise(resolve=>setTimeout(resolve,held?1250:4250));
+    const counts=await page.evaluate(()=>[window.fixture.linkedReads,window.fixture.linkedEdits]);
+    assert.deepEqual(counts,[held?2:5,1]);assert.equal(await addon.isEnabled(),false);
+    assert.deepEqual(errors,[]);cases.push({order,counts});await page.close();continue;
+   }
+   await page.evaluate(()=>{const f=window.fixture;window.dispatchEvent(new CustomEvent('ipc:steam.links.config.editCompleted',{detail:{requestId:'foreign'}}));});
+   assert.equal(await page.evaluate(()=>window.fixture.linkedReads),2);
+   await page.evaluate(sendNotice=>{const f=window.fixture;f.requestRunning=false;if(sendNotice)window.dispatchEvent(new CustomEvent('ipc:steam.links.config.editCompleted',{detail:{requestId:f.editId}}));},order==='same-scope-lost-edit-reply');
+   await page.waitForFunction(()=>window.fixture.linkedReads===3&&!document.querySelector('.add-addon-btn')?.disabled,null,{timeout:3500});
+   assert(await page.evaluate(()=>window.fixture.afterRequestId&&window.fixture.afterRequestId===window.fixture.editId));
+   const counts=await page.evaluate(()=>[window.fixture.linkedReads,window.fixture.linkedEdits]);
+   assert.deepEqual(counts,[3,1]);assert.deepEqual(errors,[]);cases.push({order,counts});await page.close();continue;
+  }
+  if(order==='ready-before-edit-reply'){
+   await page.waitForFunction(()=>window.fixture.linkedEdits===1);
+   const target=await page.evaluate(()=>{const f=window.fixture;const target=(f.powerReads??0)+1;window.dispatchEvent(new CustomEvent('ipc:power.resumed',{detail:{generation:f.power.generation}}));return target;});
+   await page.waitForFunction(target=>window.fixture.powerReads>=target,target,{timeout:5000});
+   await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(resolve)));
+   assert.equal(await page.evaluate(()=>window.fixture.linkedReads),1,'Ready must not read ahead of a pending write');
+   await page.evaluate(()=>{const f=window.fixture;f.failLinkedRead=true;f.holdLinkedRead=true;f.releaseEditReply({status:'unconfirmed'});});
+   await page.waitForFunction(()=>!!window.fixture.releaseLinkedRead);
+   await page.evaluate(()=>{const f=window.fixture;f.failLinkedRead=false;f.releaseLinkedRead();});
+   await page.waitForFunction(()=>window.fixture.linkedReads===3&&!document.querySelector('.add-addon-btn')?.disabled,null,{timeout:3500});
+   const counts=await page.evaluate(()=>[window.fixture.linkedReads,window.fixture.linkedEdits]);
+   assert.deepEqual(counts,[3,1]);assert.deepEqual(errors,[]);cases.push({order,counts});await page.close();continue;
+  }
+  if(order==='lost-edit-reply'){
+   await page.waitForFunction(()=>window.fixture.linkedEdits===1);
+   const putPower=phase=>page.evaluate(phase=>{const f=window.fixture;f.power={...f.power,phase,hardwareWritesAllowed:phase==='ready',generation:3,suspendSerial:3,observedNotificationSequence:4,publicationRevision:f.power.publicationRevision+1};window.dispatchEvent(new CustomEvent('ipc:power.lifecycleChanged',{detail:f.power}));},phase);
+   await putPower('suspended');
+   assert.equal(await addon.isEnabled(),false);
+   await page.evaluate(()=>{window.fixture.withholdRetirement=true;});
+   await putPower('ready');
+   await page.waitForFunction(()=>window.fixture.linkedReads===2,null,{timeout:5000});
+   assert.equal(await addon.isEnabled(),false,'a config reply without retirement proof must not unlock editing');
+   await page.evaluate(()=>{const f=window.fixture;f.withholdRetirement=false;window.dispatchEvent(new CustomEvent('ipc:power.resumed',{detail:{generation:f.power.generation}}));});
+   await page.waitForFunction(()=>window.fixture.linkedReads===3&&!document.querySelector('.add-addon-btn')?.disabled,null,{timeout:5000});
+   assert.deepEqual(await page.evaluate(()=>window.fixture.afterPowerScope),[2,2,3]);
+   await page.evaluate(()=>window.fixture.releaseEditReply({status:'unconfirmed'}));
+   const counts=await page.evaluate(()=>[window.fixture.linkedReads,window.fixture.linkedEdits]);
+   assert.deepEqual(counts,[3,1]);assert.deepEqual(errors,[]);cases.push({order,counts});await page.close();continue;
+  }
+  await page.waitForFunction(()=>window.fixture.linkedReads===2&&document.querySelector('.add-addon-btn')?.disabled);
+  const confirm=async(expectRead=true)=>{
+   const target=await page.evaluate(()=>{const f=window.fixture;const target=(f.powerReads??0)+1;f.failLinkedRead=false;window.dispatchEvent(new CustomEvent('ipc:power.resumed',{detail:{generation:f.power.generation}}));return target;});
+   if(expectRead)await page.waitForFunction(target=>window.fixture.powerReads>=target,target,{timeout:5000});
+   await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(resolve)));
+  };
+  const countsNow=()=>page.evaluate(()=>[window.fixture.linkedReads,window.fixture.linkedEdits]);
+  const putPower=phase=>page.evaluate(phase=>{const f=window.fixture;f.power={...f.power,phase,hardwareWritesAllowed:phase==='ready',generation:3,suspendSerial:3,observedNotificationSequence:4,publicationRevision:f.power.publicationRevision+1};window.dispatchEvent(new CustomEvent('ipc:power.lifecycleChanged',{detail:f.power}));},phase);
+  await confirm();
+  if(order!=='late'){
+   assert.deepEqual(await countsNow(),[2,1]);
+   if(order==='superseded')await putPower('suspended');
+   await page.evaluate(()=>{window.fixture.releaseLinkedRead();});
+   if(order==='superseded'){
+    await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(resolve)));
+    assert.deepEqual(await countsNow(),[2,1]);
+    await putPower('ready');
+   }
+   await page.waitForFunction(()=>window.fixture.linkedReads===3);
+  }
+  const counts=await countsNow();
+  assert.deepEqual(counts,[3,1]);
+  assert.equal(await addon.isEnabled(),true);
+  await confirm(false);assert.deepEqual(await countsNow(),[3,1]);
+  assert.deepEqual(errors,[]);cases.push({order,counts});await page.close();
+  }
+  fs.writeFileSync(path.join(out,'linked-recovery-result.json'),JSON.stringify({ok:true,cases},null,2));
+ }finally{await browser?.close();await new Promise(r=>server.close(r));}
+ process.exit(0);
+}
 if(wakeOnly){
  let browser,page;const cases=[],errors=[];
  try{
@@ -202,6 +319,37 @@ if(wakeOnly){
   await page.clock.runFor(5200);
   assert.equal(await read(),beforeCommittedSuspend+1,'confirmed F5 must resume the read-only observation once');
   cases.push('committed suspend and unconfirmed resuming fence ordinary hints until confirmed F5');
+  const recovered={...awaitingF5,phase:'ready',hardwareWritesAllowed:true,publicationRevision:awaitingF5.publicationRevision+2};
+  const beforeRetry=await read();
+  const previousStatus=await status();
+  await page.evaluate(()=>{const f=window.fixture;f.fail=true;f.mode=f.mode==='desktop'?'bigpicture':'desktop';});
+  await publish(recovered);await page.clock.runFor(5200);
+  assert.equal(await read(),beforeRetry+1,'the first Ready observation reaches Steam');
+  await page.evaluate(()=>{window.fixture.fail=false;});
+  await page.clock.runFor(31000);
+  assert.equal(await read(),beforeRetry+1,'the failed observation does not poll');
+  await dispatch('power.resumed',{generation:recovered.generation});await page.clock.runFor(31000);
+  assert.equal(await read(),beforeRetry+2,'a fresh same-scope public readback resumes the failed Ready observation once');
+  assert.notEqual(await status(),previousStatus);
+  cases.push('current public confirmation recovers a failed Steam Ready observation without polling');
+  for(const outcome of ['unconfirmed','confirmed','superseded']){
+   const offset=['unconfirmed','confirmed','superseded'].indexOf(outcome)+1;
+   const next={...recovered,generation:recovered.generation+offset,suspendSerial:recovered.suspendSerial+offset,
+     observedNotificationSequence:recovered.observedNotificationSequence+offset,publicationRevision:recovered.publicationRevision+offset};
+   const before=await read();
+   await page.evaluate(outcome=>Object.assign(window.fixture,{mode:outcome==='confirmed'?'desktop':'unknown',holdStatus:true,releaseStatus:null}),outcome);
+   await publish(next);await page.clock.runFor(5200);
+   await page.waitForFunction(()=>!!window.fixture.releaseStatus,null,{timeout:5000});
+   await dispatch('power.resumed',{generation:next.generation});await page.clock.runFor(31000);
+   assert.equal(await read(),before+1,'confirmation cannot issue a second read while the first is in flight');
+   if(outcome==='superseded')await publish({...next,phase:'suspended',hardwareWritesAllowed:false,
+     suspendSerial:next.suspendSerial+1,observedNotificationSequence:next.observedNotificationSequence+1,publicationRevision:next.publicationRevision+1});
+   await page.evaluate(()=>Object.assign(window.fixture,{mode:'bigpicture',holdStatus:false}).releaseStatus());
+   await page.clock.runFor(31000);
+   assert.equal(await read(),before+(outcome==='unconfirmed'?2:1),`held confirmation after ${outcome} observation`);
+   if(outcome==='unconfirmed')assert.equal(await status(),'大屏Steam运行中');
+   cases.push(`an in-flight public confirmation only retries after an unconfirmed current Steam read (${outcome})`);
+  }
   const actions=await page.evaluate(()=>({launches:window.fixture.launches,switches:window.fixture.requests.length,stops:window.fixture.stops}));
   assert.deepEqual(actions,{launches:0,switches:0,stops:0});assert.deepEqual(errors,[]);
   const record={ok:true,passed:cases.length,cases,actions,errors};fs.writeFileSync(path.join(out,'wake-result.json'),JSON.stringify(record,null,2));console.log(JSON.stringify(record,null,2));

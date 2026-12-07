@@ -45,7 +45,13 @@ export async function runCssAppearanceBootstrap([requestFile,expected,ownerPid])
   // timed-out PowerShell with a compiler still writing). Exit promptly so
   // the guardian can reap its Job; never try to publish that tree as raw.
   // Preserve the original workspace for qualified post-cleanup inspection.
-  const failureEvidence=sequenceStarted?{work:request.cssWork,canonicalMapPublished:raw!==null,failedTreeCopied:false,requiresOwnerCleanupProof:true}:null;
+  const failureEvidence=sequenceStarted?{
+   work:request.cssWork,
+   stageReceiptCandidate:path.join(request.cssWork,'STAGES.json'),
+   canonicalMapPublished:raw!==null,
+   failedTreeCopied:false,
+   requiresOwnerCleanupProof:true,
+  }:null;
   save(path.join(request.work,'bootstrap-result.json'),{status:'FAIL',suiteExecuted:sequenceStarted,sequenceStarted,pid:process.pid,error:error.stack??String(error),failureEvidence,raw,sourceChanges:checked()});process.exitCode=2;
  }
 }

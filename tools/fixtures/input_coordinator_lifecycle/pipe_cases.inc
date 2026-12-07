@@ -24,6 +24,18 @@ static bool fixturePsAutoReturnTopology(){
 }
 static std::string fullPipeFault="none";
 static unsigned fullPipeSpawnCount=0;
+static void fullPipeConfirmInactiveDesktopMouse(){
+ // This private process never starts the desktop mouse policy or its backends.
+ // Deliver their stopped receipt through the real handler for this owner only.
+ const auto owner=g_desktopMouseTakeover.view();
+ if(owner.pending())inputHostDesktopMouseStopped(owner);
+}
+static void fullPipeTracePhase(const char* phase,unsigned child,DWORD pid=0){
+ const auto savedError=GetLastError();
+ LARGE_INTEGER now{};if(QueryPerformanceCounter(&now))
+  std::cerr<<"FIXTURE_MANAGED_PHASE phase="<<phase<<" qpc="<<now.QuadPart<<" child="<<child<<" pid="<<pid<<'\n';
+ SetLastError(savedError);
+}
 static std::wstring fullPipeQuote(const std::wstring& value){if(value.find_first_of(L"\"\r\n")!=std::wstring::npos)throw std::runtime_error("invalid-owned-path");return L"\""+value+L"\"";}
 static BOOL fixtureCreateManagedProcess(STARTUPINFOW& si,PROCESS_INFORMATION& pi){
  if(fixtureManagedDll.empty())throw std::runtime_error("explicit-managed-fixture-required");
@@ -32,7 +44,10 @@ static BOOL fixtureCreateManagedProcess(STARTUPINFOW& si,PROCESS_INFORMATION& pi
  if(selectedLength>=32768)throw std::runtime_error("fixture-dotnet-path-too-long");
  const std::wstring dotnet=selectedLength?selectedDotnet:L"C:\\Program Files\\dotnet\\dotnet.exe";
  std::wstring command=fullPipeQuote(dotnet)+L" "+fullPipeQuote(fixtureManagedDll)+L" --pipe "+fullPipeQuote(g_inputHostPipeName)+L" --parent-pid "+std::to_wstring(GetCurrentProcessId())+L" --receipt "+fullPipeQuote(receipt.wstring())+L" --nonce "+fullPipeQuote(U2W(g_inputHostStartupNonce))+L" --fault "+U2W(fullPipeFault);
- if(!CreateProcessW(dotnet.c_str(),command.data(),nullptr,nullptr,FALSE,CREATE_NO_WINDOW,nullptr,nullptr,&si,&pi))return FALSE;
+ fullPipeTracePhase("create-enter",fullPipeSpawnCount);
+ const BOOL created=CreateProcessW(dotnet.c_str(),command.data(),nullptr,nullptr,FALSE,CREATE_NO_WINDOW,nullptr,nullptr,&si,&pi);
+ fullPipeTracePhase(created?"create-return":"create-failed",fullPipeSpawnCount,created?pi.dwProcessId:0);
+ if(!created)return FALSE;
  HANDLE observation=nullptr;if(!DuplicateHandle(GetCurrentProcess(),pi.hProcess,GetCurrentProcess(),&observation,0,FALSE,DUPLICATE_SAME_ACCESS))throw std::runtime_error("private-child-observer-duplicate");
  fullPipeChildObservers.push_back(observation);fullPipeReceipts.push_back(receipt.wstring());
  const auto privateParent=ymcc::targetReturn::process::capture(GetCurrentProcess());
@@ -147,17 +162,243 @@ static ymcc::targetReturn::pnpAbsence::Result fixtureFullPipeTargetAbsence(const
 }
 static json fullPipeChildOutcome(HANDLE exactChild=nullptr,const std::wstring& exactReceipt={}){
  if(fullPipeChildObservers.empty()||fullPipeReceipts.empty())throw std::logic_error("no-owned-managed-child-to-observe");
- const auto observation=exactChild?exactChild:fullPipeChildObservers.back();check(std::find(fullPipeChildObservers.begin(),fullPipeChildObservers.end(),observation)!=fullPipeChildObservers.end(),"child receipt observes an exact fixture-owned process handle");const auto wait=WaitForSingleObject(observation,8000);check(wait==WAIT_OBJECT_0,"owned managed Host fixture exits naturally after real coordinator Stop");
+ const auto observation=exactChild?exactChild:fullPipeChildObservers.back();
+ const auto owned=std::find(fullPipeChildObservers.begin(),fullPipeChildObservers.end(),observation);
+ if(owned==fullPipeChildObservers.end())throw std::logic_error("managed-child-observer-not-owned");
+ check(true,"child receipt observes an exact fixture-owned process handle");
+ const DWORD observedPid=GetProcessId(observation);
+ const auto waitStarted=GetTickCount64();
+ const auto wait=WaitForSingleObject(observation,8000);
+ const auto waitElapsed=GetTickCount64()-waitStarted;
+ check(wait==WAIT_OBJECT_0,"owned managed Host fixture exits naturally after real coordinator Stop");
  DWORD exit=999;if(wait==WAIT_OBJECT_0)GetExitCodeProcess(observation,&exit);
- json child;std::ifstream file(exactReceipt.empty()?fullPipeReceipts.back():exactReceipt);if(file)file>>child;check(child.is_object()&&child.value("status","")=="OBSERVED"&&child["failure"].is_null(),"managed final receipt binds actual loop/session execution and source identities");
- if(child.is_object()){child["nativeObservedProcessExit"]=wait==WAIT_OBJECT_0;child["nativeObservedExitCode"]=exit;}
+ std::ifstream file(exactReceipt.empty()?fullPipeReceipts.back():exactReceipt);
+ auto child=file?json::parse(file,nullptr,false):json{};
+ const bool validObject=child.is_object();
+ if(wait!=WAIT_OBJECT_0||!validObject){
+  std::cerr<<"FIXTURE_MANAGED_CHILD_SETTLEMENT case="<<(cases.empty()?"bootstrap":cases.back().value("name",""))
+   <<" pid="<<observedPid<<" wait="<<wait<<" elapsedMs="<<waitElapsed<<" receipt="
+   <<(validObject?"object":file.is_open()?"invalid":"missing")<<'\n';
+ }
+ check(validObject&&child.value("status","")=="OBSERVED"&&child["failure"].is_null(),"managed final receipt binds actual loop/session execution and source identities");
+ if(!validObject)child={{"status","INCOMPLETE"},{"failure",file.is_open()?"invalid-managed-final-receipt":"missing-managed-final-receipt"},
+  {"observedHandlePid",observedPid},{"observedHandleWait",wait},{"observedHandleExitCode",exit},
+  {"nativeObservedProcessExit",false},{"nativeObservedExitCode",999}};
+ if(validObject){
+  const bool sameProcess=observedPid!=0&&child.value("processId",0u)==observedPid;
+  if(!sameProcess)check(false,"managed final receipt process ID must match the observed handle");
+  child["nativeObservedProcessExit"]=sameProcess&&wait==WAIT_OBJECT_0;child["nativeObservedExitCode"]=sameProcess?exit:999;
+ }
  const bool nativeObserverCloseSucceeded=CloseHandle(observation)!=FALSE;
  const DWORD nativeObserverCloseError=nativeObserverCloseSucceeded?0:GetLastError();
  if(child.is_object()){child["nativeObserverCloseSucceeded"]=nativeObserverCloseSucceeded;child["nativeObserverCloseError"]=nativeObserverCloseError;}
  check(nativeObserverCloseSucceeded,"owned managed Host observation handle checked closed");
- if(nativeObserverCloseSucceeded)fullPipeChildObservers.erase(std::find(fullPipeChildObservers.begin(),fullPipeChildObservers.end(),observation));
+ if(nativeObserverCloseSucceeded)fullPipeChildObservers.erase(owned);
  return child;
 }
+struct FullPipeEofCheckpoint {
+ HANDLE observer;
+ std::wstring receipt;
+ ymcc::targetReturn::ProcessIdentity child;
+ std::wstring pipeName;
+ ymcc::inputHost::pipeTransport::Runtime* runtime;
+};
+
+// Capture under a short read-only lock, then return with the lock released so
+// a READY observation does not fail merely because this checkpoint owns it.
+[[maybe_unused]] static FullPipeEofCheckpoint fullPipeCaptureLiveEofOwner(){
+ std::unique_lock<InputHostMutex> lock(g_inputHostMx,std::try_to_lock);
+ if(!lock.owns_lock())throw std::logic_error("EOF checkpoint requires an unlocked Host transaction");
+ if(!g_inputHostProcess||!g_inputHostServerPipe||!g_inputHostPipeConnected||g_inputHostPipeName.empty()||
+    !g_inputHostHello||g_inputHostPrepared||g_inputHostPrepareMayHaveReachedHost||g_inputHostActive||
+    fullPipeChildObservers.size()!=1)
+  throw std::logic_error("EOF checkpoint requires exactly one private HELLO-only owner");
+ const auto observer=fullPipeChildObservers.front();
+ const auto child=ymcc::targetReturn::process::capture(g_inputHostProcess);
+ const auto observed=ymcc::targetReturn::process::capture(observer);
+ const auto* registered=child?fullPipePrivateChild(*child):nullptr;
+ ULONG clientPid=0;
+ if(!child||!observed||!registered||!ymcc::targetReturn::detail::sameProcess(*child,*observed)||
+    observer==g_inputHostProcess||WaitForSingleObject(g_inputHostProcess,0)!=WAIT_TIMEOUT||
+    WaitForSingleObject(observer,0)!=WAIT_TIMEOUT||
+    !GetNamedPipeClientProcessId(g_inputHostServerPipe,&clientPid)||clientPid!=child->pid)
+  throw std::logic_error("EOF checkpoint cannot bind the live Native pipe and observer to the private child");
+ auto* runtime=ymcc::inputHost::pipeTransport::existingProcessRuntime();
+ if(!runtime)throw std::logic_error("EOF checkpoint requires the actual Native transport runtime");
+ const auto state=runtime->snapshot();
+ if(!state.available||state.stopped||state.sealed||!state.ownedOriginals||state.pending)
+  throw std::logic_error("EOF checkpoint requires actual idle, retained transport ownership");
+ return {observer,registered->receipt,*child,g_inputHostPipeName,runtime};
+}
+
+// The observer is consumed separately from the Native process and transport owners.
+static json fullPipeVerifyEofSettlement(const FullPipeEofCheckpoint& before){
+ const auto child=fullPipeChildOutcome(before.observer,before.receipt);
+ const auto terminal=child.value("terminalSettlement",json::object());
+ if(child.value("processId",0u)!=before.child.pid||child.value("pipeName",std::string{})!=W2U(before.pipeName)||
+    !child.value("nativeObservedProcessExit",false)||!child.value("nativeObserverCloseSucceeded",false)||
+    child.value("nativeObservedExitCode",999)!=5||child.value("pipeExitCode",999)!=5||
+    child.value("creates",999)!=0||!child.value("finalCleanupOk",false)||
+    child.value("hasController",true)||child.value("hasContext",true)||
+    terminal.value("SourceExitCode",999)!=5||terminal.value("ExitCode",999)!=5||
+    terminal.value("Reason",std::string{})!="read-failed"||!terminal.value("ManagedReleaseComplete",false)||
+    terminal.value("ResourceDisposition",std::string{})!="managed-release-complete"||
+    terminal.value("DirectReleaseAttempts",999)!=1||terminal.value("Retried",true))
+  throw std::logic_error("exact private child did not return through natural read-failed EOF settlement");
+ return child;
+}
+
+[[maybe_unused]] static json fullPipeVerifyEofRetirement(const FullPipeEofCheckpoint& before){
+ const auto child=fullPipeVerifyEofSettlement(before);
+ auto* runtime=ymcc::inputHost::pipeTransport::existingProcessRuntime();
+ if(runtime!=before.runtime)throw std::logic_error("Native transport runtime changed during EOF retirement");
+ const auto state=runtime->snapshot();
+ if(!state.available||!state.stopped||!fullPipeChildObservers.empty()||!inputHostExitLocalOwnershipReleased())
+  throw std::logic_error("Managed EOF did not prove Native local ownership retirement");
+ return child;
+}
+
+#ifdef YMCC_FIXTURE_MANAGED_HELLO_EOF
+static void fullPipeManagedHelloEof([[maybe_unused]] bool withReady){
+ if(!fullPipeChildObservers.empty()||g_inputHostProcess||g_inputHostPrimaryThread||g_inputHostServerPipe)
+  throw std::logic_error("private HELLO EOF requires a fresh fixture process");
+ seed();fixtureFullPipe=true;fullPipeFault="none";
+ g_inputReady=true;g_powerLifecycle=PowerLifecycle::Ready;g_inputHostPowerAdmissionRevoked=false;
+ try{
+ {
+  std::unique_lock<InputHostMutex> lock(g_inputHostMx);
+  g_inputHostRunId="private-hello-eof-"+inputHostNewId();
+  g_inputHostPipeName=L"YeManInputHost-"+U2W(g_inputHostRunId);
+  g_inputHostStartupNonce=inputHostNewId();
+  g_inputHostEpoch=1;g_inputHostEpochMirror.store(g_inputHostEpoch,std::memory_order_release);
+  g_inputHostBoundPowerGeneration=g_powerGeneration.load(std::memory_order_acquire);
+  g_inputHostSequence=0;g_inputHostConfigRevision=1;
+  g_inputHostServerPipe=inputHostCreateServerPipeLocked();
+  if(!g_inputHostServerPipe)throw std::runtime_error("private HELLO server pipe creation failed");
+  STARTUPINFOW si{};si.cb=sizeof(si);PROCESS_INFORMATION pi{};
+  if(!fixtureCreateManagedProcess(si,pi)){
+   inputHostClearLocked();
+   throw std::runtime_error("private HELLO child launch failed");
+  }
+  g_inputHostProcess=pi.hProcess;g_inputHostPrimaryThread=pi.hThread;
+  g_inputHostCreatedIdentity=ymcc::inputHost::exitRetirement::identity(g_inputHostProcess);
+  (void)inputHostPrimaryThreadRetirementProvenLocked("fixture-private-hello-created");
+  inputHostBeginBuildPersona("dualsense-edge");
+  struct EndPersona {~EndPersona(){inputHostEndBuildPersona();}} endPersona;
+  g_inputHostHello=inputHostRequestLocked("HELLO",json::object(),"host-hello",3000);
+ }
+  const auto live=fullPipeCaptureLiveEofOwner();
+#ifdef YMCC_FIXTURE_MANAGED_HELLO_EOF_READY
+  FixtureEofReady ready;
+  const auto observeRetained=[&]{
+   {std::unique_lock<InputHostMutex> probe(g_inputHostMx,std::try_to_lock);
+    if(!probe.owns_lock()||!g_inputHostProcess)throw std::logic_error("READY checkpoint requires an unlocked, retained Host owner");}
+   g_exitReadyPosted=true;
+   if(inputHostExitLocalOwnershipReleased()||ready.dispatch(nullptr)!=0||!ready.stillRetained())
+    throw std::logic_error("actual READY did not retain cleanup while the Native owner remained");
+  };
+  if(withReady){
+   if(g_exitCleanupThread||g_exitCleanupCompleted)throw std::logic_error("READY requires a fresh cleanup owner");
+   ready.cleanup=::CreateThread(nullptr,0,fixtureEofReadyCleanupThread,nullptr,0,nullptr);
+   if(!ready.cleanup||::WaitForSingleObject(ready.cleanup,2000)!=WAIT_OBJECT_0)
+    throw std::logic_error("private cleanup thread did not signal");
+   g_exitCleanupThread=ready.cleanup;
+   g_exitRequested=true;
+   inputHostRaiseExitFence("fixture-private-hello-eof-ready");
+   {
+    std::unique_lock<InputHostMutex> lock(g_inputHostMx);
+    const HANDLE owner=g_inputHostProcess;
+    auto wrong=g_inputHostCreatedIdentity;
+    if(!wrong.valid||wrong.pid!=live.child.pid||std::to_string(wrong.creation)!=live.child.creationTime)
+     throw std::logic_error("wrong-identity control requires an exact initial owner");
+    wrong.creation^=1;
+    const auto rejected=ymcc::inputHost::exitRetirement::retire(g_inputHostProcess,wrong,{true,true,true,true},g_inputHostExitForceSpent,0);
+    if(!rejected.authorityAccepted||rejected.initialWaitState!=WAIT_TIMEOUT||!rejected.observed.valid||
+       rejected.observed.pid!=wrong.pid||std::to_string(rejected.observed.creation)!=live.child.creationTime||
+       rejected.identityVerified||rejected.forceAttempted||g_inputHostExitForceSpent||
+       g_inputHostProcess!=owner||::WaitForSingleObject(owner,0)!=WAIT_TIMEOUT)
+     throw std::logic_error("wrong Host creation identity must preserve the live owner without force");
+   }
+   observeRetained();
+  }
+#endif
+  {
+   std::unique_lock<InputHostMutex> lock(g_inputHostMx);
+   inputHostClearLocked(); // Real pipe retirement; it retains the still-owned process.
+   const auto retained=ymcc::targetReturn::process::capture(g_inputHostProcess);
+   if(!retained||!ymcc::targetReturn::detail::sameProcess(*retained,live.child))
+    throw std::logic_error("EOF close lost the original Native process owner");
+  }
+  const auto child=fullPipeVerifyEofSettlement(live);
+  const auto state=live.runtime->snapshot();
+  if(!state.available||!state.stopped)throw std::logic_error("real pipe runtime did not retire after EOF");
+  #ifdef YMCC_FIXTURE_MANAGED_HELLO_EOF_READY
+  if(withReady){
+   if(!g_inputHostProcess||::WaitForSingleObject(g_inputHostProcess,0)!=WAIT_OBJECT_0)
+    throw std::logic_error("exact Native process owner is not signalled after EOF");
+   observeRetained();
+   fixtureEofCapture::Worker worker;
+   worker.start();
+   const auto originalWorker=fixtureEofCapture::g_inputCaptureThread;
+   const auto held=fixtureEofCapture::inputCaptureStop(false,0);
+   if(held.settled()||held.waitResult!=WAIT_TIMEOUT||held.workerExited||held.workerHandleClosed||
+      fixtureEofCapture::g_inputCaptureThread!=originalWorker)
+    throw std::logic_error("actual Stop lost a live private capture worker");
+   if(!SetEvent(worker.release))throw std::logic_error("private capture release failed");
+   const auto retired=fixtureEofCapture::inputCaptureStop(false,2000);
+   if(!retired.settled()||retired.waitResult!=WAIT_OBJECT_0||fixtureEofCapture::g_inputCaptureThread)
+    throw std::logic_error("actual Stop did not join and close the private capture worker");
+   // Keep one controlled non-producer debt while the actual exit loop retires Host.
+   if(!g_captureMmTimerRetired.load())throw std::logic_error("unexpected capture timer ownership");
+   fixtureEofCapture::resourceDebt=ymcc::captureLifecycle::Debt::Motion;
+   fixtureEofCapture::advanceGenerationAtRetirement=true;
+   bool checkedStaleGeneration=false;
+   bool checkedCaptureDebt=false;
+   const auto checkCurrentGeneration=[&]{
+    if(!inputHostExitLocalOwnershipReleased()||g_inputHostExitForceSpent||fixtureEofCapture::inputCaptureExitOwnershipReleased())
+     throw std::logic_error("expected Host return before capture settlement");
+    g_exitReadyPosted=true;
+    if(ready.dispatch(nullptr)!=0||!ready.stillRetained())
+     throw std::logic_error("actual READY completed with capture return outstanding after Host retirement");
+    checkedCaptureDebt=true;
+    fixtureEofCapture::resourceDebt=0;
+   };
+   fixtureEofCapture::retirementCheckpoint=[&]{
+    if(g_captureExitProducerReturned.load()||inputHostExitLocalOwnershipReleased()||
+       fixtureEofCapture::inputCaptureExitOwnershipReleased()||!g_inputHostProcess)
+     throw std::logic_error("stale capture generation authorized retirement");
+    observeRetained();
+    checkedStaleGeneration=true;
+    fixtureEofCapture::retirementCheckpoint=checkCurrentGeneration;
+   };
+   if(!fixtureEofCapture::inputCaptureAwaitStopForExit()||!checkedStaleGeneration||!checkedCaptureDebt||!fixtureEofCapture::inputCaptureExitOwnershipReleased())
+    throw std::logic_error("actual capture exit loop did not publish settlement after debt cleared");
+   g_exitReadyPosted=true;
+   if(ready.dispatch(nullptr)!=0||ready.cleanup||ready.closeAttempts!=1||!ready.teardownAfterClose)
+    throw std::logic_error("actual READY did not close and complete after Native retirement");
+   cases.push_back({{"name","managed-hello-eof-ready"},{"passed",true},{"verifiedLiveOwner",true},
+    {"processId",live.child.pid},{"creationTime",live.child.creationTime},{"managedChild",child},
+    {"transportStopped",true},{"actualReadyExecuted",true},{"hostExitGateAcceptance",true},
+    {"ready",{{"retainedBeforeEof",true},{"retainedAfterEof",true},{"closeAttempts",ready.closeAttempts},
+      {"wrongHostCreationRejected",true},{"staleCaptureGenerationRejected",true},{"retainedForCaptureAfterHostReturn",true},{"captureWorkerRetainedAndClosedByActualStop",true},{"teardownAfterClose",ready.teardownAfterClose},{"nonHostGateInputsAreFixtureFacts",true}}}});
+   return;
+  }
+  #endif
+  inputHostStop("fixture-private-hello-eof"); // Reap after the exact process has naturally exited.
+  if(g_inputHostProcess||g_inputHostPrimaryThread||g_inputHostServerPipe||g_inputHostUnadoptedPipe)
+   throw std::logic_error("private HELLO EOF left a Native handle owner");
+  cases.push_back({{"name","managed-hello-eof"},{"passed",true},{"verifiedLiveOwner",true},
+    {"processId",live.child.pid},{"creationTime",live.child.creationTime},{"managedChild",child},
+    {"transportStopped",true},{"actualReadyExecuted",false},{"hostExitGateAcceptance",false}});
+ }catch(...){
+  {std::unique_lock<InputHostMutex> lock(g_inputHostMx);inputHostClearLocked();}
+  if(g_inputHostProcess&&WaitForSingleObject(g_inputHostProcess,5000)==WAIT_OBJECT_0)
+   inputHostStop("fixture-private-hello-eof-failure");
+  throw;
+ }
+}
+#endif
+
 // Poll and dispatch actual queued quarantine work. Only the clock becoming due
 // is a fixture input; no quarantine/start-blocked state is cleared by the fixture.
 static void fullPipeDrainQueuedLifecycle(){
@@ -296,6 +537,18 @@ static void fullPipeCheckStopCandidate(std::uint64_t request,const char* outcome
  cases.back()["stopProtectionReceipts"].push_back(fullPipeProtectionState());
 }
 static void fullPipeRogObserveReturnedSource(std::uint64_t request,bool stopOneMsBeforeFinal=false);
+static void fullPipeCheckDeferredPsStopCandidate(std::uint64_t request){
+ const auto stop=std::find_if(fixtureEvents.rbegin(),fixtureEvents.rend(),[](const auto& event){return event.value("event","")=="input-host-stop-result";});
+ const auto receipt=stop==fixtureEvents.rend()?json::object():stop->at("detail");
+ check(receipt.value("visibilityDecision","")=="ps-owned-return-settlement-pending"&&
+  receipt.value("hostExitConfirmed",false)&&receipt.value("psReturnRequired",false)&&receipt.value("psReturnProven",false)&&
+  !receipt.value("visibilityRestored",true)&&
+  receipt.value("runId",std::string{})==g_inputHostRunId&&!g_inputHostRunId.empty()&&
+  receipt.value("epoch",0ULL)==g_inputHostEpoch&&g_inputHostEpoch!=0&&
+  !g_inputHostProcess&&g_inputHostReleaseQuarantined&&g_inputHostStartBlocked&&g_psEndpointOwnership.retirementRequired(),
+  "explicit PS Stop retains the exited Host tuple until the return owner settles visibility");
+ fullPipeCheckStopCandidate(request,"failure");
+}
 #include "off_lifecycle_cases.inc"
 
 // Explicit returned-ROG positive observation, used only by cases that expect
@@ -531,9 +784,22 @@ static void fullPipePsCancelDuringProbe(const std::string& kind){
   }else if(kind=="exit"){
    inputHostRaiseExitFence("offline-exit-during-query");check(inputHostExitFenceRaised(),"actual exit-fence producer raises terminal fence during endpoint query");
   }else if(kind=="power"){
-   ++g_sharedPowerSuspendSerial;
-   g_powerLifecycle=PowerLifecycle::Suspended;g_inputReady=false;inputHostRequestPowerRelease(generation,"offline-suspend-during-query");inputHostConsumePowerRequests();
-   check(g_inputHostPowerAdmissionRevoked.load()&&!sgVirtualWriterAllowedNow(),"actual power request consumer revokes publication during endpoint query");
+   const auto previousPin=g_psEndpointOwnership.snapshot();const auto previousCommands=fullPipeRecreateCommands();
+   bool revokedAtIssue=false,pinValidAtRevocation=false;
+   const auto suspendNow=[&]{
+    ++g_sharedPowerSuspendSerial;
+    g_powerLifecycle=PowerLifecycle::Suspended;g_inputReady=false;inputHostRequestPowerRelease(generation,"offline-suspend-during-query");inputHostConsumePowerRequests();
+    pinValidAtRevocation=g_psEndpointOwnership.snapshot().valid;
+   };
+   const auto recreated=inputHostRecreatePreparedTarget(nullptr,[&]() -> DWORD { revokedAtIssue=true;suspendNow();return 2000; });
+   if(!revokedAtIssue)suspendNow();
+   const auto retainedPin=g_psEndpointOwnership.snapshot();const auto commandsAdded=fullPipeRecreateCommands()-previousCommands;
+   cases.back()["psRecreateRevokedBeforeWrite"]={{"entered",revokedAtIssue},{"returned",recreated},
+    {"previousPinValid",previousPin.valid},{"pinValidAtRevocation",pinValidAtRevocation},{"retainedPinValid",retainedPin.valid},
+    {"revisionUnchanged",previousPin.revision==retainedPin.revision},{"commandsAdded",commandsAdded}};
+   check(g_inputHostPowerAdmissionRevoked.load()&&!sgVirtualWriterAllowedNow()&&revokedAtIssue&&!recreated&&
+    previousPin.valid&&pinValidAtRevocation&&retainedPin.valid&&previousPin.revision==retainedPin.revision&&!commandsAdded,
+    "actual power request consumer revokes publication during endpoint query");
   }else if(kind=="persona"){
    const auto current=json::parse(ymSettingsReadRaw(YM_SETTINGS_FILE));const auto next=targetDocument("elite",current["input"]["revision"].get<int>()+1);fullPipeWaitForPlayerLock(current,next);
    committed=writeTarget(current,next);check(committed.value("ok",false),"actual settings switch to another persona commits after original verification final or hard cap");inputCaptureRefreshRealStickSettings(true);
@@ -603,11 +869,16 @@ static void fullPipePsCancelDuringProbe(const std::string& kind){
  check(fullPipeSpawnCount==spawns,"late PS query cannot spawn another Host after cancellation");
  cases.back()["psWakeCancellation"]={{"kind",kind},{"requestIdBefore",requestBefore},{"requestIdAfter",g_virtualStartProtection.view(startProtectionClock).requestId},{"publicationRevisionBefore",publicationRevisionBefore},{"requestedMatchesBound",g_inputHostRequestedPersonaMatchesBound.load()},{"requestedPersonaAfter",inputHostConfiguredPersona()},{"boundPersonaAfter",inputHostBoundPersonaValue()},{"intentRevisionAfter",g_inputHostVirtualIntentRevision.load()},{"unboundFrameAfterOff",unboundFrameAfterOff},{"unboundCommandsAdded",unboundCommandsAdded},{"newerRequestPreserved",newerRequestPreserved},{"newerRequestCompleted",newerRequestCompleted},{"normalFrameResult",frameAfterCancellation},{"frameCommandsAdded",frameCommandsAdded},{"actualSettingsOffDuringQuery",kind=="off"&&committed.value("ok",false)},{"callbackExecuted",callback},{"directRecreateReturned",directRecreate},{"generation",generation},{"probeCalls",fixturePsOpenCalls-opens},{"recreateCommandsAdded",fullPipeRecreateCommands()-before},{"processesAdded",fullPipeSpawnCount-spawns},{"effectiveTargetEnabled",g_realStickTest.virtualTargetEnabled},{"rearmRequested",g_psWakeRearmRequested.load()},{"markedRebuilt",g_psWakeRebuiltGeneration.load()==generation},{"afterWorker",state()}};
  if(kind=="power"){
+  const auto started=GetTickCount64();
+  const auto trace=[&](const char* stage){std::cerr<<"FIXTURE_PS_POWER_CONTINUATION "<<stage<<" elapsedMs="<<(GetTickCount64()-started)<<'\n';};
   const auto suspend=g_sharedPowerSuspendSerial.load();
   const auto oldArm=g_psWakeRearmArmTick.load();
   g_powerLifecycle=PowerLifecycle::Ready;g_inputReady=true;
-  inputHostRequestPowerRearm(generation,"offline-ready-after-ps-query");fullPipeDeliverSharedPowerReady();
-  inputHostConsumePowerRequests();fullPipeDrainQueuedLifecycle();fullPipeAssertSharedRearmClaim(generation);
+  trace("before-ready-request");inputHostRequestPowerRearm(generation,"offline-ready-after-ps-query");
+  trace("before-ready-delivery");fullPipeDeliverSharedPowerReady();
+  trace("before-power-request-consume");inputHostConsumePowerRequests();
+  trace("before-lifecycle-drain");fullPipeDrainQueuedLifecycle();
+  trace("after-lifecycle-drain");fullPipeAssertSharedRearmClaim(generation);
   inputHostRequestPsWakeRearm(generation,"offline-late-kept-completion",suspend-1);
   check(!g_psWakeRearmRequested.load()&&g_psWakeRearmArmTick.load()==oldArm,
     "old kept-target completion cannot arm PS recovery under a newer public suspend");
@@ -622,13 +893,14 @@ static void fullPipePsCancelDuringProbe(const std::string& kind){
    const auto tick=GetTickCount64();const auto notice=g_sleepPowerDispatch.window(PBT_APMRESUMEAUTOMATIC,tick);
    delivered=static_cast<bool>(notice);g_sleepPowerDispatch.complete(notice,tick);
   };
-  fullPipePsWakeStep();
+  trace("before-interrupted-probe");fullPipePsWakeStep();trace("after-interrupted-probe");
   check(delivered&&g_sharedPowerSuspendSerial.load()==suspend&&g_psWakeRearmRequested.load()&&
     g_psWakeRearmAttempts.load()==0&&g_psWakeRearmArmTick.load()==arm&&fullPipeRecreateCommands()==before,
     "transient public notification discards the PS read but retains the original bounded demand");
   inputHostRequestPsWakeRearm(generation,"offline-duplicate-ps-ready");
-  fixturePsReadConfig({L"HID#VID_054C&PID_0DF2#HIDMAESTRO-OWN"});fullPipePsWakeStep();
-  auto fresh=fullPipeReadNow(1);const auto resumed=fullPipeSubmitSource(fresh,true,false);
+  fixturePsReadConfig({L"HID#VID_054C&PID_0DF2#HIDMAESTRO-OWN"});
+  trace("before-successor-probe");fullPipePsWakeStep();trace("after-successor-probe");
+  auto fresh=fullPipeReadNow(1);const auto resumed=fullPipeSubmitSource(fresh,true,false);trace("after-successor-frame");
   check(!g_psWakeRearmRequested.load()&&g_psWakeRearmArmTick.load()==arm&&fixturePsOpenCalls==resumedOpens+2&&
     fullPipeRecreateCommands()==before&&fullPipeSpawnCount==spawns&&resumed.value("hostSubmission","")=="frame-accepted",
     "same-generation successor takes its own fresh read and resumes frames through the retained Host");
@@ -726,6 +998,7 @@ static void fullPipeVerifiedSourceLineageCase(){
  cases.push_back({{"name","VERIFICATION/current-source-lineage-real-managed-pipe"},{"requestedPersona","steamdeck"},{"controlledFamily","ROG"}});
  const auto oldSpawns=fullPipeSpawnCount;const auto on=targetDocument("steamdeck",0),off=targetDocument("disabled",1);
  check(sgWriteFileAtomic(YM_SETTINGS_FILE,on.dump()),"lineage integration seeds its private ON document");inputCaptureRefreshRealStickSettings(true);
+ fullPipeConfirmInactiveDesktopMouse();
  check(inputHostStart()&&fullPipeSpawnCount==oldSpawns+1,"lineage integration creates one real owned managed Host");
  const auto publish=[](){auto sample=fullPipeReadNow(1);std::lock_guard<std::mutex> lock(g_inputCaptureGamepadSnapshotMx);
   const auto old=inputHostRecoveryHealthSource(&g_inputCaptureGamepadSnapshot,true);sample.readContinuityGeneration=ymcc::input::recoveryHealth::nextContinuity(old,inputHostRecoveryHealthSource(&sample,true),GetTickCount64());g_inputCaptureGamepadSnapshot=sample;return sample;};
@@ -788,6 +1061,7 @@ static void fullPipeInitialBudgetCase(const std::string& family,bool expires,boo
 
  fixturePipeBudgetEnabled=fixturePipeBudgetActive=true;fixturePipeBudgetAdvanced=false;fixturePipeBudgetStages.clear();fixturePipeBudgetDeadline=deadline;fixturePipeBudgetCommand="initial-start";fixturePipeBudgetCurrentCommand="HELLO";
  fixturePipeBudgetAdvancePhase=longPrepare?"PREPARE_TARGET:read":"HELLO:read";fixturePipeBudgetAdvanceMs=longPrepare?19170:expires?fullPipeUserMaxMs+1:fullPipeUserMaxMs-1000;
+ fullPipeConfirmInactiveDesktopMouse();
  const bool started=inputHostStart();fixturePipeBudgetEnabled=false;
  const auto stages=fixturePipeBudgetStages;bool bounded=true,attached=true;unsigned prepareWrites=0;
  for(const auto& stage:stages){bounded=bounded&&stage.value("timeoutMs",0u)<=stage.value("remainingMs",0ULL);attached=attached&&stage.value("activeExecutionDeadline",0ULL)==deadline;prepareWrites+=stage.value("command","")=="PREPARE_TARGET"&&stage.value("stage","")=="write";}
@@ -796,19 +1070,29 @@ static void fullPipeInitialBudgetCase(const std::string& family,bool expires,boo
  if(longPrepare){unsigned budget=0;for(const auto& stage:stages)if(stage.value("command","")=="PREPARE_TARGET"&&stage.value("stage","")=="read")budget=stage.value("timeoutMs",0u);check(budget>=19170&&budget<=20000,"actual prepare receipt budget covers observed rejected-create cleanup within original player cap");}
  check(bounded,"normal first Start never gives a later lifecycle stage more than original remaining30s budget");
  if(expires){check(!started&&prepareWrites==0,"HELLO consuming original30s prevents first target PREPARE rather than creating a target after expiry");
+  check(!g_inputHostPrepared&&!g_inputHostNeutralized,"timed-out first Start cannot report a prepared or neutralized target");
   bool falseClaim=false;for(const auto& event:fixtureEvents)if(event.value("event","")=="input-host-stop-request")falseClaim=falseClaim||event["detail"].value("prepareCreationPossible",false);
   check(!g_inputHostPrepareMayHaveReachedHost&&!falseClaim,"unissued PREPARE cannot create a cleanup claim or target ownership");
  }
  else check(started&&prepareWrites==1&&g_inputHostPrepared&&g_inputHostNeutralized,"first Start retains actual Prepare and Neutral success under remaining original budget");
  check(g_virtualStartProtection.view(startProtectionClock).requestId==admission.requestId&&g_virtualStartProtection.view(startProtectionClock).fallbackAttempts==0,"normal Start budget attaches without creating another player or fallback round");
  cases.back()["initialPipeBudget"]={{"started",started},{"originalDeadline",deadline},{"clockAfter",startProtectionClock},{"stages",stages},{"expires",expires}};
- fullPipeVerificationStep();fullPipeWaitForPlayerLock(on,off);check(writeTarget(on,off).value("ok",false),"initial budget case admits actual player OFF only after original period finishes");inputCaptureRefreshRealStickSettings(true);
+ fullPipeVerificationStep();fullPipeWaitForPlayerLock(on,off);
+ if(expires){
+  unsigned success=0,failure=0;
+  for(const auto& event:fixtureEvents)if(event.value("event","")=="input-host-switch-verification"&&event["detail"].value("stage","")=="final"&&event["detail"].value("requestId",0ULL)==admission.requestId){success+=event["detail"].value("outcome","")=="success";failure+=event["detail"].value("outcome","")=="failure";}
+  check(success==0&&failure==1,"first Start timing out in HELLO publishes one failure and no success for its original ON request");
+  cases.back()["initialPipeBudget"]["finalSuccess"]=success;
+  cases.back()["initialPipeBudget"]["finalFailure"]=failure;
+ }
+ check(writeTarget(on,off).value("ok",false),"initial budget case admits actual player OFF only after original period finishes");inputCaptureRefreshRealStickSettings(true);
  const auto closing=g_virtualStartProtection.view(startProtectionClock);inputHostStop("virtual-target-disabled");fullPipeCheckStopCandidate(closing.requestId,family=="MSI"?"failure":"success");
  const auto child=fullPipeChildOutcome();cases.back()["managedReceipt"]=child;
  if(family=="MSI")fullPipeMsiObserveReleasedPhysicalReturn(child,"initial-budget-normal-OFF-released-MSI-XInput");
  check(child.value("nativeObservedProcessExit",false)&&child.value("finalCleanupOk",false)&&!child.value("hasController",true)&&!child.value("hasContext",true),"first-open budget case observes actual owned child exit and SDK fixture resource disposal");
  fullPipeDrainQueuedLifecycle();fullPipeWaitForPlayerLock(off,targetDocument("dualsense-edge",2));if(family=="MSI")fullPipeCheckUniqueOffFinal(closing.requestId,true);
  check(!g_inputHostProcess&&!g_inputHostReleaseQuarantined&&!g_hidHideVisibilityJournal.active,"first-open deadline retains normal owned cleanup without hidden debt");
+ if(expires)check(!g_inputHostPrepared&&!g_inputHostNeutralized&&!g_inputHostPrepareMayHaveReachedHost,"OFF after timed-out first Start leaves no prepared, neutralized or possible target state");
  cases.back()["nativeEvents"]=fixtureEvents;fixtureFullPipe=false;
 }
 // Actual queue admission/dispatch on an unregistered PC; only external clocks,
@@ -847,6 +1131,7 @@ static void fullPipeQueuedInitialAuthorityCase(const char* reason,bool replaceRe
  check(fullPipeProtectionState()==beforeStale&&g_virtualStartProtection.view(startProtectionClock).fallbackAttempts==0&&g_inputHostRecoveryEpisodeAttempts.load()==0,"stale dispatch neither settles nor renews current request and never spends fallback");
  cases.back()["staleDispatchProof"]={{"originalRequest",original.requestId},{"originalDeadline",originalDeadline},{"originalPower",originalPower},{"currentRequest",currentRequest.requestId},{"currentDeadline",currentDeadline},{"currentPower",currentPowerGeneration()},{"unexpectedHostCreated",staleCreated},{"protectionBefore",beforeStale},{"protectionAfter",fullPipeProtectionState()}};
  check(inputHostQueueLifecycleWork(reason)&&queueDepth()==1,"fresh work enters the same actual queue with current request and power authority");
+ fullPipeConfirmInactiveDesktopMouse();
  startProtectionClock+=17;fixturePowerClockOffset+=17;fullPipeDrainQueuedLifecycle();
  check(fullPipeSpawnCount==spawns+1&&g_inputHostProcess&&g_inputHostPrepared&&g_inputHostNeutralized&&g_inputHostBoundPersona==(replaceRequest?"steamdeck":"dualsense-edge"),"fresh admitted work alone creates the intended real managed Host and prepared target");
  const auto afterFresh=g_virtualStartProtection.view(startProtectionClock);
@@ -876,6 +1161,7 @@ static void fullPipePsProtectedCycleCase(const std::string& variant="central",co
  cases.push_back({{"name",variant.rfind("pipe-budget-",0)==0?"PIPE-BUDGET/"+family+"/"+variant+"-real-managed-pipe":variant=="central"?"PS-WAKE/central-protection-same-power-real-managed-pipe":variant.rfind("receipt-",0)==0?"RECEIPT/"+variant+"-real-managed-pipe":variant.rfind("wake-",0)==0?"WAKE/"+family+"/"+variant+"-real-managed-pipe":"PS-WAKE/protected-boundary/"+variant},{"requestedPersona","dualsense-edge"},{"controlledFamily",family}});
  const auto oldSpawns=fullPipeSpawnCount;const auto on=targetDocument("dualsense-edge",0),off=targetDocument("disabled",1);
  check(sgWriteFileAtomic(YM_SETTINGS_FILE,on.dump()),"protected PS cycle seeds its private ON document");inputCaptureRefreshRealStickSettings(true);
+ fullPipeConfirmInactiveDesktopMouse();
  const bool started=inputHostStart();check(started&&fullPipeSpawnCount==oldSpawns+1,"protected PS cycle executes actual Start with one real managed child");
  if(!started){cases.back()["afterStart"]=state();fixtureFullPipe=false;return;}
  const auto process=g_inputHostProcess;const auto pid=GetProcessId(process);const auto epoch=g_inputHostEpoch;const auto run=g_inputHostRunId;const auto host=g_inputHostHostInstanceId;
@@ -915,9 +1201,28 @@ static void fullPipePsProtectedCycleCase(const std::string& variant="central",co
   // has disposed its target. Do not clear quarantine or mark return proven.
   // PS return stays unknown independently of the XInput source lock.
   fixturePsReturnManualTopology=true;fixturePsReadConfig({},ERROR_ACCESS_DENIED);
+#ifdef YMCC_FIXTURE_PUBLIC_PC_WAKE
+  const bool publicPcWake=family=="PC"&&variant=="wake-dead-host-public-ready";
+  if(publicPcWake){
+   // An incomplete interface scan does not make the separate exact root query unknown.
+   const auto oldTarget=g_psEndpointOwnership.snapshot();
+   if(!oldTarget.valid||oldTarget.rootInstanceId.empty())throw std::logic_error("public PC wake requires the accepted old root");
+   fixturePsDetachedRoot=U2W(oldTarget.rootInstanceId);
+   fixturePsDetachedRootResult=CR_ACCESS_DENIED;
+  }
+#endif
   g_xinputPhysicalSourceLocked=false;g_xinputPhysicalSourceMask=0;g_xinputConnectedMask=0;
-  const auto wakeGeneration=generation+1;g_powerGeneration=wakeGeneration;inputHostRequestWakeRescan(wakeGeneration);
+  const auto wakeGeneration=generation+1;g_powerGeneration=wakeGeneration;
+#ifdef YMCC_FIXTURE_PUBLIC_PC_WAKE
+  if(publicPcWake)cases.back()["jointPcPower"]=fixtureDispatchPublicPcWake(wakeGeneration);else
+#endif
+  inputHostRequestWakeRescan(wakeGeneration);
   fixturePowerClockOffset+=kWakeHandshakeWaitMs+1;startProtectionClock+=kWakeHandshakeWaitMs+1;
+#ifdef YMCC_FIXTURE_PUBLIC_PC_WAKE
+  const auto originalPublicWake=publicPcWake?ymcc::inputHost::wakeExecutionRuntime::episode:
+   ymcc::inputHost::wakeExecutionRuntime::Work{};
+  if(publicPcWake){g_xinputPhysicalSourceLocked=true;g_xinputPhysicalSourceMask=1;g_xinputConnectedMask=1;}
+#endif
   inputHostConsumeWakeRescan();
   check(g_inputHostLifecycleWorkRequested.load(),"actual wake consumer queues repair of the truly exited Host");
   if(paused){g_powerLifecycle=PowerLifecycle::Suspended;g_inputReady=false;g_inputHostPowerAdmissionRevoked=true;}
@@ -929,7 +1234,58 @@ static void fullPipePsProtectedCycleCase(const std::string& variant="central",co
    inputHostConsumeWakeRescan();{FullPipeWakeIoScope io;fullPipeDrainQueuedLifecycle();}
   }
   fullPipeQuarantineProbe();
+#ifdef YMCC_FIXTURE_PUBLIC_PC_WAKE
+  if(publicPcWake){
+   namespace wake=ymcc::inputHost::wakeExecutionRuntime;
+   const auto& original=originalPublicWake;
+   const auto before=fullPipeSpawnCount;
+   {FullPipeWakeIoScope io;inputHostRecoveryMaintenanceTick();fullPipeDrainQueuedLifecycle();}
+   const auto now=GetTickCount64(),due=g_wakeHotReplaceRetryAfterTick.load();
+   const auto advance=due>now?due-now:0;
+   const bool bounded=original.serial&&original.generation==wakeGeneration&&original.armedAt&&now>=original.armedAt&&
+    now-original.armedAt<original.maxAgeMs&&advance<original.maxAgeMs-(now-original.armedAt)&&
+    (!original.protectedPlayer||(startProtectionClock<original.playerDeadline&&advance<original.playerDeadline-startProtectionClock));
+   check(bounded,"public PC unknown topology maintenance remains inside original deadlines");
+   if(bounded){
+    fixturePowerClockOffset+=advance;startProtectionClock+=advance;
+    {FullPipeWakeIoScope io;inputHostConsumeWakeRescan();fullPipeDrainQueuedLifecycle();}
+    fullPipeQuarantineProbe();
+   }
+   const auto& retained=wake::returnWait.work;
+   const bool keptOriginal=fullPipeSpawnCount==before&&wake::returnWait.pending&&retained.serial==original.serial&&
+    retained.requestId==original.requestId&&retained.epoch==epoch&&wake::returnWait.host==epoch&&
+    wake::returnWait.run==run&&retained.generation==original.generation&&
+    retained.armedAt==original.armedAt&&retained.maxAgeMs==original.maxAgeMs&&retained.playerDeadline==original.playerDeadline;
+   check(keptOriginal,"public PC unknown topology preserves the original return request and wake deadline");
+   if(!keptOriginal){
+    const auto describe=[](const wake::Work& work){return json{{"serial",work.serial},{"requestId",work.requestId},
+     {"epoch",work.epoch},{"generation",work.generation},{"armedAt",work.armedAt},{"maxAgeMs",work.maxAgeMs},
+     {"playerDeadline",work.playerDeadline}};};
+    cases.back()["publicOriginalWakeRejection"]={{"original",describe(original)},{"retained",describe(retained)},
+     {"expectedHost",epoch},{"expectedRun",run},{"observedHost",wake::returnWait.host},{"observedRun",wake::returnWait.run},
+     {"returnWaitPending",wake::returnWait.pending},{"spawnsBefore",before},{"spawnsAfter",fullPipeSpawnCount},
+     {"insideOriginalDeadlines",bounded}};
+   }
+  }
+#endif
   check(g_inputHostReleaseQuarantined&&g_inputHostStartBlocked&&fullPipeSpawnCount==oldSpawns+1&&ymcc::inputHost::wakeExecutionRuntime::returnWait.pending,"actual unknown endpoint topology keeps old return debt and forbids replacement Host");
+  // Keep the original predicate and ordinal. Expose its operands only on failure.
+  if(!(g_inputHostReleaseQuarantined&&g_inputHostStartBlocked&&fullPipeSpawnCount==oldSpawns+1&&ymcc::inputHost::wakeExecutionRuntime::returnWait.pending)){
+   cases.back()["unknownTopologyRejection"]={{"quarantined",g_inputHostReleaseQuarantined},{"startBlocked",g_inputHostStartBlocked},
+    {"observedSpawns",fullPipeSpawnCount},{"allowedSpawns",oldSpawns+1},
+    {"returnWaitPending",ymcc::inputHost::wakeExecutionRuntime::returnWait.pending},{"retiredEpoch",epoch},{"retiredRunId",run}};
+   auto transactions=json::array();
+   {
+    std::lock_guard<InputHostMutex> lock(g_inputHostMx);
+    const auto& state=ymcc::inputHost::targetReturnRuntime::state;
+    if(state.session&&state.session->record()){
+     for(const auto& duty:state.session->record()->obligations){
+      if(duty.origin.runId==run&&duty.origin.epoch==epoch)transactions.push_back(duty.origin.transactionId);
+     }
+    }
+   }
+   cases.back()["unknownTopologyRejection"]["retiredReturnTransactionIds"]=std::move(transactions);
+  }
   const bool returnNewPlayer=variant=="wake-dead-host-new-player",returnNewPower=variant=="wake-dead-host-new-power",returnExpired=variant=="wake-dead-host-expired",startBudget=variant=="wake-dead-host-start-budget";
   if(returnNewPlayer||returnNewPower||returnExpired||startBudget){
    namespace wake=ymcc::inputHost::wakeExecutionRuntime;
@@ -1033,6 +1389,16 @@ static void fullPipePsProtectedCycleCase(const std::string& variant="central",co
   if(fullPipeSpawnCount==oldSpawns+2){const auto child=fullPipeChildOutcome();cases.back()["managedReceipt"]=child;if(family=="MSI")fullPipeMsiObserveReleasedPhysicalReturn(child,"normal-PS-OFF-released-MSI-XInput");check(child.value("nativeObservedProcessExit",false)&&child.value("finalCleanupOk",false),"replacement Host also exits naturally with actual owned cleanup");}
   fullPipeDrainQueuedLifecycle();fullPipeWaitForPlayerLock(off,targetDocument("dualsense-edge",2));if(family=="MSI")fullPipeCheckUniqueOffFinal(closing.requestId,true);
   check(!g_inputHostProcess&&!g_inputHostReleaseQuarantined&&!g_hidHideVisibilityJournal.active,"dead-Host wake case ends without target visibility or process ownership debt");
+#ifdef YMCC_FIXTURE_PUBLIC_PC_WAKE
+  if(publicPcWake){
+   const bool endNoOwner=fullPipeChildObservers.empty()&&!g_inputHostProcess&&!g_inputHostPrepared&&
+    !g_inputHostReleaseQuarantined&&!ymcc::inputHost::wakeExecutionRuntime::returnWait.pending&&
+    !g_inputHostPowerRearmRequested.load()&&g_inputHostLifecycleWorkQueue.empty()&&!g_wakeRescanRequested.load();
+   check(endNoOwner,"public PC OFF retires both child observers and leaves no wake or rearm debt");
+   auto& power=cases.back()["jointPcPower"];
+   power["confirmedOldReturn"]=exactReturn;power["confirmedNewCompletion"]=exactCompletion;power["endNoOwner"]=endNoOwner;
+  }
+#endif
   if(probeAfterReturn){
    const auto closed=[](){return !g_realStickTest.virtualTargetEnabled&&inputHostConfiguredPersona()=="disabled"&&
     !g_inputHostProcess&&!g_inputHostPrepared&&!g_inputHostReleaseQuarantined&&!g_hidHideVisibilityJournal.active&&
@@ -1098,10 +1464,15 @@ static void fullPipePsProtectedCycleCase(const std::string& variant="central",co
   check(g_virtualStartProtection.view(startProtectionClock).requestId==candidate.requestId&&g_virtualStartProtection.view(startProtectionClock).fallbackAttempts==0,"pipe stage budget neither renews player identity nor charges fallback");
   cases.back()["pipeBudget"]={{"variant",variant},{"family",family},{"originalDeadline",originalDeadline},{"clockAfter",startProtectionClock},{"stages",stages},{"ok",ok},{"knownNegative",knownNegative}};
   fullPipeVerificationStep();fullPipeWaitForPlayerLock(on,off);check(writeTarget(on,off).value("ok",false),"pipe budget case exits through actual admitted player OFF");inputCaptureRefreshRealStickSettings(true);
-  const auto closing=g_virtualStartProtection.view(startProtectionClock);inputHostStop("virtual-target-disabled");fullPipeCheckStopCandidate(closing.requestId,family=="MSI"?"failure":"success");
+  const bool deferredPsReturn=family=="PC"&&expires;
+  const auto closing=g_virtualStartProtection.view(startProtectionClock);inputHostStop("virtual-target-disabled");
+  if(deferredPsReturn)fullPipeCheckDeferredPsStopCandidate(closing.requestId);
+  else fullPipeCheckStopCandidate(closing.requestId,family=="MSI"?"failure":"success");
   const auto child=fullPipeChildOutcome();cases.back()["managedReceipt"]=child;if(family=="MSI")fullPipeMsiObserveReleasedPhysicalReturn(child,"normal-PS-OFF-released-MSI-XInput");
   check(child.value("nativeObservedProcessExit",false)&&child.value("finalCleanupOk",false)&&!child.value("hasController",true)&&!child.value("hasContext",true),"pipe budget case observes real owned child exit and actual resource disposal");
+  if(deferredPsReturn)fullPipeQuarantineProbe();
   fullPipeDrainQueuedLifecycle();fullPipeWaitForPlayerLock(off,targetDocument("dualsense-edge",2));if(family=="MSI")fullPipeCheckUniqueOffFinal(closing.requestId,true);
+  if(deferredPsReturn)check(!g_psEndpointOwnership.retirementRequired()&&g_virtualStartProtection.view(startProtectionClock).phase=="success","expired pipe returns the exact PS duty before the original OFF verification succeeds");
   check(!g_inputHostProcess&&!g_inputHostReleaseQuarantined&&!g_hidHideVisibilityJournal.active,"pipe budget case retains normal owned cleanup and no visibility debt");
   cases.back()["nativeEvents"]=fixtureEvents;fixtureFullPipe=false;return;
  }
@@ -1286,7 +1657,8 @@ static void fullPipePsProtectedCycleCase(const std::string& variant="central",co
   }
   fullPipeWaitForPlayerLock(on,off);check(writeTarget(on,off).value("ok",false),"receipt recovery case exits through real admitted OFF");inputCaptureRefreshRealStickSettings(true);
   const auto closing=g_virtualStartProtection.view(startProtectionClock);inputHostStop("virtual-target-disabled");
-  fullPipeCheckStopCandidate(closing.requestId,"success");
+  if(trusted)fullPipeCheckStopCandidate(closing.requestId,"success");
+  else fullPipeCheckDeferredPsStopCandidate(closing.requestId);
   if(!oldObserved){cases.back()["retiredManagedReceipt"]=fullPipeChildOutcome(oldObserver,oldReceiptPath);oldObserved=true;}
   if(!fullPipeChildObservers.empty())cases.back()["managedReceipt"]=fullPipeChildOutcome();else cases.back()["managedReceipt"]=cases.back()["retiredManagedReceipt"];
   fullPipeQuarantineProbe();fullPipeDrainQueuedLifecycle();fullPipeRogObserveReturnedSource(closing.requestId);fullPipeWaitForPlayerLock(off,targetDocument("dualsense-edge",2));
@@ -1397,6 +1769,7 @@ static void fullPipeBeginReadonlyPsOwner(const char* fault="none",bool expectOwn
  g_msiSteamDeckReleaseDebt.clear();g_msiSdOwnedPnpSnapshotForTest={};g_inputShortcutRuntime.clear();g_externalPriorityVirtualSuspended=false;g_inputCaptureStop=false;reg_fs();
  const auto on=targetDocument("dualsense-edge",0);
  check(sgWriteFileAtomic(YM_SETTINGS_FILE,on.dump()),"PS readonly setup writes its own private ON document");inputCaptureRefreshRealStickSettings(true);
+ fullPipeConfirmInactiveDesktopMouse();
  const auto oldSpawns=fullPipeSpawnCount;
  const bool started=inputHostStart();
  check(started&&g_inputHostProcess&&fullPipeSpawnCount==oldSpawns+1,"PS readonly setup executes one actual private Host HELLO and PREPARE");
@@ -1550,7 +1923,11 @@ static void fullPipeCases(bool deferUnprovenMsiOff=false){
   // Independent-case initialization, never used as recovery completion evidence.
   g_msiSteamDeckReleaseDebt.clear();g_msiSdOwnedPnpSnapshotForTest={};g_inputShortcutRuntime.clear();g_externalPriorityVirtualSuspended=false;g_inputCaptureStop=false;reg_fs();
   const auto on=targetDocument(persona,0);auto off=targetDocument("disabled",1);check(sgWriteFileAtomic(YM_SETTINGS_FILE,on.dump()),"private ON document exists for real settings consumer");inputCaptureRefreshRealStickSettings(true);
-  const bool started=inputHostStart();cases.back()["afterStart"]=state();check(started,"actual inputHostStart creates owned process and completes real HELLO PREPARE NEUTRAL");
+  fullPipeTracePhase("start-enter",oldSpawns+1);
+  fullPipeConfirmInactiveDesktopMouse();
+  const bool started=inputHostStart();
+  fullPipeTracePhase(started?"start-return":"start-failed",fullPipeSpawnCount);
+  cases.back()["afterStart"]=state();check(started,"actual inputHostStart creates owned process and completes real HELLO PREPARE NEUTRAL");
   check(fullPipeSpawnCount==oldSpawns+1&&g_inputHostProcess&&GetProcessId(g_inputHostProcess)!=GetCurrentProcessId(),"real process factory is consumed exactly once by actual startup");
   if(started){ULONG client=0;check(GetNamedPipeClientProcessId(g_inputHostServerPipe,&client)&&client==GetProcessId(g_inputHostProcess),"production server is connected to this owned managed child");check(!g_inputHostHostInstanceId.empty()&&g_inputHostPrepared&&g_inputHostNeutralized,"real managed receipt establishes bound Host and admitted target");}
   if(started){if(fault=="none"&&!edge)fullPipeDuplicateStartBurst("pending-before-first-frame");fullPipeCurrentFrameCases(family);if(fault=="none"&&!edge){fullPipeDuplicateStartBurst("current-frame-success-candidate");fullPipePowerCycles(family);}if(edge){if(fault=="ps-late-ownership-read")fullPipeLateOwnershipCaptureCase();if(cancelProbe)fullPipePsCancelDuringProbe(fault.substr(0,fault.find("-during-ps-probe")));else fullPipePsWakeConsumerCases();}if(rotate||foreign||unbound)fullPipeRecreateOwnedCase(foreign,unbound);}
@@ -1569,12 +1946,24 @@ static void fullPipeCases(bool deferUnprovenMsiOff=false){
   startProtectionClock+=(family==2||fault=="context-dispose-once")?27000:1000;
   if(!alreadyOff)check(g_virtualStartProtection.view(startProtectionClock).phase=="pending","waiting for actual stop cannot start the closing settle interval");
   else check(g_virtualStartProtection.view(startProtectionClock).requestId==closing.requestId&&g_virtualStartProtection.view(startProtectionClock).phase==closing.phase&&g_virtualStartProtection.view(startProtectionClock).remainingMs==closing.remainingMs-1000&&g_virtualStartProtection.view(startProtectionClock).verificationRemainingMs==closing.verificationRemainingMs-1000,"queued-stop verification and original admission budgets continue while duplicate cleanup waits");
-  const auto beforeStopProtection=fullPipeProtectionState();inputHostStop("virtual-target-disabled");
+  const auto beforeStopProtection=fullPipeProtectionState();
+  const auto stopTraced=[&]{
+   fullPipeTracePhase("stop-enter",fullPipeSpawnCount);
+   inputHostStop("virtual-target-disabled");
+   fullPipeTracePhase("stop-return",fullPipeSpawnCount);
+  };
+  const auto observeTraced=[&]{
+   fullPipeTracePhase("observe-enter",fullPipeSpawnCount);
+   auto receipt=fullPipeChildOutcome();
+   fullPipeTracePhase("observe-return",fullPipeSpawnCount);
+   return receipt;
+  };
+  stopTraced();
   // MODE1 is only a write receipt: MSI still owes physical return at Stop. The
   // explicit normal observation below can promote only the final verification.
   if(!alreadyOff)fullPipeCheckStopCandidate(closing.requestId,(fault=="controller-dispose-once"||fault=="context-dispose-once"||foreign||unbound||family==0)?"failure":"success");
   else check(fullPipeProtectionState()==beforeStopProtection,"duplicate actual stop cannot renew an OFF candidate or its ten-second verification");
-  cases.back()["afterStop"]=state();const auto child=fullPipeChildOutcome();cases.back()["managedReceipt"]=child;
+  cases.back()["afterStop"]=state();const auto child=observeTraced();cases.back()["managedReceipt"]=child;
   // No physical-return observation is supplied to dispose/identity failures.
   if(family==0&&(fault=="none"||rotate))fullPipeMsiObserveReleasedPhysicalReturn(child,"normal-MSI-pipe-OFF-released-physical-XInput");
   cases.back()["nativeEvents"]=fixtureEvents;
@@ -1606,8 +1995,12 @@ static void fullPipeCases(bool deferUnprovenMsiOff=false){
    g_wakeHoldPhysicalUnhide=false;g_startEntrySeam.hidHideRestoreResult=false;fullPipeQuarantineProbe();probes.push_back({{"phase","physical-restore-failed"},{"state",state()}});check(g_inputHostReleaseQuarantined&&g_inputHostPrepared&&fullPipeRestoreCount()==restores+1,"failed physical restore retains quarantined session for later retry");
    g_startEntrySeam.hidHideRestoreResult=true;fullPipeQuarantineProbe();probes.push_back({{"phase","verified-restore"},{"state",state()}});check(!g_inputHostReleaseQuarantined&&!g_inputHostPrepared&&!g_inputHostNeutralized&&g_inputHostRunId.empty()&&!g_msiSteamDeckReleaseDebt.required(),"actual lifecycle owner clears dead tuple and owned removal debt only after verified restore");check(fullPipeSpawnCount==count&&!g_realStickTest.virtualTargetEnabled,"quarantine reconciliation while OFF creates no replacement Host");cases.back()["recoveryProbes"]=probes;
    const auto newer=targetDocument("steamdeck",4);fullPipeWaitForPlayerLock(heldOff,newer);check(writeTarget(heldOff,newer).value("ok",false),"fresh explicit ON is admitted only after actual verification final or the original hard cap");inputCaptureRefreshRealStickSettings(true);check(g_realStickTest.virtualTargetEnabled,"real consumer restores newly requested effective target");fullPipeFault="none";
-   check(inputHostStart()&&fullPipeSpawnCount==count+1,"fresh explicit ON after verified return creates exactly one new owned managed Host");cases.back()["afterExplicitRestart"]=state();
-   const auto finalOff=targetDocument("disabled",5);fullPipeWaitForPlayerLock(newer,finalOff);check(writeTarget(newer,finalOff).value("ok",false),"second real OFF waits for the replacement startup lock");inputCaptureRefreshRealStickSettings(true);const auto finalClosing=g_virtualStartProtection.view(startProtectionClock);check(finalClosing.phase=="pending"&&finalClosing.persona=="disabled","replacement OFF waits for actual stop result");inputHostStop("virtual-target-disabled");fullPipeCheckStopCandidate(finalClosing.requestId,family==0?"failure":"success");const auto restarted=fullPipeChildOutcome();cases.back()["restartManagedReceipt"]=restarted;if(family==0)fullPipeMsiObserveReleasedPhysicalReturn(restarted,"explicit-new-ON-clean-OFF-released-MSI-XInput");check(restarted.value("nativeObservedExitCode",999)==0&&restarted.value("finalCleanupOk",false)&&!g_inputHostReleaseQuarantined&&!g_inputHostPrepared,"replacement Host follows full clean stop through actual pipe and child exit");
+   fullPipeTracePhase("restart-enter",count+1);
+   fullPipeConfirmInactiveDesktopMouse();
+   const bool restartedHost=inputHostStart();
+   fullPipeTracePhase(restartedHost?"restart-return":"restart-failed",fullPipeSpawnCount);
+   check(restartedHost&&fullPipeSpawnCount==count+1,"fresh explicit ON after verified return creates exactly one new owned managed Host");cases.back()["afterExplicitRestart"]=state();
+   const auto finalOff=targetDocument("disabled",5);fullPipeWaitForPlayerLock(newer,finalOff);check(writeTarget(newer,finalOff).value("ok",false),"second real OFF waits for the replacement startup lock");inputCaptureRefreshRealStickSettings(true);const auto finalClosing=g_virtualStartProtection.view(startProtectionClock);check(finalClosing.phase=="pending"&&finalClosing.persona=="disabled","replacement OFF waits for actual stop result");stopTraced();fullPipeCheckStopCandidate(finalClosing.requestId,family==0?"failure":"success");const auto restarted=observeTraced();cases.back()["restartManagedReceipt"]=restarted;if(family==0)fullPipeMsiObserveReleasedPhysicalReturn(restarted,"explicit-new-ON-clean-OFF-released-MSI-XInput");check(restarted.value("nativeObservedExitCode",999)==0&&restarted.value("finalCleanupOk",false)&&!g_inputHostReleaseQuarantined&&!g_inputHostPrepared,"replacement Host follows full clean stop through actual pipe and child exit");
    // settings refresh also queued this OFF duty. Its real owner must consume
    // it before verification can finish; the physical debt was qualified above.
    fullPipeDrainQueuedLifecycle();
@@ -1719,6 +2112,7 @@ static void fullPipeInputApplicationCases(){
   if(fullPipeSpawnCount==originalSpawns){
    fixtureXinputSourceLive=true;
    cases.back()["sourceDiscovery"]=fullPipeReadPhysicalSourceForElite();
+   fullPipeConfirmInactiveDesktopMouse();
    check(inputHostStart(),"current input configuration starts actual managed private Host");
   }
   check(fullPipeSpawnCount==originalSpawns+1,matrix?"independent startup target owns one actual managed Host":"four mode changes reuse the same live managed Host");
@@ -1804,6 +2198,7 @@ static void fullPipeWakeKeptSelectedCases(){
   g_msiSteamDeckReleaseDebt.clear();g_msiSdOwnedPnpSnapshotForTest={};g_inputShortcutRuntime.clear();g_externalPriorityVirtualSuspended=false;g_inputCaptureStop=false;reg_fs();
   cases.push_back({{"name",std::string(wakeKeptVisibilityFamilies[family])+"/wake-kept-visibility/"+variant},{"variant",variant},{"controlledFamily",wakeKeptVisibilityFamilies[family]}});
   const auto on=targetDocument("steamdeck",0);check(sgWriteFileAtomic(YM_SETTINGS_FILE,on.dump()),"private original ON document exists");inputCaptureRefreshRealStickSettings(true);
+  fullPipeConfirmInactiveDesktopMouse();
   const bool started=inputHostStart();check(started,"selected wake case starts one actual managed Host");
   if(!started)throw std::runtime_error("selected-wake-host-start-failed");fullPipeCurrentFrameCases(family);
   const auto off=targetDocument("disabled",1);fullPipeWaitForPlayerLock(on,off);
@@ -1935,6 +2330,7 @@ static void fullPipeWakeKeptSourceSelectedCases(const std::string& only={}){
   cases.push_back({{"name",std::string(parameter.family)+"/wake-kept-source/"+variant},{"variant",variant},{"controlledCanonicalReadInput",true},{"sourceQuerySettingsIpcExecuted",false}});
   const auto on=targetDocument("steamdeck",0);check(sgWriteFileAtomic(YM_SETTINGS_FILE,on.dump()),"source-wake private original ON exists");inputCaptureRefreshRealStickSettings(true);
   lateStage("start");
+  fullPipeConfirmInactiveDesktopMouse();
   if(!inputHostStart())throw std::runtime_error("source-wake-host-start-failed");
   fullPipeDrainQueuedLifecycle();if(!sourceFree)fullPipeCurrentFrameCases(family);
   else check(!g_inputHostFreshNeutralAdmitted&&!g_xinputPhysicalSourceLocked&&!g_hidHideVisibilityJournal.active&&!g_msiDinputRouteDinputArmed.load(),

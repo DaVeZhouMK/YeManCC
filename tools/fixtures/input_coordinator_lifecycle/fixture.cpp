@@ -244,6 +244,7 @@ static void fixtureColdBeforeCreate();
 static bool fixtureRuntimeRecoveryOsEnabled=false;
 static ULONGLONG fixtureClassifiedReturnReleasedEpoch=0;
 static bool fixtureRuntimeRecoveryFaultEnabled=false,fixtureRuntimeRecoveryFaultConsumed=false;
+static bool fixtureRuntimeRecoveryReadFaultOnly=false;
 static bool fixtureRuntimeRecoveryFirstHelloOnly=false;
 static HANDLE fixtureRuntimeRecoveryOldHost=nullptr;
 static std::optional<ymcc::targetReturn::ProcessIdentity> fixtureRuntimeRecoveryOldOwner;
@@ -404,6 +405,10 @@ static LSTATUS WINAPI fixtureHidHideRegGetValue(HKEY root,LPCWSTR key,LPCWSTR va
 #define RegGetValueW fixtureHidHideRegGetValue
 #include "hidhide_installed_version.h"
 #undef RegGetValueW
+#endif
+#ifdef YMCC_FIXTURE_PUBLIC_PC_WAKE
+static bool fixturePcRegisterRawInput(bool retry);
+static void fixturePcObserveResumed(const nlohmann::json& event);
 #endif
 #include "main.inert.cpp"
 
@@ -1279,6 +1284,7 @@ static void fixtureResetSwitchAudit(){
 }
 static void seed(){
  fixtureRuntimeRecoveryOsEnabled=false;fixtureRuntimeRecoveryFaultEnabled=false;fixtureRuntimeRecoveryFaultConsumed=false;
+ fixtureRuntimeRecoveryReadFaultOnly=false;
  fixtureRuntimeRecoveryOldHost=nullptr;fixtureRuntimeRecoveryOldOwner.reset();fixtureRuntimeRecoveryCensus="unknown";
  fixtureRuntimeRecoveryFaultCalls=fixtureRuntimeRecoveryWriterCalls=fixtureRuntimeRecoveryCensusCalls=0;
  fixtureRuntimeRecoveryOsObservations=nlohmann::json::array();
@@ -1439,6 +1445,8 @@ static void startProtectionCases(){
  const auto refused=g_cmds.at("input.shortcutRuntime.clear")({{"observeProtection",true}});
  check(!refused.value("ok",true)&&refused.value("reason","")=="virtual-start-protection-active"&&refused["startProtection"].value("requestId",0ULL)==refusedTicket&&refused["startProtection"].value("expiresAtUnixMs",0ULL)>0,"refusal retains explicit reason and original active protection");
  check(g_inputShortcutRuntime.active(),"refused observed clear never changes runtime overlay");g_inputShortcutRuntime.clear();
+ // This independent start must not inherit the settings cases' mouse takeover.
+ g_desktopMouseTakeover.setOwned(false);
  cases.push_back({{"name","actual-partial-start-failure-settles-protection"}});seed();const auto ticket=g_virtualStartProtection.admit("steamdeck",startProtectionClock);g_startEntrySeam.pipeThrowCommand="HELLO";bool threw=false;try{(void)inputHostStart();}catch(...){threw=true;}check(threw,"real partial start exception executed");check(g_virtualStartProtection.view(startProtectionClock).phase=="verifying"&&g_virtualStartProtection.view(startProtectionClock).candidateOutcome=="failure","real partial start exception creates failure candidate for required verification");startProtectionClock+=9999;check(g_virtualStartProtection.view(startProtectionClock).locked,"real failure remains locked for9999");++startProtectionClock;{std::lock_guard<InputHostMutex> lock(g_inputHostMx);inputHostSwitchVerificationMaintenanceLocked();}check(!g_virtualStartProtection.view(startProtectionClock).locked,"real failure unlocks only after actual verification at10000");cases.back()["cleanup"]=cleanup();
 }
 
@@ -1460,7 +1468,10 @@ static void recoveryProtectionCases(){
   check(g_virtualStartProtection.view(startProtectionClock).locked==beforeReturn.locked,"policy return never resets or prematurely releases user protection");
   check(g_realStickTest.virtualTargetEnabled&&g_sleepRecoveryOutputWanted,"single real return refresh restores requested operational target");
   const auto restored=g_virtualStartProtection.view(startProtectionClock);check(restored.requestId==before.requestId,"policy restore does not create a new30second protection episode");
-  if(g_realStickTest.virtualTargetEnabled){const bool started=inputHostStart();cases.back()["startEvents"]=fixtureEvents;cases.back()["startTrace"]=g_startEntrySeam.trace;check(started,"same-intent recovery can execute its serialized real start during user cooldown");check(g_virtualStartProtection.view(startProtectionClock).requestId==before.requestId,"recovery start inherits request ownership without renewing timer");cases.back()["cleanup"]=cleanup();}
+  if(g_realStickTest.virtualTargetEnabled){
+   // The offline mouse backend reports that it stopped for this ownership period.
+   inputHostDesktopMouseStopped(g_desktopMouseTakeover.view());
+   const bool started=inputHostStart();cases.back()["startEvents"]=fixtureEvents;cases.back()["startTrace"]=g_startEntrySeam.trace;check(started,"same-intent recovery can execute its serialized real start during user cooldown");check(g_virtualStartProtection.view(startProtectionClock).requestId==before.requestId,"recovery start inherits request ownership without renewing timer");cases.back()["cleanup"]=cleanup();}
  }
  seed();g_inputShortcutRuntime.clear();g_externalPriorityVirtualSuspended=false;g_realStickTest.virtualTargetEnabled=false;reg_fs();cases.push_back({{"name","explicit-OFF-during-policy-pause-cannot-auto-resurrect"}});
  auto base=targetDocument("disabled",0);check(sgWriteFileAtomic(YM_SETTINGS_FILE,base.dump()),"explicit cancellation private base seeded");auto on=targetDocument("steamdeck",1);check(writeTarget(base,on).value("ok",false),"user ON accepted before policy pause");const auto ticket=g_virtualStartProtection.view(startProtectionClock).requestId;
@@ -1502,6 +1513,197 @@ static void recordReadCases(){
 
 
 #include "ps_wake_cases.inc"
+#ifdef YMCC_FIXTURE_PUBLIC_PC_WAKE
+static unsigned fixturePcRawRegistrations=0,fixturePcRawRetries=0;
+static json fixturePcResumedEvents=json::array();
+static void fixturePcObserveResumed(const json& event){fixturePcResumedEvents.push_back(event);}
+static bool fixturePcRegisterRawInput(bool retry){
+ if(retry)++fixturePcRawRetries;else ++fixturePcRawRegistrations;
+ g_rawInputRegistered=true;
+ return true;
+}
+static json fixtureDispatchPublicPcWake(unsigned long long generation) {
+ namespace wake=ymcc::inputHost::wakeExecutionRuntime;
+ namespace rearm=ymcc::inputHost::msiPowerWork;
+ const auto powerRow=[](const ymcc::sleeppower::SharedPowerV1& p){return json{
+  {"generation",p.generation},{"serial",p.suspendSerial},{"publication",p.publicationRevision},
+  {"notification",p.observedNotificationSequence},{"phase",p.phase},{"flags",p.flags}};};
+ const auto require=[](bool ok,const char* assertion){check(ok,assertion);if(!ok)throw std::logic_error(assertion);};
+ require(!g_hwnd&&fixturePcPowerCapabilities&&!sgShouldKeepInputDuringStandby()&&
+  !inputHostProcessAliveSnapshot(),"public PC wake requires a private non-AoAc fixture and retired writer");
+ struct Window {
+  HWND hwnd=CreateWindowExW(0,L"STATIC",L"",0,0,0,0,0,HWND_MESSAGE,nullptr,GetModuleHandleW(nullptr),nullptr);
+  ~Window(){if(hwnd){g_hwnd=nullptr;DestroyWindow(hwnd);}}
+ } owner;
+ require(owner.hwnd!=nullptr,"public PC wake private message-only window");
+ g_hwnd=owner.hwnd;
+ const auto take=[&](UINT id){
+  MSG msg{};require(PeekMessageW(&msg,owner.hwnd,id,id,PM_REMOVE)!=FALSE&&msg.hwnd==owner.hwnd,
+   "public PC wake requires a production-posted message");return msg;
+ };
+ const auto deliver=[](const MSG& msg){WndProc(msg.hwnd,msg.message,msg.wParam,msg.lParam);};
+ const auto noPost=[&](UINT id){MSG msg{};return !PeekMessageW(&msg,owner.hwnd,id,id,PM_NOREMOVE);};
+ const auto tick=GetTickCount64();
+ const auto pending=g_sleepPowerDispatch.window(PBT_APMSUSPEND,tick);
+ // Seed only the closed-Input ingress; the posted recovery owns reopening it.
+ g_powerLifecycle=PowerLifecycle::Resuming;g_inputReady=false;g_inputHostPowerAdmissionRevoked=true;
+ const auto sequence=g_inputHostSequence;
+ fixturePcRawRegistrations=fixturePcRawRetries=0;
+ fixturePcResumedEvents=json::array();
+ require(pending&&g_sleepPowerDispatch.pendingSuspend()&&
+  !recordPowerResumeReady(generation,capturePowerResumeBoundary(0),true)&&
+  !commitPowerResume(generation,"fixture-pc-pending")&&noPost(WM_POWER_RESUME_COMMIT),
+  "pending suspend cannot commit public PC wake");
+ g_sleepPowerDispatch.complete(pending,tick);
+ const auto ticket=recordPowerResumeReady(generation,capturePowerResumeBoundary(0),true);
+ require(ticket&&commitPowerResume(generation,"fixture-pc-ready",ticket)&&!g_inputReady,
+  "original PC committer does not grant Input before recovery");
+ deliver(take(kSharedPowerStateMessage));
+ ymcc::sleeppower::SharedPowerV1 ready{};
+ require(captureSharedPowerLifecycle(ready)&&ready.generation==generation,"original producer published current PC Ready");
+ const auto commit=take(WM_POWER_RESUME_COMMIT);
+ require(commit.wParam==0&&static_cast<unsigned long long>(commit.lParam)==generation,"exact posted PC commit tuple");
+ deliver(commit);deliver(commit);
+ require(fixturePcResumedEvents.size()==1&&fixturePcResumedEvents[0].value("generation",0ULL)==generation&&
+  fixturePcResumedEvents[0].contains("inputReady")&&fixturePcResumedEvents[0]["inputReady"]==false,
+  "duplicate public commit emits one current event before Input is ready");
+ const auto input=take(WM_POWER_INPUT_RECOVER);
+ require(input.wParam==generation&&input.lParam==0&&noPost(WM_POWER_INPUT_RECOVER),"commit posts one current Input recovery");
+ auto stale=input;stale.wParam=generation-1;deliver(stale);
+ require(!g_inputReady&&!g_wakeRescanRequested.load()&&g_inputHostSequence==sequence,"stale recovery cannot open Input or arm wake");
+ deliver(input);
+ const auto arm=inputHostWakeArmTick();
+ const auto originalRearm=rearm::first;
+ require(g_inputReady&&g_wakeRescanRequested.load()&&g_wakeRescanGeneration.load()==generation&&arm&&
+  g_inputHostSequence==sequence,"production Input recovery arms current wake without writing the pipe");
+ deliver(input);
+ require(inputHostWakeArmTick()==arm&&rearm::first.signal==originalRearm.signal&&noPost(WM_POWER_INPUT_RECOVER)&&
+  fixturePcRawRegistrations==1&&fixturePcRawRetries==0,"duplicate recovery cannot renew wake or register Raw Input again");
+ deliver(take(kSharedPowerStateMessage));
+ ymcc::sleeppower::SharedPowerV1 registered{};
+ require(captureSharedPowerLifecycle(registered)&&ymcc::sleeppower::samePowerRevocation(ready,registered)&&
+  registered.publicationRevision==ready.publicationRevision+1&&noPost(kSharedPowerStateMessage)&&noPost(WM_POWER_RESUME_COMMIT),
+  "Input recovery publishes the same power scope once and returns message ownership");
+ inputHostConsumePowerRequests();
+ return {{"ready",powerRow(ready)},{"registered",powerRow(registered)},
+  {"resumedEvents",fixturePcResumedEvents},
+  {"pendingCommitRefused",true},{"staleInputRefused",true},{"duplicateIgnored",true},
+  {"wakeSerial",wake::episode.serial},{"rescanArm",arm},{"rearmPower",originalRearm.power},
+  {"rearmBound",originalRearm.bound},{"rearmAuthorized",rearm::first.deliveryAuthorized},
+  {"rearmQueued",rearm::first.queued},{"rearmConsumed",rearm::consumed}};
+}
+#endif
+#ifdef YMCC_FIXTURE_MANAGED_HELLO_EOF_READY
+#include "input_capture_completion.h"
+namespace fixtureEofCapture {
+ static HANDLE g_inputCaptureThread=nullptr;
+ static std::atomic_flag g_captureStopOwner=ATOMIC_FLAG_INIT;
+ static ymcc::captureLifecycle::Admission g_captureAdmission;
+ static std::atomic<bool> g_captureStopIssued{false},g_captureShutdownAttempted{true};
+ static std::atomic<bool> g_captureExitSyncCancelIssued{false};
+ static void gamebarTraceRequestStop(){}
+ static void legionMotionRevoke(){}
+ static void inputCaptureShutdown(){}
+ static std::uint64_t resourceDebt=0;
+ static bool advanceGenerationAtRetirement=false;
+ static std::uint64_t inputCaptureRetireResources(bool){
+  if(advanceGenerationAtRetirement){advanceGenerationAtRetirement=false;++g_captureGeneration;}
+  return resourceDebt;
+ }
+ static std::function<void()> retirementCheckpoint;
+ static void Sleep(DWORD ms){
+  if(ms!=250||!retirementCheckpoint)throw std::logic_error("unexpected capture retirement retry");
+  auto callback=std::move(retirementCheckpoint);
+  retirementCheckpoint=nullptr;
+  callback();
+ }
+ // MANAGED_HELLO_EOF_CAPTURE_STOP_SOURCE
+ static DWORD WINAPI waitForRelease(void* event){return WaitForSingleObject(event,15000);}
+ struct Worker {
+  HANDLE release=CreateEventW(nullptr,TRUE,FALSE,nullptr);
+  ~Worker(){
+   if(g_inputCaptureThread){
+    SetEvent(release);
+    if(WaitForSingleObject(g_inputCaptureThread,2000)!=WAIT_OBJECT_0)std::terminate();
+    CloseHandle(g_inputCaptureThread);g_inputCaptureThread=nullptr;
+   }
+   if(release)CloseHandle(release);
+  }
+  void start(){
+   if(!release||!g_captureAdmission.beginStart())throw std::logic_error("capture worker admission failed");
+   g_inputCaptureThread=CreateThread(nullptr,0,waitForRelease,release,0,nullptr);
+   g_captureAdmission.finishStart(g_inputCaptureThread!=nullptr);
+   if(!g_inputCaptureThread)throw std::logic_error("capture worker launch failed");
+  }
+ };
+}
+namespace ymcc::fixtureReadyPowerSource {
+ struct Owner {void listen(std::nullptr_t){} void observe(std::nullptr_t){}};
+ static Owner owner(){return {};}
+}
+static DWORD WINAPI fixtureEofReadyCleanupThread(void*){return 0;}
+struct FixtureEofReady {
+ HANDLE cleanup=nullptr;
+ unsigned closeAttempts=0,teardownCalls=0;
+ bool teardownAfterClose=false;
+ ~FixtureEofReady(){if(cleanup){::CloseHandle(cleanup);g_exitCleanupThread=nullptr;}}
+ bool close(HANDLE h){
+  ++closeAttempts;
+  if(!cleanup||h!=cleanup||g_exitCleanupCompleted||
+     ::WaitForSingleObject(h,0)!=WAIT_OBJECT_0||!::CloseHandle(h))return false;
+  cleanup=nullptr;return true;
+ }
+ LRESULT dispatch(HWND h){
+  const auto inert=[&](auto...){++teardownCalls;};
+  const auto destroy=[&](HWND){++teardownCalls;teardownAfterClose=!cleanup&&g_exitCleanupCompleted&&!g_exitCleanupThread;};
+  const auto returned=[](){return true;}; // No serial or recovery producer in this case.
+  const auto captureReleased=[](){return fixtureEofCapture::inputCaptureExitOwnershipReleased();};
+#define CloseHandle(H) close(H)
+#define KillTimer inert
+#define UnregisterPowerSettingNotification inert
+#define PowerUnregisterSuspendResumeNotification inert
+#define sgStopKernelPowerSubscription inert
+#define powerSource fixtureReadyPowerSource
+#define stopPowerSourceRecovery inert
+#define focusClearSession inert
+#define stopTaskbarLayoutObserver inert
+#define stopPowerResumeWatchdog inert
+#define DestroyIcon inert
+#define closeWebViewsForExit inert
+#define stopRecoveryService inert
+#define DestroyWindow destroy
+#define steamOriginalRecoveryStopped returned
+#define inputCaptureExitOwnershipReleased captureReleased
+#define gamepadSerialExitOwnershipReleased returned
+  switch(static_cast<UINT>(WM_APP_EXIT_READY)){
+// MANAGED_HELLO_EOF_READY_SOURCE
+   default:throw std::logic_error("actual READY case was not generated");
+  }
+#undef gamepadSerialExitOwnershipReleased
+#undef inputCaptureExitOwnershipReleased
+#undef steamOriginalRecoveryStopped
+#undef DestroyWindow
+#undef stopRecoveryService
+#undef closeWebViewsForExit
+#undef DestroyIcon
+#undef stopPowerResumeWatchdog
+#undef stopTaskbarLayoutObserver
+#undef focusClearSession
+#undef stopPowerSourceRecovery
+#undef powerSource
+#undef sgStopKernelPowerSubscription
+#undef PowerUnregisterSuspendResumeNotification
+#undef UnregisterPowerSettingNotification
+#undef KillTimer
+#undef CloseHandle
+ }
+ bool stillRetained() const {
+  DWORD flags=0;
+  return cleanup&&g_exitCleanupThread==cleanup&&::GetHandleInformation(cleanup,&flags)&&
+   !g_exitReadyPosted&&!g_exitCleanupCompleted&&!closeAttempts&&!teardownCalls;
+ }
+};
+#endif
 #include "pipe_cases.inc"
 #include "focus_recovery_cases.inc"
 #include "tuple_recovery_cases.inc"
@@ -1587,6 +1789,7 @@ static void switchRecoveryCases(int cliBoundaryOnly=0){
  };
  const auto startLocalOwned=[&](const std::string& persona="steamdeck",bool acceptFrames=true,bool rootStage=false){
   prepare(persona);if(rootStage)g_machineIdentity.product="ROG Ally X RC72LA";fixtureSwitchOwnedHideSeed=true;fixtureRogDeferredCycleEnabled=true;fixtureFrameFirstAck=acceptFrames;fixtureSwitchSourceAtEnsure=selectLocalPhysicalSource;selectLocalPhysicalSource();
+  inputHostDesktopMouseStopped(g_desktopMouseTakeover.view());
   check(inputHostStart(),"local visibility scenario starts its actual owned prepared target");
   check(traced("hidhide-apply")&&g_inputHostProcess&&g_inputHostHello&&g_inputHostPrepared&&g_inputHostNeutralized&&
    g_inputHostBoundPersona==persona&&g_inputHostBoundPowerGeneration==currentPowerGeneration()&&g_hidHideVisibilityJournal.active&&
@@ -1846,7 +2049,7 @@ if(cliBoundaryOnly && cliBoundaryOnly!=4){
   // Establish the actual Host first, then acquire the existing cached isolation
   // owner bound to that Host epoch/source/power. No HWND/UI or input operations.
   check(inputHostStart(),"foreground-neutral scenario establishes its actual owned Host");
-  struct CachedRadialOwnerScope{CachedRadialOwnerScope(){radialInputIsolationOwnership(true);}~CachedRadialOwnerScope(){radialInputIsolationInvalidate();}} radialOwner;
+  struct CachedRadialOwnerScope{CachedRadialOwnerScope(){ymcc::sleeppower::SharedPowerV1 power;if(captureSharedPowerLifecycle(power))radialInputIsolationOwnership(true,power);}~CachedRadialOwnerScope(){radialInputIsolationInvalidate();}} radialOwner;
   check(radialHasInputOwner()&&gamepadUiInputEligible(),"cached radial ownership supplies actual foreground-neutral eligibility without window operations");
   json neutralFrames=json::array();
   for(int n=0;n<kInputHostFreshNeutralFramesRequired+1;++n){auto sample=readVerifiedCurrent();if(n==kInputHostFreshNeutralFramesRequired)sample.pad.wButtons=XINPUT_GAMEPAD_A;neutralFrames.push_back(fullPipeSubmitSource(sample,true,true));}
@@ -2103,6 +2306,7 @@ if(cliBoundaryOnly && cliBoundaryOnly!=4){
  check(g_virtualStartProtection.view(startProtectionClock).phase=="success"&&!g_virtualStartProtection.view(startProtectionClock).locked,"normal transition begins only after previous actual input and final verification");
  reg_fs();const auto before=json::parse(ymSettingsReadRaw(YM_SETTINGS_FILE));auto next=targetDocument("dualsense-edge",2);
  const auto committed=writeTarget(before,next);check(committed.value("ok",false),"normal persona transition enters through actual player settings admission");inputCaptureRefreshRealStickSettings(true);
+ inputHostDesktopMouseStopped(g_desktopMouseTakeover.view());
  const auto request=g_virtualStartProtection.view(startProtectionClock);const auto oldHandle=g_inputHostProcess;const auto oldEpoch=g_inputHostEpoch;const auto oldRun=g_inputHostRunId;
  check(request.persona=="dualsense-edge"&&request.phase=="pending"&&inputHostConfiguredPersona()=="dualsense-edge"&&g_inputHostBoundPersona=="steamdeck","new persona intent preserves old target until serialized execution");
  const auto requestAt=startProtectionClock,oldPower=currentPowerGeneration();
@@ -3798,7 +4002,33 @@ int wmain(int argc,wchar_t**argv){try{
 #ifdef YMCC_FIXTURE_GPD_NATIVE_WRITER_RETURN
  if(argc==2&&std::wstring_view(argv[1])==L"--gpd-terminal-inert-leaf")return 6;
 #endif
- if(argc!=3&&argc!=4&&argc!=5)return 2;const std::wstring mode=argv[2];std::wstring selectedCase;
+ if(argc!=3&&argc!=4&&argc!=5)return 2;
+ const fspath::path runtimeRoot(argv[1]);
+ const auto normalizedRoot=normalizeWindowsPathForCompare(runtimeRoot.wstring());
+ wchar_t configuredRoot[32768]{};
+ const auto configuredLength=GetEnvironmentVariableW(L"YEMAN_POWER_CONTROL_DIR",configuredRoot,32768);
+ const auto refuseSettingsRoot=[](){std::cerr<<"FIXTURE_PRIVATE_SETTINGS_ROOT_REQUIRED\n";return 2;};
+ if(!runtimeRoot.is_absolute() || !configuredLength || configuredLength>=32768 ||
+    normalizedRoot!=normalizeWindowsPathForCompare(configuredRoot) ||
+    normalizedRoot!=normalizeWindowsPathForCompare(POWER_CONTROL_DIR) ||
+    normalizedRoot==normalizeWindowsPathForCompare(L"C:\\SOFT\\YeMan\\PowerControl") ||
+    normalizeWindowsPathForCompare(YM_SETTINGS_FILE)!=normalizedRoot+L"\\yeman-settings.json")
+    return refuseSettingsRoot();
+ for(const auto& component:runtimeRoot.relative_path())
+    if(component==L"." || component==L"..")return refuseSettingsRoot();
+ for(auto dir=runtimeRoot;!dir.empty();dir=dir.parent_path()){
+    const auto attributes=GetFileAttributesW(dir.c_str());
+    if(attributes==INVALID_FILE_ATTRIBUTES || !(attributes&FILE_ATTRIBUTE_DIRECTORY) ||
+       (attributes&FILE_ATTRIBUTE_REPARSE_POINT))return refuseSettingsRoot();
+    if(dir==dir.root_path())break;
+ }
+ for(const auto* file:{&YM_SETTINGS_FILE,&YM_SETTINGS_BACKUP_FILE}){
+    const auto attributes=GetFileAttributesW(file->c_str());
+    if(attributes==INVALID_FILE_ATTRIBUTES){
+       if(GetLastError()!=ERROR_FILE_NOT_FOUND)return refuseSettingsRoot();
+    }else if(attributes&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT))return refuseSettingsRoot();
+ }
+ const std::wstring mode=argv[2];std::wstring selectedCase;
  if(argc>=4&&std::wstring_view(argv[3])==L"case:onex-parameterized"){
   const auto* family=std::getenv("YMCC_FIXTURE_FAMILY");
   if(argc!=5||mode!=L"family-lifecycle"||!family||std::strcmp(family,"onex")!=0||!*argv[4])return 2;
@@ -3807,13 +4037,33 @@ int wmain(int argc,wchar_t**argv){try{
 #ifndef YMCC_FIXTURE_OEM_AFTER_OFF
  if(argc==5&&mode==L"persona-lifecycle"&&std::wstring_view(argv[3])==L"case:oem-after-off")return 2;
 #endif
+#ifdef YMCC_FIXTURE_MANAGED_HELLO_EOF
+ if(argc==5&&mode==L"full-pipe-core"&&(std::wstring_view(argv[3])==L"case:managed-hello-eof"
+#ifdef YMCC_FIXTURE_MANAGED_HELLO_EOF_READY
+    ||std::wstring_view(argv[3])==L"case:managed-hello-eof-ready"
+#endif
+    )){
+  std::error_code ec;
+  const fspath::path root=argv[1],dll=argv[4];
+  if(!root.is_absolute()||!dll.is_absolute()||!fspath::is_regular_file(dll,ec)||ec)return 2;
+  if(!fspath::create_directory(root,ec)&&(ec||!fspath::is_directory(root,ec)||ec||!fspath::is_empty(root,ec)||ec))return 2;
+  selectedCase=argv[3];fixtureManagedDll=argv[4];
+ }else
+#endif
+#ifdef YMCC_FIXTURE_PUBLIC_PC_WAKE
+ if(argc>=4&&std::wstring_view(argv[3])==L"case:wake-dead-host:PC:public-ready"){
+  if(argc!=5||mode!=L"full-pipe-core"||!*argv[4])return 2;
+  std::error_code error;if(!fspath::is_regular_file(argv[4],error)||error)return 2;
+  selectedCase=argv[3];fixtureManagedDll=argv[4];
+ }else
+#endif
 #ifdef YMCC_FIXTURE_PS_EXIT_RECEIPT
  if(argc==5&&mode==L"full-pipe-core"&&(std::wstring_view(argv[3])==L"case:ps-exit-held-ownership-receipt"||
     std::wstring_view(argv[3])==L"case:ps-exit-held-ownership-receipt:skip-post-probe-admission")){
   selectedCase=argv[3];fixtureManagedDll=argv[4];
  }else
 #endif
- if(argc==5){selectedCase=argv[3];if(!((mode==L"off-lifecycle"&&fixtureSdOffSourceLostSelector(selectedCase))||(mode==L"full-pipe-core"&&((selectedCase==L"case:wake-kept-source"||(selectedCase.rfind(L"case:wake-kept-source:",0)==0&&fixtureWakeSourceSelectionKnown(W2U(selectedCase.substr(std::wstring(L"case:wake-kept-source:").size())))))||selectedCase==L"case:gpd-settled-first-on-full-cycle"||selectedCase==L"case:wake-kept-visibility"||(selectedCase==L"case:gpd-expired-first-on-full-cycle"||selectedCase==L"case:gpd-expired-first-on-full-cycle:native-writer")))||(mode==L"persona-lifecycle"&&(selectedCase==L"case:gpd-live-sd-transfer"||selectedCase==L"case:oem-after-off"))||(mode==L"family-lifecycle"&&(selectedCase==L"case:onex-parameterized"||selectedCase==L"case:classified-fault-cleanup-elite"||selectedCase==L"case:classified-fault-cleanup-ps"||selectedCase.rfind(L"case:runtime-after-final:",0)==0))||(mode==L"target-return"&&(fixturePrepareRejectionSelector(selectedCase)||selectedCase==L"case:ps-return-root"||selectedCase==L"case:ps-return-proof"||selectedCase==L"case:ps-nopin-proof"||selectedCase==L"case:ps-return-all"))))return 2;fixtureManagedDll=argv[4];}
+ if(argc==5){selectedCase=argv[3];if(!((mode==L"off-lifecycle"&&fixtureSdOffSourceLostSelector(selectedCase))||(mode==L"full-pipe-core"&&((selectedCase==L"case:wake-kept-source"||(selectedCase.rfind(L"case:wake-kept-source:",0)==0&&fixtureWakeSourceSelectionKnown(W2U(selectedCase.substr(std::wstring(L"case:wake-kept-source:").size())))))||selectedCase==L"case:gpd-settled-first-on-full-cycle"||selectedCase==L"case:wake-kept-visibility"||selectedCase==L"case:initial-pipe-hello-expiry"||(selectedCase==L"case:gpd-expired-first-on-full-cycle"||selectedCase==L"case:gpd-expired-first-on-full-cycle:native-writer")))||(mode==L"persona-lifecycle"&&(selectedCase==L"case:gpd-live-sd-transfer"||selectedCase==L"case:oem-after-off"))||(mode==L"family-lifecycle"&&(selectedCase==L"case:onex-parameterized"||selectedCase==L"case:classified-fault-cleanup-elite"||selectedCase==L"case:classified-fault-cleanup-ps"||selectedCase==L"case:classified-fault-cleanup-ps:win5-issued-frame"||selectedCase.rfind(L"case:runtime-after-final:",0)==0))||(mode==L"target-return"&&(fixturePrepareRejectionSelector(selectedCase)||selectedCase==L"case:ps-return-root"||selectedCase==L"case:ps-return-proof"||selectedCase==L"case:ps-nopin-proof"||selectedCase==L"case:ps-return-all"))))return 2;fixtureManagedDll=argv[4];}
  else if(argc==4&&std::wstring_view(argv[3]).rfind(L"case:",0)==0){selectedCase=argv[3];
 #if defined(YMCC_FIXTURE_GPD_PENDING_BEFORE_HIDE)
  if(selectedCase.rfind(L"case:gpd-pending-before-hide:",0)==0){if(mode!=L"family-lifecycle")return 2;}else
@@ -3824,6 +4074,16 @@ int wmain(int argc,wchar_t**argv){try{
  if(mode!=L"switch-recovery"||(selectedCase!=L"case:source-reconfirm-collection"&&selectedCase.rfind(L"case:source-reconfirm-collection:",0)!=0&&selectedCase!=L"case:gpd-first-on-expired-wake"&&selectedCase!=L"case:owned-readback-cli-current"&&selectedCase!=L"case:owned-readback-cli-boundary:host-journal"&&selectedCase!=L"case:owned-readback-cli-boundary"&&selectedCase!=L"case:partial-start-cleanup-owner"&&selectedCase!=L"case:partial-start-cleanup-preflight"&&selectedCase!=L"case:startup-exception-owner"&&selectedCase!=L"case:serial-thread-start"&&selectedCase!=L"case:serial-entry-diagnostic"&&selectedCase!=L"case:serial-exit-owner"&&selectedCase!=L"case:serial-power-action"&&selectedCase!=L"case:serial-config-action"&&selectedCase!=L"case:switch-return-boundaries"))return 2;}else if(argc==4)fixtureManagedDll=argv[3];g_yemanccDataDir=argv[1];g_appDataDir=argv[1];fspath::create_directories(g_yemanccDataDir);fixturePersistOffCheckpoints=mode==L"off-lifecycle"||mode==L"switch-recovery";if(fixturePersistOffCheckpoints){std::set_terminate(fixtureOffTerminate);_set_invalid_parameter_handler(fixtureOffInvalidParameter);}fixtureOffCheckpoint("consumer-entry");fixtureTargetReturnIndependentCase();g_machineIdentity.attempted=true;g_machineIdentity.resolved=true;
  g_msiControllerTraceInventoryForTest=[](){return json{{"known",false},{"scope","offline"}};};g_msiControllerOfficialStackForTest=[](){return json{{"scope","offline"},{"modeWriterProven",false}};};
  bool expectedFailure=false,ok=false;
+#ifdef YMCC_FIXTURE_PUBLIC_PC_WAKE
+ if(mode==L"full-pipe-core"&&selectedCase==L"case:wake-dead-host:PC:public-ready"){
+  fullPipePsProtectedCycleCase("wake-dead-host-public-ready","PC");ok=failures.empty();
+ }else
+#endif
+#ifdef YMCC_FIXTURE_MANAGED_HELLO_EOF
+ if(selectedCase==L"case:managed-hello-eof"||selectedCase==L"case:managed-hello-eof-ready"){
+  fullPipeManagedHelloEof(selectedCase==L"case:managed-hello-eof-ready");ok=failures.empty();
+ }else
+#endif
 #ifdef YMCC_FIXTURE_PS_EXIT_RECEIPT
  if(mode==L"full-pipe-core"&&(selectedCase==L"case:ps-exit-held-ownership-receipt"||
     selectedCase==L"case:ps-exit-held-ownership-receipt:skip-post-probe-admission")){
@@ -3859,7 +4119,7 @@ int wmain(int argc,wchar_t**argv){try{
  if(separator==std::string::npos)return 2;const auto edge=value.find(':',separator+1);
  if(edge!=std::string::npos&&value.find(':',edge+1)!=std::string::npos)return 2;
  runtimeFamilyTransportCase140(value.substr(0,separator),value.substr(separator+1,edge==std::string::npos?std::string::npos:edge-separator-1),edge==std::string::npos?std::string{}:value.substr(edge+1));
- }else if(selectedCase==L"case:classified-fault-cleanup-elite")classifiedFaultCleanupCases140("elite");else if(selectedCase==L"case:classified-fault-cleanup-ps")classifiedFaultCleanupCases140("dualsense-edge");else familyLifecycleCases140(selectedCase==L"case:onex-parameterized");ok=failures.empty();}
+ }else if(selectedCase==L"case:classified-fault-cleanup-elite")classifiedFaultCleanupCases140("elite");else if(selectedCase==L"case:classified-fault-cleanup-ps")classifiedFaultCleanupCases140("dualsense-edge");else if(selectedCase==L"case:classified-fault-cleanup-ps:win5-issued-frame")classifiedFaultCleanupCases140("dualsense-edge",true);else familyLifecycleCases140(selectedCase==L"case:onex-parameterized");ok=failures.empty();}
  else if(mode==L"worker-cost"){workerMaintenanceCostCases();ok=failures.empty();}
  else if(mode==L"recovery-cost"){recoveryMaintenanceCostCases();ok=failures.empty();}
  else if(mode==L"late-hide-pending"){expectedFailure=!ymcc::msi::latehide::buildEnabled;msiLateHidePendingConsumerCases();ok=failures.empty();}
@@ -3880,7 +4140,7 @@ int wmain(int argc,wchar_t**argv){try{
  else if(mode==L"cold-msi-archive"){coldMsiArchiveCases();ok=failures.empty();}
  else if(mode==L"focus-recovery"){focusRecoveryCases();ok=failures.empty();}
  else if(mode==L"input-application"){fullPipeInputApplicationCases();ok=failures.empty();}
- else if(mode==L"full-pipe-core"){if(selectedCase==L"case:gpd-settled-first-on-full-cycle")fullPipeGpdExpiredFirstOnSelectedCases(false,true);else if(selectedCase==L"case:gpd-expired-first-on-full-cycle"||selectedCase==L"case:gpd-expired-first-on-full-cycle:native-writer")fullPipeGpdExpiredFirstOnSelectedCases(selectedCase==L"case:gpd-expired-first-on-full-cycle:native-writer");else if(selectedCase==L"case:wake-kept-source")fullPipeWakeKeptSourceSelectedCases();else if(selectedCase.rfind(L"case:wake-kept-source:",0)==0)fullPipeWakeKeptSourceSelectedCases(W2U(selectedCase.substr(std::wstring(L"case:wake-kept-source:").size())));else if(selectedCase==L"case:wake-kept-visibility")fullPipeWakeKeptSelectedCases();else fullPipeCases();ok=failures.empty();}
+ else if(mode==L"full-pipe-core"){if(selectedCase==L"case:gpd-settled-first-on-full-cycle")fullPipeGpdExpiredFirstOnSelectedCases(false,true);else if(selectedCase==L"case:gpd-expired-first-on-full-cycle"||selectedCase==L"case:gpd-expired-first-on-full-cycle:native-writer")fullPipeGpdExpiredFirstOnSelectedCases(selectedCase==L"case:gpd-expired-first-on-full-cycle:native-writer");else if(selectedCase==L"case:wake-kept-source")fullPipeWakeKeptSourceSelectedCases();else if(selectedCase.rfind(L"case:wake-kept-source:",0)==0)fullPipeWakeKeptSourceSelectedCases(W2U(selectedCase.substr(std::wstring(L"case:wake-kept-source:").size())));else if(selectedCase==L"case:wake-kept-visibility")fullPipeWakeKeptSelectedCases();else if(selectedCase==L"case:initial-pipe-hello-expiry")fullPipeInitialBudgetCase("PC",true);else fullPipeCases();ok=failures.empty();}
 #ifdef YMCC_PREPARE_REJECTION_COLD_CASE
  else if(mode==L"target-return"&&fixturePrepareRejectionSelector(selectedCase)){fullPipePrepareRejectionColdCase();ok=failures.empty();}
 #endif

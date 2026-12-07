@@ -113,6 +113,7 @@ def run(output, config_only=False, normal_only=False, identity_path_only=False, 
     if sha(extractor.extract(frozen, struct_pattern, True)) != FROZEN_HASHES["NativeGameValveSnapshot"]:
         raise RuntimeError("preserved ROG snapshot structure drift")
     functions = {name: valve_definition(extractor, main, name) for name in FUNCTIONS}
+    functions = {"nativeValveStoreObservation": extractor.function(main, "nativeValveStoreObservation"), **functions}
     functions["nativeGameTargetJson"] = extractor.function(main, "nativeGameTargetJson")
     functions["nativeValveValidateCurrentTarget"] = extractor.function(main, "nativeValveValidateCurrentTarget")
     functions["focusLightNoGameQualified"] = extractor.function(main, "focusLightNoGameQualified")

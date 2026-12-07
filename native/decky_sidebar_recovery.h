@@ -91,7 +91,7 @@ class ConnectionRecoveryWindow {
     ULONGLONG check_=0,due_=0,opened_=0,rebuildConfirmedAt_=0,commandRetryAt_=0;
     ULONGLONG rebuildLoaderStartedAt_=0,rebuildIdentityRefusedAt_=0;
     unsigned attempts_=0; unsigned long long episode_=0;
-    bool active_=false,paused_=false,failed_=false,started_=false,cold_=false;
+    bool active_=false,paused_=false,failed_=false,started_=false,cold_=false,retainedHandoff_=false,missingOwnedTransport_=false;
     std::string identity_,trigger_;
 public:
     enum class Action { none,reconnect,recycle,rebuild,reopen,recovered,stopped,exhausted };
@@ -99,9 +99,9 @@ public:
     static constexpr DWORD evidenceIntervalMs=5000,transportGraceMs=7000,settleGraceMs=20000,coldStartGraceMs=37000;
 private:
     Action waiting_=Action::none;
-    DWORD budget()const{return cold_?coldStartGraceMs:waiting_==Action::reconnect?transportGraceMs:settleGraceMs;}
+    DWORD budget()const{return cold_?coldStartGraceMs:waiting_==Action::reconnect||retainedHandoff_?transportGraceMs:settleGraceMs;}
     Action issue(Action action,ULONGLONG now){
-        waiting_=action;failed_=started_=cold_=false;rebuildConfirmedAt_=rebuildLoaderStartedAt_=rebuildIdentityRefusedAt_=commandRetryAt_=0;
+        waiting_=action;failed_=started_=cold_=retainedHandoff_=missingOwnedTransport_=false;rebuildConfirmedAt_=rebuildLoaderStartedAt_=rebuildIdentityRefusedAt_=commandRetryAt_=0;
         if(action==Action::exhausted){due_=0;check_=now+intervalMs;return action;}
         ++attempts_;due_=now+budget();check_=now+evidenceIntervalMs;return action;
     }
@@ -180,6 +180,20 @@ public:
         failed_=true;rebuildIdentityRefusedAt_=0;due_=now;
     }
     bool awaitingRefusedRebuildLoader()const{return active_&&waiting_==Action::rebuild&&rebuildIdentityRefusedAt_!=0;}
+    void noOwnedLoader(ULONGLONG now,bool transportMissing){
+        if(!active_||waiting_!=Action::recycle)return;
+        missingOwnedTransport_=transportMissing;
+        failed(Action::recycle,now);
+    }
+    void retainedBindingReady(ULONGLONG began){
+        // Only a new live binding after the empty recycle rung earns time.
+        // An extant mirror with an official-only outage earns no extra wait.
+        if(!active_||waiting_!=Action::recycle||!missingOwnedTransport_||!failed_||started_)return;
+        retainedHandoff_=started_=true;failed_=false;due_=began+transportGraceMs;
+    }
+    void retainedOnlyAdmission(ULONGLONG now){
+        if(!retainedHandoff_)failed(Action::recycle,now);
+    }
     void parkUnstartedPage(Action stage,ULONGLONG now){
         if(!active_||waiting_!=stage||started_||failed_||(stage!=Action::rebuild&&stage!=Action::reopen))return;
         // No child, durable claim or effect exists. Restore the pending

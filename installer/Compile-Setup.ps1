@@ -42,6 +42,8 @@ try {
   $inner = [IO.Compression.ZipArchive]::new($memory,[IO.Compression.ZipArchiveMode]::Read,$true)
   try {
    $mutable = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+   $null = $mutable.Add('PowerControl/yeman-settings.json')
+   $null = $mutable.Add('PowerControl/yeman-settings.json.bak')
    $settingsIndex = $inner.Entries | Where-Object { $_.FullName.Replace('\','/') -ceq 'PowerControl/settings-baseline.json' } | Select-Object -First 1
    if ($settingsIndex) {
     $reader = [IO.StreamReader]::new($settingsIndex.Open())

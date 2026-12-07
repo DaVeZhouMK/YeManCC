@@ -3,8 +3,11 @@ static bool captureDenyTermination=false,captureDenyFinalWait=false;
 static HANDLE captureRootWitness=nullptr;
 static unsigned captureTerminationCalls=0,capturePostWaitCalls=0;
 static unsigned captureAccountingCalls=0,captureTerminationsAtAccounting=0;
+static unsigned captureWaitsAtAccounting=0,captureFirstTerminationsAtAccounting=0;
 static BOOL captureAccounting(HANDLE job,JOBOBJECTINFOCLASS kind,void* buffer,DWORD size,DWORD* returned) {
     ++captureAccountingCalls;captureTerminationsAtAccounting=captureTerminationCalls;
+    captureWaitsAtAccounting=capturePostWaitCalls;
+    if(captureAccountingCalls==1)captureFirstTerminationsAtAccounting=captureTerminationCalls;
     return ::QueryInformationJobObject(job,kind,buffer,size,returned);
 }
 static BOOL captureTerminate(HANDLE job,UINT code) {

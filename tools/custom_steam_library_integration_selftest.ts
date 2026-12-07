@@ -112,6 +112,7 @@ interface BridgeRuntime {
 }
 function bridgeFixture(exeDir: string, existing: string[] = [], files: Record<string, string> = {}, denied: string[] = [], runtime?: BridgeRuntime) {
   const existsCalls: string[] = [], readCalls: string[] = [];
+  const diagnostics: { where: string; message: unknown }[] = [];
   const unexpected = () => { throw new Error('Unexpected process/window/IPC operation in read-only fixture'); };
   const api = {
     app: { exeDir: async () => exeDir, pid: runtime ? (timeoutMs?: number, signal?: AbortSignal) => runtime.invoke('app.pid', {}, { timeoutMs, signal }) : unexpected },
@@ -139,6 +140,7 @@ function bridgeFixture(exeDir: string, existing: string[] = [], files: Record<st
     require: (name: string) => {
       if (name === '@/bridge/api') return api;
       if (name === '@/bridge/ipc') return runtime?.ipc() ?? { invoke: unexpected, on: unexpected };
+      if (name === '@/robust/frontendDiagnostics') return { reportFrontendError: (where: string, message: unknown) => diagnostics.push({ where, message }) };
       if (name === './powerLifecycleState') return runtime?.power() ?? {};
       throw new Error(`Unexpected dependency: ${name}`);
     },
@@ -147,7 +149,7 @@ function bridgeFixture(exeDir: string, existing: string[] = [], files: Record<st
   });
   runtime?.initialize(context);
   vm.runInContext(bridgeCode, context, { timeout: 1000 });
-  return { existsCalls, readCalls,
+  return { existsCalls, readCalls, diagnostics,
     resolve: () => vm.runInContext('resolveExecutable()', context, { timeout: 1000 }) as Promise<string>,
     summary: () => vm.runInContext('readCustomSteamLibrarySummary()', context, { timeout: 1000 }) as Promise<any>,
     launch: () => vm.runInContext('launchCustomSteamLibrary()', context, { timeout: 1000 }) as Promise<any>,
@@ -220,6 +222,11 @@ function sessionFixture() {
   const pendingStatus = () => {
     const ids = new Set(pendingIds()); return messages.filter(m => ids.has(m.id) && key(m) === 'status').length;
   };
+  let lastReadController: AbortController | undefined;
+  let receiptReadSignal: AbortSignal | undefined;
+  class FixtureAbortController extends AbortController {
+    constructor() { super(); lastReadController = this; }
+  }
   const webview = {
     addEventListener: (_type: string, listener: (event: any) => void) => { receiver = listener; },
     postMessage: (message: any) => {
@@ -231,6 +238,7 @@ function sessionFixture() {
       const owned = { ...message, answered: false }; messages.push(owned);
       peakPendingStatus = Math.max(peakPendingStatus, pendingStatus());
       const kind = key(owned);
+      if (kind === 'customSteamLibrary.settleMutation') receiptReadSignal = lastReadController?.signal;
       if (['enable', 'disable', 'launch'].includes(kind) && owned.args.mutationTicket > 0)
         receipts.set(owned.args.mutationTicket, { state: queued.has(kind) ? 'queued' : 'running' });
       if (!hold.has(kind)) queueMicrotask(() => {
@@ -242,7 +250,7 @@ function sessionFixture() {
   const browserDocument = Object.assign(new EventTarget(), { visibilityState: 'hidden' });
   const runtime: BridgeRuntime = {
     globals: {
-      Date: { now: () => now }, AbortController, queueMicrotask,
+      Date: { now: () => now }, AbortController: FixtureAbortController, queueMicrotask,
       CustomEvent,
       window: { chrome: { webview }, addEventListener: browserWindow.addEventListener.bind(browserWindow),
         removeEventListener: browserWindow.removeEventListener.bind(browserWindow), dispatchEvent: (event: CustomEvent) => {
@@ -283,6 +291,7 @@ function sessionFixture() {
     enables: requests('enable').length, disables: requests('disable').length, launches: requests('launch').length,
     shows: requests('window.show').length, minimizes: requests('window.minimize').length,
     closed: events.filter(e => e.type === 'customSteamLibrary:closed').length,
+    startupErrors: events.filter(e => e.type === 'customSteamLibrary:closed' && e.detail?.startupError).map(e => e.detail.startupError),
     conflicts: events.filter(e => e.type === 'customSteamLibrary:conflict').length, nativeEnabled });
   const advance = async (ms: number) => {
     // Real timer tasks run after the preceding microtask checkpoint.
@@ -310,6 +319,7 @@ function sessionFixture() {
     stopParentPower?.(); stopParentPower = undefined;
     ipc.rejectAllPending('fixture teardown'); await flush();
     timers.clear(); messages.length = 0; events.length = 0; intervalCallbacks = 0; peakPendingStatus = 0;
+    bridge.diagnostics.length = 0;
     receipts.clear();
     browserDocument.visibilityState = 'hidden';
     now += 20000; hold.add('status');
@@ -317,7 +327,12 @@ function sessionFixture() {
     status = { configured: true, present: true, foreground: false, compatible: true, inputOwner: 'parent', pid: 77 };
   };
   return { bridge, flush, advance, reset, hold, faults, queued, reply, requests, outstanding, pendingStatus, snapshot,
+    onReceiptAbort: (callback: () => void) => {
+      assert(!!receiptReadSignal && !receiptReadSignal.aborted, 'active receipt reader for abort interleaving');
+      receiptReadSignal?.addEventListener('abort', callback, { once: true });
+    },
     completion: (receipt: number) => receiver!({ data: { event: 'customSteamLibrary.mutationCompleted', data: { ticket: receipt } } }),
+    reconcilePower: () => powerApi.requestSharedPowerLifecycleReconcile('fixture'),
     async startParentPower(readmit = false) {
       stopParentPower = powerApi.onSharedPowerLifecycle((state: { notificationPending?: boolean }) => {
         if (readmit && state.notificationPending) {
@@ -331,6 +346,9 @@ function sessionFixture() {
     focus: () => browserWindow.dispatchEvent(new Event('focus')),
     visibility: (state: string) => { browserDocument.visibilityState = state; browserDocument.dispatchEvent(new Event('visibilitychange')); },
     owner: (owner: string) => receiver!({ data: { event: 'gamepad.input-owner', data: { owner } } }),
+    nativePowerOnly: (next: Partial<typeof initialPower>) => {
+      power = { ...power, ...next, publicationRevision: power.publicationRevision + 1 };
+    },
     power: (next: Partial<typeof initialPower> & { notificationPending?: boolean }) => {
       power = { ...power, ...next, publicationRevision: power.publicationRevision + 1 };
       receiver!({ data: { event: 'power.lifecycleChanged', data: { ...power } } });
@@ -372,6 +390,28 @@ async function checkSessionContracts(): Promise<void> {
     await rejects(() => f.unexpected(), 'session transport rejects an unknown IPC instead of inventing success');
     assert(f.pending() === 0, 'unknown IPC refusal leaves the actual pending Map empty');
   });
+  await check('launch-handoff-requires-the-new-foreground-window', async () => {
+    f.status({ present: false, foreground: false });
+    const launch = await f.bridge.launch();
+    assert(launch.ok && f.snapshot().minimizes === 0, 'process receipt alone does not minimize YMCC');
+    f.reply(f.activeStatus()[0]); await f.flush();
+    assert(f.snapshot().minimizes === 0, 'absent child leaves YMCC visible');
+    f.status({ present: true, foreground: true, pid: 88 });
+    await f.advance(2000);
+    f.reply(f.activeStatus()[0]); await f.flush();
+    assert(f.snapshot().minimizes === 0, 'another child PID cannot complete the handoff');
+    f.status({ pid: 77, foreground: false });
+    await f.advance(2000);
+    f.reply(f.activeStatus()[0]); await f.flush();
+    assert(f.snapshot().minimizes === 0, 'background child cannot complete the handoff');
+    f.status({ foreground: true });
+    await f.advance(2000);
+    f.reply(f.activeStatus()[0]); await f.flush();
+    assert(f.snapshot().minimizes === 1, 'the confirmed foreground child completes the handoff');
+    await f.advance(2000);
+    f.reply(f.activeStatus()[0]); await f.flush();
+    assert(f.snapshot().minimizes === 1, 'subsequent status reads do not replay the handoff');
+  });
   await check('healthy-hidden-parent-reduces-reads', async () => {
     f.hold.delete('status'); await f.bridge.launch(); await f.advance(16000);
     assert(f.snapshot().statusRequests === 9 && f.snapshot().intervalCallbacks === 0, 'healthy hidden parent issues one initial read and eight audits in 16 seconds');
@@ -412,6 +452,9 @@ async function checkSessionContracts(): Promise<void> {
     await f.advance(1);
     assert(f.snapshot().closed === 1 && f.snapshot().shows === 1 && f.snapshot().disables === 1, 'missing child closes once at the ten-second boundary');
     assert(f.pending() === 0 && f.snapshot().timers === 0, 'successful startup-timeout close retires pending and watch');
+    assert(JSON.stringify(f.bridge.diagnostics) === JSON.stringify([{ where: 'custom-steam-library.open', message: 'window-not-observed; pid=77' }]),
+      'startup without a window emits one sanitized observation');
+    assert(f.snapshot().startupErrors.join('') === '未检测到自定义游戏库窗口，请重新打开。', 'missing window publishes one actionable failure after startup grace');
   });
   await check('return-hints-coalesce-and-verify', async () => {
     f.hold.delete('status'); await f.bridge.launch(); await f.advance(500);
@@ -423,6 +466,8 @@ async function checkSessionContracts(): Promise<void> {
     assert(f.snapshot().statusRequests === 2 && f.snapshot().closed === 1 && f.snapshot().shows === 1 && f.snapshot().disables === 1,
       'coalesced hints result in one verified close before the audit');
     assert(f.pending() === 0 && f.snapshot().timers === 0, 'successful close owns no resident watch or pending');
+    assert(f.bridge.diagnostics.length === 0, 'normal open and close emit no launch failure');
+    assert(f.snapshot().startupErrors.length === 0, 'normal close publishes no startup error');
   });
   await check('lost-return-hint-audit', async () => {
     f.hold.delete('status'); await f.bridge.launch(); await f.flush(); f.status({ present: false });
@@ -457,6 +502,7 @@ async function checkSessionContracts(): Promise<void> {
   await check('lost-status-response-bounded', async () => {
     await f.bridge.launch(); await f.advance(10000);
     assert(f.snapshot().statusRequests === 1 && f.snapshot().closed === 1, 'lost status response expires once at ten seconds without accumulating requests');
+    assert(f.snapshot().startupErrors.join('') === '无法确认自定义游戏库的窗口状态，请重新打开。', 'lost status is not reported as an absent window');
     assert(f.pending() === 0 && f.snapshot().timers === 0, 'real IPC timeout and session close retire all pending and timers');
   });
   await check('coalesced-ready-retires-old-window-status', async () => {
@@ -475,6 +521,60 @@ async function checkSessionContracts(): Promise<void> {
     const ended = f.snapshot();
     assert(ended.closed === 1 && ended.disables === 1 && ended.shows === 1, 'fresh absence still returns the parent window once');
   });
+  for (const kind of ['absence', 'conflict']) await check('native-suspend-before-broadcast-retires-' + kind, async () => {
+    await f.bridge.launch(); await f.flush(); f.reply(f.activeStatus()[0]);
+    await f.advance(2000); const old = f.activeStatus()[0];
+    assert(!!old, 'one pre-suspend status reply is held');
+    f.nativePowerOnly({ phase: 'suspended', hardwareWritesAllowed: false, suspendSerial: 2, observedNotificationSequence: 3 });
+    f.reply(old, kind === 'absence' ? { present: false } : { present: true, compatible: false, inputOwner: 'host' });
+    await f.flush();
+    let observed = f.snapshot();
+    assert(observed.closed === 0 && observed.conflicts === 0 && observed.shows === 0 && observed.disables === 0,
+      'old terminal status cannot close the session before the suspend broadcast');
+    f.power({ phase: 'ready', hardwareWritesAllowed: true, generation: 4, observedNotificationSequence: 4 });
+    await f.flush(); f.reply(f.activeStatus()[0], { present: false }); await f.flush();
+    observed = f.snapshot();
+    assert(observed.closed === 1 && observed.disables === 1 && observed.shows === 1,
+      'current Ready and confirmed absence close the session exactly once');
+  });
+  await check('failed-terminal-power-read-keeps-the-original-audit', async () => {
+    await f.bridge.launch(); await f.flush(); f.reply(f.activeStatus()[0]);
+    await f.advance(2000);
+    f.hold.add('power.lifecycle');
+    f.reply(f.activeStatus()[0], { present: false }); await f.flush();
+    const firstPower = f.outstanding('power.lifecycle');
+    assert(firstPower.length === 1, 'terminal status must await a fresh public confirmation');
+    f.reply(firstPower[0], undefined, 'temporary power read failure'); await f.flush();
+    assert(f.snapshot().shows === 0 && f.snapshot().disables === 0 && f.snapshot().closed === 0,
+      'failed public confirmation cannot close the session');
+    f.hold.delete('power.lifecycle');
+    await f.advance(2000);
+    assert(f.activeStatus().length === 1, 'the existing audit resumes without another public notification');
+    f.reply(f.activeStatus()[0], { present: false }); await f.flush();
+    assert(f.snapshot().shows === 1 && f.snapshot().disables === 1 && f.snapshot().closed === 1,
+      'fresh absence with confirmed power closes once');
+    await f.advance(4000);
+    assert(f.snapshot().statusRequests === 3 && f.snapshot().timers === 0,
+      'closing retires the audit rather than starting a second recovery loop');
+  });
+
+  await check('unordered-terminal-power-read-keeps-the-session', async () => {
+    await f.bridge.launch(); await f.flush(); f.reply(f.activeStatus()[0]);
+    await f.advance(2000);
+    f.hold.add('power.lifecycle');
+    f.reply(f.activeStatus()[0], { present: false }); await f.flush();
+    const reads = f.outstanding('power.lifecycle');
+    assert(reads.length === 1, 'terminal absence is waiting for its power read');
+    f.reply(reads[0], { known: true, phase: 'ready', generation: 3, suspendSerial: 1,
+      observedNotificationSequence: 2, hardwareWritesAllowed: true }); await f.flush();
+    assert(f.snapshot().closed === 0 && f.snapshot().shows === 0 && f.snapshot().disables === 0,
+      'Ready without a publication revision cannot close the session');
+    f.hold.delete('power.lifecycle'); await f.advance(2000);
+    f.reply(f.activeStatus()[0], { present: false }); await f.flush();
+    assert(f.snapshot().closed === 1 && f.snapshot().shows === 1 && f.snapshot().disables === 1,
+      'the original audit closes once after an ordered Ready read');
+  });
+
   await check('suspend-retires-audit-until-confirmed-ready', async () => {
     await f.bridge.launch(); await f.flush(); f.reply(f.activeStatus()[0]);
     await f.advance(2000); const held = f.activeStatus()[0];
@@ -539,14 +639,14 @@ async function checkSessionContracts(): Promise<void> {
     f.hold.add('pid'); const old = f.bridge.launch(); await f.flush(); const pid = f.outstanding('pid')[0];
     f.hold.delete('pid'); const current = f.bridge.launch(); await f.flush(); await current;
     f.reply(pid, 12); await f.flush();
-    assert(!(await old).ok && f.snapshot().launches === 1 && f.snapshot().minimizes === 1, 'stale launch cannot create a child or minimize after its delayed pid');
+    assert(!(await old).ok && f.snapshot().launches === 1 && f.snapshot().minimizes === 0, 'stale launch cannot create a child or minimize after its delayed pid');
   });
   await check('old-shell-launch-already-dispatched', async () => {
     f.hold.add('launch'); const old = f.bridge.launch(); await f.flush(); const launch = f.outstanding('launch')[0];
     const current = f.bridge.launch(); await f.flush();
     assert(f.snapshot().enables === 1 && f.snapshot().launches === 1, 'replacement waits for an already dispatched shell launch receipt');
     f.hold.delete('launch'); f.reply(launch); await f.flush();
-    assert(!(await old).ok && (await current).ok && f.snapshot().minimizes === 1, 'old shell receipt cannot publish success or minimize the replacement');
+    assert(!(await old).ok && (await current).ok && f.snapshot().minimizes === 0, 'old shell receipt cannot publish success or minimize the replacement');
   });
   await check('power-advance-retires-queued-enable', async () => {
     f.hold.add('enable');
@@ -562,7 +662,7 @@ async function checkSessionContracts(): Promise<void> {
     const launch = f.outstanding('launch')[0];
     assert(launch?.args.powerScope?.join(':') === '3:2:4', 'fresh explicit launch carries the new public scope');
     f.hold.delete('launch'); f.reply(launch); await f.flush();
-    assert((await fresh).ok && f.snapshot().launches === 1 && f.snapshot().minimizes === 1,
+    assert((await fresh).ok && f.snapshot().launches === 1 && f.snapshot().minimizes === 0,
       'settled old enable leaves the current launch path usable');
   });
   await check('power-advance-retires-parent-pid-read-before-launch', async () => {
@@ -577,7 +677,7 @@ async function checkSessionContracts(): Promise<void> {
     assert(beforeLateReply.settled && beforeLateReply.pending === 0 && beforeLateReply.disables === 1 && !result.ok &&
       f.snapshot().launches === 0 && f.snapshot().minimizes === 0, 'old PID wait retires before the late response with zero shell dispatch');
     f.hold.delete('pid'); const fresh = await f.bridge.launch(); await f.flush();
-    assert(fresh.ok && f.snapshot().launches === 1 && f.snapshot().minimizes === 1, 'new explicit launch succeeds once in the current scope');
+    assert(fresh.ok && f.snapshot().launches === 1 && f.snapshot().minimizes === 0, 'new explicit launch succeeds once in the current scope without an unconfirmed handoff');
   });
   await check('power-advance-does-not-replay-an-issued-child-launch', async () => {
     f.hold.add('launch'); const old = f.bridge.launch(); await f.flush(); const issued = f.outstanding('launch')[0];
@@ -676,6 +776,108 @@ async function checkSessionContracts(): Promise<void> {
     await f.advance(60000);
     assert(receiptCount() === 5 && f.snapshot().launches === 1 && f.snapshot().disables === 0,
       'exhausted observation never fabricates a terminal receipt or repeats the mutation');
+    f.power({ publicationRevision: 20, observedNotificationSequence: 7 }); await f.flush();
+    const afterSameSuspend = receiptCount();
+    await f.advance(1000);
+    assert(receiptCount() === afterSameSuspend, 'a notification in the same suspend does not refill timed rechecks');
+    f.power({ suspendSerial: 4, observedNotificationSequence: 8, publicationRevision: 21 }); await f.flush();
+    const afterMergedWake = receiptCount();
+    assert(afterMergedWake === afterSameSuspend + 1, 'merged Ready checks the original ticket immediately');
+    const launch = f.outstanding('launch')[0];
+    f.reply(launch, { ok: true, pid: 77 }, undefined, false);
+    await f.advance(1000);
+    const rechecks = f.requests('customSteamLibrary.settleMutation');
+    assert(receiptCount() === afterMergedWake + 1 && rechecks.every(read => read.args.mutationTicket === launch.args.mutationTicket) &&
+      f.snapshot().launches === 1 && f.snapshot().disables === 0 && f.snapshot().minimizes === 0 && f.pendingStatus() === 1,
+      'a later suspend restores bounded observation of the original ticket without replaying launch');
+  });
+  await check('reentrant-ready-does-not-renew-the-same-mutation-budget', async () => {
+    f.hold.add('launch');
+    const first = f.bridge.launch(); await f.flush();
+    f.power({ suspendSerial: 2, observedNotificationSequence: 4 }); await f.advance(4000);
+    assert(!(await first).ok, 'the original launch retains an unconfirmed receipt');
+    f.hold.add('customSteamLibrary.settleMutation');
+    await f.advance(1000);
+    f.onReceiptAbort(() => {
+      f.hold.delete('customSteamLibrary.settleMutation');
+      f.power({ suspendSerial: 4, observedNotificationSequence: 6 });
+    });
+    f.power({ suspendSerial: 3, observedNotificationSequence: 5 });
+    await f.flush();
+    for (const delay of [1000, 2000, 4000]) await f.advance(delay);
+    const count = f.requests('customSteamLibrary.settleMutation').length;
+    f.power({ suspendSerial: 4, observedNotificationSequence: 7 }); await f.flush();
+    await f.advance(10000);
+    assert(f.requests('customSteamLibrary.settleMutation').length === count + 1,
+      'a same-suspend notification may read once but cannot rearm the exhausted timer budget');
+    assert(f.snapshot().launches === 1, 'no replay of the original launch');
+  });
+  await check('same-scope-ready-recheck-recovers-exhausted-launch', async () => {
+    f.hold.add('launch');
+    const first = f.bridge.launch(); await f.flush();
+    const launch = f.outstanding('launch')[0];
+    await f.advance(4000);
+    assert(!(await first).ok, 'launch timeout leaves an outstanding ticket');
+    for (const delay of [1000, 2000, 4000]) await f.advance(delay);
+    const count = () => f.requests('customSteamLibrary.settleMutation').length;
+    const before = count();
+    await f.advance(60000);
+    assert(count() === before && before > 0, 'original timed receipt budget has stopped');
+    f.reply(launch, { ok: true, pid: 77 }, undefined, false);
+    f.reconcilePower(); await f.flush();
+    assert(count() === before + 1 && f.requests('customSteamLibrary.settleMutation').at(-1)?.args.mutationTicket === launch.args.mutationTicket &&
+      f.snapshot().launches === 1 && f.snapshot().minimizes === 0 && f.pendingStatus() === 1,
+      'same-scope public confirmation settles the original ticket and rejoins without replay');
+    f.reconcilePower(); await f.flush();
+    assert(count() === before + 1, 'duplicate confirmation does not query a settled ticket');
+  });
+  await check('early-ready-recheck-survives-last-timed-ticket-read', async () => {
+    f.hold.add('launch');
+    const first = f.bridge.launch(); await f.flush();
+    const launch = f.outstanding('launch')[0];
+    await f.advance(4000);
+    assert(!(await first).ok, 'launch remains unconfirmed before the timed budget finishes');
+    for (const delay of [1000, 2000]) await f.advance(delay);
+    const count = () => f.requests('customSteamLibrary.settleMutation').length;
+    const before = count();
+    f.reconcilePower(); await f.flush();
+    assert(count() === before, 'early Ready preserves the remaining timed attempt');
+    f.hold.add('customSteamLibrary.settleMutation');
+    await f.advance(4000);
+    const read = f.outstanding('customSteamLibrary.settleMutation').at(-1)!;
+    f.hold.delete('customSteamLibrary.settleMutation');
+    f.reply(launch, { ok: true, pid: 77 }, undefined, false);
+    f.reply(read, { ticket: launch.args.mutationTicket, state: 'running' });
+    await f.flush();
+    assert(count() === before + 2 && f.pendingStatus() === 1 && f.snapshot().launches === 1 && f.snapshot().minimizes === 0,
+      'early Ready earns one final read of the original ticket after the last stale reply');
+  });
+  await check('exhausted-ticket-ready-recheck-is-bounded-and-revocable', async () => {
+    f.hold.add('launch');
+    const first = f.bridge.launch(); await f.flush();
+    const launch = f.outstanding('launch')[0];
+    await f.advance(4000);
+    assert(!(await first).ok, 'launch remains unconfirmed');
+    for (const delay of [1000, 2000, 4000]) await f.advance(delay);
+    const count = () => f.requests('customSteamLibrary.settleMutation').length;
+    const before = count();
+    f.hold.add('customSteamLibrary.settleMutation');
+    f.reconcilePower(); await f.flush();
+    const read = f.outstanding('customSteamLibrary.settleMutation').at(-1)!;
+    f.reconcilePower(); await f.flush();
+    assert(count() === before + 1, 'repeat Ready readback does not queue a second ticket query');
+    f.power({ phase: 'suspending', hardwareWritesAllowed: false, suspendSerial: 2, observedNotificationSequence: 3 });
+    await f.flush();
+    f.reply(read, { ticket: launch.args.mutationTicket, state: 'completed', outcome: { result: { ok: true, pid: 77 } } });
+    await f.flush();
+    assert(count() === before + 1 && f.pendingStatus() === 0 && f.snapshot().launches === 1,
+      'new suspend revokes the in-flight read and its late reply cannot attach or relaunch');
+    f.hold.delete('customSteamLibrary.settleMutation');
+    f.reply(launch, { ok: true, pid: 77 }, undefined, false);
+    f.power({ phase: 'ready', hardwareWritesAllowed: true, generation: 4, observedNotificationSequence: 4 });
+    await f.flush();
+    assert(count() === before + 2 && f.pendingStatus() === 1 && f.snapshot().launches === 1,
+      'new Ready rejoins the original launch after the revoked read');
   });
   await check('merged-ready-replaces-held-mutation-receipt', async () => {
     f.hold.add('launch'); f.hold.add('customSteamLibrary.settleMutation');
@@ -768,7 +970,7 @@ async function checkSessionContracts(): Promise<void> {
       'a queued ticket is retired and the already enabled session is cleaned up');
     f.queued.delete('launch'); f.hold.delete('launch');
     const second = await f.bridge.launch(); f.reply(old); await f.flush();
-    assert(second.ok && f.snapshot().launches === 2 && f.snapshot().minimizes === 1 && f.pendingStatus() === 1,
+    assert(second.ok && f.snapshot().launches === 2 && f.snapshot().minimizes === 0 && f.pendingStatus() === 1,
       'fresh launch after queued retirement survives the late old reply');
   });
   await check('stop-wins-over-late-recovered-launch', async () => {
@@ -829,6 +1031,9 @@ async function checkSessionContracts(): Promise<void> {
       const result = await f.bridge.launch().then(v => v, () => ({ ok: false })); await f.flush();
       assert(!result.ok && f.snapshot().timers === 0 && f.pending() === 0, failure + ' cannot start a watcher or retain local pending');
       assert(f.snapshot().disables === 1 && !f.snapshot().nativeEnabled, failure + ' retires the current native session intent');
+      const diagnostic = failure === 'enable' ? 'enable-session-failed' : failure === 'launch' ? 'create-process-failed' : 'create-process-refused';
+      assert(JSON.stringify(f.bridge.diagnostics) === JSON.stringify([{ where: 'custom-steam-library.open', message: diagnostic }]),
+        failure + ' emits one failure stage without raw paths or exception text');
       f.faults.clear(); f.launchOk(true); const recovered = await f.bridge.launch();
       assert(recovered.ok, failure + ' rejection does not poison later explicitly requested launch');
     });

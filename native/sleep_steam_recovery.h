@@ -307,17 +307,16 @@ static constexpr ULONGLONG captureReadBudgetMs=1000;
 // Read-only join against the SAME one-PID detector used by YMCC's game valve.
 // This does not elect/publish a new shared target or acquire its sleep lease.
 struct CaptureGameRules {
-    std::vector<std::wstring> excludes,whitelist,configured;
+    std::shared_ptr<const NativeGameRulesSnapshot> snapshot;
     unsigned long long epoch=0;
 };
 static CaptureGameRules captureGameRules() {
-    CaptureGameRules rules;std::lock_guard<std::mutex> lock(g_gameRulesMx);
+    std::lock_guard<std::mutex> lock(g_gameRulesMx);
     nativeRefreshGameRulesEpochFromDiskLocked();
     if(!g_gameRulesSnapshot||!g_gameRulesSnapshot->known)
         throw std::runtime_error("Original game rule image is unknown");
-    rules.excludes=g_gameRulesSnapshot->excludes;rules.whitelist=g_gameRulesSnapshot->whitelist;
-    rules.configured=g_gameRulesSnapshot->configured;
-    rules.epoch=g_gameRulesEpoch.load(std::memory_order_acquire);return rules;
+    // Keep the exact snapshot alive across publication or revocation.
+    return {g_gameRulesSnapshot,g_gameRulesEpoch.load(std::memory_order_acquire)};
 }
 static bool sameGameIdentity(const Game& a,const Game& b) {
     return a.pid&&a.created&&!a.path.empty()&&a.pid==b.pid&&a.created==b.created&&pathKey(W2U(a.path))==pathKey(W2U(b.path));
@@ -331,12 +330,12 @@ static json observeRejectedYmccGame(const Game& game,const CaptureGameRules& rul
         {"readOnly",true},{"admissionGranted",false},{"retargetAllowed",false},{"reason","not-sampled"},
         {"observedAtTick",GetTickCount64()},{"identityMatched",false},{"workingSetKnown",false},{"workingSetBytes",nullptr}};
     const auto name=sgBaseName(game.path);
-    const bool whitelisted=sgNameExcludedBy(name,rules.whitelist);
-    const bool configured=nativeIsConfiguredGameExe(name,rules.configured);
+    const bool whitelisted=sgNameExcludedBy(name,rules.snapshot->whitelist);
+    const bool configured=nativeIsConfiguredGameExe(name,rules.snapshot->configured);
     const auto minimum=static_cast<SIZE_T>(configured?0:whitelisted?SG_CAPTURE_MIN_WS:SG_MIN_WS);
     sample["exe"]=W2U(name);sample["whitelisted"]=whitelisted;sample["customConfigured"]=configured;
     sample["minimumWorkingSetBytes"]=minimum;sample["rulesEpoch"]=std::to_string(rules.epoch);
-    sample["nativeExcluded"]=nativeMonitorExcluded(name);sample["rulesExcluded"]=sgNameExcludedBy(name,rules.excludes);
+    sample["nativeExcluded"]=nativeMonitorExcluded(name);sample["rulesExcluded"]=sgNameExcludedBy(name,rules.snapshot->excludes);
     const auto finish=[&](const char* reason){sample["reason"]=reason;return sample;};
     HANDLE process=OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION|PROCESS_VM_READ,FALSE,game.pid);
     if(!process){sample["openProcessError"]=GetLastError();return finish("process-query-denied-or-unavailable");}
@@ -359,7 +358,7 @@ static json observeRejectedYmccGame(const Game& game,const CaptureGameRules& rul
     DWORD ours=0,theirs=0;
     const bool sessionKnown=ProcessIdToSessionId(GetCurrentProcessId(),&ours)&&ProcessIdToSessionId(game.pid,&theirs);
     sample["windowsSessionKnown"]=sessionKnown;sample["windowsSessionMatched"]=sessionKnown&&ours==theirs;
-    if(!whitelisted&&(nativeMonitorExcluded(name)||sgNameExcludedBy(name,rules.excludes)))return finish("game-name-excluded");
+    if(!whitelisted&&(nativeMonitorExcluded(name)||sgNameExcludedBy(name,rules.snapshot->excludes)))return finish("game-name-excluded");
     if(!sessionKnown)return finish("windows-session-unavailable");
     if(ours!=theirs)return finish("different-windows-session");
     if(!memoryKnown)return finish("working-set-query-unavailable");
@@ -389,23 +388,28 @@ static NativePrimaryRead readNativePrimary(const Session& client,ULONGLONG bound
     return nativePrimaryFromSource(client,boundary,nativeSteamLogSource({client.pid,client.created,client.root},
         ymcc::steamgamefacts::SteamLogKind::Console,ymcc::steamgamefacts::SteamLogReadPolicy::Raw,admit));
 }
-static json nativePrimaryJoin(const NativePrimaryRead& primary,const TrackedProcessInventory& tracker,std::uint32_t app,DWORD pid) {
-    json result={{"source","steam-local-native-procid-diagnostic"},{"status","unknown"},{"originalAllowed",false},{"nativePrimaryVerified",false},{"expectedPid",pid},{"appid",app},{"log",primary.log}};
-    unsigned members=0;bool originalTracked=false;for(const auto& row:tracker.rows)if(row.appid==app){++members;if(row.pid==pid)originalTracked=true;}
+template<class TrackerRows>
+static json nativePrimaryJoinRows(const NativePrimaryProcessInventory& primary,const json& log,
+    bool trackerComplete,const TrackerRows& trackerRows,std::uint32_t app,DWORD pid) {
+    json result={{"source","steam-local-native-procid-diagnostic"},{"status","unknown"},{"originalAllowed",false},{"nativePrimaryVerified",false},{"expectedPid",pid},{"appid",app},{"log",log}};
+    unsigned members=0;bool originalTracked=false;for(const auto& row:trackerRows)if(row.appid==app){++members;if(row.pid==pid)originalTracked=true;}
     result["trackedMemberCount"]=members;
-    if(!tracker.complete||!primary.inventory.complete){result["status"]="unverifiable";result["reason"]=primary.inventory.reason;return result;}
-    const auto found=primary.inventory.rows.find(app);
-    if(found==primary.inventory.rows.end()){
+    if(!trackerComplete||!primary.complete){result["status"]="unverifiable";result["reason"]=primary.reason;return result;}
+    const auto found=primary.rows.find(app);
+    if(found==primary.rows.end()){
         // Existing exact single-member authority is retained, explicitly without
         // claiming native-primary proof. Multiple members never use this fallback.
         result["status"]=members==1&&originalTracked?"unique-tracker-native-primary-unobserved":"unknown";
-        result["reason"]=primary.inventory.reason.empty()?"steam-native-primary-not-observed":primary.inventory.reason;
+        result["reason"]=primary.reason.empty()?"steam-native-primary-not-observed":primary.reason;
         result["originalAllowed"]=members==1&&originalTracked;return result;
     }
     const auto& row=found->second;result["nativePrimaryPid"]=row.pid;result["at"]=row.at;result["lineInTail"]=row.line;result["label"]=row.label;
     if(row.removed){result["status"]="removed";return result;}
     if(!row.local){result["status"]="non-local-record";return result;}
     result["nativePrimaryVerified"]=true;result["status"]=row.pid==pid?"matched":"different-instance";result["originalAllowed"]=row.pid==pid&&originalTracked;return result;
+}
+static json nativePrimaryJoin(const NativePrimaryRead& primary,const TrackedProcessInventory& tracker,std::uint32_t app,DWORD pid) {
+    return nativePrimaryJoinRows(primary.inventory,primary.log,tracker.complete,tracker.rows,app,pid);
 }
 static bool nativePrimaryAllowsOriginal(const Session& client,const Game& game,std::uint32_t app,bool requireVerified=false,
     const ymcc::steamgamefacts::SteamLogReadAdmission& admit=[](){return true;},
@@ -506,7 +510,7 @@ static TargetSelection selectPreSleepSteamTarget(const Session& client,ULONGLONG
     std::shared_ptr<const NativeOriginalGameRuleQualification> qualifiedGame;
     const auto ymccValidated=[&](const Game& game,json& evidence){
         NativeDetectedGame detected;
-        const auto verdict=nativeScanGameOnePid(game.pid,L"",rules.excludes,rules.whitelist,rules.configured,&detected);
+        const auto verdict=nativeScanGameOnePid(game.pid,L"",rules.snapshot->excludes,rules.snapshot->whitelist,rules.snapshot->configured,&detected);
         const Game identity{detected.pid,detected.processCreated,detected.path};
         bool exact=verdict==NativeOnePidResult::Ok&&sameGameIdentity(game,identity)&&sameGame(game);
         if(exact){
@@ -571,8 +575,8 @@ static TargetSelection selectPreSleepSteamTarget(const Session& client,ULONGLONG
             if(!window||!focusIsRestorableExactWindow(window,game.pid))continue;
             if(!queried||pathKey(W2U(game.path))!=logged){++unresolved;continue;}
             if(game.pid==preferred.pid&&preferred.created&&!sameGameIdentity(game,preferred)){++unresolved;continue;}
-            const auto name=sgBaseName(game.path);if(name.empty()||(!sgNameExcludedBy(name,rules.whitelist)&&
-                (nativeMonitorExcluded(name)||sgNameExcludedBy(name,rules.excludes))))continue;
+            const auto name=sgBaseName(game.path);if(name.empty()||(!sgNameExcludedBy(name,rules.snapshot->whitelist)&&
+                (nativeMonitorExcluded(name)||sgNameExcludedBy(name,rules.snapshot->excludes))))continue;
             const auto proof=bound(game);if(proof.status!="tracked"||proof.appid!=row.appid||!sameGame(game)){++unresolved;continue;}
             json checked;
             if(!ymccValidated(game,checked)){
@@ -1447,7 +1451,7 @@ static json resumeInputContext(const json& inspected,unsigned long long generati
     result["accepted"]=flag(result,"ok")&&flag(result,"runtimeAccepted")&&stable&&originalWindowFocused;result["scope"]="steam-input";result["healthVerified"]=false;result["gameInput"]="not-tested";
     if(!stable){result["ok"]=false;result["reason"]="steam-input-state-changed-after-request";}
     else if((flag(result,"ok")||uiPending)&&!originalWindowFocused){result["ok"]=false;result["reason"]="steam-original-window-not-confirmed";}
-    sgRecordFact("sleep-steam-input-resume-result",{{"generation",generation},{"pid",original.game.pid},{"created",std::to_string(original.game.created)},
+    sgRecordFact("sleep-steam-input-resume-result",{{"generation",generation},{"configEpoch",configEpoch},{"pid",original.game.pid},{"created",std::to_string(original.game.created)},
         {"accepted",result["accepted"]},{"mutated",result.value("mutated",false)},{"reason",result.value("reason",std::string())},
         {"windowReturnObserved",result["windowReturnObserved"]},{"windowPreparation",result.value("windowPreparation",false)},{"controllerReconnectPending",result.value("controllerReconnectPending",false)},{"pidWindowActivation",result["pidWindowActivation"]},{"verificationPending",result["verificationPending"]},{"uiFocusMatched",result.value("uiFocusMatched",false)},
         {"nativeReturn",result.value("nativeReturn",json::object())},{"nativeAdmissionReason",result["nativeAdmissionReason"]},{"nativePreDispatchCancelled",nativeForegroundCancelled},{"requestDispatched",result.value("requestDispatched",json())},{"preflightDeferred",result["preflightDeferred"]},{"gameInputVerified",false}});

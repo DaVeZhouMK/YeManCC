@@ -16,6 +16,48 @@
 #include "sleep_request_fallback.h"
 using json=nlohmann::json;
 @@ENUMS@@
+enum class SgSleepMode { Unknown, S3, S4 };
+static void applyInjection(const char* where);
+static GUID sleepPlan{1,0,0,{}},hibernatePlan{2,0,0,{}};
+static GUID* activePlan=&sleepPlan;
+static bool planReadFails=false;
+static ULONG sleepPlanAc=1,sleepPlanDc=1;
+static BYTE acLineStatus=1;
+static unsigned acActionReads=0,dcActionReads=0;
+static const GUID fixtureButtonSubgroup{},fixtureButtonAction{};
+static DWORD fixtureGetActiveScheme(HKEY,GUID** plan){
+    *plan=planReadFails?nullptr:activePlan;
+    return *plan?ERROR_SUCCESS:ERROR_ACCESS_DENIED;
+}
+static DWORD fixtureReadAcButtonIndex(HKEY,const GUID* plan,const GUID*,const GUID*,LPDWORD value){
+    *value=InlineIsEqualGUID(*plan,sleepPlan)?sleepPlanAc:2U;
+    applyInjection("button-action-read");
+    if(++acActionReads==2)applyInjection("ac-button-confirmation");
+    return ERROR_SUCCESS;
+}
+static DWORD fixtureReadDcButtonIndex(HKEY,const GUID* plan,const GUID*,const GUID*,LPDWORD value){
+    *value=InlineIsEqualGUID(*plan,sleepPlan)?sleepPlanDc:2U;
+    applyInjection("dc-button-action-read");
+    if(++dcActionReads==2)applyInjection("dc-button-confirmation");
+    return ERROR_SUCCESS;
+}
+static HLOCAL fixtureFreeScheme(HLOCAL){return nullptr;}
+namespace ymcc::powerSource {
+static BOOL read(SYSTEM_POWER_STATUS& value){value.ACLineStatus=acLineStatus;return TRUE;}
+}
+#define PowerGetActiveScheme fixtureGetActiveScheme
+#define PowerReadACValueIndex fixtureReadAcButtonIndex
+#define PowerReadDCValueIndex fixtureReadDcButtonIndex
+#define GUID_SYSTEM_BUTTON_SUBGROUP fixtureButtonSubgroup
+#define GUID_POWERBUTTON_ACTION fixtureButtonAction
+#define LocalFree fixtureFreeScheme
+@@BUTTON_MODE@@
+#undef LocalFree
+#undef GUID_POWERBUTTON_ACTION
+#undef GUID_SYSTEM_BUTTON_SUBGROUP
+#undef PowerReadDCValueIndex
+#undef PowerReadACValueIndex
+#undef PowerGetActiveScheme
 static std::atomic<bool> g_exitRequested{false};
 static std::atomic<unsigned long long> fixtureGeneration{17};
 static std::atomic<PowerLifecycle> g_powerLifecycle{PowerLifecycle::Suspended};
@@ -47,8 +89,9 @@ static bool hardwareWriteAllowed(){return hardwareGate&&!g_sleepPowerDispatch.pe
 static ULONGLONG sgNowFileTime(){return nowFile;}
 static ULONGLONG sgSleepTimeoutOriginalIntent(){return originalIntent;}
 static bool sgSleepTimeoutSuccessAfter(ULONGLONG){return success;}
+static bool sgUnclassifiedKernelExitSupersedes(ULONGLONG,ULONGLONG){return false;} // Covered by the joined kernel fixture.
 static bool sgSleepTimeoutDispatchPermitted(){return timeoutPermitted;}
-static bool sgContinuedWakeAge(ULONGLONG& age){age=0;return true;} // This sender leaf has no S0 classification receipt.
+static bool sgExternalDeviceWakeIntentAge(ULONGLONG& age){age=0;return true;} // Age admission is modeled in this sender leaf.
 static bool sgAbnormalPermitted(){return abnormalPermitted;}
 static bool sgAbnormalDispatchReady(){return abnormalPermitted;}
 @@USER_VETO@@
@@ -68,6 +111,13 @@ static void applyInjection(const char* where){
     else if(injectAction=="off")g_guardEnabled=false;
     else if(injectAction=="success")success=true;
     else if(injectAction=="kind")g_sgTask.retryKind=SgRetryKind::UnexpectedWake;
+    else if(injectAction=="hibernate-plan")activePlan=&hibernatePlan;
+    else if(injectAction=="plan-read-failed")planReadFails=true;
+    else if(injectAction=="edit-ac-button")sleepPlanAc=2;
+    else if(injectAction=="edit-dc-button")sleepPlanDc=2;
+    else if(injectAction=="switch-to-dc")acLineStatus=0;
+    else if(injectAction=="switch-to-ac")acLineStatus=1;
+    else if(injectAction=="source-unknown")acLineStatus=255;
 }
 static bool sgPrepareSleepPrivilege(SgSystemSleepRequestResult& value){++privilegeCalls;value.shutdownPrivilegeEnabled=privilegeError==ERROR_SUCCESS;value.shutdownPrivilegeError=privilegeError;value.privilegeRequired=true;applyInjection("privilege");return value.shutdownPrivilegeEnabled;}
 static void sgRecordFact(const char* name,const json& value){facts.push_back({{"event",name},{"details",value}});applyInjection(name);}
@@ -114,6 +164,9 @@ static void reset(){
     g_sgAutomaticSleepTarget=ymcc::sleeprequest::Mode::None;apiCalls=privilegeCalls=capabilityCalls=0;
     injectStage.clear();injectAction.clear();injected=unsupportedFirst=false;facts.clear();
     fixtureCapabilityError=privilegeError=ERROR_SUCCESS;suspendError.reset();
+    activePlan=&sleepPlan;planReadFails=false;
+    sleepPlanAc=sleepPlanDc=1;acLineStatus=1;
+    acActionReads=dcActionReads=0;
 }
 static void run(const char* name,const std::function<void()>& prepare,bool allow,bool staged=false,unsigned expectedCalls=MAXDWORD,std::optional<ExpectedRoute> route={}){
     reset();prepare();const auto oldAssertions=assertions;const auto oldFailures=failures.size();
@@ -179,6 +232,19 @@ int main(int argc,char** argv){
     test("ready-original-retry",[]{g_powerLifecycle=PowerLifecycle::Ready;hardwareGate=true;},true);
     test("pending-before-helper",[]{ingress(PBT_APMSUSPEND);},false);
     test("pbt-during-capability-read",[]{injectStage="capabilities";injectAction="pending";},false);
+    test("new-pbt-during-button-action-read",[]{injectStage="button-action-read";injectAction="pending";},false);
+    test("sleep-plan-replaced-during-button-action-read",[]{injectStage="button-action-read";injectAction="hibernate-plan";},false);
+    test("active-plan-unreadable-after-button-action-read",[]{injectStage="button-action-read";injectAction="plan-read-failed";},false);
+    test("stable-hibernate-button-plan-vetoes-retry",[]{activePlan=&hibernatePlan;},false);
+    test("current-ac-button-edited-in-place",[]{injectStage="button-action-read";injectAction="edit-ac-button";},false);
+    test("current-dc-button-edited-in-place",[]{acLineStatus=0;injectStage="dc-button-action-read";injectAction="edit-dc-button";},false);
+    test("unused-dc-button-edit-keeps-ac-retry",[]{injectStage="dc-button-action-read";injectAction="edit-dc-button";},true);
+    test("unknown-source-button-edit-vetoes-retry",[]{acLineStatus=255;injectStage="dc-button-action-read";injectAction="edit-dc-button";},false);
+    test("unknown-source-agreeing-sleep-actions-keep-retry",[]{acLineStatus=255;},true);
+    test("switch-to-dc-during-ac-button-confirmation",[]{sleepPlanDc=2;injectStage="ac-button-confirmation";injectAction="switch-to-dc";},false);
+    test("switch-to-ac-during-dc-button-confirmation",[]{acLineStatus=0;sleepPlanAc=2;injectStage="dc-button-confirmation";injectAction="switch-to-ac";},false);
+    test("source-lost-during-button-confirmation",[]{sleepPlanDc=2;injectStage="ac-button-confirmation";injectAction="source-unknown";},false);
+    test("stable-dc-uses-dc-sleep-action",[]{acLineStatus=0;sleepPlanAc=2;},true);
     test("pbt-during-privilege-read",[]{injectStage="privilege";injectAction="pending";},false);
     test("resume-before-window-generation-changes",[]{injectStage="sleep-request-dispatch";injectAction="resume";},false);
     test("query-failed-new-watermark",[]{injectStage="sleep-request-dispatch";injectAction="query-failed";},false);

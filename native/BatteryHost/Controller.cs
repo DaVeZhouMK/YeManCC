@@ -100,7 +100,7 @@ internal sealed class Controller
     Recovery? recovery;
     int revision;
     bool active,conflict;
-    bool resumeCleanupPending,resumeAdmissionDeferred;
+    bool resumeCleanupPending,resumeAdmissionDeferred,resumeCleanupRunning;
     int resumeCleanupAttempts;
     const int MaxResumeCleanupAttempts=3;
     bool invalidStore,journalUnresolved;
@@ -368,6 +368,9 @@ internal sealed class Controller
                 if(before is null)return State(false,false,null,e.Message);
                 warning=e.Message;revision++;
                 if(recovery is not null){active=false;conflict=true;verification=invalidStore?"unknown":"unconfirmed";}
+                // Do not re-enter GPD Super I/O in the failed request. Exit or
+                // power admission may have failed; the next explicit read owns its own lease.
+                if(route?.RouteId==GpdChargeProvider.RouteId)return State(false,false,null,warning);
                 try{using var p=OpenOwnedProvider();return State(false,!conflict,p.Read(),warning);}catch{return State(false,false,null,warning);}
             }
         }
@@ -433,6 +436,7 @@ internal sealed class Controller
     {
         if(resumeCleanupPending){RetryResumeCleanup();if(resumeCleanupPending)return;}
         if(!active||suspended||route is null||preference is null)return;
+        if(!resumeCleanupRunning)resumeCleanupAttempts=0;
         try
         {
             EnsureJournal();using var p=OpenOwnedProvider();var current=p.Read();
@@ -458,7 +462,12 @@ internal sealed class Controller
                 RestoreOwned();
                 // Only a known unsubmitted policy refusal, followed by a
                 // verified return and cleared journal, may resume later.
-                if(e is PolicyAdmissionExpiredException&&recovery is null)conflict=false;
+                if(e is PolicyAdmissionExpiredException&&recovery is null)
+                {
+                    conflict=false;
+                    if(!ready()&&preference.Managed&&resumeCleanupAttempts<MaxResumeCleanupAttempts)
+                        resumeCleanupPending=resumeAdmissionDeferred=true;
+                }
             }
             catch(Exception cleanup){warning+="；"+cleanup.Message;}
         }
@@ -521,13 +530,16 @@ internal sealed class Controller
             // an active policy owns a normal journal, not pending cleanup work.
             resumeCleanupPending=false;
             int beforeStart=revision;
-            bool retryRead=StartSavedLocked();
+            bool retryRead;
+            resumeCleanupRunning=true;
+            try{retryRead=StartSavedLocked();}
+            finally{resumeCleanupRunning=false;}
             // A failed read without an owned journal can wait for the next maintenance tick.
             // A revoked admission instead continues on the next public Ready.
             bool canRetryPreflight=resumeCleanupAttempts<MaxResumeCleanupAttempts&&revision==beforeStart&&
                 !active&&!invalidStore&&!conflict&&recovery is null&&providerCleanupDebt.Count==0&&
                 preference?.Managed==true;
-            resumeAdmissionDeferred=canRetryPreflight&&!ready();
+            resumeAdmissionDeferred=resumeAdmissionDeferred||(canRetryPreflight&&!ready());
             resumeCleanupPending=resumeAdmissionDeferred||(canRetryPreflight&&retryRead)||
                 providerCleanupDebt.Count!=0||(!active&&recovery is {Software:true});
         }

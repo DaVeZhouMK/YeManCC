@@ -1,6 +1,7 @@
 #define NOMINMAX
 #include <windows.h>
 #include <algorithm>
+#include <array>
 #include <thread>
 #include <set>
 #include <stdexcept>
@@ -54,6 +55,11 @@ static unsigned fanBoundaryOpenCalls=0;
 #define openJsonLineAppend countedFanBoundaryOpen
 // ACTUAL_WRITER
 #undef openJsonLineAppend
+static bool g_fanLogEnabled=false;
+static unsigned fixtureDetailedWrites=0,fixtureCoordinatorWrites=0;
+static void writeFanDiagnosticLog(const std::string&,const json&){++fixtureDetailedWrites;}
+static void writeCoordinatorDiagnosticLog(const std::string&,const json&){++fixtureCoordinatorWrites;}
+// ACTUAL_HANDLER
 static std::vector<json> readRows(){
     std::ifstream in(fspath::path(fixtureRoot)/L"fan-lifecycle.log",std::ios::binary);
     std::vector<json> rows;std::string line;
@@ -204,9 +210,48 @@ int wmain(int argc,wchar_t** argv){
         rows=readRows();
         check("one-row-per-offer-and-no-extra-identity-queries",rows.size()==1004&&fixtureRotations==1004&&fixtureTimeQueries==1);
         check("resident-whitelist-exact-and-unrelated-events-still-gated",fanLifecycleEvidenceAlwaysLogged("lifecycle.power-boundary-supersede")&&fanLifecycleEvidenceAlwaysLogged("lifecycle.resume-wait-completed")&&!fanLifecycleEvidenceAlwaysLogged("lifecycle.state-changed")&&!fanLifecycleEvidenceAlwaysLogged("lifecycle.power-boundary-supersede-typo"));
+        const auto curveReceipt=projectFanLifecycleEvidence({{"state","ready"},{"generation",9},
+            {"intentRevision",4},{"reason","current-control-write-receipt"},{"ok",true},
+            {"rpm",3500},{"curve",json::array()},{"leaseId","private"}});
+        check("only-current-curve-write-receipt-is-exempt-and-projected",
+            fanLifecycleEvidenceAlwaysLogged("lifecycle.resume-curve-restored")&&
+            !fanLifecycleEvidenceAlwaysLogged("lifecycle.resume-curve-already-applied")&&
+            curveReceipt==json{{"state","ready"},{"generation",9},{"intentRevision",4},
+                {"reason","current-control-write-receipt"},{"ok",true}});
         const auto previousRoot=fixtureRoot;fixtureRoot+=L"\\missing\\no-parent";
         appendFanLifecycleLog("sink-failure",{{"ok",false}});fixtureRoot=previousRoot;
         check("failed-sink-does-not-throw-retry-or-touch-existing-rows",readRows().size()==1004&&fixtureRotations==1005&&fixtureTimeQueries==1);
+        const auto dispatchRoot=fspath::path(fixtureRoot)/L"wake-write-handler";
+        fspath::create_directory(dispatchRoot);
+        fixtureRoot=dispatchRoot.wstring();
+        const json request{{"event","lifecycle.resume-curve-restored"},{"details",{
+            {"caller","fanHost-lifecycle"},{"state","ready"},{"generation",2},
+            {"intentRevision",4},{"reason","current-control-write-receipt"},{"ok",true},
+            {"rpm",3500},{"curve",json::array()},{"leaseId","private"}}}};
+        const std::array<const char*,3> evidence{
+            "compat-route-callback-returned-no-scope","transported","not-observed"};
+        bool acknowledged=true;
+        for (const char* detail:evidence) {
+            auto wakeRequest=request;
+            wakeRequest["details"]["detail"]=detail;
+            acknowledged=(fanLogWrite(wakeRequest)==true)&&acknowledged;
+        }
+        const json gatedAck=fanLogWrite({{"event","lifecycle.resume-curve-already-applied"},{"details",json::object()}});
+        const auto dispatched=readRows();
+        check("detailed-off-handler-persists-only-offered-wake-write-receipts",
+            acknowledged&&gatedAck==false&&fixtureDetailedWrites==0&&fixtureCoordinatorWrites==0&&
+            dispatched.size()==evidence.size());
+        for (size_t i=0;i<evidence.size();++i) {
+            const auto name=std::string("wake-write-receipt-preserves-")+evidence[i];
+            check(name.c_str(),i<dispatched.size()&&
+                dispatched[i]["event"]=="lifecycle.resume-curve-restored"&&
+                dispatched[i]["generation"]==2&&dispatched[i]["intentRevision"]==4&&
+                dispatched[i]["caller"]=="fanHost-lifecycle"&&dispatched[i]["ok"]==true&&
+                dispatched[i]["reason"]=="current-control-write-receipt"&&dispatched[i]["detail"]==evidence[i]&&
+                dispatched[i]["pid"]==GetCurrentProcessId()&&dispatched[i]["writerProcessCreation100ns"]==expected&&
+                !dispatched[i].contains("rpm")&&!dispatched[i].contains("curve")&&!dispatched[i].contains("leaseId"));
+        }
+        fixtureRoot=previousRoot;
     }
     unsigned failures=0;for(const auto& row:checks)failures+=!row["pass"].get<bool>();
     std::cout<<json{{"checks",checks},{"failures",failures},{"rows",readRows().size()},

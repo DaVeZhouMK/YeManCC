@@ -8,7 +8,7 @@ export const NATIVE_ID='lifecycle.monitor-notice-native-lease';
 export const NATIVE_QUOTE_SOURCES=Object.freeze([
  'deps/json/json.hpp','native/monitor_notice_log.h','native/monitor_desktop_hud.h','native/monitor_hud_drag.h',
  'native/monitor_hud_input_policy.h','native/monitor_hud_panel_input.h',
- 'native/monitor_hud_placement.h','native/monitor_hud_recovery.h',
+ 'native/monitor_hud_placement.h','native/monitor_hud_recovery.h','native/monitor_hud_template_gesture.h',
  'native/monitor_hud_serialization.h','native/monitor_hud_visibility.h',
  'native/screen_touchpad_input_surface.h','native/screen_touchpad_input_channel.h','native/touch_haptic_dispatch.h',
  MODULE+'/native-lease-selftest.cpp',
@@ -17,7 +17,7 @@ export const NATIVE_INPUTS=Object.freeze([...new Set([
  ...SOURCE_MEMBERS,...NATIVE_QUOTE_SOURCES,'native/main.cpp','tsconfig.json',
  'tools/ymcc_sim/global/capability-lifecycle/index.mjs',
  MODULE+'/native-lease-selftest.mjs',MODULE+'/native-adapter.mjs',
- MODULE+'/native-global.mjs',MODULE+'/README.md',
+ MODULE+'/native-global.mjs',MODULE+'/native-budget.mjs',MODULE+'/README.md',
  'tools/ymcc_sim/global/extra-adapters.mjs','tools/ymcc_sim/global/extra-adapter-index.json',
 ])]);
 export function getMonitorNoticeNativeLeaseAdapter(repoRoot=path.resolve(import.meta.dirname,'../../../..')){
@@ -25,7 +25,7 @@ export function getMonitorNoticeNativeLeaseAdapter(repoRoot=path.resolve(import.
   id:NATIVE_ID,domain:'lifecycle',kind:'node',
   title:'Persistent monitor notice host: original native lease exit component, 10 cases and exact single-guard negatives',
   path:MODULE+'/native-global.mjs',args:['--evidence-dir','{outDir}/monitor-notice-native-lease'],
-  timeoutMs:600000,profiles:['desktop','full'],scope:'behavioral-mock',
+  timeoutMs:600000,inheritExecutionDeadline:true,profiles:['desktop','full'],scope:'behavioral-mock',
   resultFiles:['monitor-notice-native-lease/result.json'],
   evidenceInputs:[...NATIVE_INPUTS],...toolDeclaration(repoRoot,{entry:MODULE+'/native-global.mjs'}),
   lifecycleComponent:{

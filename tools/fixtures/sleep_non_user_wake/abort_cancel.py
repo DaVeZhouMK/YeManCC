@@ -34,9 +34,10 @@ def run(c):
                'steam-query-cancel':[('none','steam-query-canceled'),('none','steam-query-canceled-fault'),('gate-open-log','new-suspend'),('operation-wait','late506-before-cancel')],
                'deep-current':[('process-open','new506-user'),('opened-birth','new506-nonuser')],
                'partial-return':[('nt-return','partial-running-confirmation'),('nt-return','unknown-running-confirmation')],
-               'ready-wake':[('lifetime',e) for e in ['entry-current','entry-stale','entry-missing','entry-future','query-current','query-stale','exit']],
-               'kernel-wake-redelivery':[('kernel-wake-redelivery',e) for e in ['failed507','success507','new-generation','new-suspend','older-suspend','continue-to-s4','coalesce507','manual507','manual507-delayed','exit','failed506','success506','replace506','retired506','generation506','exit506','cross107failed','cross107posted','cross507failed','posted107-after507','posted107-before507']],
-               'kernel-wake-readback':[('kernel-wake-readback',e) for e in ['only507','only107','live-first','readback-first','new506-before','new506-queued','new-generation','new-suspend','exit']]}
+               'ready-wake':[('lifetime',e) for e in ['entry-current','entry-stale','entry-missing','entry-future','query-current','query-stale','exit']+(['display-idle'] if 'g_sgCancellationReady.allowsCurrent(' in source else [])],
+               'kernel-wake-redelivery':[('kernel-wake-redelivery',e) for e in ['failed507','success507','new-generation','new-suspend','older-suspend','manual-before-late-suspend','manual-after-late-suspend','manual-drain-during-suspend','late-manual-before-current-exit','late-manual-after-current-exit','late-manual-replaced-entry','continue-to-s4','coalesce507','manual507','manual507-delayed','exit','failed506','success506','replace506','retired506','generation506','exit506','cross107failed','cross107posted','cross507failed','posted107-after507','posted107-before507']],
+               'kernel-wake-readback':[('kernel-wake-readback',e) for e in ['only507','only107','live-first','readback-first','equal-live-s4','equal-recovered-s4','equal-recovered-s4-first','continuing-equal','continuing-newer','query-permutation','new506-before','new506-queued','new-generation','new-suspend','exit']]}
+        exact['kernel-wake-probe']=[('kernel-wake-probe',e) for e in ['live-after-empty','replay-after-empty','early-hint','new506','new-suspend','empty-followup-budget','hint-during-found','hint-during-empty','hint-during-superseded','new-cycle-hint','new-cycle-hint-expired','timeout-then-hint','hint-during-timeout','denied-then-hint','timeout-followup-budget','duplicate-then-s4','hint-during-duplicate','pool-refused-primary','pool-refused-followup']]
         if selected not in exact:raise RuntimeError('unknown cancellation selection')
         cases=exact[selected]
     def write(name,data):
@@ -133,15 +134,17 @@ def run(c):
         cycle=cycle_path.read_text(encoding='utf-8-sig')
         declarations=re.findall(r'^static (?:ymcc::sleeppower::KernelCycleObservations g_sgKernelCycles;|std::atomic<ULONGLONG> g_sgKernelSystemWake\{0\};)$',cycle,re.M)
         assert len(declarations)==2
-        dependencies='#include "sleep_kernel_cycle.h"\n#include "sleep_timeout_policy.h"\n'+'\n'.join(declarations)+'\n'
-        for name in ('sgKernelEntryIdentity','sgKernelExitIdentity'):
+        dependencies='#include "sleep_kernel_cycle.h"\n#include "sleep_timeout_policy.h"\n#include "sleep_residency_evidence.h"\n'+'\n'.join(declarations)+'\n'
+        if 'sgKernelControlSuspendEntryCurrent(' in source:
+            dependencies+='#define YMCC_FIXTURE_QUALIFIED_KERNEL_ENTRY 1\n'
+        for name in ('sgKernelEntryIdentity','sgKernelExitIdentity','sgKernelControlSuspendEntryCurrent'):
             if name+'(' in source:
                 body=function(name,cycle,'native/sleep_kernel_cycle_native.inc')
                 dependencies+=body+'\n'
                 fragments.append(dict(name=name,origin='native/sleep_kernel_cycle_native.inc',sha256=hashlib.sha256(body.encode()).hexdigest(),verbatim=True))
         text('kernel_cycle_journal_state.inc',dependencies)
         fragments.append(dict(name='kernel_cycle_journal_state',origin='native/sleep_kernel_cycle_native.inc',sha256=hashlib.sha256('\n'.join(declarations).encode()).hexdigest(),verbatim=True))
-        anchor='#include "sgKernelPowerEventCallback.inc"'
+        anchor='#include "hardwareWriteAllowed.inc"'
         assert ports.count(anchor)==1
         ports=ports.replace(anchor,'#include "kernel_cycle_journal_state.inc"\n'+anchor)
     if 'static bool sgRenderKernelPowerIngress(' in source:
@@ -168,9 +171,17 @@ def run(c):
         assert ports.count(anchor)==1
         ingress_anchor='#include "kernel_wake_ingress.inc"'
         first_include=ingress_anchor if ingress_anchor in ports else anchor
-        ports=ports.replace(first_include,'static void sleepPowerArmRedelivery(HWND){throw std::runtime_error("unexpected retry timer in cancellation selector");}\n#define YMCC_FIXTURE_KERNEL_WAKE_REDELIVERY 1\n#pragma push_macro("SendMessageW")\n#define SendMessageW fakeSendKernelWake\n#include "sgPostS4Wake.inc"\n#pragma pop_macro("SendMessageW")\n'+first_include)
+        ports=ports.replace(first_include,'static std::atomic<bool> g_sleepPowerRedeliveryArmed{false};\nstatic void sleepPowerArmRedelivery(HWND){throw std::runtime_error("unexpected retry timer in cancellation selector");}\n#define YMCC_FIXTURE_KERNEL_WAKE_REDELIVERY 1\n#pragma push_macro("SendMessageW")\n#define SendMessageW fakeSendKernelWake\n#include "sgPostS4Wake.inc"\n#pragma pop_macro("SendMessageW")\n'+first_include)
     import runpy
     ports=runpy.run_path(str(Path(__file__).with_name('retained_delivery.py')))['bind_abort'](c,ports,returned,text)
+    if selected=='kernel-wake-probe':
+        probe=function('sgProbeMissingKernelWake')
+        text('sgProbeMissingKernelWake.inc',probe+'\n')
+        text('kernel_wake_probe_ports.inc',Path(__file__).with_name('kernel_wake_probe_ports.inc').read_text(encoding='utf-8'))
+        fragments.append(dict(name='sgProbeMissingKernelWake',sha256=hashlib.sha256(probe.encode()).hexdigest(),verbatim=True))
+        anchor='#include "sgKernelPowerEventCallback.inc"'
+        assert ports.count(anchor)==1
+        ports=ports.replace(anchor,anchor+'\n#define YMCC_FIXTURE_KERNEL_WAKE_PROBE 1\n#include "kernel_wake_probe_ports.inc"')
     text('Fixture.cpp',ports)
     generated={p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in out.iterdir() if p.is_file()}
     text('TASK.json',json.dumps(dict(selection=selected,cases=cases,fragments=fragments,generated=generated,defaultParentExecuted=False,physicalCalls=None if selected and selected.startswith('owned-lease') else 0,threadQueryIsControlledLeaf=True),indent=2)+'\n')

@@ -4,8 +4,12 @@
 #include "monitor_desktop_hud.h"
 #include "radial_input_region.h"
 #include "radial_haptics.h"
+#include "key_feedback_wire.h"
 #include <Xinput.h>
 #include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <optional>
 #include <string_view>
 namespace ymcc::radial {
 using Json=nlohmann::json;
@@ -26,10 +30,13 @@ class Overlay {
 #endif
  static constexpr UINT expireTimer=0x5952,transitionTimer=0x5953,closeMessage=WM_APP+194;
  static constexpr unsigned enterMs=240,exitMs=200,exitFallbackMs=350;
+ struct MonitorFeedback {std::string itemId,choice,sourceRevision;};
  struct State {
   Overlay* owner=nullptr;HWND window=nullptr,inputWindow=nullptr;int id=0;std::string nonce,url;
   bool ready=false,closed=false,closing=false,neutral=false;ULONGLONG deadline=0,lastPad=0;WORD previous=0;
-  bool feedbackPresented=false,feedbackRegions=false,feedbackOpened=false;unsigned feedbackPage=0;
+  bool feedbackPresented=false,feedbackRegions=false,feedbackOpened=false;std::size_t feedbackPage=0;
+  std::string feedbackRequest,feedbackChoice;std::int64_t feedbackExpiresAt=0;bool feedbackAwaitingFanRelease=false;
+  std::optional<MonitorFeedback> feedbackMonitor;
   TouchFeedback touchFeedback;WORD direction=0;ULONGLONG directionStarted=0;
   enum class Control {Stick,Navigation,Pointer};Control control=Control::Stick;
   float previousX=0,previousY=0,claimX=0,claimY=0;bool stickWasNeutral=true;Json payload;RECT rect{};double scale=1;
@@ -45,6 +52,44 @@ class Overlay {
      IsWindowVisible(s->window)&&IsWindowVisible(s->inputWindow)){
    s->feedbackOpened=true;if(config.keyFeedback)config.keyFeedback(L"OpenSideMenu");
   }
+ }
+ static std::int64_t unixMilliseconds(){
+  return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+ }
+ static bool monitorFeedbackItem(const Json& frame,const Json& id,const Json& revision){
+  const auto settings=frame.find("settings");if(settings==frame.end()||!settings->is_object())return false;
+  const auto pages=settings->find("pages"),currentRevision=settings->find("revision");
+  if(pages==settings->end()||!pages->is_array()||currentRevision==settings->end()||*currentRevision!=revision)return false;
+  for(const auto& page:*pages){
+   const auto items=page.find("items");if(items==page.end()||!items->is_array())continue;
+   for(const auto& item:*items){
+    const auto itemId=item.find("id");if(itemId==item.end()||*itemId!=id)continue;
+    const auto action=item.find("action"),enabled=item.find("enabled");
+    return action!=item.end()&&*action=="monitor.templates"&&enabled!=item.end()&&*enabled==true;
+   }
+  }
+  return false;
+ }
+ static void rememberFeedbackRequest(State& s,const Json& intent){
+  if(!s.feedbackOpened)return;
+  const auto id=intent.find("requestId"),expiry=intent.find("expiresAt");
+  if(id==intent.end()||!id->is_string()||expiry==intent.end()||!expiry->is_number_integer())return;
+  const auto& request=id->get_ref<const std::string&>();const auto expires=expiry->get<std::int64_t>();
+  const auto now=unixMilliseconds();
+  if(request.empty()||request.size()>100||expires<=now||expires>now+5500)return;
+  s.feedbackRequest=request;s.feedbackExpiresAt=expires;
+  s.feedbackChoice.clear();s.feedbackAwaitingFanRelease=false;s.feedbackMonitor.reset();
+  const auto fan=intent.find("fanChoice"),utility=intent.find("utilityChoice");
+  if(utility!=intent.end()&&(*utility=="A"||*utility=="B")){
+   const auto item=intent.find("itemId"),revision=intent.find("revision"),source=intent.find("utilityRevision");
+   if(item==intent.end()||!item->is_string()||revision==intent.end()||!revision->is_number_integer()||
+      source==intent.end()||!source->is_string()||source->get_ref<const std::string&>().empty()||
+      !monitorFeedbackItem(s.payload,*item,*revision))s.feedbackRequest.clear();
+   else s.feedbackMonitor.emplace(MonitorFeedback{item->get<std::string>(),utility->get<std::string>(),source->get<std::string>()});
+  }
+  else if(fan!=intent.end()&&*fan=="off")s.feedbackChoice="off";
+  else if(utility!=intent.end()&&(*utility=="start"||*utility=="bigpicture"||*utility=="stop"))
+   s.feedbackChoice=utility->get_ref<const std::string&>();
  }
  static LRESULT CALLBACK inputProc(HWND h,UINT m,WPARAM w,LPARAM l){
   if(m==WM_MOUSEACTIVATE)return MA_NOACTIVATE;if(m==WM_POINTERACTIVATE)return PA_NOACTIVATE;
@@ -86,14 +131,11 @@ class Overlay {
     const auto d=request.find("data");if(d==request.end()||!d->is_object()||!s->ready||s->closing||
       d->value("wheelId",0)!=s->id||d->value("nonce",std::string{})!=s->nonce)return;
     if(*event=="keyFeedback.radialShown"){s->feedbackPresented=true;feedbackOpen(s);}
-    else if(s->feedbackOpened&&*event=="keyFeedback.radialPage"){const auto page=d->value("page",32u);if(page<32&&page!=s->feedbackPage){s->feedbackPage=page;if(config.keyFeedback)config.keyFeedback(L"PagedNavigation");}}
-    else if(s->feedbackOpened&&config.keyFeedback){
-     const auto cue=d->find("cue");
-     if(cue!=d->end()){
-      if(*cue=="ShowModal")config.keyFeedback(L"ShowModal");
-      else if(*cue=="HideModal")config.keyFeedback(L"HideModal");
-      else if(*cue=="DefaultOk")config.keyFeedback(L"DefaultOk");
-     }
+    else if(s->feedbackOpened&&*event=="keyFeedback.radialPage"){
+     if(const auto cue=keyfeedback::radialPageCue(*d,s->payload,s->feedbackPage);!cue.empty()&&config.keyFeedback)config.keyFeedback(cue);
+    }
+    else if(s->feedbackOpened&&*event=="keyFeedback.radialAction"&&config.keyFeedback){
+     if(const auto cue=keyfeedback::radialActionCue(*d);!cue.empty())config.keyFeedback(cue);
     }
     return;
    }
@@ -104,6 +146,7 @@ class Overlay {
    else if(cmd=="radial.regions"){region(s,a.at("polygons"));response["result"]=true;}
    else if(cmd=="radial.intent"){
     const auto intent=a.value("intent",Json::object());if(!intent.is_object()||intent.dump().size()>2048)throw std::runtime_error("Invalid wheel intent");
+    rememberFeedbackRequest(*s,intent);
     if(config.notify)config.notify("radial.intent",{{"wheelId",s->id},{"nonce",s->nonce},{"intent",intent}});response["result"]=true;
    }else if(cmd=="radial.feedback"){if(config.haptic&&s->payload.value("feedback",false)&&!s->touchFeedback.contacting())config.haptic(true,true);response["result"]=true;}
    else if(cmd=="radial.close"){response["result"]=dismiss(s->id,s->nonce,a.value("userInitiated",false));}
@@ -167,7 +210,50 @@ public:
  }
  bool update(int id,const std::string& nonce,const Json& payload){auto s=current;if(!s||s->id!=id||s->nonce!=nonce)return false;const auto origin=s->payload.value("transitionOrigin",Json::object()),transition=s->payload.value("transition",Json::object());if(s->closing)return false;s->payload=payload;s->payload["transitionOrigin"]=origin;s->payload["transition"]=transition;if(s->ready)send(s,"radial.frame",s->payload);return true;}
  bool renew(int id,const std::string& nonce){auto s=current;if(!s||s->id!=id||s->nonce!=nonce)return false;s->deadline=GetTickCount64()+7000;return true;}
- bool result(int id,const std::string& nonce,const Json& result){auto s=current;if(!s||s->id!=id||s->nonce!=nonce)return false;send(s,"radial.result",result);return true;}
+ bool result(int id,const std::string& nonce,const Json& result){
+  auto s=current;if(!s||s->id!=id||s->nonce!=nonce||s->closing)return false;
+  const auto request=result.find("requestId");
+  const auto fieldIs=[&](const char* key,const auto& expected){const auto value=result.find(key);return value!=result.end()&&*value==expected;};
+  const bool feedbackOnly=fieldIs("feedbackOnly",true);
+  if(!s->feedbackRequest.empty()&&request!=result.end()&&*request==s->feedbackRequest){
+   const bool valid=fieldIs("ok",true)&&unixMilliseconds()<s->feedbackExpiresAt;
+   // Audio-only results cannot unlock the renderer or claim a state change.
+   if(feedbackOnly){
+    if(!valid)return false;
+    const bool fan=s->feedbackChoice=="off"&&s->feedbackAwaitingFanRelease&&fieldIs("proof","fan-release-ack")&&fieldIs("feedbackProof","fan-off-released");
+    const bool steam=!s->feedbackChoice.empty()&&s->feedbackChoice!="off"&&fieldIs("utilityChoice",s->feedbackChoice)&&
+      fieldIs("proof","steam-shell-dispatch")&&fieldIs("feedbackProof","steam-command-dispatched");
+    if(!fan&&!steam)return false;
+    s->feedbackRequest.clear();
+    if(config.keyFeedback)config.keyFeedback(fan?L"ToggleOff":L"DefaultOk");
+    return true;
+   }
+   if(valid&&s->feedbackChoice=="off"&&fieldIs("proof","fan-off-awaiting-release")&&fieldIs("pending",true)&&
+      fieldIs("saved",false)&&fieldIs("applied",false)){
+    s->feedbackAwaitingFanRelease=true;send(s,"radial.result",result);return true;
+   }
+   s->feedbackRequest.clear();
+   auto monitor=std::move(s->feedbackMonitor);s->feedbackMonitor.reset();
+   // Explicit receipts from the main Host, never a generic OK or a renderer cue.
+   const auto proof=result.find("feedbackProof");
+   if(valid&&proof!=result.end()&&config.keyFeedback){
+    if(monitor){
+     if(*proof=="monitor-template-saved"&&fieldIs("saved",true)&&fieldIs("proof","settings-commit")&&
+        fieldIs("itemId",monitor->itemId)&&fieldIs("utilityChoice",monitor->choice)&&fieldIs("utilityRevision",monitor->sourceRevision))
+      config.keyFeedback(L"InnerTabs");
+    }
+    else if(*proof=="windows-accepted"||(*proof=="tdp-write-ack"&&fieldIs("applied",true)&&fieldIs("proof","write-ack")))config.keyFeedback(L"DefaultOk");
+    else if(fieldIs("saved",true)&&fieldIs("proof","settings-commit")){
+     if(*proof=="performance-mode-saved")config.keyFeedback(L"InnerTabs");
+     else if(*proof=="performance-switch-on-saved"||*proof=="input-gyro-on-saved")config.keyFeedback(L"ToggleOn");
+     else if(*proof=="performance-switch-off-saved"||*proof=="input-gyro-off-saved")config.keyFeedback(L"ToggleOff");
+     else if(*proof=="fan-preset-saved"||*proof=="input-choice-saved")config.keyFeedback(L"DefaultOk");
+    }
+   }
+  }
+  if(feedbackOnly)return false;
+  send(s,"radial.result",result);return true;
+ }
  void pad(float lx,float ly,WORD buttons,BYTE lt,BYTE rt,ULONGLONG now){auto s=current;if(!s||!s->ready||s->closing)return;
   const auto magnitude=std::hypot(lx,ly),oldMagnitude=std::hypot(s->previousX,s->previousY);
   const bool changed=lx!=s->previousX||ly!=s->previousY;
@@ -180,6 +266,10 @@ public:
   if(pressed&XINPUT_GAMEPAD_B){cancelDirection();action("back");return;}
   constexpr WORD mask=XINPUT_GAMEPAD_DPAD_LEFT|XINPUT_GAMEPAD_DPAD_RIGHT|XINPUT_GAMEPAD_DPAD_UP|XINPUT_GAMEPAD_DPAD_DOWN;
   const WORD navigation=pressed&mask,direction=buttons&mask;
+  const bool accept=(pressed&XINPUT_GAMEPAD_A)!=0;
+  const auto axes=[](WORD active){return std::pair{
+   ((active&XINPUT_GAMEPAD_DPAD_RIGHT)?1:0)-((active&XINPUT_GAMEPAD_DPAD_LEFT)?1:0),
+   ((active&XINPUT_GAMEPAD_DPAD_DOWN)?1:0)-((active&XINPUT_GAMEPAD_DPAD_UP)?1:0)};};
   if(navigation){s->control=State::Control::Navigation;s->claimX=lx;s->claimY=ly;s->stickWasNeutral=magnitude<.26f;}
   else if(s->control!=State::Control::Stick){
    if(magnitude<.26f)s->stickWasNeutral=true;
@@ -188,14 +278,11 @@ public:
   const bool due=now>=s->lastPad&&now-s->lastPad>=100;
   if(pressed&(XINPUT_GAMEPAD_LEFT_SHOULDER|XINPUT_GAMEPAD_RIGHT_SHOULDER)){cancelDirection();if(pressed&XINPUT_GAMEPAD_LEFT_SHOULDER)action("page-prev");if(pressed&XINPUT_GAMEPAD_RIGHT_SHOULDER)action("page-next");}
   // Apply selection before A. Neutral analog cancels only its own selection.
-  if(!navigation&&s->control==State::Control::Stick&&(due||(pressed&XINPUT_GAMEPAD_A)||(oldMagnitude>=.26f&&magnitude<.26f))&&(changed||magnitude>=.26f))send(s,"radial.gamepad",{{"lx",lx},{"ly",ly}});
-  if(pressed&XINPUT_GAMEPAD_A)cancelDirection();
-  if(pressed&XINPUT_GAMEPAD_A){} // Explicit A supersedes a simultaneous direction release.
+  if(!navigation&&s->control==State::Control::Stick&&(due||accept||(oldMagnitude>=.26f&&magnitude<.26f))&&(changed||magnitude>=.26f))send(s,"radial.gamepad",{{"lx",lx},{"ly",ly}});
+  if(accept)cancelDirection(); // Explicit A supersedes a simultaneous direction release.
   else if(s->control!=State::Control::Navigation)cancelDirection();
   else if(direction!=s->direction||due){
-   const WORD active=direction?direction:s->direction;
-   const int x=((active&XINPUT_GAMEPAD_DPAD_RIGHT)?1:0)-((active&XINPUT_GAMEPAD_DPAD_LEFT)?1:0);
-   const int y=((active&XINPUT_GAMEPAD_DPAD_DOWN)?1:0)-((active&XINPUT_GAMEPAD_DPAD_UP)?1:0);
+   const auto [x,y]=axes(direction?direction:s->direction);
    if(x==0&&y==0){cancelDirection();}
    else if(direction!=s->direction){
     if(!direction){if(s->direction)send(s,"radial.gamepad",{{"action","direction"},{"phase","release"},{"x",x},{"y",y},{"heldMs",now>=s->directionStarted?now-s->directionStarted:0}});s->direction=0;}
@@ -203,7 +290,15 @@ public:
    }else if(direction)send(s,"radial.gamepad",{{"action","direction"},{"phase","hold"},{"x",x},{"y",y},{"heldMs",now>=s->directionStarted?now-s->directionStarted:0}});
   }
   if(due){if(lt>100)action("value-down");if(rt>100)action("value-up");s->lastPad=now;}
-  if(pressed&XINPUT_GAMEPAD_A){cancelDirection();action("accept");}
+  if(accept){
+   if(!navigation)action("accept");
+   else{
+    // A owns this frame. The renderer resolves the new direction and cannot
+    // confirm an old selection if the direction returns inward or has no target.
+    const auto [x,y]=axes(direction);
+    if(x||y)send(s,"radial.gamepad",{{"action","direction"},{"phase","down"},{"x",x},{"y",y},{"heldMs",0},{"confirm",true}});
+   }
+  }
  }
 
  bool dismiss(int id,const std::string& nonce,bool userInitiated=false){

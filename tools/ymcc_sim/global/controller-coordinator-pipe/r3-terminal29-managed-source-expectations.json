@@ -1,0 +1,123 @@
+{
+  "schemaVersion": 1,
+  "managedInputContract": "current105-terminal29-shared-input-power-v1",
+  "managedContractCodeSha256": "47cc4e6a8873a0dc68ec38a5a39daa07c17ac995eaef07b03fe93e7e08d3c51f",
+  "managedSources": [
+    {
+      "relative": "InputHost/Program.cs",
+      "sha256": "cdc15f5b9bf9e7549cc6ce9167e24f81ca786b19ca1c893b95010209dd3fec52"
+    },
+    {
+      "relative": "InputHost/PsEndpointOwnership.cs",
+      "sha256": "b8c80706fa59acf998c9c950bd1fcbe67c33dd9fc5b5c980916ec1e59d9bce5a"
+    },
+    {
+      "relative": "InputHost/ParentProcessLifetime.cs",
+      "sha256": "c82256c73435c60ba2ed06d2f10159100b146a9d3f0fa0132068465c33707a30"
+    },
+    {
+      "relative": "InputHost/HostTerminalCleanup.cs",
+      "sha256": "4eb5048858d103ddb8eb1f7c4f3e28f6e5e18452675116cd28e11edc1ac03537"
+    },
+    {
+      "relative": "InputHost/HostControllerOutputStop.cs",
+      "sha256": "5ae903a6d996619741b9619cb7c273f49332621a44a4e945001640a329d34d25"
+    },
+    {
+      "relative": "InputHost/HostControllerIdleCtsRelease.cs",
+      "sha256": "ebd52f45446d410c3ad5e35b9b0a24ea0c29821ef8e12fa1ff00620458345a62"
+    },
+    {
+      "relative": "InputHost/HostGameOutputObservation.cs",
+      "sha256": "b7967c1af156d17deab49cf978f4294862e4945afb24b3495a5e45d3fae8d941"
+    },
+    {
+      "relative": "InputHost/HostVirtualSignalEvidence.cs",
+      "sha256": "f8b1489ee53c2a9db3a78a92589784bc16314d3194450825982fa6d423a8709f"
+    },
+    {
+      "relative": "InputHost/MsiSteamDeckReleaseFence1726.cs",
+      "sha256": "d8b087e57cd868f83e084c97c80a854c032dc30f71971d06f397f30b5a52b0b0"
+    },
+    {
+      "relative": "InputHost/MsiVirtualReportChain1410.cs",
+      "sha256": "71eda9c6273a1c467575b122b3585a45e32b2bae846de2e9fca6948f8b38d90c"
+    },
+    {
+      "relative": "InputHost/ScreenTouchpadReport.cs",
+      "sha256": "d17eb8514610e88a12f988a055ede18da6bbff9940c1ae882ee96a14372030d3"
+    },
+    {
+      "relative": "InputHost/ScreenButtonReport.cs",
+      "sha256": "e0ab6c8de3f5b28ca967898a1d65e49079e66e61620c653660be2f44c0bc2a5c"
+    },
+    {
+      "relative": "InputHost/CanonicalFrameFingerprintMemo.cs",
+      "sha256": "d31539c37276bd3df8d91f0a08c2aaecf80e2f829569dfe41185601f5cb7b65e"
+    },
+    {
+      "relative": "InputHost/HostResponseFields.cs",
+      "sha256": "4c03a6d43d536cb104ebf88d7cbb32af28f961222e878ddc792c45ab2e10efc8"
+    },
+    {
+      "relative": "tools/msi_steamdeck_release_fence_1726_selftest.mjs",
+      "sha256": "924dbba51156d866639d89eced84ce17fec345a742a1ce3e79a77dacb1f15b6e"
+    },
+    {
+      "relative": "tools/msi_steamdeck_release_fence_1726_selftest.cs",
+      "sha256": "bd306391acb9d2e259a497814f93edb20b73a7e79861359ce1ade2486b91a5b5"
+    },
+    {
+      "relative": "tools/inputhost_lifecycle_selftest.cs",
+      "sha256": "8a755f50323d965b9def2dd101fac222487fb90c9a6be439647f6c10d8f40edd"
+    },
+    {
+      "relative": "tools/input_lifecycle_managed_fixture.mjs",
+      "sha256": "b37319875eadec584d0e7451cfa35940e2ca1cfa145662e12f5d5da7b229455f"
+    },
+    {
+      "relative": "tools/fixtures/input_lifecycle_integration/ManagedEntry.cs",
+      "sha256": "c36d32caf9ad97f23c25c26e275c19f43f2c5c6c54cfdb218199490b27e27373"
+    },
+    {
+      "relative": "tools/ymcc_sim/global/inputhost-protocol/adapter.mjs",
+      "sha256": "06d7a4854fd8aa1398f6e29dd74969010b2af2c1fdf89731a096933b05ffa2eb"
+    },
+    {
+      "relative": "tools/ymcc_sim/global/inputhost-protocol/toolchain-inputs.json",
+      "sha256": "acde8915e673bed5cf86c4cc7218776bd8141f0964a2f3e9d283abf8c6a438f0"
+    },
+    {
+      "relative": "capabilities/HcControllerGameFeedbackCapabilityCatalog.generated.cs",
+      "sha256": "fb26f4aa14d7bb21a34eb27a8b997421b10336017223c9782ad7cc2c59939482"
+    },
+    {
+      "relative": "InputHost/SteamDeckPadReportObservation.cs",
+      "sha256": "a7e071ba11cbe14f8895c2a6cc93aab7ff227bce4f1eb9950ee94c117360a005"
+    },
+    {
+      "relative": "InputHost/HostSdkFirstWitness.cs",
+      "sha256": "1c404ffc1ada2e04bc1fc9f182f04b227bec9a73eb9cca0aa322465098f3ab4d"
+    },
+    {
+      "relative": "InputHost/TargetCreationLifetimeEvidence.cs",
+      "sha256": "622d9e00d0858e4f7a4201e3f3febd329f33e79bb156fad6e1fc03cd00f2b3ce"
+    },
+    {
+      "relative": "InputHost/CompactFrameReplyBinding.cs",
+      "sha256": "b53827b6df9feedb156d82040dd7717f744e8bc25d1700111aa3b8eccae70768"
+    },
+    {
+      "relative": "InputHost/HostInputPowerBinding.cs",
+      "sha256": "6d8caf624cd5072ee0fb860ed3b7a959a231b10374e5a0c5ac844f9031ddc062"
+    },
+    {
+      "relative": "native/SharedSleepPower/RemotePowerContracts.cs",
+      "sha256": "d4b9e2242a3b7a36a70233abae34eff0156bb3fa5c33977bb1752d410095c41c"
+    },
+    {
+      "relative": "native/SharedSleepPower/RemoteNativePowerClient.cs",
+      "sha256": "98292e1473efe5a595a1e79742f20730e7bc851cea4667771c6ff58d16690a39"
+    }
+  ]
+}

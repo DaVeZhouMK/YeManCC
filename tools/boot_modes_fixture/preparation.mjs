@@ -5,6 +5,23 @@ import vm from 'node:vm';
 import {createRequire} from 'node:module';
 const req=createRequire(path.resolve('package.json'));
 export async function runPreparationCases({test,out,runtimeBundle}) {
+ await test('platform preparation preserves a concurrent linked file replacement or power change',async()=>{
+  const a=await runtimeBundle(out);
+  for(const change of ['replacement','power']){
+   a.ports.reset();const document=a.model.createBootModeDocument(await a.boot.captureBootModeSnapshot());
+   a.ports.settings.extensions.bootModes=structuredClone(document);
+   a.ports.state.addon=true;a.ports.state.linkedToken='before';
+   a.ports.hooks.steamStartupWrite=()=>{
+    if(change==='replacement')a.ports.state.linkedToken='replacement';
+    else a.ports.state.powerLifecycle={...a.ports.defaultReceiptPower,generation:3};
+   };
+   const selected=await a.boot.chooseBootMode('steam',document);
+   assert.equal(selected.preparation.status,'partial');assert.equal(selected.preparation.steps.frameStartup.state,'failed');
+   assert.equal(a.ports.state.addon,true);assert(!a.ports.calls.some(call=>call.op==='addon.set'));
+   const retire=a.ports.calls.find(call=>call.op==='ipc.bootMode.legacyStartup.retire'&&call.value.step==='frameStartup');
+   assert.equal(retire.value.linkedExpected,'before');assert.deepEqual(retire.value.powerScope,[2,0,0]);
+  }
+ });
  await test('platform preparation records explicit readbacks for all four modes enabled and disabled without runtime writes',async()=>{
   const a=await runtimeBundle(out),rows=[];
   for(const mode of a.model.BOOT_MODE_IDS)for(const enabled of [false,true]){
@@ -110,6 +127,10 @@ export async function runPreparationCases({test,out,runtimeBundle}) {
    r=>r.steps.steam.observed.file.canonical=false,r=>r.steps.steam.observed.file.bytes=-1,r=>delete r.steps.steam.observed.file];
   for(const mutate of mutations){const broken=structuredClone(selected.preparation);mutate(broken);assert.equal(a.model.normalizeBootPreparation(broken,selected.revision),undefined);}
   const wrong=structuredClone(selected);wrong.preparation.mode='xbox';assert.throws(()=>a.model.normalizeBootModeDocument(wrong,selected.global),/准备回执无效/);
+  const legacy=structuredClone(selected);delete legacy.revision;
+  assert.throws(()=>a.model.normalizeBootModeDocument(legacy,selected.global),/准备回执无效/);
+  legacy.preparation.revision=0;
+  assert.equal(a.model.normalizeBootModeDocument(legacy,selected.global).preparation.revision,0);
   return {malformedReceipts:mutations.length,unknownBootPreserved:true,notStartupConsumptionProof:true};
  });
  await test('platform preparation actual native reader and strict audio startup reader reject unknown observation',async()=>{

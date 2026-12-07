@@ -16,7 +16,11 @@ static bool nativeKeyboardSequenceOwnsKey(WORD key) {
     return state!=0;
 }
 class NativeKeyboardSequenceOwner {
-    struct Slot {ymcc::keyboardSequence::Engine engine;std::function<bool()> current;};
+    struct Slot {
+        ymcc::keyboardSequence::Engine engine;std::function<bool()> current;
+        unsigned long long power=0,revision=0;
+        bool looping=false,stopRequested=false,sentDown=false,reportedStart=false,reportedFailure=false;
+    };
     std::mutex mutex_;std::condition_variable cv_;std::thread worker_;
     std::map<std::string,Slot> slots_;std::map<std::pair<WORD,bool>,unsigned> owners_;bool stopping_=false;
     bool releaseBlocked()const {return std::any_of(slots_.begin(),slots_.end(),[](const auto& item){return item.second.engine.releaseBlocked();});}
@@ -40,8 +44,35 @@ class NativeKeyboardSequenceOwner {
             for(auto it=slots_.begin();it!=slots_.end();) {
                 auto& slot=it->second;bool allowed=false;
                 try {allowed=!stopping_&&!releaseBlocked()&&slot.current&&slot.current();}catch(...){}
-                slot.engine.tick(now,allowed,[&](auto key,bool up){return send(key,up);},[&](auto key){return !ownsVirtualKey(key.vk)&&(GetAsyncKeyState(key.vk)&0x8000)!=0;},[]{return GetTickCount64();});
-                if(!slot.engine.active()&&!slot.engine.pending())it=slots_.erase(it);else ++it;
+                const bool wasActive=slot.engine.active();
+                bool sendFailed=false;
+                slot.engine.tick(now,allowed,[&](auto key,bool up){
+                    const bool shared=!up&&owners_.count({static_cast<WORD>(key.vk),key.extended});
+                    const bool ok=send(key,up);
+                    sendFailed|=!ok;
+                    slot.sentDown|=!up&&ok&&!shared;
+                    return ok;
+                },[&](auto key){return !ownsVirtualKey(key.vk)&&(GetAsyncKeyState(key.vk)&0x8000)!=0;},[]{return GetTickCount64();});
+                const bool done=!slot.engine.active()&&!slot.engine.pending();
+                const auto feedback=[&](const char* state,const char* message){
+                    try {
+                        if(slot.current&&slot.current())nativeShortcutFeedback("keyboard.sequence",state,"键盘动作",message,json::object(),slot.power,slot.revision);
+                    } catch (...) {} // Feedback cannot interfere with key release.
+                };
+                if(allowed&&!slot.reportedFailure) {
+                    if(sendFailed) {
+                        slot.reportedFailure=true;
+                        feedback("failed","键盘动作未能完整发送。");
+                    } else if(done&&slot.stopRequested) {
+                        feedback("applied","已停止键盘循环。");
+                    } else if(done&&wasActive) {
+                        feedback(slot.sentDown?"applied":"failed",slot.sentDown?"键盘动作已发送。":"没有发送新的键盘按键。");
+                    } else if(slot.looping&&slot.sentDown&&!slot.reportedStart&&slot.engine.active()) {
+                        slot.reportedStart=true;
+                        feedback("applied","键盘循环已开始发送。");
+                    }
+                }
+                if(done)it=slots_.erase(it);else ++it;
             }
             if(stopping_&&(slots_.empty()||now-stopAt>=1000)) {
                 if(!slots_.empty())appendNativeLifecycleLog("oem-shortcut-edge-delivery",{{"reason","keyboard-release-failed"},{"status","release-failed"},{"pendingRules",slots_.size()}});
@@ -53,11 +84,16 @@ class NativeKeyboardSequenceOwner {
     }
 public:
     ~NativeKeyboardSequenceOwner(){stop();}
-    bool submit(const std::string& id,const ymcc::keyboardSequence::Plan& plan,std::function<bool()> current) {
+    bool submit(const std::string& id,const ymcc::keyboardSequence::Plan& plan,std::function<bool()> current,
+        unsigned long long power,unsigned long long revision) {
         std::lock_guard<std::mutex> lock(mutex_);if(stopping_||releaseBlocked())return false;
         auto it=slots_.find(id);if(it==slots_.end()){if(slots_.size()>=16)return false;it=slots_.emplace(id,Slot{}).first;}
-        if(!it->second.engine.start(id,plan,GetTickCount64()))return false;
-        it->second.current=std::move(current);
+        auto& slot=it->second;
+        const bool stoppingLoop=slot.engine.active()&&plan.toggle;
+        if(!slot.engine.start(id,plan,GetTickCount64()))return false;
+        slot.current=std::move(current);slot.power=power;slot.revision=revision;
+        slot.stopRequested=stoppingLoop;
+        if(!stoppingLoop){slot.looping=plan.toggle;slot.sentDown=slot.reportedStart=slot.reportedFailure=false;}
         if(!worker_.joinable())worker_=std::thread([this]{run();});
         cv_.notify_one();return true;
     }
@@ -98,9 +134,11 @@ static bool nativeKeyboardSequenceDispatch(const NativeKeyboardShortcutRule& rul
             {"requestSequence",request},{"requiredMask",oemMask},{"ruleEpoch",epoch},{"actionPowerGeneration",power},
             {"stage",stage},{"accepted",accepted},{"actionExecutionProven",false},{"physicalEffectVerified",false}});
     };
-    const bool queued=nativeYmccShortcutSubmit([id,plan,current,receipt]() mutable {
+    const bool queued=nativeYmccShortcutSubmit([id,plan,current,receipt,power,actionRevision]() mutable {
         if(!current()){receipt("keyboard-worker-context",false);return;}
-        receipt("keyboard-worker-submit",g_nativeKeyboardSequenceOwner.submit(id,plan,current));
+        const bool accepted=g_nativeKeyboardSequenceOwner.submit(id,plan,current,power,actionRevision);
+        receipt("keyboard-worker-submit",accepted);
+        if(!accepted)nativeShortcutFeedback("keyboard.sequence","failed","键盘动作","键盘动作未能提交。",json::object(),power,actionRevision);
     },
         SerialJobKind::ExternalInjection,sourceEpoch,wmiGeneration,wmiSequence,keyboardWmiFallback,producerTokens);
     receipt("serial-queue-submit",queued);

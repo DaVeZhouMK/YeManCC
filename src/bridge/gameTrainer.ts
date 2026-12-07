@@ -86,7 +86,9 @@ const states = new Map<string, GcmSearchResult>();
 const listeners = new Set<() => void>();
 let workerQueue: Promise<unknown> = Promise.resolve();
 let sourceGeneration = getSettingsGeneration();
-let pathsPromise: Promise<{ cacheRoot: string; script: string }> | null = null;
+type TrainerPaths = { cacheRoot: string; script: string };
+let pathsPromise: Promise<TrainerPaths> | null = null;
+let pathsPendingEpoch: number | undefined;
 const EMULATORS = new Set(['cemu.exe', 'yuzu.exe', 'ryujinx.exe', 'citra.exe', 'citra-qt.exe', 'desmume.exe', 'mgba.exe', 'duckstation.exe', 'duckstation-qt.exe', 'pcsx2.exe', 'pcsx2-qt.exe', 'ppssppwindows.exe', 'ppsspp.exe', 'rpcs3.exe']);
 const terminal = new Set<TrainerPreparationState>(['ready', 'unavailable', 'failed', 'cancelled', 'budget-limited']);
 
@@ -250,15 +252,19 @@ function validateStoredTrainer(value:Record<string,any>,title:string):GcmSearchR
   return validateTrainerResult(value,title);
 }
 
-async function trainerPaths(): Promise<{ cacheRoot: string; script: string }> {
+async function trainerPaths(): Promise<TrainerPaths> {
   const generation = syncTrainerSource();
-  if (!pathsPromise) {
+  const epoch = getTrainerLifecycleEpoch();
+  if (!pathsPromise || (pathsPendingEpoch !== undefined && pathsPendingEpoch !== epoch)) {
     const pending = trainerConfigIO(Promise.all([app.powerControlDir(TRAINER_CONFIG_IO_MS), app.dataDir(TRAINER_CONFIG_IO_MS)]),'读取修改器目录').then(([powerControl, data]) => {
       assertTrainerSource(generation);
+      if (epoch !== getTrainerLifecycleEpoch()) throw new TrainerPowerChangedError('电源或页面状态已改变，修改器目录回读已取消');
       if (![powerControl,data].every(value=>typeof value==='string'&&/^(?:[a-z]:[\\/]|\\\\)/i.test(value)&&!/[\x00-\x1f]/.test(value)&&!/(?:^|[\\/])\.\.(?:[\\/]|$)/.test(value))) throw new Error('无法确定修改器工作目录');
+      if (pathsPromise === pending) pathsPendingEpoch = undefined;
       return { cacheRoot: `${data.replace(/[\\/]+$/, '')}\\trainer-cache`, script: `${powerControl.replace(/[\\/]+$/, '')}\\YeManTrainerPrepare.ps1` };
     }).catch((error) => { if (pathsPromise === pending) pathsPromise = null; throw error; });
     pathsPromise = pending;
+    pathsPendingEpoch = epoch;
   }
   return pathsPromise;
 }
@@ -405,7 +411,8 @@ export function restoreReadyGameTrainer(gameName: string, processPath: string, o
 }): Promise<InstalledGameTrainer | null> {
   const generation = syncTrainerSource(), title = cleanGameTitle(gameName).trim();
   const target = { ...options.processTarget }, key = trainerTaskKey(title, processPath);
-  if (!trainerGameKey(title) || title.length > 240 || !/^(?:[a-z]:[\\/]|\\\\)/i.test(processPath)
+  const titleKey = trainerGameKey(title);
+  if (!titleKey || title.length > 240 || !/^(?:[a-z]:[\\/]|\\\\)/i.test(processPath)
     || !Number.isSafeInteger(target.pid) || target.pid <= 0 || !/^[1-9][0-9]*$/.test(target.processCreated)) return Promise.resolve(null);
   const requestKey = JSON.stringify([generation, key, target.pid, target.processCreated]);
   const lifecycleEpoch = getTrainerLifecycleEpoch();
@@ -440,12 +447,15 @@ export function restoreReadyGameTrainer(gameName: string, processPath: string, o
     if (exists !== true) throw new TrainerReadFaultError('修改器缓存存在性回执无效');
     const index = await readTrainerDocument(indexPath, 8 << 20,true);
     if (!current()) return null;
-    if (Object.keys(index).length > 4096) throw new TrainerOversizeConfigError('修改器缓存条目超过读取限制');
+    const entryKeys = Object.keys(index);
+    if (entryKeys.length > 4096) throw new TrainerOversizeConfigError('修改器缓存条目超过读取限制');
     const candidates = new Map<string, GcmSearchResult>();
     let candidateFault: unknown;
-    for (const [entryKey, entry] of Object.entries(index)) {
+    const titlePrefix = `${titleKey}|`;
+    for (const entryKey of entryKeys) {
       // Backend keys are a normalized title, optionally followed by an EXE hash.
-      if (entryKey.split('|')[0] !== trainerGameKey(title)) continue;
+      if (entryKey !== titleKey && !entryKey.startsWith(titlePrefix)) continue;
+      const entry = index[entryKey];
       try {
         if (!trainerObject(entry)) throw new TrainerConfigError('修改器缓存条目不是对象');
         if (typeof entry.gameName !== 'string' || !trainerGameKey(entry.gameName)) throw new TrainerConfigError('修改器缓存缺少有效游戏名称');
@@ -454,8 +464,8 @@ export function restoreReadyGameTrainer(gameName: string, processPath: string, o
         // executable stem before the native window title became available.
         // Only its exact identity aliases can join the new display name; PID,
         // birth, EXE path, provenance and both file hashes still have to match.
-        if (trainerGameKey(cached.gameName) !== trainerGameKey(title)
-          && !cached.identity?.aliases?.some(alias => trainerGameKey(alias) === trainerGameKey(title))) continue;
+        if (trainerGameKey(cached.gameName) !== titleKey
+          && !cached.identity?.aliases?.some(alias => trainerGameKey(alias) === titleKey)) continue;
         if(cached.ok!==true)continue;
         if (cached.state !== 'ready' || !matchesRunningGame(cached.identity, processPath, target)
           || !hasConfirmedIdentity(cached.identity, title, processPath) || !/^[a-f0-9]{64}$/i.test(cached.sha256 || '')) continue;
@@ -629,8 +639,8 @@ export function refreshGameTrainerData(): Promise<GcmSearchResult> {
   workerQueue = job.promise.catch(() => {});
   return job.promise;
 }
-type ReadyGameTrainerLaunch = { action: 'opened'; trainer: InstalledGameTrainer; notice?: string };
-type GameTrainerLaunch = { action: 'opened' | 'searched'; trainer?: InstalledGameTrainer; search?: GcmSearchResult; notice?: string };
+type ReadyGameTrainerLaunch = { action: 'opened'; trainer: InstalledGameTrainer; notice?: string; launchConfirmed: boolean };
+type GameTrainerLaunch = { action: 'opened' | 'searched'; trainer?: InstalledGameTrainer; search?: GcmSearchResult; notice?: string; launchConfirmed?: boolean };
 const launches = new Map<string, Promise<GameTrainerLaunch>>();
 function launchInstanceKey(name: string, path: string, target?: GameTrainerProcessTarget): string {
   return JSON.stringify([trainerTaskKey(name, path), getSettingsGeneration(), getTrainerLifecycleEpoch(), target?.pid ?? 0, target?.processCreated ?? '']);
@@ -661,7 +671,7 @@ export function openOrSearchGameTrainer(gameName: string, onProgress?: (progress
     if (EMULATORS.has(processPath.split(/[\\/]/).pop()?.toLowerCase() || '')) {
       await check();
       const result = await launchTrainerWorker('CheatEngine', undefined, processPath, check, options.processTarget, options.interactiveShell);
-      return { action: 'opened', notice: result.notice };
+      return { action: 'opened', notice: result.notice, launchConfirmed: hasConfirmedTrainerLaunch(result) };
     }
     // A renderer may have lost the in-memory ready state while the original
     // owner already saved it. Rejoin that exact live instance before preparing.
@@ -693,7 +703,7 @@ export function openOrSearchGameTrainer(gameName: string, onProgress?: (progress
     if (trainer.sha256 && (await trainerConfigIO(fs.sha256File(trainer.path),'核对修改器散列')).toLowerCase() !== trainer.sha256.toLowerCase()) throw new Error('修改器文件已改变，请在修改器管理器中确认后重新准备');
     await check();
     const result = await launchTrainerWorker('Trainer', trainer, processPath, check, options.processTarget, options.interactiveShell);
-    return { action: 'opened', trainer, search, notice: result.notice };
+    return { action: 'opened', trainer, search, notice: result.notice, launchConfirmed: hasConfirmedTrainerLaunch(result) };
   })();
   launches.set(key, action);
   void action.finally(() => { stopLifecycle(); if (launches.get(key) === action) launches.delete(key); }).catch(() => {});
@@ -750,10 +760,12 @@ function startReadyGameTrainerLaunch(gameName: string, processPath: string, opti
     };
     try { await verifyFiles(); } catch (error) { invalidate(error); throw error; }
     let notice: string | undefined;
+    let launchConfirmed = false;
     try {
       const resolved = await launchTrainerWorker('Trainer', trainer, processPath, check, options.processTarget, options.interactiveShell);
       await check();
       notice = resolved.notice;
+      launchConfirmed = hasConfirmedTrainerLaunch(resolved);
       if (resolved?.trainerPath && resolved.trainerFolder && syncTrainerSource() === generation && states.get(key) === checkedState) {
         const updated = { ...checkedState!, trainerPath: resolved.trainerPath, trainerFolder: resolved.trainerFolder };
         const current = resultTrainer(updated);
@@ -769,13 +781,18 @@ function startReadyGameTrainerLaunch(gameName: string, processPath: string, opti
       }
       throw error;
     }
-    return { action: 'opened', trainer, notice };
+    return { action: 'opened', trainer, notice, launchConfirmed };
   })();
   readyLaunches.set(instanceKey, action);
   void action.finally(() => { stopLifecycle(); if (readyLaunches.get(instanceKey) === action) readyLaunches.delete(instanceKey); }).catch(() => {});
   return action;
 }
-interface TrainerLaunchReceipt { notice?: string; launchBackend?: string; window?: string; requestId?: string; pending?: boolean; ok?: boolean; error?: string; code?: string; program?: string; arguments?: string; trainerPath?: string; trainerFolder?: string }
+interface TrainerLaunchReceipt { notice?: string; launchBackend?: string; window?: string; pid?: number; requestId?: string; pending?: boolean; ok?: boolean; error?: string; code?: string; program?: string; arguments?: string; trainerPath?: string; trainerFolder?: string }
+function hasConfirmedTrainerLaunch(receipt: TrainerLaunchReceipt): boolean {
+  return receipt.ok === true && !receipt.pending && Number.isSafeInteger(receipt.pid) && (receipt.pid ?? 0) > 0 &&
+    (receipt.launchBackend === 'desktop-shell' ? receipt.window === 'foreground' :
+      receipt.launchBackend === undefined && receipt.window === undefined);
+}
 class GameTrainerLaunchError extends Error { constructor(message: string, readonly code = '') { super(message); } }
 async function launchTrainerWorker(mode: 'Trainer' | 'Manager' | 'CheatEngine', trainer?: InstalledGameTrainer, processPath = '', beforeLaunch?: () => Promise<void>, processTarget?: GameTrainerProcessTarget, interactiveShell = false): Promise<TrainerLaunchReceipt> {
   const generation = syncTrainerSource();
@@ -858,14 +875,14 @@ async function launchTrainerWorker(mode: 'Trainer' | 'Manager' | 'CheatEngine', 
     }
   }
 }
-let cheatEngineLaunch: Promise<void> | null = null;
-export function openCheatEngine(): Promise<void> {
+let cheatEngineLaunch: Promise<boolean> | null = null;
+export function openCheatEngine(): Promise<boolean> {
   if (cheatEngineLaunch) return cheatEngineLaunch;
-  const action = launchTrainerWorker('CheatEngine').then(() => {});
+  const action = launchTrainerWorker('CheatEngine').then(hasConfirmedTrainerLaunch);
   cheatEngineLaunch = action;
   void action.finally(() => { if (cheatEngineLaunch === action) cheatEngineLaunch = null; }).catch(() => {});
   return action;
 }
-export async function openGameTrainerManager(): Promise<void> {
-  await launchTrainerWorker('Manager');
+export async function openGameTrainerManager(): Promise<boolean> {
+  return hasConfirmedTrainerLaunch(await launchTrainerWorker('Manager'));
 }

@@ -2,12 +2,14 @@
 #include <deque>
 #include <functional>
 #include "touch_haptic_dispatch.h"
+#include "gamepad_serial_job.h"
 @@ACTUAL_KIND@@
 @@ACTUAL_LIMIT@@
 static std::atomic<bool> g_exitRequested{false};
 static std::mutex g_gamepadSerialMx,g_gamepadSerialRetireMx;
 static std::condition_variable g_gamepadSerialCv;
-static std::deque<std::function<void()>> g_gamepadSerialQ;
+static std::deque<ymcc::gamepad_serial::Job> g_gamepadSerialQ;
+static void reportDiscardedMouseShortcut(std::uint64_t,std::uint64_t) noexcept { std::terminate(); } // No mouse jobs in this haptic fixture.
 static bool g_gamepadSerialStopping=false,g_gamepadSerialStarted=false;
 static std::thread g_gamepadSerialThread;
 static bool gamepadSerialStartLocked(){return true;} // Start admission fact only;no normal worker.
@@ -24,9 +26,11 @@ static HANDLE releaseOwnedWorker=nullptr;
 static void nativeKeyboardSequenceStop(){if(releaseOwnedWorker)SetEvent(releaseOwnedWorker);}
 @@ACTUAL_STOP@@
 static void fixtureWorkerClosing(bool closing){std::lock_guard<std::mutex> lock(g_gamepadSerialMx);
+ymcc::gamepad_serial::DiscardedMouseShortcuts<GAMEPAD_SERIAL_QUEUE_LIMIT> discarded;
 @@ACTUAL_CLOSING_BLOCK@@
 }
 static void fixtureWorkerClaimGuard(){std::lock_guard<std::mutex> lock(g_gamepadSerialMx);for(unsigned i=0;i<1;++i){
+ymcc::gamepad_serial::DiscardedMouseShortcuts<GAMEPAD_SERIAL_QUEUE_LIMIT> discarded;
 @@ACTUAL_CLAIM_REFUSAL@@
 }}
 static json summarySourceEvidence(){json availability;@@ACTUAL_SOURCE_EXPORT@@
@@ -35,7 +39,7 @@ static unsigned long long pendingClearCount(){return ymcc::logging::touchHapticS
 static void seedQueueSummary(){g_exitRequested=false;g_gamepadSerialStopping=false;g_gamepadSerialQ.clear();g_touchHapticSummaryQueued=false;g_touchHapticSummary={};for(auto& n:g_touchHapticIngressFailures)n=0;
     g_touchHapticSummary.record(true,false);g_touchHapticSummary.failure(ymcc::touchhaptic::Reason::WriteFailed,false,ymcc::touchhaptic::FailureAttempt::Attempted);g_touchHapticIngressFailures[static_cast<size_t>(ymcc::touchhaptic::Reason::SourcePending)]=3;}
 static bool countsKept(){return g_touchHapticSummary.sent==1&&g_touchHapticSummary.failed==1&&g_touchHapticIngressFailures[static_cast<size_t>(ymcc::touchhaptic::Reason::SourcePending)].load()==3;}
-static void drainSummary(){auto job=std::move(g_gamepadSerialQ.front());g_gamepadSerialQ.pop_front();job();}
+static void drainSummary(){auto job=std::move(g_gamepadSerialQ.front().run);g_gamepadSerialQ.pop_front();job();}
 int wmain(int argc,wchar_t** argv){try{
  if(argc!=2)return 3;const fspath::path root(argv[1]);if(fspath::exists(root))return 3;fspath::create_directories(root);g_testRoot=root.wstring();(void)ymcc::sleepfactlog::writerIdentity();DWORD cold=0,before=0,after=0;GetProcessHandleCount(GetCurrentProcess(),&cold);std::thread initialized([]{});initialized.join();GetProcessHandleCount(GetCurrentProcess(),&before);
  seedQueueSummary();unsigned otherExecuted=0;gamepadSerialSubmit([&]{++otherExecuted;});nativeTouchHapticSummaryEnd();const bool admitted=g_touchHapticSummaryQueued.load()&&g_gamepadSerialQ.size()==2;
@@ -49,7 +53,7 @@ int wmain(int argc,wchar_t** argv){try{
  g_gamepadSerialStopping=false;nativeTouchHapticSummaryEnd();const bool reentered=g_gamepadSerialQ.size()==1&&g_touchHapticSummaryQueued.load();drainSummary();closeStreams();auto rows=readRecoveryRows(root);check(reentered&&rows.size()==1&&rows[0]["sent"]==1&&rows[0]["failed"]==4&&g_touchHapticSummary.empty()&&!g_touchHapticSummaryQueued.load(),"next-existing-end-after-fixture-opens-admission-reoffers-diagnostic-once-without-pulse-replay");
  seedQueueSummary();nativeTouchHapticSummaryEnd();const auto closingBefore=pendingClearCount();fixtureWorkerClosing(false);const bool kept=!g_gamepadSerialQ.empty()&&g_touchHapticSummaryQueued.load();fixtureWorkerClosing(true);fixtureWorkerClosing(true);check(kept&&g_gamepadSerialQ.empty()&&!g_touchHapticSummaryQueued.load()&&countsKept()&&pendingClearCount()==closingBefore+1,"actual-worker-closing-block-observes-pending-once-and-preserves-nonclosing-queue");
  seedQueueSummary();nativeTouchHapticSummaryEnd();const auto claimBefore=pendingClearCount();fixtureWorkerClaimGuard();const bool notExiting=!g_gamepadSerialQ.empty()&&g_touchHapticSummaryQueued.load();g_exitRequested=true;fixtureWorkerClaimGuard();g_exitRequested=false;check(notExiting&&g_gamepadSerialQ.empty()&&!g_touchHapticSummaryQueued.load()&&countsKept()&&pendingClearCount()==claimBefore+1,"actual-original-exit-CAS-refusal-block-rearms-only-on-its-existing-clear");
- seedQueueSummary();nativeTouchHapticSummaryEnd();auto claimed=std::move(g_gamepadSerialQ.front());g_gamepadSerialQ.pop_front();const auto claimedBefore=pendingClearCount();fixtureWorkerClosing(true);const bool pendingObserved=!g_touchHapticSummaryQueued.load()&&countsKept()&&pendingClearCount()==claimedBefore+1;claimed();closeStreams();check(pendingObserved&&g_touchHapticSummary.empty(),"already-claimed-callback-keeps-original-owner-and-observation-is-not-exact-cancellation-count");
+ seedQueueSummary();nativeTouchHapticSummaryEnd();auto claimed=std::move(g_gamepadSerialQ.front().run);g_gamepadSerialQ.pop_front();const auto claimedBefore=pendingClearCount();fixtureWorkerClosing(true);const bool pendingObserved=!g_touchHapticSummaryQueued.load()&&countsKept()&&pendingClearCount()==claimedBefore+1;claimed();closeStreams();check(pendingObserved&&g_touchHapticSummary.empty(),"already-claimed-callback-keeps-original-owner-and-observation-is-not-exact-cancellation-count");
  seedQueueSummary();g_touchHapticSummaryQueued=true;const auto waitingBefore=pendingClearCount();fixtureWorkerClosing(true);check(!g_touchHapticSummaryQueued.load()&&g_gamepadSerialQ.empty()&&countsKept()&&pendingClearCount()==waitingBefore+1,"pending-submitter-with-empty-queue-is-labelled-latch-observation-not-accepted-task");
  const auto emptyBefore=pendingClearCount();fixtureWorkerClosing(true);fixtureWorkerClaimGuard();check(pendingClearCount()==emptyBefore,"no-pending-latch-does-not-create-clear-observation");
  seedQueueSummary();nativeTouchHapticSummaryEnd();ymcc::testing::allocationFault::failAfter(0);fixtureWorkerClosing(true);const bool noAllocation=ymcc::testing::allocationFault::countdown.load()==0;ymcc::testing::allocationFault::failAfter(-1);check(noAllocation&&!g_touchHapticSummaryQueued.load()&&countsKept(),"original-clear-plus-atomic-diagnostic-helper-consumes-no-Cpp-allocation");

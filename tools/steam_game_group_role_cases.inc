@@ -145,7 +145,7 @@ static std::optional<int> childMain(int argc,wchar_t** argv) {
         return WaitForSingleObject(stop.value,30000)==WAIT_OBJECT_0?0:22;
     }
     if(argc<2||std::wstring_view(argv[1])!=L"--group-role-root")return {};
-    if(argc!=7)return 23;
+    if(argc<7||argc>10)return 23;
     OwnedHandle rootStop(OpenEventW(SYNCHRONIZE,FALSE,argv[2]));
     OwnedHandle leafStop(OpenEventW(SYNCHRONIZE|EVENT_MODIFY_STATE,FALSE,argv[3]));
     OwnedHandle ready(OpenEventW(EVENT_MODIFY_STATE,FALSE,argv[4]));
@@ -153,10 +153,20 @@ static std::optional<int> childMain(int argc,wchar_t** argv) {
     // The real parent must have a strictly earlier creation stamp.
     Sleep(15);
     std::wstring command=L"\""+std::wstring(argv[6])+L"\" --group-role-leaf \""+argv[3]+L"\"";
+    if(argc>7){
+        command=L"\""+std::wstring(argv[7])+L"\" --group-role-root";
+        for(const int index:{3,3,4,5,6})command+=L" \""+std::wstring(argv[index])+L"\"";
+        for(int index=8;index<argc;++index)command+=L" \""+std::wstring(argv[index])+L"\"";
+    }
     STARTUPINFOW si{sizeof(si)};PROCESS_INFORMATION pi{};
-    if(!CreateProcessW(argv[6],command.data(),nullptr,nullptr,FALSE,CREATE_NO_WINDOW,nullptr,nullptr,&si,&pi))return 25;
+    if(!CreateProcessW(argv[argc>7?7:6],command.data(),nullptr,nullptr,FALSE,CREATE_NO_WINDOW,nullptr,nullptr,&si,&pi))return 25;
     OwnedHandle thread(pi.hThread),process(pi.hProcess);thread.close();
     const auto fail=[&](int code){SetEvent(leafStop.value);WaitForSingleObject(process.value,3000);return std::optional<int>(code);};
+    if(argc>7){
+        const HANDLE waits[]={rootStop.value,process.value};
+        const auto ended=WaitForMultipleObjects(2,waits,FALSE,30000);
+        return ended==WAIT_OBJECT_0||ended==WAIT_OBJECT_0+1?std::optional<int>(0):fail(30);
+    }
     ChildManifest manifest{0x47524f4cU,pi.dwProcessId,0};
     try{manifest.created=birth(process.value);}catch(...){return fail(26);}
     OwnedHandle file(CreateFileW(argv[5],GENERIC_WRITE,0,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr));
@@ -183,7 +193,7 @@ struct InertTree {
         if(!h||error==ERROR_ALREADY_EXISTS){if(h)CloseHandle(h);throw std::runtime_error("group-role exclusive event");}
         return h;
     }
-    InertTree(const std::wstring& root,const std::wstring& rootExe,const std::wstring& shippingExe) {
+    InertTree(const std::wstring& root,const std::wstring& rootExe,const std::wstring& shippingExe,const std::wstring& bridgeExe={},unsigned bridgeCount=1) {
         const auto unique=std::to_wstring(GetCurrentProcessId())+L"-"+std::to_wstring(GetTickCount64())+L"-"+std::to_wstring(++sequence);
         marker=root+L"\\group-role-child-"+unique+L".bin";
         const auto prefix=L"Local\\YMCCSteamObserverTest-GroupRoles-"+unique;
@@ -195,6 +205,7 @@ struct InertTree {
             if(!job.value||!SetInformationJobObject(job.value,JobObjectExtendedLimitInformation,&limit,sizeof(limit)))throw std::runtime_error("group-role local Job");
             STARTUPINFOW si{sizeof(si)};PROCESS_INFORMATION pi{};
             std::wstring command=L"\""+rootExe+L"\" --group-role-root \""+rootName+L"\" \""+shipName+L"\" \""+readyName+L"\" \""+marker+L"\" \""+shippingExe+L"\"";
+            if(!bridgeExe.empty())for(unsigned i=0;i<bridgeCount;++i)command+=L" \""+bridgeExe+L"\"";
             if(!CreateProcessW(rootExe.c_str(),command.data(),nullptr,nullptr,FALSE,CREATE_NO_WINDOW|CREATE_SUSPENDED,nullptr,nullptr,&si,&pi))throw std::runtime_error("group-role actual root start");
             rootProcess.value=pi.hProcess;OwnedHandle thread(pi.hThread);rootPid=pi.dwProcessId;
             if(!AssignProcessToJobObject(job.value,rootProcess.value)) {

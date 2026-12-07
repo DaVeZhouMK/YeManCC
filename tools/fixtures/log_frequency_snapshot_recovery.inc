@@ -458,17 +458,25 @@ int wmain(int argc,wchar_t** argv){
     const auto firstNormal=busRate.closeWindow(1000,8332,0);
     const auto secondEnter=busRate.closeWindow(1000,8332,4);
     const auto longGap=busRate.closeWindow(11989641,8332,0);
-    check(enter.transition&&suspend.firstInterrupted&&!suspend.transition&&suspend.startReadyPower==8330&&
-        !waking.firstInterrupted&&!waking.transition&&newAbnormal.transition,
+    check(enter.transition&&suspend.interruptionBoundary&&!suspend.previousInterruption&&!suspend.transition&&suspend.startReadyPower==8330&&
+        !waking.interruptionBoundary&&!waking.transition&&newAbnormal.transition,
         "suspend-long and adjacent wake windows interrupt once, then live abnormal flags start anew");
-    check(gap.firstInterrupted&&!gap.transition&&!firstNormal.transition&&secondEnter.transition&&longGap.firstInterrupted&&
+    check(gap.interruptionBoundary&&!gap.transition&&!firstNormal.transition&&secondEnter.transition&&longGap.interruptionBoundary&&
         !longGap.transition&&std::string_view(gap.interruption)=="window-too-long",
         "recorded ready long windows cannot emit recovery and first normal only establishes a baseline");
     const auto newGeneration=busRate.closeWindow(1000,8333,2);
     const auto nextAbnormal=busRate.closeWindow(1000,8333,2);
     const auto realRecovery=busRate.closeWindow(2000,8333,0);
-    check(!newGeneration.transition&&newGeneration.interruption&&nextAbnormal.transition&&realRecovery.transition&&
+    check(!newGeneration.transition&&newGeneration.interruptionBoundary&&newGeneration.previousInterruption&&
+        std::string_view(newGeneration.previousInterruption)=="window-too-long"&&nextAbnormal.transition&&realRecovery.transition&&
         !realRecovery.interruption,"context changes break comparability; continuous ready abnormal and normal still report recovery");
+    const auto newPowerGap=busRate.closeWindow(1000,8334,0);
+    const auto readyLong=busRate.closeWindow(2001,8334,0);
+    const auto repeatedLong=busRate.closeWindow(2001,8334,0);
+    check(newPowerGap.interruptionBoundary&&readyLong.interruptionBoundary&&readyLong.previousInterruption&&
+        std::string_view(readyLong.previousInterruption)=="power-context-changed"&&
+        !repeatedLong.interruptionBoundary&&!repeatedLong.transition,
+        "power-to-long change stays resident, identical adjacent long windows stay samples");
     closeStreams();g_testRoot=(root/L"bus-window-lanes").wstring();fspath::create_directories(g_testRoot);
     appendNativeLifecycleLog("input-capture-bus-rate-boundary",{{"windowMs",742663},{"windowInterruption","window-too-long"}});
     appendNativeLifecycleLog("input-capture-bus-rate-sample",{{"windowMs",742663},{"windowInterruption","window-too-long"}});

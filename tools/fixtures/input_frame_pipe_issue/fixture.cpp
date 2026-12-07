@@ -81,15 +81,17 @@ static ymcc::sleeppower::remote::NativeRemoteTransport* sharedNativeRemotePowerT
 // Provider/importer and authenticated wire bytes are outside this fragment fixture.
 namespace ymcc::inputHost::sharedPower {
 struct RemoteOffers {
- struct Ticket{};
+ struct Ticket{const char* failureStage=nullptr;};
  bool prepare(ymcc::sleeppower::remote::NativeProvider&,ymcc::sleeppower::remote::NativeRemoteTransport&,
      const std::shared_ptr<ymcc::inputHost::sharedPower::Scope>& source,HANDLE consumer,
      const std::string& run,std::uint64_t epoch,const std::string& nonce,
-     ymcc::sleeppower::remote::Purpose purpose,const std::string*& header,Ticket&) const noexcept {
+     ymcc::sleeppower::remote::Purpose purpose,const std::string*& header,Ticket& ticket) const noexcept {
   ++fixtureOfferCalls;header=nullptr;
-  return fixtureOffer==FixtureOffer::Available&&source&&source->current()&&consumer&&consumer==g_inputHostProcess&&
+  const bool ok=fixtureOffer==FixtureOffer::Available&&source&&source->current()&&consumer&&consumer==g_inputHostProcess&&
    !run.empty()&&run==g_inputHostRunId&&epoch&&epoch==g_inputHostEpoch&&!nonce.empty()&&nonce==g_inputHostStartupNonce&&
    ymcc::sleeppower::remote::inputPurpose(purpose);
+  ticket.failureStage=ok?nullptr:"fixture-offer-rejected";
+  return ok;
  }
 };
 }
@@ -153,6 +155,13 @@ static bool fixtureSchedulingSelection=false;
 static unsigned long long commandSequence=0;static unsigned faultBranches=0,newHosts=0,publicationNotes=0;static std::string lastRejectDetail;
 static std::atomic<unsigned long long> g_inputHostHealthySinceTick{0};enum class InputHostPublicationStage{SourceAbsent};static void inputHostNotePublicationStage(InputHostPublicationStage){++publicationNotes;}
 static DWORD g_inputHostSwitchRecoveryTransportError=ERROR_SUCCESS;
+static unsigned preWireRecoveryOffers=0;
+static bool preWireRecoveryIdentity=false;
+static void inputHostRuntimeRecoveryOfferLocked(const char* command,std::uint64_t sequence,DWORD error){
+ ++preWireRecoveryOffers;
+ preWireRecoveryIdentity=std::strcmp(command,"SUBMIT_FRAME")==0&&sequence==0&&error==ERROR_BROKEN_PIPE&&
+  g_inputHostTransportFault&&g_inputHostPrepared&&g_inputHostNeutralized;
+}
 static auto& g_inputHostSequence=commandSequence;
 static bool preparedRequest(const char* command,json* responseOut,const json& payload=json::object(),InputFrameSubmission* localFrameSubmission=nullptr,
                             InputHostRecreateWrite* recreateWrite=nullptr){
@@ -189,7 +198,7 @@ static bool legacyFrameRequest(json* receiptOut,InputFrameSubmission& frameSubmi
 
 static bool g_inputHostActive=true;static std::string g_inputHostLifecycle,g_inputHostReleaseDisposition;
 struct Result{bool sent=false,neutral=false,suppressed=false,contextRejected=false,transportFaultHandled=false;std::string hostSubmission;json frame;};
-static Result submit(const InputCaptureGamepadSnapshot* original,bool physicalSourceAdmitted,bool semanticNeutral=false,const std::function<void()>& betweenLocks={},bool legacy=false,bool backendReject=false){
+static Result submit(const InputCaptureGamepadSnapshot* original,bool physicalSourceAdmitted,bool semanticNeutral=false,const std::function<void()>& betweenLocks={},bool legacy=false,bool backendReject=false,const char* backendRejectDetail="device-backend-failed"){
  const auto* t_commonFrameSource=original;
 @@SETUP@@
 @@POWER@@
@@ -206,7 +215,7 @@ static Result submit(const InputCaptureGamepadSnapshot* original,bool physicalSo
 @@HOST_READY@@
  bool fault=false;bool accepted=false;json receipt;if(hostFrameReady){
  accepted=legacy?legacyFrameRequest(&receipt,frameSubmission):preparedRequest("SUBMIT_FRAME",&receipt,json::object(),@@LOCAL_FRAME_ARGUMENT@@);
- if(accepted&&backendReject){accepted=false;receipt={{"detail","device-backend-failed"}};}
+ if(accepted&&backendReject){accepted=false;receipt={{"detail",backendRejectDetail}};}
  }
  if(accepted){}
  else if(@@LOCAL_CONTEXT_CONDITION@@){
@@ -225,6 +234,7 @@ static Result submit(const InputCaptureGamepadSnapshot* original,bool physicalSo
 }
 static InputCaptureGamepadSnapshot makeSample(const std::string& source="xinput",DWORD mask=1){InputCaptureGamepadSnapshot s;s.live=true;s.inputSource=source;s.connectedMask=mask;s.readAttemptSequence=9;s.readStartedTick=tick-2;s.readCompletedTick=tick-1;s.readPowerGeneration=power;s.readTopologyGeneration=g_xinputTopologyEpoch;s.readIdentityGeneration=static_cast<unsigned>(g_xinputSlotIdentityEpoch.load());s.readContextStable=true;readSharedSystemPower(&s.sharedPower,sizeof(s.sharedPower));s.readMsiSourceRevision=g_msiMainSourceRevision;s.readMsiModeGeneration=g_msiFeedbackModeGeneration;return s;}
 static void reset(){
+ preWireRecoveryOffers=0;preWireRecoveryIdentity=false;
  fixtureOffer=FixtureOffer::Available;fixtureOfferCalls=fixtureForgottenTargets=0;
  g_inputHostFrameReplyBinding.clear();g_inputHostCompactFrameRequest=false;g_inputHostGameMotorBindingGeneration=0;
  g_inputHostRecoveryIntent.~VirtualRecoveryIntent();new(&g_inputHostRecoveryIntent)ymcc::inputHost::VirtualRecoveryIntent;
@@ -409,6 +419,37 @@ static void runPipeCancellationCases(Checks& c){
 #include "request_cases.inc"
 static void runOriginalCases(Checks& c){
  if(!c.selected.empty())runLocalPublicVetoCases(c);
+ if(!c.selected.empty())c.run("recreate-power-retired-at-WriteFile",[&]{
+  using Scope=ymcc::inputHost::sharedPower::Scope;
+  using Use=ymcc::inputHost::sharedPower::Use;
+  const auto scope=[](){return Scope::create(&readSharedSystemPower,g_sharedPowerRevocations,true,Use::Lifecycle);};
+  auto& runtime=ymcc::inputHost::pipeTransport::processRuntime();
+  g_inputHostServerPipe=inputHostCreateServerPipeLocked();
+  unsigned claims=0;char data[2]{};DWORD error=0;bool rejected=false;
+  InputHostRecreateWrite oldWrite{[&]{++claims;return true;}};
+  {
+   auto old=scope();c.check(old&&old->current(),"original recreate owns current public power before transport preparation");
+   if(!old)return;
+   InputHostRequestPowerScope request(old);
+   // Model publication advancing before delivery of the revocation signal.
+   fake::createHook=[] {++fixtureSuspendSerial;++fixtureNotification;g_powerLifecycle=PowerLifecycle::Suspended;};
+   const auto ok=inputHostPipeIo(g_inputHostServerPipe,true,data,sizeof(data),100,nullptr,&error,&rejected,{},nullptr,&oldWrite);
+   c.check(!fake::createHook&&WaitForSingleObject(old->event(),0)==WAIT_TIMEOUT,"new suspend observed before cancellation signal is delivered");
+   c.check(!ok&&rejected&&error==ERROR_OPERATION_ABORTED&&claims==0&&!oldWrite.issued&&fake::writes==0,
+    "stale recreate cannot spend a claim or issue bytes");
+  }
+  g_sharedPowerRevocations.revoke();++fixturePublication;g_powerLifecycle=PowerLifecycle::Ready;
+  {
+   auto fresh=scope();c.check(fresh&&fresh->current(),"same Host can acquire the successor Ready scope");
+   InputHostRequestPowerScope request(fresh);
+   InputHostRecreateWrite newWrite{[&]{++claims;return true;}};
+   const auto issue=[&]{return inputHostPipeIo(g_inputHostServerPipe,true,data,sizeof(data),100,nullptr,&error,&rejected,{},nullptr,&newWrite);};
+   c.check(issue()&&newWrite.issued&&claims==1&&fake::writes==1,"only successor recreate spends its claim and issues bytes");
+   c.check(!issue()&&rejected&&claims==1&&fake::writes==1,"reusing an issued recreate cannot spend another claim or write again");
+  }
+  inputHostPipeCloseOwned(g_inputHostServerPipe);g_inputHostServerPipe=nullptr;runtime.maintenance();
+  c.check(runtime.stopped()&&fake::duplicateClosesWhilePending==0,"all pipe operations and ownership return");
+ });
  c.run("normal-xinput",[&]{auto s=makeSample();auto r=submit(&s,true);c.check(r.sent&&!r.neutral&&fake::writes==1,"current normal frame writes");});
  c.run("unknown-route-becomes-full-neutral",[&]{auto s=makeSample("unknown");auto r=submit(&s,true);c.check(r.sent&&r.neutral&&r.frame["buttons"]==0&&r.frame["backButtons"]==0&&r.frame["raw"]["bLeftTrigger"]==0&&r.frame["imu"]["gyroDps"]["x"]==0,"unknown data cannot leak buttons/axes/IMU");});
  c.run("counterexample/source-absent-same-host-neutral",[&]{auto s=makeSample("none",0);s.live=false;auto r=submit(&s,false);c.check(r.neutral,"actual first-lock source code chooses semantic neutral");c.check(r.sent&&fake::writes==1,"same target must receive full neutral to release last held buttons even without source");});

@@ -27,7 +27,10 @@ namespace writer=ymcc::hidhideCliWriter;
 namespace process=ymcc::targetReturn::process;
 enum class JobState { Absent, Idle, Active, Unknown };
 enum class OwnedSettlementRoute { OtherCommand, NonzeroExit, Cleanup, PendingReap };
+inline constexpr wchar_t visibilitySnapshotBatchArguments[]=L"--dev-list --app-list --cloak-state --inv-state --cancel";
+inline constexpr char visibilitySnapshotBatchTag[]="visibility-snapshot-batch";
 static const char* normalCommandTag(std::wstring_view arguments) noexcept {
+    if(arguments==visibilitySnapshotBatchArguments)return visibilitySnapshotBatchTag;
     if(arguments==L"--dev-list")return "dev-list";
     if(arguments==L"--app-list")return "app-list";
     if(arguments==L"--cloak-state")return "cloak-state";

@@ -92,7 +92,6 @@ inline unsigned feedbackMask() noexcept{return feedbackContact.load(std::memory_
 bool needsRefresh();bool detachInputs();
 inline bool wantsInput(){return live.load()&&(config["gamepad"].get<bool>()||(config["enabled"].get<bool>()&&!config["keys"].empty()));}
 bool layoutPointer(HWND,const char*,UINT,UINT32,float,float,bool=false);
-void editorAction(const char*);
 void editorButtons(WORD,short,short,ULONGLONG);
 unsigned heldKeys();
 bool ownsKey(WORD) noexcept;

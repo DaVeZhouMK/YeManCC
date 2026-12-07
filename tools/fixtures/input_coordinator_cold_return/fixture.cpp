@@ -18,6 +18,8 @@
 #include <vector>
 #include "cold-repair-config.h"
 static void coldRepairObserveGeneric(const char*);
+static void coldRepairObservePsReopenTrace(const std::string&);
+static bool coldRepairPsReopenApply(const std::string&,bool);
 static unsigned long coldRepairHelperExit();
 static std::function<bool(std::vector<std::string>&)> coldRepairVisibility;
 static std::function<void()> coldRepairCliHook;
@@ -32,6 +34,7 @@ static std::function<void()> coldRepairCliHook;
 #include <vector>
 #include <functional>
 #include "virtual_target_return_record.h"
+static void coldRepairObservePsReopenProgress(const char*,const nlohmann::json&);
 namespace ymcc::targetReturn::pnpAbsence {struct Result;}
 namespace ymcc::targetReturn::physicalPath {struct Result;}
 namespace ymcc::targetReturn::process {struct Probe;}
@@ -54,6 +57,7 @@ static const duty::ProcessIdentity oldParent{710131,"132000000000000131"},oldHos
 static std::string path="HID\\VID_1234&PID_5678\\COLD131",root="USB\\VID_1234&PID_5678\\COLD131";
 static duty::process::State nativeState=duty::process::State::Dead,hostState=duty::process::State::Dead;
 static duty::pnpAbsence::State census=duty::pnpAbsence::State::Absent,pathCensus=duty::pnpAbsence::State::Absent;
+static std::string matchedPsId;
 static duty::physicalPath::State proofState=duty::physicalPath::State::Proven;
 static duty::physicalPath::Reason proofReason=duty::physicalPath::Reason::RootMatched;
 static CONFIGRET proofReturn=CR_SUCCESS;
@@ -76,7 +80,7 @@ static void reset(const std::string& name,bool off=false,unsigned protocol=1,boo
  {std::lock_guard<std::mutex> lock(g_inputHostLifecycleWorkMx);g_inputHostLifecycleWorkQueue.clear();g_inputHostLifecycleWorkRequested=false;}
  g_realStickTest.enabled=true;g_realStickTest.virtualTargetEnabled=!off;g_realStickTest.virtualTargetPersona=off?"disabled":"steamdeck";g_inputShortcutRuntime.clear();
  fixtureXinputSourceLive=true;g_xinputAdmittedMask=1;g_xinputPhysicalSourceMask=1;g_xinputConnectedMask=1;fixtureFrameFirstAck=true;
- nativeState=hostState=duty::process::State::Dead;census=pathCensus=duty::pnpAbsence::State::Absent;
+ nativeState=hostState=duty::process::State::Dead;census=pathCensus=duty::pnpAbsence::State::Absent;matchedPsId.clear();
  proofState=duty::physicalPath::State::Proven;proofReason=duty::physicalPath::Reason::RootMatched;proofReturn=CR_SUCCESS;
  hiddenReadable=true;hiddenPresent=pathDebt;absenceCalls=pathCensusCalls=hiddenCalls=unhideCalls=proofCalls=0;observationAction={};ports=json::array();
  duty::Origin owner;owner.transactionId="cold131-old";owner.parent=oldParent;owner.host=oldHost;owner.hostInstanceId="cold131-old-host";owner.runId="cold131-old-run";owner.epoch=131;owner.targetId=kInputHostTargetId;owner.persona="steamdeck";owner.physicalRoot=pathDebt?root:"";owner.cliWriterProtocol=protocol;
@@ -116,7 +120,10 @@ static void run(){
 static std::string coldBinding(){return "windows-machine-guid:private-fixture-cold131";}
 static std::wstring coldWriterPath(){return (fspath::path(fixtureTargetReturnRecordPath()).parent_path()/L"cli-writer.json").wstring();}
 static ymcc::targetReturn::process::Probe coldProbe(const ymcc::targetReturn::ProcessIdentity& identity){using namespace cold131;port("PID-birth-model");duty::process::State value;if(duty::detail::sameProcess(identity,oldParent))value=nativeState;else if(duty::detail::sameProcess(identity,oldHost))value=hostState;else {++forbiddenIo;throw std::logic_error("unregistered-cold-writer-identity");}return {value,value==duty::process::State::Dead?duty::process::Reason::MatchingExited:duty::process::Reason::OpenFailed,ERROR_SUCCESS};}
-static ymcc::targetReturn::pnpAbsence::Result coldAbsence(const std::vector<std::string>& known){using namespace cold131;++absenceCalls;port("complete-PnP-census-model");const bool exact=std::find(known.begin(),known.end(),path)!=known.end();if(exact)++pathCensusCalls;if(observationAction){auto action=std::move(observationAction);observationAction={};action();}duty::pnpAbsence::Result value;value.state=exact?pathCensus:census;value.reason=value.absent()?duty::pnpAbsence::Reason::CompleteAbsence:value.state==duty::pnpAbsence::State::Present?duty::pnpAbsence::Reason::ExactIdPresent:duty::pnpAbsence::Reason::EnumerationFailed;return value;}
+static ymcc::targetReturn::pnpAbsence::Result coldAbsence(const std::vector<std::string>& known){using namespace cold131;++absenceCalls;port("complete-PnP-census-model");const bool exact=std::find(known.begin(),known.end(),path)!=known.end();if(exact)++pathCensusCalls;if(observationAction){auto action=std::move(observationAction);observationAction={};action();}duty::pnpAbsence::Result value;value.state=exact?pathCensus:census;value.reason=value.absent()?duty::pnpAbsence::Reason::CompleteAbsence:value.state==duty::pnpAbsence::State::Present?duty::pnpAbsence::Reason::ExactIdPresent:duty::pnpAbsence::Reason::EnumerationFailed;
+ if(value.state==duty::pnpAbsence::State::Present && !matchedPsId.empty() && std::find(known.begin(),known.end(),matchedPsId)!=known.end())value.matchedHistoricalInstanceId=matchedPsId;
+ return value;
+}
 static bool coldHidden(std::vector<std::string>& hidden){using namespace cold131;++hiddenCalls;port("complete-hidden-list-model");if(!hiddenReadable)return false;if(coldRepairVisibility)return coldRepairVisibility(hidden);hidden=hiddenPresent?std::vector<std::string>{path}:std::vector<std::string>{};return true;}
 static ymcc::targetReturn::physicalPath::Result coldProof(const std::string& r,const std::string& target){using namespace cold131;++proofCalls;port("exact-ancestry-model");if(r!=root||target!=path){++forbiddenIo;throw std::logic_error("foreign-cold-physical-path");}return {proofState,proofReason,1,proofReturn};}
 static bool coldCli(const std::wstring& arguments,std::string* output,DWORD* code){using namespace cold131;if(fixtureHealthInventoryRead&&arguments==L"--dev-all"){fixtureHealthInventoryRead=false;if(output)*output="offline-readonly-health-observation";if(code)*code=0;return true;}if(arguments!=L"--dev-unhide \""+U2W(path)+L"\""){++forbiddenIo;throw std::logic_error("unadmitted-cold-driver-command");}if(coldRepairCliHook)coldRepairCliHook();port("exact-configuration-unhide-model");++unhideCalls;hiddenPresent=false;if(code)*code=0;return true;}
@@ -328,6 +335,152 @@ static void cutReader(const std::string& cut){
  need(resumes(g_msiNativeForegroundLease.coldReturnReceipt)==0,"new process does not borrow old preIO resume");
  terminal=0;const auto r=actualColdPass(ticket,currentPowerGeneration());need(r.clean()&&!cold131::hasOld()&&launches==1,"fresh exact helper success settles original durable duty");cold131::retainFacts();
 }
+static void seedSelectedPs(const std::string& name){
+ begin(name,false);
+ g_machineIdentity.product="G1618-05";
+ g_machineIdentity.deviceClass="HandheldCompanion.Devices.GPDWin5";
+ g_realStickTest.virtualTargetPersona="dualsense-edge";g_realStickTest.virtualTargetEnabled=true;
+ cold131::census=cold131::duty::pnpAbsence::State::Present;
+ cold131::matchedPsId="ROOT\\HIDCLASS\\HM_0000";
+ std::lock_guard<InputHostMutex> host(g_inputHostMx);
+ need(nativeForegroundIsExactWin5()&&nativeForegroundProfile()==ymcc::nativeForeground::Profile::Gpd&&
+     inputHostConfiguredPersona()=="dualsense-edge","actual Win5 and selected persona gates agree");
+ need(cold131::runtime::open(),"actual Win5 Session opens prior to seed");
+ auto& s=*cold131::runtime::state.session;const auto old=s.record()->obligations.front().origin;
+ need(s.consumePath(s.record()->revision,old,cold131::root)&&s.consumeOrigin(s.record()->revision,old),"replace the generic seed in the fixture file only");
+ auto physical=old;physical.persona="dualsense-edge";physical.transactionId="cold131-win5-physical";
+ auto ps=physical;ps.physicalRoot.clear();ps.transactionId="cold131-win5-ps";
+ need(s.reservePath(s.record()->revision,physical,cold131::root,{true,true,true})&&
+     s.reserveTarget(s.record()->revision,ps,{true,true})&&
+     s.attachAcceptedPsPin(s.record()->revision,ps,{cold131::matchedPsId,{"HID\\HIDCLASS\\1&74102611&0&0000"},1}),"paired Win5 PS and physical duties in actual Session");
+}
+static void offSameRootLateTarget(){
+ using Census=cold131::duty::pnpAbsence::State;
+ for(const auto late:{Census::Present,Census::Unknown}){
+  seedSelectedPs(late==Census::Present?"off-same-root-late-target/present":"off-same-root-late-target/unknown");
+  const std::string child="HID\\VID_045E&PID_028E&IG_00\\COLD-LATE-CHILD";
+  const std::string foreign="HID\\VID_1234&PID_5678\\FOREIGN";
+  g_realStickTest.virtualTargetEnabled=false;g_realStickTest.virtualTargetPersona="disabled";
+  cold131::census=Census::Absent;
+  std::uint64_t ticket{};
+  {
+   std::lock_guard<InputHostMutex> host(g_inputHostMx);
+   auto& s=*cold131::runtime::state.session;
+   const auto physical=s.record()->obligations.front().origin;
+   need(physical.physicalRoot==cold131::root&&s.reservePath(s.record()->revision,physical,child,{true,true,true}),"same recorded physical root and sibling belong to the real private Session");
+   const auto a=g_virtualStartProtection.admit("disabled",startProtectionClock);
+   need(a.accepted&&a.requestId,"actual OFF ticket");ticket=a.requestId;
+  }
+  const auto power=currentPowerGeneration();
+  std::vector<std::string> hidden{cold131::root,child,foreign},writes;
+  bool lateInjected=false,armed=true;
+  auto& io=g_msiNativeForegroundTestIo;
+  struct Restore {~Restore(){coldRepairVisibility={};g_msiNativeForegroundTestIo.coldPathProven={};g_msiNativeForegroundTestIo.coldUnhide={};}} restore;
+  coldRepairVisibility=[&](auto& value){value=hidden;return true;};
+  io.coldPathProven=[&](const std::string& root,const std::string& path){
+   if(root!=cold131::root||(path!=root&&path!=child)){++forbiddenIo;return false;}
+   if(armed&&path==child&&writes==std::vector<std::string>{root}){lateInjected=true;cold131::census=late;}
+   return true;
+  };
+  io.coldUnhide=[&](const std::string& path){
+   if(path!=cold131::root&&path!=child){++forbiddenIo;return false;}
+   writes.push_back(path);std::erase(hidden,path);return true;
+  };
+  const auto latePass=actualColdPass(ticket,power);
+  const auto pending=cold131::duty::load(fixtureTargetReturnRecordPath(),coldBinding());
+  cases.back()["lateSibling"]={{"injected",lateInjected},{"writes",writes},{"hidden",hidden},{"launches",launches},
+      {"retainedOrigins",pending.record?pending.record->obligations.size():0}};
+  check(lateInjected,"late target observation is injected after the first root write while proving the hidden sibling");
+  check(!latePass.clean()&&launches==0&&pending.record&&pending.record->obligations.size()==2&&durable(),"late target keeps both original duties and suppresses the refresh helper");
+  check(writes==std::vector<std::string>{cold131::root}&&hidden==std::vector<std::string>{child,foreign},"late target cannot expose a hidden same-root sibling");
+  armed=false;cold131::census=Census::Absent;
+  const auto started=actualColdPass(ticket,power);
+  check(!started.clean()&&launches==1&&writes==std::vector<std::string>{cold131::root,child}&&hidden==std::vector<std::string>{foreign},"the same OFF resumes only the owned sibling and starts one helper after proven absence");
+  terminal=0;
+  const auto done=actualColdPass(ticket,power);
+  check(done.clean()&&!cold131::hasOld()&&launches==1&&cold131::creates()==0,"one accepted helper settles both duties without creating another Host");
+  cold131::retainFacts();
+ }
+}
+static void selectedPsFallback(){
+ seedSelectedPs("supplement/win5-selected-ps-cold-physical-return");
+ namespace result=ymcc::targetReturn::coldExecution;
+ std::lock_guard<InputHostMutex> host(g_inputHostMx);
+ auto& s=*cold131::runtime::state.session;
+ const auto a=g_virtualStartProtection.admit("dualsense-edge",startProtectionClock);
+ need(a.accepted&&a.requestId,"original PS start ticket");
+ const auto power=currentPowerGeneration();
+ const auto run=[&]{return inputHostTargetReturnColdPassLocked(a.requestId,power,"dualsense-edge");};
+ const auto inFlight=run();
+ need(!inFlight.clean()&&durable()&&launches==1&&cold131::unhideCalls==1&&g_msiNativeForegroundCyclePending&&
+     g_msiNativeForegroundLease.coldReturnForSelectedWin5Ps&&g_msiNativeForegroundLease.coldReturnTicket==a.requestId&&
+     cold131::creates()==0,"actual selected PS pass unhides only the exact physical root and holds the original helper lease");
+ cold131::census=cold131::duty::pnpAbsence::State::Absent;
+ const auto pending=run();
+ need(!pending.clean()&&durable()&&launches==1&&s.record()->obligations.size()==2&&cold131::creates()==0,
+     "target absence alone cannot complete the original physical refresh owner");
+ terminal=0;const auto completed=run();
+ need(completed.clean()&&completed.reason==result::Reason::Complete&&launches==1&&s.record()->obligations.empty()&&
+     inputHostConfiguredPersona()=="dualsense-edge"&&cold131::creates()==0&&!g_coldReturnCycleOwned,
+     "actual helper terminal and fresh absence settle both duties without changing PS intent or creating a Host inside cold return");
+ cold131::retainFacts();
+}
+static bool psReopenOldDuty(const cold131::duty::Record& record){
+ return std::any_of(record.obligations.begin(),record.obligations.end(),[](const auto& group){
+  const auto& id=group.origin.transactionId;
+  return id=="cold131-win5-ps"||id=="cold131-win5-physical";
+ });
+}
+static void selectedPsColdReopen(bool absentFirst){
+ seedSelectedPs(absentFirst?"win5-ps-cold-reopen-absent-first":"win5-ps-cold-reopen");
+ if(absentFirst)cold131::census=cold131::duty::pnpAbsence::State::Absent;
+ const auto prepareCount=[](){return std::count(g_startEntrySeam.trace.begin(),g_startEntrySeam.trace.end(),"pipe:PREPARE_TARGET");};
+ const auto diskPath=fixtureTargetReturnRecordPath();
+ const auto before=cold131::duty::load(diskPath,coldBinding());
+ need(before.record&&before.record->obligations.size()==2&&psReopenOldDuty(*before.record),"paired old PS and physical groups are on disk before Start");
+ const auto at=startProtectionClock;
+ const bool started=inputHostStart();
+ cold131::retainFacts();
+ cases.back()["traceAfterStart"]=g_startEntrySeam.trace;
+ need(!started&&cold131::creates()==0&&prepareCount()==0,absentFirst?
+     "actual PS Start sends no Host or PREPARE when old PS is absent but physical refresh is still owed":
+     "actual PS Start sends no Host or PREPARE while the old target is present");
+ const auto admitted=g_virtualStartProtection.view(startProtectionClock);
+ const auto deadline=startProtectionClock+admitted.remainingMs;
+ need(admitted.requestId&&deadline==at+30000&&cold131::continuation::state.pending&&cold131::continuation::state.cold&&
+     durable()&&g_msiNativeForegroundCyclePending&&launches==1&&cold131::unhideCalls==1,
+     "original ticket queues one owned physical refresh and preserves its thirty-second deadline");
+ cold131::census=cold131::duty::pnpAbsence::State::Absent;
+ cold131::resume();
+ cold131::retainFacts();
+ const auto pending=cold131::duty::load(diskPath,coldBinding());
+ need(pending.record&&pending.record->obligations.size()==2&&psReopenOldDuty(*pending.record)&&
+     durable()&&cold131::continuation::state.pending&&cold131::creates()==0&&prepareCount()==0,
+     "complete target absence alone cannot send PREPARE or settle while physical refresh is pending");
+ terminal=0;
+ cold131::resume();
+ cold131::retainFacts();
+ cases.back()["traceAfterResume"]=g_startEntrySeam.trace;
+ const auto observed=cases.back().value("reopenBoundaries",json::array());
+ check(observed.size()==2&&observed[0]["entry"]=="create-process"&&observed[1]["entry"]=="pipe:PREPARE_TARGET"&&
+       std::all_of(observed.begin(),observed.end(),[&](const json& row){
+        return row.at("recordReadable")==true&&row.at("oldDutyPresent")==false&&row.at("revision").get<std::uint64_t>()>pending.record->revision&&
+            row.at("persona")=="dualsense-edge"&&row.at("ticket")==admitted.requestId&&row.at("deadline")==deadline&&
+            row.at("executingTicket")==admitted.requestId&&row.at("executingDeadline")==deadline&&row.at("fallbackAttempts")==0;
+       }),"disk old groups are gone at both dispatch boundaries under the original PS intent, ticket, deadline and zero fallback");
+ check(launches==1&&cold131::creates()==1&&prepareCount()==1,"same helper terminal resumes exactly one Host and one PS PREPARE");
+ const auto settled=cold131::duty::load(diskPath,coldBinding());
+ const auto after=g_virtualStartProtection.view(startProtectionClock);
+ check(settled.record&&!psReopenOldDuty(*settled.record)&&!g_coldReturnCycleOwned&&cold131::continuation::state.returned&&
+       !cold131::continuation::state.pending&&!cold131::continuation::state.queued&&
+       inputHostConfiguredPersona()=="dualsense-edge"&&g_realStickTest.virtualTargetEnabled&&
+       after.requestId==admitted.requestId&&after.remainingMs==deadline-startProtectionClock&&after.fallbackAttempts==0,
+       "resumed dispatch neither restores old duty nor renews the original PS request");
+ cold131::resume();
+ check(cold131::creates()==1&&prepareCount()==1&&launches==1,"a later maintenance pump cannot dispatch the same cold reopen twice");
+ cold131::retainFacts();
+ cases.back()["traceAfterNextPump"]=g_startEntrySeam.trace;
+}
 static void supplemental(){
  {const auto ticket=direct("supplement/real-file-commit-failure");std::lock_guard<InputHostMutex> host(g_inputHostMx);Env env{ticket,currentPowerGeneration(),"disabled"};
   const auto origin=cold131::runtime::state.session->record()->obligations.front().origin;const auto lock=blockRecord();need(lock!=INVALID_HANDLE_VALUE,"private record locked against replace");
@@ -354,12 +507,52 @@ static void supplemental(){
   const auto origin=cold131::runtime::state.session->record()->obligations.front().origin;
   need(env.prepareColdRoot(origin)&&launches==0,"known non GPD retains original pass-through without new GPD cycle");cold131::retainFacts();
  }
+ selectedPsFallback();
  coldRepairCliHook={};coldRepairVisibility={};
 }
 }
 
 static void coldRepairObserveGeneric(const char* tag){if(std::string_view(tag)=="work")++coldRepair::work;else ++coldRepair::maint;{std::lock_guard lock(coldRepair::observedMx);}coldRepair::observed.notify_all();}
 static unsigned long coldRepairHelperExit(){return coldRepair::controlledExit;}
+static void coldRepairObservePsReopenTrace(const std::string& entry){
+ if(entry=="pipe:HELLO"&&!cases.back().contains("physicalSourceReadAfterColdRefresh")){
+  // Cold refresh invalidates source admission. Feed the same fresh, offline
+  // four-slot scan used by the GPD pre-hide fixture; never set an admitted bit.
+  auto& row=cases.back();
+  std::cerr<<"PS cold reopen: HELLO, publishing returned physical source"<<std::endl;
+  row["physicalSourceReadAfterColdRefresh"]=fullPipeReadPhysicalSourceForElite(false,true);
+  std::cerr<<row.at("physicalSourceReadAfterColdRefresh").dump()<<std::endl;
+  coldRepair::need(g_xinputPhysicalSourceLocked&&g_xinputPhysicalSourceMask==1&&xinputPhysicalConnectedMask()==1,
+      "fixture returned an admissible physical source after cold refresh");
+  return;
+ }
+ if(entry!="create-process"&&entry!="pipe:PREPARE_TARGET")return;
+ const auto disk=cold131::duty::load(fixtureTargetReturnRecordPath(),coldBinding());
+ const auto view=g_virtualStartProtection.view(startProtectionClock);
+ auto& rows=cases.back()["reopenBoundaries"];
+ rows.push_back({{"entry",entry},{"recordReadable",!!disk.record},{"revision",disk.record?disk.record->revision:0},
+                 {"oldDutyPresent",disk.record&&coldRepair::psReopenOldDuty(*disk.record)},
+                 {"persona",inputHostConfiguredPersona()},{"ticket",view.requestId},
+                 {"deadline",startProtectionClock+view.remainingMs},{"fallbackAttempts",view.fallbackAttempts},
+                 {"executingTicket",g_inputHostSwitchRecoveryStartRequestId},{"executingDeadline",g_inputHostSwitchRecoveryStartDeadline}});
+ std::cerr<<rows.back().dump()<<std::endl;
+}
+static void coldRepairObservePsReopenProgress(const char* event,const nlohmann::json& detail){
+ const std::string_view name=event?event:"";
+ if(name.starts_with("input-host-")||name.starts_with("gamepad-physical-source"))
+  std::cerr<<json{{"event",name},{"clock",startProtectionClock},{"detail",detail}}.dump()<<std::endl;
+}
+static bool coldRepairPsReopenApply(const std::string& transaction,bool powerCycle){
+ const bool prior=fixtureFullPipe;
+ struct Restore {bool prior;~Restore(){fixtureFullPipe=prior;}} restore{prior};
+ fixtureFullPipe=true;
+ const bool ok=fixtureGpdPostHideApply(transaction,powerCycle);
+ // A different helper belongs to ordinary new-Start post-hide, not to the
+ // old cold return. Exercise the production optional-refresh skip here.
+ g_msiNativeForegroundTestIo.xusbInventory=[](const HidHidePhysicalIdentity&){return MsiNativeForegroundXusbInventory{};};
+ cases.back()["successorHideJournalModeled"]=ok;
+ return ok;
+}
 static void coldRepairWriteResult(const wchar_t* file,const json& value){
  HANDLE h=CreateFileW(file,GENERIC_WRITE,0,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr);
  if(h==INVALID_HANDLE_VALUE)throw std::runtime_error("result exists or exclusive creation failed");
@@ -376,11 +569,14 @@ int wmain(int argc,wchar_t** argv){
  if(argc!=4)return 2;
  const std::wstring selected=argv[3];
  if(selected==L"original-cold-environment")return originalColdFixtureEntry(3,argv);
- const bool known=selected==L"lock-route"||selected==L"typed-preio"||selected==L"baseline-repro"||selected==L"failed-duty-successor"||selected==L"pending-zero-absence"||selected==L"supplement"||
+ const bool known=selected==L"lock-route"||selected==L"typed-preio"||selected==L"baseline-repro"||selected==L"failed-duty-successor"||selected==L"pending-zero-absence"||selected==L"supplement"||selected==L"off-same-root-late-target"||
   selected==L"durable-write-marker"||selected==L"durable-read-marker"||selected==L"durable-write-unhide"||selected==L"durable-read-unhide"||selected==L"durable-write-helper"||selected==L"durable-read-helper";
- if(!known){std::cerr<<"unknown explicit cold case\n";return 2;}
+ const bool absentFirst=selected==L"win5-ps-cold-reopen-absent-first";
+ if(!known&&selected!=L"win5-ps-cold-reopen"&&!absentFirst){std::cerr<<"unknown explicit cold case\n";return 2;}
  try{coldRepair::selectedCase=W2U(selected);g_yemanccDataDir=argv[1];g_appDataDir=argv[1];fspath::create_directories(g_yemanccDataDir);
-  if(selected==L"lock-route")coldRepair::locks();else if(selected==L"typed-preio")coldRepair::typed();else if(selected==L"baseline-repro")coldRepair::baselineRepro();else if(selected==L"failed-duty-successor")coldRepair::failedDutySuccessor();else if(selected==L"pending-zero-absence")coldRepair::pendingZeroAbsence();else if(selected==L"supplement")coldRepair::supplemental();else if(selected.rfind(L"durable-write-",0)==0)coldRepair::cutWriter(W2U(selected.substr(14)),argv[2]);else if(selected.rfind(L"durable-read-",0)==0)coldRepair::cutReader(W2U(selected.substr(13)));else throw std::runtime_error("unknown explicit private case");
+  if(selected==L"win5-ps-cold-reopen"||absentFirst)coldRepair::selectedPsColdReopen(absentFirst);
+  else if(selected==L"off-same-root-late-target")coldRepair::offSameRootLateTarget();
+  else if(selected==L"lock-route")coldRepair::locks();else if(selected==L"typed-preio")coldRepair::typed();else if(selected==L"baseline-repro")coldRepair::baselineRepro();else if(selected==L"failed-duty-successor")coldRepair::failedDutySuccessor();else if(selected==L"pending-zero-absence")coldRepair::pendingZeroAbsence();else if(selected==L"supplement")coldRepair::supplemental();else if(selected.rfind(L"durable-write-",0)==0)coldRepair::cutWriter(W2U(selected.substr(14)),argv[2]);else if(selected.rfind(L"durable-read-",0)==0)coldRepair::cutReader(W2U(selected.substr(13)));else throw std::runtime_error("unknown explicit private case");
   const bool ok=failures.empty()&&forbiddenIo==0;json result={{"status",ok?"PASS":"FAIL"},{"cases",cases},{"checks",checks},{"failures",failures},{"forbiddenIo",forbiddenIo},{"scope","actual cold coordinator/record/continuation and real mutexes; controlled synthetic helper endpoint"},{"fullStartHostQualified",false},{"realRun15MappingQualified",false},{"realHelperJobRetirementQualified",false},{"externalInputDeliveryProven",false}};coldRepairWriteResult(argv[2],result);return ok?0:1;
  }catch(const std::exception& e){coldRepairWriteResult(argv[2],json{{"status",failures.empty()?"INCOMPLETE":"FAIL"},{"exception",e.what()},{"cases",cases},{"failures",failures}});return 3;}
 }

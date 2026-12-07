@@ -73,13 +73,13 @@ inline Json prepare(bool upgradeLaunch, const std::wstring& primaryPath,
     const auto primary = readImage(primaryPath,kMaximum), backup = readImage(backupPath,kMaximum);
     const auto& left = primary.value;
     const auto& right = backup.value;
-    if (primary.kind == updateconfig::Kind::missing && backup.kind == updateconfig::Kind::missing)
-        return {{"status","fresh"}};
 
-    // Validate shipped defaults BEFORE altering any old entry. Old-data
-    // tolerance cannot authorize incomplete/unsupported replacement resources.
+    // Missing user files are fine, but the installed baseline must be valid
+    // even when there is no old entry to repair.
     const auto defaults = readImage(defaultsPath,kMaximum).value;
     if (!validDefaults(defaults)) throw std::runtime_error("UPDATE_SETTINGS_DEFAULTS_INVALID");
+    if (primary.kind == updateconfig::Kind::missing && backup.kind == updateconfig::Kind::missing)
+        return {{"status","fresh"}};
     const bool leftGood = settingsBaseline::supported(left) && compatibleShape(left,defaults);
     const bool rightGood = settingsBaseline::supported(right) && compatibleShape(right,defaults);
     if (leftGood && runtimeReadable(primary,left) &&

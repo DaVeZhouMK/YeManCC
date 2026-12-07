@@ -12,29 +12,36 @@ const defaultPwsh='C:/Users/DaVe/.cache/codex-runtimes/codex-primary-runtime/dep
 const sha=bytes=>createHash('sha256').update(bytes).digest('hex');
 const json=async file=>JSON.parse((await fs.readFile(file,'utf8')).replace(/^\uFEFF/,''));
 const failure=code=>Object.assign(new Error(code),{code});
-const requiredIds=['policy.hysteresis','policy.invalid-samples','policy.video-reconciliation','bridge.fixed-and-dynamic-requests','bridge.visual-settings-feedback','bridge.settings-io-failure','bridge.native-io-failure','dynamic.cached-media','dynamic.disabled-no-io','dynamic.duplicate-inflight','dynamic.coalesced-ready','dynamic.pid-reuse','dynamic.missing-process-identity','dynamic.disabled-during-request','dynamic.read-disabled-during-request','dynamic.deleted-entry','dynamic.invalid-entry','dynamic.revision-invalidated','dynamic.native-io-failure','dynamic.missing-ack','dynamic.pending-without-ack'];
+const requiredIds=['policy.hysteresis','policy.invalid-samples','policy.video-reconciliation','bridge.fixed-and-dynamic-requests','bridge.visual-settings-feedback','bridge.settings-io-failure','bridge.native-io-failure','dynamic.cached-media','dynamic.disabled-no-io','dynamic.duplicate-inflight','dynamic.coalesced-ready','dynamic.result-handoff','dynamic.pid-reuse','dynamic.missing-process-identity','dynamic.disabled-during-request','dynamic.read-disabled-during-request','dynamic.deleted-entry','dynamic.invalid-entry','dynamic.revision-invalidated','dynamic.native-io-failure','dynamic.missing-ack','dynamic.pending-without-ack'];
 function within(root,target){const relative=path.relative(root,target);return !relative||!relative.startsWith('..')&&!path.isAbsolute(relative);}
 export async function snapshotBackgroundInputs(repoRoot,files){return Promise.all(files.map(async file=>{const absolute=path.resolve(repoRoot,file);if(!within(repoRoot,absolute))throw failure('SOURCE_INPUT_OUTSIDE_REPOSITORY');try{return {path:file,sha256:sha(await fs.readFile(absolute)),status:'OK'};}catch(error){return {path:file,sha256:null,status:'MISSING',code:error.code};}}));}
 export async function verifyBackgroundInputs(repoRoot,before){const after=await snapshotBackgroundInputs(repoRoot,before.map(item=>item.path));return {status:after.every((item,index)=>item.status==='OK'&&item.sha256===before[index].sha256)?'PASS':'FAIL',changed:after.filter((item,index)=>item.status!=='OK'||item.sha256!==before[index].sha256)};}
+export function validateBackgroundBehavior({checks,safety,exitCode,timedOut}){
+ const issues=[];
+ if(!Array.isArray(checks)||checks.length!==requiredIds.length||new Set(checks.map(item=>item.id)).size!==requiredIds.length||requiredIds.some(id=>!checks?.some(item=>item.id===id&&item.status==='PASS'&&item.inputConsumerStateFeedback?.source==='source-derived-fixture'&&item.inputConsumerStateFeedback.feedback)))issues.push('BEHAVIOR_RECEIPTS_INCOMPLETE');
+ if(exitCode!==0||timedOut||!safety||safety.realNativeCalls!==0||safety.userStorageReads!==0||safety.wallpaperChanged!==false||safety.hostStarted!==false||safety.appStarted!==false||safety.subscriptions!==0||safety.forbiddenCalls?.length!==0)issues.push('BOUNDARY_OR_PROCESS_RECEIPT_INVALID');
+ const rows=Array.isArray(checks)?checks:[];
+ const loadedCount=id=>rows.find(item=>item.id===id)?.inputConsumerStateFeedback?.feedback?.events?.filter(item=>item.name==='dynamic-background:loaded').length;
+ for(const id of ['dynamic.duplicate-inflight','dynamic.coalesced-ready'])if(loadedCount(id)!==1)issues.push('EXPECTED_DYNAMIC_EVENT_RECEIPT_MISSING:'+id);
+ if(loadedCount('dynamic.result-handoff')!==2)issues.push('EXPECTED_DYNAMIC_EVENT_RECEIPT_MISSING:dynamic.result-handoff');
+ const cacheOps=rows.find(item=>item.id==='dynamic.cached-media')?.inputConsumerStateFeedback?.feedback?.calls?.map(item=>item.op);
+ if(loadedCount('dynamic.cached-media')!==2)issues.push('EXPECTED_DYNAMIC_EVENT_RECEIPT_MISSING:dynamic.cached-media');
+ if(cacheOps?.join(',')!=='gameMedia.resolve,gameMedia.resolve,game.detect,gameMedia.resolve,game.detect')issues.push('EXPECTED_DYNAMIC_CACHE_REQUESTS_MISSING');
+ for(const id of ['dynamic.disabled-no-io','dynamic.pid-reuse','dynamic.missing-process-identity','dynamic.disabled-during-request','dynamic.read-disabled-during-request','dynamic.deleted-entry','dynamic.invalid-entry','dynamic.revision-invalidated','dynamic.native-io-failure','dynamic.missing-ack','dynamic.pending-without-ack'])if(loadedCount(id)!==0)issues.push('UNEXPECTED_DYNAMIC_SUCCESS_EVENT:'+id);
+ return issues;
+}
 export function validateBackgroundReceipt(worker){
  const issues=[];
  if(worker?.schemaVersion!==1||worker?.status!=='PASS')issues.push('WORKER_NOT_PASS');
  if(worker?.compatibility?.schemaVersion!==1||worker.compatibility.status!=='PASS'||worker.compatibility.hcRuntimeRequired!==false||worker.compatibility.requiredExports?.length!==16)issues.push('BACKGROUND_INTERFACE_CONTRACT_MISSING');
- if(!Array.isArray(worker?.checks)||worker.checks.length!==requiredIds.length||new Set(worker.checks.map(item=>item.id)).size!==requiredIds.length||requiredIds.some(id=>!worker?.checks?.some(item=>item.id===id&&item.status==='PASS'&&item.inputConsumerStateFeedback?.source==='source-derived-fixture'&&item.inputConsumerStateFeedback.feedback)))issues.push('BEHAVIOR_RECEIPTS_INCOMPLETE');
+ issues.push(...validateBackgroundBehavior({checks:worker?.checks,safety:worker?.behavior?.receipt?.safety,
+  exitCode:worker?.behavior?.exitCode,timedOut:worker?.behavior?.timedOut}));
  if(worker?.originalDynamic?.status!=='PASS'||worker?.originalNative?.status!=='PASS'||worker.originalNative.checks<12)issues.push('ORIGINAL_TEST_RECEIPTS_MISSING');
  const compiled=Array.isArray(worker?.compiledInputs)?worker.compiledInputs:[];
  if(!compiled.length||compiled.some(item=>typeof item.path!=='string'||!/^[0-9a-f]{64}$/.test(item.sha256)))issues.push('ACTUAL_COMPILED_INPUT_HASHES_MISSING');
  for(const module of ['src/bridge/background.ts','src/bridge/backgroundPolicy.ts','src/bridge/dynamicBackground.ts','src/bridge/sharedGameMedia.ts','src/bridge/gameMediaRevisionFence.ts','src/bridge/steamMediaSource.ts'])
   if(!worker?.executedProductModules?.includes(module)||!compiled.some(item=>item.path===module))issues.push('FORMAL_PRODUCT_MODULE_NOT_EXECUTED:'+module);
- const safety=worker?.behavior?.receipt?.safety;
- if(worker?.behavior?.exitCode!==0||worker?.behavior?.timedOut||!safety||safety.realNativeCalls!==0||safety.userStorageReads!==0||safety.wallpaperChanged!==false||safety.hostStarted!==false||safety.appStarted!==false||safety.subscriptions!==0||safety.forbiddenCalls?.length!==0)issues.push('BOUNDARY_OR_PROCESS_RECEIPT_INVALID');
- const rows=Array.isArray(worker?.checks)?worker.checks:[];
- const loadedCount=id=>rows.find(item=>item.id===id)?.inputConsumerStateFeedback?.feedback?.events?.filter(item=>item.name==='dynamic-background:loaded').length;
- for(const id of ['dynamic.duplicate-inflight','dynamic.coalesced-ready'])if(loadedCount(id)!==1)issues.push('EXPECTED_DYNAMIC_EVENT_RECEIPT_MISSING:'+id);
- const cacheOps=rows.find(item=>item.id==='dynamic.cached-media')?.inputConsumerStateFeedback?.feedback?.calls?.map(item=>item.op);
- if(loadedCount('dynamic.cached-media')!==2)issues.push('EXPECTED_DYNAMIC_EVENT_RECEIPT_MISSING:dynamic.cached-media');
- if(cacheOps?.join(',')!=='gameMedia.resolve,gameMedia.resolve,game.detect,gameMedia.resolve,game.detect')issues.push('EXPECTED_DYNAMIC_CACHE_REQUESTS_MISSING');
- for(const id of ['dynamic.disabled-no-io','dynamic.pid-reuse','dynamic.missing-process-identity','dynamic.disabled-during-request','dynamic.read-disabled-during-request','dynamic.deleted-entry','dynamic.invalid-entry','dynamic.revision-invalidated','dynamic.native-io-failure','dynamic.missing-ack','dynamic.pending-without-ack'])if(loadedCount(id)!==0)issues.push('UNEXPECTED_DYNAMIC_SUCCESS_EVENT:'+id);
+
  if(!Array.isArray(worker?.nativeSourceInputs)||!worker.nativeSourceInputs.some(item=>item.path==='native/main.cpp'&&/^[0-9a-f]{64}$/.test(item.sha256))||!worker?.nativeArtifacts?.some(item=>item.path==='native/fixture.exe')||worker?.executedNativeRegions?.length!==2)issues.push('ACTUAL_NATIVE_SOURCE_OR_ARTIFACT_HASHES_MISSING');
  if(worker?.changedCompiledInputs?.length)issues.push('COMPILED_INPUTS_CHANGED');
  return {status:issues.length?'FAIL':'PASS',issues};

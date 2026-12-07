@@ -112,14 +112,20 @@ import {createApp, nextTick} from 'vue';
 import Prompt from './src/components/HidHideInstallPrompt.vue';
 import {startGamepad} from './src/gamepad/engine';
 import {startUiPowerReconciliation} from './src/bridge/uiLifecycle';
+import {bindKeyFeedbackDocument, publishKeyFeedbackSettings} from './src/bridge/keyFeedback';
+import {getSharedPowerLifecycle, sharedPowerWriteScope} from './src/bridge/powerLifecycleState';
 const fixtureState=window.__fixture;
 if(fixtureState.lateReady)window.__YMCC_STARTUP_READY__={generation:'fixture',navigationId:'1'};
 if(fixtureState.cachedState)fixtureState.message({event:'gamepad.state',data:fixtureState.cachedState});
 let app=createApp(Prompt);app.mount('#app');
 startUiPowerReconciliation();
+const feedback={sound:true,volume:100,vibration:false,intensity:1};
+bindKeyFeedbackDocument('hidhide-prompt',feedback,'1');
+fixtureState.sound=(sound)=>publishKeyFeedbackSettings({...feedback,sound},false);
+fixtureState.feedbackReady=()=>!!sharedPowerWriteScope(getSharedPowerLifecycle());
 startGamepad({router:{currentRoute:{value:{path:'/controller'}},push:async()=>{}},onAction(){}});
 fixtureState.ready=()=>window.dispatchEvent(new Event('app-startup-ready'));
-fixtureState.action=(action)=>fixtureState.message({event:'gamepad.ui-input',data:{action,uiSeq:++fixtureState.sequence,provenance:{session:'fixture'}}});
+fixtureState.action=(action,stamp=sharedPowerWriteScope(getSharedPowerLifecycle()))=>fixtureState.message({event:'gamepad.ui-input',data:{action,uiSeq:++fixtureState.sequence,provenance:{session:'fixture',keyFeedbackPower:stamp}}});
 fixtureState.unmount=()=>app.unmount();
 fixtureState.remount=()=>{app.unmount();app=createApp(Prompt);app.mount('#app')};
 nextTick(()=>fixtureState.mounted=true);
@@ -171,7 +177,7 @@ await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
 let browser;
 try {
   browser=await chromium.launch({headless:true,executablePath:process.env.YMCC_UI_BROWSER_EXE||'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe'});
-  const page=await browser.newPage();page.on('pageerror',e=>errors.push(e.message));
+  const page=await browser.newPage({hasTouch:true});page.on('pageerror',e=>errors.push(e.message));
   const url='http://127.0.0.1:'+server.address().port;
   const dialog=page.getByRole('alertdialog');
   const confirm=page.getByRole('button',{name:'确定',exact:true});
@@ -179,8 +185,69 @@ try {
   async function fresh(query=''){await page.goto(url+query);await page.waitForFunction(()=>window.__fixture?.mounted);await page.locator('#previous-focus').focus()}
   async function emit(state){await page.evaluate(state=>window.__fixture.emit(state),state)}
   async function ready(){await page.evaluate(()=>window.__fixture.ready())}
-  async function action(action){await page.evaluate(action=>window.__fixture.action(action),action)}
+  async function action(action,stamp){await page.evaluate(([action,stamp])=>window.__fixture.action(action,stamp),[action,stamp])}
   const failure={driverSetup:3,hidHideSetupNotice:2,driverSetupRedistDir:policy.DEFAULT_GAMEPAD_REDIST_DIRECTORY};
+  async function openPrompt(query=''){
+    await fresh(query);await page.waitForFunction(()=>window.__fixture.feedbackReady());
+    await ready();await emit(failure);await dialog.waitFor();
+    await page.waitForFunction(()=>document.activeElement?.textContent==='确定');
+  }
+  async function feedback(cues, opens=0){
+    const receipt=await page.evaluate(()=>({events:window.__fixture.requests.filter(r=>r.event==='keyFeedback.sound').map(r=>r.data),opens:window.__fixture.opened}));
+    assert.deepEqual(receipt.events.map(r=>r.cue),cues);
+    assert(receipt.events.every(r=>r.document==='hidhide-prompt'&&r.windowEpoch==='1'&&r.power.join(',')==='1,0,1'));
+    assert.deepEqual(receipt.opens,Array(opens).fill(policy.DEFAULT_GAMEPAD_REDIST_DIRECTORY));
+  }
+  for(const height of [720,800]){
+    await page.setViewportSize({width:1280,height});
+    await openPrompt();await feedback([]);
+    await action('nav-left');await page.waitForFunction(()=>document.activeElement?.textContent==='取消');
+    await feedback(['BasicNav']);
+    await action('nav-right');await page.waitForFunction(()=>document.activeElement?.textContent==='确定');
+    await feedback(['BasicNav','BasicNav']);
+    await page.evaluate(()=>window.__fixture.openHold=true);
+    await action('confirm');await dialog.getByRole('button',{name:'正在打开…'}).waitFor();
+    await action('confirm');await action('back');
+    await feedback(['BasicNav','BasicNav'],1);assert.equal(await dialog.count(),1);
+    await page.evaluate(()=>window.__fixture.releaseOpen(false));await page.getByRole('status').waitFor();
+    await feedback(['BasicNav','BasicNav'],1);
+    await page.waitForFunction(()=>document.activeElement?.textContent==='确定');
+    await action('confirm');await dialog.getByRole('button',{name:'正在打开…'}).waitFor();
+    await page.evaluate(()=>window.__fixture.releaseOpen());await dialog.waitFor({state:'hidden'});
+    await feedback(['BasicNav','BasicNav','DefaultOk'],2);
+    cases.push('silent startup/focus, left/right, busy A/B, refusal and single receipt-owned A cue at 1280x'+height);
+
+    await openPrompt();await confirm.tap();await dialog.waitFor({state:'hidden'});await feedback(['DefaultOk'],1);
+    await openPrompt();await cancel.tap();await dialog.waitFor({state:'hidden'});await feedback(['HideModal']);
+    await openPrompt();await action('nav-left');await page.waitForFunction(()=>document.activeElement?.textContent==='取消');
+    await action('confirm');await dialog.waitFor({state:'hidden'});await feedback(['BasicNav','HideModal']);
+    await openPrompt();await action('back');await dialog.waitFor({state:'hidden'});await feedback(['HideModal']);
+    assert.equal(await page.locator('#previous-focus').evaluate(el=>el===document.activeElement),true);
+    await openPrompt();await confirm.press('Escape');await dialog.waitFor({state:'hidden'});await feedback(['HideModal']);
+    cases.push('touch confirm and touch/A/B/Escape dismissal each own one cue at 1280x'+height);
+
+    await openPrompt();await action('confirm',[0,0,0]);await dialog.waitFor({state:'hidden'});await feedback([],1);
+    await openPrompt();await page.evaluate(()=>window.__fixture.sound(false));
+    await action('nav-left');await page.waitForFunction(()=>document.activeElement?.textContent==='取消');
+    await action('back');await dialog.waitFor({state:'hidden'});await feedback([]);
+    await openPrompt('?open-hold=1');await action('confirm');await dialog.getByRole('button',{name:'正在打开…'}).waitFor();
+    await page.evaluate(()=>{window.__fixture.sound(false);window.__fixture.sound(true);window.__fixture.releaseOpen()});
+    await dialog.waitFor({state:'hidden'});await feedback([],1);
+    await openPrompt('?open-hold=1');await action('confirm');await dialog.getByRole('button',{name:'正在打开…'}).waitFor();
+    await page.evaluate(()=>{window.__fixture.power('suspending',2);window.__fixture.power('ready',3);window.__fixture.releaseOpen()});
+    await dialog.waitFor({state:'hidden'});await feedback([],1);
+    cases.push('stale input, mute, mute/re-enable and power turnover do not replay feedback at 1280x'+height);
+
+    await openPrompt('?open-hold=1');await action('confirm');await dialog.getByRole('button',{name:'正在打开…'}).waitFor();
+    await page.evaluate(()=>{
+      const cover=document.createElement('div');cover.dataset.gpModal='';
+      cover.innerHTML='<button id="cover-focus">cover</button>';document.body.append(cover);
+      document.getElementById('cover-focus').focus();window.__fixture.releaseOpen();
+    });
+    await dialog.waitFor({state:'hidden'});await feedback([],1);
+    assert.equal(await page.locator('#cover-focus').evaluate(el=>el===document.activeElement),true);
+    cases.push('covered late receipt is silent and does not reclaim focus at 1280x'+height);
+  }
   await fresh('?cached=1');assert.equal(await dialog.count(),0);await ready();await dialog.waitFor();
   assert.equal(await confirm.evaluate(el=>el===document.activeElement),true);
   cases.push('cached native state waits for app startup and enters dialog focus');
@@ -338,6 +405,8 @@ const app=fs.readFileSync(path.join(root,'src/App.vue'),'utf8');
 assert(app.includes('<HidHideInstallPrompt v-if="!isStandaloneEditor" />'));
 const files=['native/gamepad_driver_setup.h','native/gamepad_driver_setup_notice.h','src/bridge/hidHideSetupPrompt.ts','src/components/HidHideInstallPrompt.vue','tools/hidhide_setup_notice_selftest.cpp','tools/hidhide_setup_prompt_selftest.mjs'];
 files.push('src/bridge/gamepadEnvironmentNotice.ts','tools/fixtures/hc_reviewed_calibration/toolchain.mjs');
+files.push('src/bridge/ipc.ts','src/bridge/keyFeedback.ts','src/bridge/powerLifecycleState.ts','src/bridge/uiLifecycle.ts',
+  'src/gamepad/controlScope.ts','src/gamepad/engine.ts','src/gamepad/focus.ts');
 const witnesses=files.map(file=>({file,sha256:createHash('sha256').update(fs.readFileSync(path.join(root,file))).digest('hex')}));
-fs.writeFileSync(path.join(out,'results.json'),JSON.stringify({passed:true,nativeChecks:nativeResults.checks,browserAndPolicyChecks:cases.length,publicationWitness,cases,screenshots,errors,witnesses,deviceOperations:0,limitations:'Actual production setup status functions/native launcher, actual IPC bridge and gamepad engine; external transport alone is a fixture. No real driver installation, elevation or production deployment.'},null,2));
+fs.writeFileSync(path.join(out,'results.json'),JSON.stringify({passed:true,nativeChecks:nativeResults.checks,browserAndPolicyChecks:cases.length,publicationWitness,cases,screenshots,errors,witnesses,deviceOperations:0,limitations:'Actual setup status functions/native launcher, frontend IPC bridge and gamepad engine; the browser transport asserts feedback IPC emission, not native playback or audibility. No real driver installation, elevation or deployment.'},null,2));
 console.log(`HIDHIDE_SETUP_PROMPT_PASS native=${nativeResults.checks} browserAndPolicy=${cases.length} deviceOperations=0`);

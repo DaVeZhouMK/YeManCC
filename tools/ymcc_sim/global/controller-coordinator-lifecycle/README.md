@@ -48,6 +48,13 @@ This route does not add an export or release prerequisite.
 
 ## Optional source-bound runtime cases
 
+For the separate mouse-shortcut serial queue shutdown regression, run
+`node tools/gamepad_serial_discard_selftest.mjs <fresh-core-Evidence-directory> --owned`.
+This opt-in command compiles once and exercises stop, worker closing, and claim
+refusal. The fixture has a 75-second budget; the shared Windows Job guard has
+95 seconds including cleanup and requires natural process-tree zero on success.
+This does not run the coordinator parent or certify physical controller return.
+
 The original two-argument CLI and `execute(root)` remain the full prerequisite
 consumer. The same canonical ID additionally supports explicit, disjoint cases:
 
@@ -413,6 +420,17 @@ expected assertion. The directed selection can pass only when both outcomes
 match and the source identity checks also pass. Neither result is cached or
 part of the default or release suite.
 
+Through the core PowerShell runner, use `-Domain global -Optimized -Mode run
+-Rerun -Tests controller.coordinator-lifecycle` with an explicit `-ExtraArgs`
+array for the selector, managed DLL, and dotnet. The legacy global domain does
+not accept this selector. Without `-Rerun`, the non-cacheable selection can
+report `NOT_RUN_UNPROVEN_CLOSURE`.
+
+The December 2 pair took 143.667 s overall: one shared native build took
+134.408 s, and the two case processes took 0.343 s and 0.338 s. Keep both
+controls in one build. That run had source drift and does not qualify current
+mainline; defer another build until the inputs can be held stable.
+
 Each selected arm also binds its original Native and managed JSON by hash in
 the existing selection receipt. The managed record must match the copy read
 by Native and prove natural process exit, observation-handle closure and local
@@ -469,3 +487,26 @@ The native build child uses fresh `TEMP` and `TMP` paths inside its own
 evidence root. This avoids dependence on system-volume scratch capacity and
 does not modify the parent environment or the linker arguments. Empty build
 scratch is removed after the child returns; residual files stay with the run.
+
+## Private Managed EOF
+
+Use `managed-hello-eof` to observe a private HELLO-only peer return, or
+`managed-hello-eof-ready` to also run the actual `WM_APP_EXIT_READY` branch.
+Both are explicit selections under `controller.coordinator-lifecycle`.
+Planning needs no binaries. Execution requires an SDK-free Managed DLL with
+its matching manifest and the pinned `dotnet.exe`:
+
+```powershell
+$inputs = @('--coordinator-case','managed-hello-eof-ready',
+            '--coordinator-managed-dll',$managedDll,'--coordinator-dotnet',$dotnet)
+& 'G:\YeManCC-Work\Testing\YMCC\Run.ps1' -Domain global -Optimized -Mode run `
+  -Tests controller.coordinator-lifecycle -Rerun -BudgetSeconds 420 -ExtraArgs $inputs
+```
+
+The READY case retains the same cleanup handle while the peer is live and
+after natural EOF exit while Native still owns the process. It requires one
+checked handle close after Native retirement. Non-Host checks and teardown
+effects are fixture-controlled. Inspect `p/managed-hello-eof-ready-observed.json`
+and the outer execution-budget receipt for the directed result and Job return.
+Neither selector uses cached acceptance, expands the default suite, or
+certifies formal Host exit, physical return, or public PC wake.

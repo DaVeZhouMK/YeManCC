@@ -99,14 +99,19 @@ function Get-SteamSleepExportContract([string]$ProjectRoot) {
       $freshReadPattern,
       '\bconst\s+auto\s*&\s*parsed\s*=\s*\*fresh\.tracker->parsedSource\s*;',
       '\bconst\s+auto\s*&\s*selected\s*=\s*logScope\s*==\s*ymcc::steamgamefacts::TrackerLogScope::RunningListAndProcess\s*\?\s*parsed\.runningList\s*:\s*parsed\.processLifetime\s*;',
-      '\binventory\.complete\s*=\s*selected\.inventory\.complete\s*;',
-      '\bfor\s*\(\s*const\s+auto\s*&\s*member\s*:\s*selected\.inventory\.members\s*\)\s*inventory\.rows\.push_back\s*\(\s*\{\s*member\.appid\s*,\s*member\.pid\s*,',
       '\bresult\.binding\.status\s*=\s*selected\.binding\.status\s*;',
       '\bresult\.binding\.appid\s*=\s*selected\.binding\.appid\s*;',
-      '\bresult\.gameId\s*=\s*selected\.binding\.gameIdRaw\s*;',
-      '\bresult\.primary\s*=\s*SleepSteamRecovery::nativePrimaryJoin\s*\(')) {
+      '\bresult\.gameId\s*=\s*selected\.binding\.gameIdRaw\s*;')) {
       if(-not [regex]::IsMatch($lifetimeBodies.tracking,$pattern)){$sharedLifetime=$false;break}
     }
+    # The direct-row form must join the complete inventory selected by logScope.
+    $copiedRows=[regex]::IsMatch($lifetimeBodies.tracking,'\binventory\.complete\s*=\s*selected\.inventory\.complete\s*;') -and
+      [regex]::IsMatch($lifetimeBodies.tracking,'\bfor\s*\(\s*const\s+auto\s*&\s*member\s*:\s*selected\.inventory\.members\s*\)\s*inventory\.rows\.push_back\s*\(\s*\{\s*member\.appid\s*,\s*member\.pid\s*,') -and
+      [regex]::IsMatch($lifetimeBodies.tracking,'\bresult\.primary\s*=\s*SleepSteamRecovery::nativePrimaryJoin\s*\(')
+    $directRows=[regex]::IsMatch($lifetimeBodies.tracking,'\bif\s*\(\s*!selected\.inventory\.complete\s*\)\s*return\s+result\s*;') -and
+      [regex]::IsMatch($lifetimeBodies.tracking,'\bif\s*\(\s*!fresh\.complete\s*\|\|\s*!fresh\.nativePrimary\s*\)\s*return\s+result\s*;') -and
+      [regex]::IsMatch($lifetimeBodies.tracking,'\bresult\.primary\s*=\s*SleepSteamRecovery::nativePrimaryJoinRows\s*\(\s*\*fresh\.nativePrimary\s*,\s*ymcc::steamgamefacts::trackerSourceMetadata\s*\(\s*fresh\.consoleObservation\s*\)\s*,\s*selected\.inventory\.complete\s*,\s*selected\.inventory\.members\s*,\s*result\.binding\.appid\s*,\s*game\.pid\s*\)\s*;\s*result\.complete\s*=\s*fresh\.complete\s*&&\s*selected\.inventory\.complete\s*&&\s*static_cast<bool>\s*\(\s*fresh\.nativePrimary\s*\)\s*;')
+    $sharedLifetime=$sharedLifetime -and ($copiedRows -or $directRows)
     if(((-not $legacyLifetime) -and (-not $sharedLifetime)) -or
        -not [regex]::IsMatch($lifetimeBodies.run,'\btracking\s*\(\s*client\s*,\s*game\s*(?:,\s*TrackingScope::ProcessLifetime\s*(?:,\s*ymcc::steamgamefacts::TrackerGroupCapturePolicy::Capture\s*)?)?\)')) {
       throw 'EXPORT_STEAM_ORIGINAL_PROCESS_LIFETIME_MISSING'

@@ -21,12 +21,18 @@ import {validateTypedRuntimeParentReceipt} from './typed-runtime-parent.mjs';
 import {validateTypedHealthCloseParentReceipt} from './typed-health-close-parent.mjs';
 import {validateTypedAsyncRequestParentReceipt,validateTypedLegacySharedReference} from './typed-async-parent.mjs';
 import {validateOwnedAsyncRequestParentReceipt} from './typed-owned-async-parent.mjs';
-import {lockBundledNodeTools,verifyBundledToolScope} from '../bundled-node-tool-authority.mjs';
+import {verifyBundledToolScope} from '../bundled-node-tool-authority.mjs';
 import {lifecycleContractFingerprint} from '../capability-lifecycle/index.mjs';
 export const MODULE='tools/ymcc_sim/global/decky-persistent-lifecycle';
 export const WRAPPER=MODULE+'/current-parent-global.mjs';
 export const PARENT_ID='plugins.decky-persistent-lifecycle';
 const CANCELLATION_STAGE='current.typed-async-cancellation-regression';
+const cancellationUnusedLoaderInputs=new Set(['PowerControl/decky/PluginLoader_noconsole.exe','PowerControl/decky/LICENSE.decky-loader']);
+export function parentRunEvidenceInputs(declaration,onlyStage){
+ if(onlyStage===undefined)return declaration.evidenceInputs;
+ assert.equal(onlyStage,CANCELLATION_STAGE,'UNKNOWN_PARENT_DIAGNOSTIC_STAGE');
+ return declaration.evidenceInputs.filter(file=>!cancellationUnusedLoaderInputs.has(file));
+}
 const CANCELLATION_V1='diagnostic.typed-async-same-process-v1';
 export const BUDGETS=Object.freeze({parent:480000,current:285000,baseline:240000,compile:60000,native:15000,crash_breaker:35000,binding_cancel:20000,javascript:60000,identity:45000});
 export const CURRENT_IDS=Object.freeze([
@@ -220,9 +226,29 @@ export function naturalExit(process,expected){
  for(const field of ['error','signal','launchError','timedOut','outputTruncated'])assert(!process[field],'CHILD_PROCESS_'+field.toUpperCase());
  assert(natural(process.elapsedMs)&&process.elapsedMs<=process.timeoutMs,'CHILD_ELAPSED_EXCEEDS_BUDGET');
 }
-export function allocateBudget(startedAt,now,originalBudget){
+export function dispatchDeckyStage({startedAt,deadline,budget},observe,launch,now=Date.now){
+ allocateBudget(startedAt,now(),budget,deadline);
+ const observed=observe();
+ const begin=now(),allocation=allocateBudget(startedAt,begin,budget,deadline);
+ return {begin,allocation,observed,child:launch(allocation.timeoutMs,begin)};
+}
+export function allocateBudget(startedAt,now,originalBudget,deadline=startedAt+BUDGETS.parent){
  assert(natural(now)&&natural(startedAt)&&now>=startedAt&&natural(originalBudget)&&originalBudget>0,'INVALID_BUDGET');
- const remaining=BUDGETS.parent-(now-startedAt);assert(remaining>0,'PARENT_DEADLINE_EXHAUSTED');return {originalMs:originalBudget,timeoutMs:Math.min(originalBudget,remaining),parentRemainingMs:remaining,clipped:remaining<originalBudget};
+ const remaining=Math.min(deadline,startedAt+BUDGETS.parent)-now;assert(remaining>0,'PARENT_DEADLINE_EXHAUSTED');return {originalMs:originalBudget,timeoutMs:Math.min(originalBudget,remaining),parentRemainingMs:remaining,clipped:remaining<originalBudget};
+}
+
+export function deckyParentDeadline(startedAt,inherited){
+ if(inherited===undefined)return startedAt+BUDGETS.parent;
+ const end=Number(inherited);
+ assert(/^[1-9]\d*$/.test(inherited)&&Number.isSafeInteger(end),'DECKY_INVALID_INHERITED_DEADLINE');
+ return Math.min(startedAt+BUDGETS.parent,end);
+}
+
+export function requireSerialBaselineBudget(now,deadline=process.env.YMCC_SIM_CASE_DEADLINE_EPOCH_MS,localDeadline=Infinity){
+ const end=deadline===undefined?Infinity:Number(deadline);
+ assert(deadline===undefined||(Number.isSafeInteger(end)&&end>0),'DECKY_INVALID_INHERITED_DEADLINE');
+ const remaining=Math.min(end,localDeadline)-now;
+ assert(remaining>BUDGETS.baseline,`DECKY_SERIAL_BASELINE_BUDGET_REQUIRED: remaining=${remaining} required>${BUDGETS.baseline}`);
 }
 export function validateCurrentEnvelope(value,process){
  naturalExit(process,2);assert(process.timeoutMs<=BUDGETS.current,'CURRENT_WRAPPER_BUDGET_EXPANDED');
@@ -243,9 +269,9 @@ export function validateCurrentEnvelope(value,process){
  assert.equal(value.physicalSleepPerformed,false);assert.equal(value.officialLoaderExecuted,false);assert.equal(value.installedApplicationsStarted,false);assert.equal(value.realSteamOrDeviceActions,0);
  return value;
 }
-export function validateBaselineReceipt(value,process,beforeSources,requiredSources){
+export function validateBaselineReceipt(value,process,beforeSources,requiredSources,parentBudgetMs=BUDGETS.parent){
  naturalExit(process,0);assert.equal(process.id,'original.plugins.decky-update-recovery');assert.equal(process.originalBudgetMs,240000);if(process.rawExecution!==undefined){
-  const budget=verifyRawProducerBudget(process,BUDGETS.baseline,BUDGETS.parent);assert.equal(budget.allocatedBudgetMs,BUDGETS.baseline,'REUSE_REQUIRES_FULL_ORIGINAL_BUDGET');
+  const budget=verifyRawProducerBudget(process,BUDGETS.baseline,parentBudgetMs);assert.equal(budget.allocatedBudgetMs,BUDGETS.baseline,'REUSE_REQUIRES_FULL_ORIGINAL_BUDGET');
   verifyFile(process.originalResult);assert.deepEqual(value,read(process.originalResult.path),'BASELINE_RAW_RESULT_MISMATCH');
  }else assert.equal(process.timeoutMs,240000,'REUSE_REQUIRES_FULL_ORIGINAL_BUDGET');
  assert.equal(value.fieldRegression,'decky-update-disconnect-20261020','BASELINE_PRODUCER_IDENTITY');assert(natural(value.nativeChecks)&&value.nativeChecks>0,'BASELINE_NATIVE_ASSERTIONS_REQUIRED');
@@ -254,10 +280,34 @@ export function validateBaselineReceipt(value,process,beforeSources,requiredSour
  const proof=sourceMap(process.boundSourceInputs);for(const [file,digest]of proof)assert.equal(beforeSources.get(file),digest,'BASELINE_PROOF_SOURCE_CHANGED:'+file);for(const file of requiredSources)assert.equal(proof.get(file),beforeSources.get(file),'BASELINE_EXECUTION_SOURCE_PROOF_MISSING:'+file);
  assert.equal(value.realSteamActions,0);assert.equal(value.userSettingsWrites,0);assert.equal(value.hardwareWrites,0);return value;
 }
-export function aggregateSeven(value){
+export function verifyCompoundRecovery(s,{required=false}={}){
+ if(!Object.hasOwn(s,'compoundRecovery')&&!Object.hasOwn(s,'exitAfterRecovery')){
+  assert(!required,'DECKY_COMPOUND_RECOVERY_REQUIRED');
+  return;
+ }
+ const cycles=s.compoundRecovery,exit=s.exitAfterRecovery;
+ assert(s.initialNativeCommittedGeneration===2&&natural(s.automaticSnapshots)&&s.automaticSnapshots>0&&
+  s.explicitReadRequestsAfterReady===0&&s.writesWhileSleeping===0,'DECKY_AUTOMATIC_READY_EVIDENCE');
+ const denial=s.ownerDenial;
+ assert(denial?.type==='reply'&&denial.id==='held:1'&&typeof s.runId==='string'&&s.runId.length>0&&
+  denial.runId===s.runId&&denial.ok===false,'DECKY_SLEEP_WRITE_DENIAL_EVIDENCE');
+ assert(Array.isArray(cycles)&&cycles.length===12&&cycles.every((row,i)=>row.generation===i+3&&
+  row.healthy===true&&row.automaticReadySnapshots===1&&row.writes===0),'DECKY_COMPOUND_WAKE_EVIDENCE');
+ assert(s.expectedGeneration===14&&s.observedGeneration===14&&exit?.lastHealthyGeneration===14&&
+  exit.retiredReadyGeneration===15&&exit.lateRetryCallbacksDelivered===1&&exit.lateCommittedReadyDelivered===1&&
+  exit.terminalConnected===false&&['reopenedSockets','newDeliveries','newReplies','newRequests','writes'].every(k=>exit[k]===0),
+ 'DECKY_COMPOUND_EXIT_EVIDENCE');
+ for(const k of ['remainingAfterExit','remainingAfterLate'])assert.deepEqual(exit[k],{timers:0,subscriptions:0},'DECKY_COMPOUND_EXIT_RESOURCES');
+}
+export function aggregateSeven(value,{requireCompoundRecovery=false}={}){
  const rows=new Map(value.cases.map(c=>[c.id,c])),m=id=>{const row=rows.get(id);assert.equal(row?.passed,true,'AGGREGATION_CASE_NOT_PASS:'+id);return row.measurements;};
  const strictParent=s=>natural(s.parentHandlesBefore)&&s.parentHandlesBefore===s.parentHandlesAfter&&natural(s.parentThreadsBefore)&&s.parentThreadsBefore===s.parentThreadsAfter;
  const exit=m(CURRENT_IDS[0]),fallback=m(CURRENT_IDS[4]),late=m(CURRENT_IDS[2]),off=m(CURRENT_IDS[1]),limits=m(CURRENT_IDS[5]),js=m(TS_IDS[4]),attach=m(TS_IDS[5]);
+ if(Object.hasOwn(off,'userOffSameRunCase')){
+  assert.equal(off.userOffSameRunCase,CURRENT_IDS[0],'USER_OFF_SHARED_CASE_MISMATCH');
+  assert.deepEqual(rows.get(CURRENT_IDS[1]).evidence,rows.get(CURRENT_IDS[0]).evidence,'USER_OFF_SHARED_EVIDENCE_MISMATCH');
+  assert.deepEqual(off.userOff,exit,'USER_OFF_SHARED_MEASUREMENTS_MISMATCH');
+ }
  for(const state of [exit.atExit,fallback.atExit,late.atExit,off.userOff.atExit,off.fatalOff.atExit,limits.atExit,limits.explicitOwnerAtExit])assert(resourceZero(state),'MEASURED_NATIVE_RESOURCES_NOT_ZERO');
  for(const measurement of [exit,fallback,late,off.userOff,off.fatalOff,limits])assert(strictParent(measurement),'STRICT_PARENT_RESOURCE_EQUALITY');
  for(const id of [TYPED_IDS[1],TYPED_IDS[2]]){const s=m(id);assert(resourceZero(s.atDeadline));for(const field of ['completedBeforeFixtureRelease','fixtureReleaseUnsentAtMeasurement','ownedLoaderExited','bindingChildExited','descendantExited','cefUnaffected','lateRefreshRejected','lateRecoveryRejected'])assert.equal(s[field],true,field);assert.equal(s.deadlineMs,3200);assert(natural(s.stopMs)&&s.stopMs<3200);assert.equal(s.parentHandlesBefore,s.parentHandlesAfter);}
@@ -282,6 +332,7 @@ export function aggregateSeven(value){
  };
  for(const requirement of ['recoverAfterSleep','recoverAfterTransientFailure']){const s=merged[requirement];for(const field of ['desiredEnabled','recovered','healthObserved','currentGeneration'])assert.equal(s[field],true,'CURRENT_HEALTH_REQUIRED:'+field);assert(natural(s.attempts)&&s.attempts>0&&natural(s.maxAttempts)&&s.maxAttempts>=s.attempts,'RECOVERY_BUDGET_MEASUREMENT');assert.equal(s.unconfirmedWritesReplayed,0);}
  assert.equal(merged.recoverAfterSleep.sleepObserved,true);assert.equal(merged.recoverAfterSleep.readyGranted,true);
+ verifyCompoundRecovery(merged.recoverAfterSleep,{required:requireCompoundRecovery});
  for(const requirement of ['destroyOnExit','destroyWhenStopStalls','preventResurrectionAfterExit']){assert.equal(merged[requirement].bounded,true);assert.equal(merged[requirement].ownerRevoked,true);}
  assert.equal(merged.explicitOffStaysOff.desiredEnabled,false);assert.equal(merged.explicitOffStaysOff.restartsAfterExit,0);assert.equal(merged.preventResurrectionAfterExit.restartsAfterExit,0);
  const acceptance=REQUIREMENTS.map(([requirement,id,caseIds])=>({id,name:id,passed:caseIds.every(id=>rows.get(id)?.passed===true),componentCaseIds:caseIds,measurements:merged[requirement],aggregationOnly:true}));
@@ -351,7 +402,7 @@ export function currentParentRegistration(repo){
 }
 
 function buildParentDeclaration(repo,{legacy:parent,baseline}){
- const tools=ownedToolDeclaration(repo);
+ const tools=ownedToolDeclaration(repo,{includeAuthority:true});
  assert(!parent.blockedReason,parent.blockedReason);assert(!baseline.blockedReason,baseline.blockedReason);assert(!tools.blockedReason,tools.blockedReason);
  const inputs=new Set([WRAPPER,'tools/ymcc_sim/global/host-process.ps1','tools/ymcc_sim/optimization/release-baseline-reference.mjs','tools/ymcc_sim/optimization/release-resource-reference.mjs','tools/ymcc_sim/global/decky-update-recovery/package-fixture-tools.mjs','decky-plugin/plugin.json','tools/decky_update_release_gate.ps1','tools/decky-loader-upgrade.ps1','decky-plugin/vendor/DECKY-API-LOCK.json','decky-plugin/vendor/decky-api-1.1.3/dist/index.js','decky-plugin/vendor/decky-api-1.1.3/dist/types.js','decky-plugin/vendor/decky-api-1.1.3/LICENSE','decky-plugin/vendor/decky-api-1.1.3/package.json','tools/decky_binding_steam_lease_selftest.cpp','tools/decky_binding_steam_lease_selftest.mjs',...['typed-async-source-inputs.json','typed-owned-async-parent.mjs','typed-owned-async-native.mjs','typed-owned-async-request-regression.mjs','typed-owned-async-request-regression.cpp','typed-owned-async-request-regression.test.mjs','typed-owned-async-contract.json','typed-async-parent.mjs','typed-async-parent.test.mjs','typed-async-request-parent.mjs','typed-legacy-async-request-regression.mjs','typed-legacy-async-request-regression.cpp','typed-legacy-async-request-regression.test.mjs','typed-runtime-parent.mjs','typed-legacy-runtime-regression.mjs','typed-legacy-runtime-regression.cpp','typed-legacy-runtime-regression.test.mjs','typed-health-close-parent.mjs','typed-legacy-health-close-regression.mjs','typed-legacy-health-close-regression.cpp','typed-legacy-health-close-regression.test.mjs'].map(name=>MODULE+'/'+name),...parent.evidenceInputs,...baseline.evidenceInputs,baseline.path,MODULE+'/baseline-environment.mjs','tools/decky_update_recovery_selftest.mjs',...OWNED_INPUTS,MODULE+'/current-parent-native.mjs',MODULE+'/current-parent-native.cpp','tools/decky-loader-contract.mjs','PowerControl/decky/PluginLoader_noconsole.exe','PowerControl/decky/LICENSE.decky-loader','.gitattributes','scripts/bump-version.mjs',...JS_REGRESSIONS.map(n=>'tools/'+n+'.mjs'),...NATIVE_REGRESSIONS.map(n=>n.source)]);
  for(const directory of ['native','src/bridge','decky-plugin/src'])for(const name of fs.readdirSync(path.join(repo,directory)))if(/\.(h|cpp|js|tsx?)$/.test(name))inputs.add(directory+'/'+name);
@@ -368,12 +419,12 @@ function buildParentDeclaration(repo,{legacy:parent,baseline}){
   for(const m of text.matchAll(/['"]((?:src\/bridge|decky-plugin\/src|PowerControl)\/[^'"\r\n]+\.(?:tsx?|js|json))['"]/g))if(fs.existsSync(path.join(repo,m[1])))discovered.push(m[1]);
   for(const found of discovered)if(!inputs.has(found)){inputs.add(found);queue.push(found);}
  }
- const authority=lockBundledNodeTools(repo);verifyBundledToolScope(authority,repo);
+ const {authority}=tools;verifyBundledToolScope(authority,repo);
  const currentChildArtifactInputs=[...new Map([...tools.artifactInputs,...authority.tools.map(row=>row.path),process.execPath].map(file=>[key(file),path.resolve(file)])).values()];assert(currentChildArtifactInputs.length<=3072,'CURRENT_CHILD_TOOL_LIMIT');
  const rawProgramLauncher=rawProgramLauncherDeclaration();
  const artifactInputs=[...new Map([...tools.artifactInputs,...(rawProgramLauncher?.files??[]),...(baseline.artifactInputs??[]),...authority.tools.map(r=>r.path),process.execPath].map(file=>[key(file),path.resolve(file)])).values()];assert(artifactInputs.length<=3072,'TOOL_LIMIT');
  const resultFiles=['decky-persistent-lifecycle/result.json'];
- return {rawProgramLauncher,id:PARENT_ID,kind:'node',path:WRAPPER,args:['--mode','run','--evidence-dir','{outDir}/decky-persistent-lifecycle'],timeoutMs:BUDGETS.parent,scope:'behavioral-mock',evidenceInputs:[...inputs].sort(),artifactInputs,resultFiles,metadataFiles:PARENT_METADATA_FILES.map(p=>'decky-persistent-lifecycle/'+p),lifecycleContract,requiredComponentsRecommendation:['plugins.decky-owned-runtime-lifecycle'],requiredComponentsAreNotMutated:true,baselineRequiredSources:[...new Set([baseline.path,...baseline.evidenceInputs])].sort(),currentChildArtifactInputs,authority};
+ return {rawProgramLauncher,id:PARENT_ID,kind:'node',path:WRAPPER,args:['--mode','run','--evidence-dir','{outDir}/decky-persistent-lifecycle'],timeoutMs:BUDGETS.parent,inheritExecutionDeadline:true,scope:'behavioral-mock',evidenceInputs:[...inputs].sort(),artifactInputs,resultFiles,metadataFiles:PARENT_METADATA_FILES.map(p=>'decky-persistent-lifecycle/'+p),lifecycleContract,requiredComponentsRecommendation:['plugins.decky-owned-runtime-lifecycle'],requiredComponentsAreNotMutated:true,baselineRequiredSources:[...new Set([baseline.path,...baseline.evidenceInputs])].sort(),currentChildArtifactInputs,authority};
 }
 export function currentChildToolPins(declaration,parentToolPins){
  assert(Array.isArray(declaration.currentChildArtifactInputs)&&declaration.currentChildArtifactInputs.length>0&&declaration.currentChildArtifactInputs.length<=3072,'CURRENT_CHILD_TOOL_SCOPE_REQUIRED');
@@ -451,7 +502,9 @@ function history(core){
 }
 export async function runParent({repoRoot=path.resolve(import.meta.dirname,'../../../..'),evidenceDir,baselineResult,baselineProcess,baselineProcessSha256,collectAfterFailure=false,onlyStage}={}){
  assert.equal(typeof collectAfterFailure,'boolean','PARENT_COLLECTION_MODE');
- const startedAt=Date.now(),repo=fs.realpathSync(repoRoot),core=path.resolve(simulationCorePath("")),out=path.resolve(evidenceDir??'');
+ const startedAt=Date.now(),deadline=deckyParentDeadline(startedAt,process.env.YMCC_SIM_CASE_DEADLINE_EPOCH_MS);
+ assert(Date.now()<deadline,'PARENT_DEADLINE_EXHAUSTED');
+ const repo=fs.realpathSync(repoRoot),core=path.resolve(simulationCorePath("")),out=path.resolve(evidenceDir??'');
  if(onlyStage!==undefined){
   assert.equal(onlyStage,CANCELLATION_STAGE,'UNKNOWN_PARENT_DIAGNOSTIC_STAGE');
   assert(!collectAfterFailure&&baselineResult===undefined&&baselineProcess===undefined&&baselineProcessSha256===undefined,'PARENT_DIAGNOSTIC_CONFLICT');
@@ -462,7 +515,7 @@ export async function runParent({repoRoot=path.resolve(import.meta.dirname,'../.
  const workBase=path.join(core,'Workspace/DeckyParentGlobal-20261023');fs.mkdirSync(workBase,{recursive:true});const work=path.join(workBase,crypto.randomUUID().slice(0,6));fs.mkdirSync(work);assert.equal(key(fs.realpathSync(work)),key(work),'WORKSPACE_REPARSE');
  // The sealed child admits only its existing dedicated core prefixes.
  const childEvidence=path.join(core,'Evidence/DeckyParentMigration-20261023','pg-'+crypto.randomUUID().slice(0,6)),childWork=path.join(core,'Workspace/DeckyParentMigration-20261023','pg-'+crypto.randomUUID().slice(0,6));fs.mkdirSync(childWork,{recursive:true});
- const report={schemaVersion:1,id:PARENT_ID,passed:false,status:'INCOMPLETE',softwareAcceptance:false,fullPersistentAcceptance:false,fullProductAcceptance:false,physicalSleepPerformed:false,officialLoaderExecuted:false,installedApplicationsStarted:false,hardwareWrites:0,startedAt:new Date(startedAt).toISOString(),work,childEvidence,childWork,cases:[],processes:[],rawEvidence:[],sourceInputs:[],sourceHashes:{},toolArtifacts:[],missingEvidence:[],lifecycleContract,lifecycleEvidence:{schemaVersion:1,contractFingerprint:lifecycleContractFingerprint(lifecycleContract),features:[{id:'plugins.decky',observations:[]}]},budgets:BUDGETS,oldFailuresRetained:true,overallDeadlineMs:startedAt+BUDGETS.parent,executionControl:{mode:collectAfterFailure?'collect-after-failure':'stop-on-required-failure',stopped:null,remainingStages:null}};
+ const report={schemaVersion:1,id:PARENT_ID,passed:false,status:'INCOMPLETE',softwareAcceptance:false,fullPersistentAcceptance:false,fullProductAcceptance:false,physicalSleepPerformed:false,officialLoaderExecuted:false,installedApplicationsStarted:false,hardwareWrites:0,startedAt:new Date(startedAt).toISOString(),work,childEvidence,childWork,cases:[],processes:[],rawEvidence:[],sourceInputs:[],sourceHashes:{},toolArtifacts:[],missingEvidence:[],lifecycleContract,lifecycleEvidence:{schemaVersion:1,contractFingerprint:lifecycleContractFingerprint(lifecycleContract),features:[{id:'plugins.decky',observations:[]}]},budgets:BUDGETS,oldFailuresRetained:true,overallDeadlineMs:deadline,executionControl:{mode:collectAfterFailure?'collect-after-failure':'stop-on-required-failure',stopped:null,remainingStages:null}};
  let declaration,rows=[],frozenMap=new Map(),sourcePins=new Map(),toolPins=new Map(),old;let initialNative=null,initialBaseline=null,initialBaselineOut=null,rawOwnerTicks=null,initialBaselineWindowFailure=null;
  const legacyInvocation={id:crypto.randomUUID(),pid:process.pid,startedAt:report.startedAt,evidenceRoot:out,repo};
   const stageTimingFile=path.join(out,'stage-timing.jsonl');
@@ -484,17 +537,20 @@ export async function runParent({repoRoot=path.resolve(import.meta.dirname,'../.
   return {schemaVersion:1,meaning:'Finite current JS producer input observations; never a shared-reference grant',environment,program:observe(program),entry:observe(args[0]),overrides,nodeOptionsPreloadClosureEstablished:environment.NODE_OPTIONS===null||environment.NODE_OPTIONS==='',nodePathResolutionClosureEstablished:environment.NODE_PATH===null||environment.NODE_PATH==='',actualSharedReferenceQualified:false};
  };
  function exec(id,program,args,budget,{cwd=work,env=process.env,boundSourceInputs}={}){
-  const allocation=allocateBudget(startedAt,Date.now(),budget);assert(toolPins.has(key(program))||within(work,program),'UNDECLARED_EXECUTABLE');
-  const begin=Date.now();traceStage(id,'launch-requested',{program,arguments:args,cwd,originalBudgetMs:budget,timeoutMs:allocation.timeoutMs,parentRemainingBeforeMs:allocation.parentRemainingMs,pid:null,liveProcessProof:false});
-  const jsBefore=observeJsInputs(id,program,args,cwd,env);
+  assert(toolPins.has(key(program))||within(work,program),'UNDECLARED_EXECUTABLE');
   const nativeObservationField=['build.original-native-health','original.native-health'].includes(id)?'nativeHealthInputs':['build.original-native-runtime','original.native-runtime'].includes(id)?'nativeRuntimeInputs':null;
-  const nativeBefore=nativeObservationField?nativeHealthEnvironment(env):null;
-  const child=spawnSync(program,args,{cwd,env,windowsHide:true,timeout:allocation.timeoutMs,maxBuffer:16*1024*1024});const stdout=path.join(out,'processes',id+'.stdout.bin'),stderr=path.join(out,'processes',id+'.stderr.bin');fs.mkdirSync(path.dirname(stdout),{recursive:true});fs.writeFileSync(stdout,child.stdout??Buffer.alloc(0));fs.writeFileSync(stderr,child.stderr??Buffer.alloc(0));
+  const {begin,allocation,observed:{jsBefore,nativeBefore},child}=dispatchDeckyStage({startedAt,deadline,budget},()=>{
+   const jsBefore=observeJsInputs(id,program,args,cwd,env);
+   const nativeBefore=nativeObservationField?nativeHealthEnvironment(env):null;
+   traceStage(id,'launch-requested',{program,arguments:args,cwd,originalBudgetMs:budget,pid:null,liveProcessProof:false});
+   return {jsBefore,nativeBefore};
+  },(timeout,begin)=>spawnSync(program,args,{cwd,env:id===CANCELLATION_V1||id===CANCELLATION_STAGE?{...env,YMCC_SIM_CASE_DEADLINE_EPOCH_MS:String(begin+timeout)}:env,windowsHide:true,timeout,maxBuffer:16*1024*1024}));
+  const stdout=path.join(out,'processes',id+'.stdout.bin'),stderr=path.join(out,'processes',id+'.stderr.bin');fs.mkdirSync(path.dirname(stdout),{recursive:true});fs.writeFileSync(stdout,child.stdout??Buffer.alloc(0));fs.writeFileSync(stderr,child.stderr??Buffer.alloc(0));
   const pinArtifact=id===CANCELLATION_V1?pinSized:pin;
   const proof={id,pid:child.pid??null,startedAt:new Date(begin).toISOString(),finishedAt:new Date().toISOString(),program:pinArtifact(program),arguments:args,cwd,originalBudgetMs:budget,timeoutMs:allocation.timeoutMs,parentRemainingBeforeMs:allocation.parentRemainingMs,budgetClipped:allocation.clipped,elapsedMs:Date.now()-begin,exitCode:child.status,signal:child.signal,error:child.error?.message??null,timedOut:child.error?.code==='ETIMEDOUT',outputTruncated:child.error?.code==='ENOBUFS',stdout:pinArtifact(stdout),stderr:pinArtifact(stderr),...(boundSourceInputs?{boundSourceInputs,toolArtifacts:report.toolArtifacts,baselineEnvironment:baselineEnvironment(env)}:{})};
   if(jsBefore){const after=observeJsInputs(id,program,args,cwd,env);proof.javascriptInputs={before:jsBefore,after,observedStable:JSON.stringify(jsBefore)===JSON.stringify(after),sharedReferenceQualified:false};}
   if(nativeObservationField)proof[nativeObservationField]={schemaVersion:1,before:nativeBefore,after:nativeHealthEnvironment(env)};
-  traceStage(id,'returned',{pid:proof.pid,elapsedMs:proof.elapsedMs,exitCode:proof.exitCode,signal:proof.signal,timedOut:proof.timedOut,error:proof.error});
+  traceStage(id,'returned',{pid:proof.pid,timeoutMs:proof.timeoutMs,parentRemainingBeforeMs:proof.parentRemainingBeforeMs,elapsedMs:proof.elapsedMs,exitCode:proof.exitCode,signal:proof.signal,timedOut:proof.timedOut,error:proof.error});
   save(path.join(out,'processes',id+'.json'),proof);report.processes.push(proof);checkpoint();return proof;
  }
  const guard=createRequiredStageGuard({cases:report.cases,collectAfterFailure,
@@ -541,7 +597,7 @@ export async function runParent({repoRoot=path.resolve(import.meta.dirname,'../.
  if(onlyStage)report.directedDiagnostic={stage:onlyStage,acceptanceEligible:false,otherStages:'NOT_RUN'};
  try{
   const sourceStarted=Date.now();traceStage('setup.source-declaration-and-freeze','begin');
-  declaration=parentDeclaration(repo);rows=freeze(repo,declaration.evidenceInputs,path.join(work,'src'));report.sourceInputs=rows.map(({path,sha256})=>({path,sha256}));report.sourceHashes=Object.fromEntries(report.sourceInputs.map(r=>[r.path,r.sha256]));sourcePins=sourceMap(report.sourceInputs);
+  declaration=parentDeclaration(repo);const evidenceInputs=parentRunEvidenceInputs(declaration,onlyStage);rows=freeze(repo,evidenceInputs,path.join(work,'src'));report.sourceInputs=rows.map(({path,sha256})=>({path,sha256}));report.sourceHashes=Object.fromEntries(report.sourceInputs.map(r=>[r.path,r.sha256]));sourcePins=sourceMap(report.sourceInputs);
   traceStage('setup.source-declaration-and-freeze','returned',{elapsedMs:Date.now()-sourceStarted,sourceCount:rows.length});
   const toolStarted=Date.now();traceStage('setup.tool-identity','begin');
   for(const row of rows)frozenMap.set(key(row.frozen.path),row.frozen);report.toolArtifacts=declaration.artifactInputs.map(pin);toolPins=new Map(report.toolArtifacts.map(r=>[key(r.path),r]));
@@ -591,13 +647,13 @@ export async function runParent({repoRoot=path.resolve(import.meta.dirname,'../.
    // Resolve one real pinned tool, never a shell alias or inferred business PID.
    const actualPowerShell=declaration.rawProgramLauncher.program;
    assert(actualPowerShell&&toolPins.has(key(actualPowerShell)),'RAW_POWERSHELL_NOT_PREBOUND');
-   const owner=spawnSync(actualPowerShell,['-NoLogo','-NoProfile','-NonInteractive','-Command','([Diagnostics.Process]::GetProcessById('+process.pid+')).StartTime.ToUniversalTime().Ticks.ToString()'],{cwd:repo,encoding:'utf8',windowsHide:true,timeout:Math.min(5000,allocateBudget(startedAt,Date.now(),5000).timeoutMs)});
+   const owner=spawnSync(actualPowerShell,['-NoLogo','-NoProfile','-NonInteractive','-Command','([Diagnostics.Process]::GetProcessById('+process.pid+')).StartTime.ToUniversalTime().Ticks.ToString()'],{cwd:repo,encoding:'utf8',windowsHide:true,timeout:Math.min(5000,allocateBudget(startedAt,Date.now(),5000,deadline).timeoutMs)});
    assert.equal(owner.status,0,'RAW_OWNER_BIRTH_QUERY_FAILED');rawOwnerTicks=owner.stdout.trim();assert(/^\d{17,20}$/.test(rawOwnerTicks),'RAW_OWNER_BIRTH_INVALID');
    const baseRoot=path.join(core,'Evidence/DB','b-'+crypto.randomUUID().slice(0,8));assert(!fs.existsSync(baseRoot),'FRESH_BASELINE_ROOT_REQUIRED');fs.mkdirSync(baseRoot,{recursive:true});initialBaselineOut=path.join(baseRoot,'decky-update-recovery');
    const rawSources=report.sourceInputs.map(row=>({path:path.join(repo,row.path),sha256:row.sha256}));
    const selectedCompiler=selectedNativeTools().native.compiler,telemetryPath=path.join(path.dirname(selectedCompiler),'vctip.exe'),telemetryPin=toolPins.get(key(telemetryPath));assert(telemetryPin,'RAW_COMPILER_TELEMETRY_NOT_DECLARED');const toolCleanupPolicy={kind:'MSVC_VCTIP_AFTER_ROOT_EXIT',maximumProcesses:1,program:telemetryPin};
    let initialBaselineDeadline;
-   const launch=(id,argv,budget)=>{const allocatedAtEpochMs=Date.now(),allocation=allocateBudget(startedAt,allocatedAtEpochMs,budget),directory=path.join(out,'processes','raw-'+id),deadlineEpochMs=allocatedAtEpochMs+allocation.timeoutMs;if(id==='original.plugins.decky-update-recovery')initialBaselineDeadline=deadlineEpochMs;traceStage(id,'launch-requested',{program:processExec,arguments:argv,cwd:repo,timeoutMs:allocation.timeoutMs,parentRemainingBeforeMs:allocation.parentRemainingMs,rawOwnedProducer:true});const pending=startOwnedRawProducer({id,program:processExec,args:argv,cwd:repo,env:process.env,host:path.join(repo,'tools/ymcc_sim/global/host-process.ps1'),powershell:actualPowerShell,ownerStartTicks:rawOwnerTicks,directory,stdoutPath:path.join(out,'processes',id+'.stdout.bin'),stderrPath:path.join(out,'processes',id+'.stderr.bin'),deadlineEpochMs,allocatedAtEpochMs,parentStartedAtEpochMs:startedAt,parentBudgetMs:BUDGETS.parent,sourceInputs:rawSources,toolArtifacts:report.toolArtifacts,originalBudgetMs:budget,parentRemainingBeforeMs:allocation.parentRemainingMs,toolCleanupPolicy});return id==='current.native.entry'?boundInitialProducerWait(pending,deadlineEpochMs,id):pending;};
+   const launch=(id,argv,budget)=>{const allocatedAtEpochMs=Date.now(),allocation=allocateBudget(startedAt,allocatedAtEpochMs,budget,deadline),directory=path.join(out,'processes','raw-'+id),deadlineEpochMs=allocatedAtEpochMs+allocation.timeoutMs;if(id==='original.plugins.decky-update-recovery'){requireSerialBaselineBudget(allocatedAtEpochMs,undefined,deadline);initialBaselineDeadline=deadlineEpochMs;}traceStage(id,'launch-requested',{program:processExec,arguments:argv,cwd:repo,timeoutMs:allocation.timeoutMs,parentRemainingBeforeMs:allocation.parentRemainingMs,rawOwnedProducer:true});const pending=startOwnedRawProducer({id,program:processExec,args:argv,cwd:repo,env:process.env,host:path.join(repo,'tools/ymcc_sim/global/host-process.ps1'),powershell:actualPowerShell,ownerStartTicks:rawOwnerTicks,directory,stdoutPath:path.join(out,'processes',id+'.stdout.bin'),stderrPath:path.join(out,'processes',id+'.stderr.bin'),deadlineEpochMs,allocatedAtEpochMs,parentStartedAtEpochMs:startedAt,parentBudgetMs:deadline-startedAt,sourceInputs:rawSources,toolArtifacts:report.toolArtifacts,originalBudgetMs:budget,parentRemainingBeforeMs:allocation.parentRemainingMs,toolCleanupPolicy});return id==='current.native.entry'?boundInitialProducerWait(pending,deadlineEpochMs,id):pending;};
    initialBaseline=launch('original.plugins.decky-update-recovery',[path.join(repo,'tools/ymcc_sim/global/decky-update-recovery/run.mjs'),'--evidence-dir',initialBaselineOut],BUDGETS.baseline);
    const packageWindowStarted=Date.now(), packageRelease=await waitForInitialPackageWindow(initialBaseline,initialBaselineOut,initialBaselineDeadline);
    const baselineOutcome=packageRelease.outcome;
@@ -621,10 +677,11 @@ export async function runParent({repoRoot=path.resolve(import.meta.dirname,'../.
   const current=await guard('current.native.entry',async()=>{
    const process=initialNative?persistRaw(await initialNative.wait()):exec('current.native.entry',processExec,[path.join(repo,MODULE,'current-parent-native.mjs'),'--evidence-dir',childEvidence,'--workspace-dir',childWork],BUDGETS.current,{cwd:repo});
    const rawPath=path.join(childEvidence,'result.json');assert(fs.existsSync(rawPath),'CURRENT_NATIVE_RESULT_MISSING');report.rawEvidence.push(pin(rawPath));const value=validateCurrentEnvelope(read(rawPath),process);report.rawEvidence.push(...verifyCurrentDisk(value,sourcePins,currentChildToolPins(declaration,toolPins),childEvidence,childWork,repo));
-   const aggregate=aggregateSeven(value);add('current.native.entry',true,{exitCode:2,scope:'Exact original 25/7 INCOMPLETE child, not accepted parent',raw:pin(rawPath)});report.cases.push(...value.cases);report.cases.push(...aggregate.cases);report.lifecycleEvidence.features[0].observations=aggregate.observations;return value;
+   const aggregate=aggregateSeven(value,{requireCompoundRecovery:true});add('current.native.entry',true,{exitCode:2,scope:'Exact original 25/7 INCOMPLETE child, not accepted parent',raw:pin(rawPath)});report.cases.push(...value.cases);report.cases.push(...aggregate.cases);report.lifecycleEvidence.features[0].observations=aggregate.observations;return value;
   });
   await guard('original.plugins.decky-update-recovery',async()=>{
    if(initialBaselineWindowFailure)throw initialBaselineWindowFailure;
+   if(!reusedBaseline&&!initialBaseline)requireSerialBaselineBudget(Date.now(),undefined,report.overallDeadlineMs);
    let value,process,rawPath;
    if(reusedBaseline){
     ({proof:process,rawPath,value}=reusedBaseline);
@@ -632,9 +689,9 @@ export async function runParent({repoRoot=path.resolve(import.meta.dirname,'../.
     assert.deepEqual(process.originalResult,pin(rawPath),'BASELINE_RESULT_NOT_BOUND_TO_PROCESS');
     for(const p of [process.program,process.stdout,process.stderr])verifyFile(p);
    }
-   else if(initialBaseline){process=persistRaw(await initialBaseline.wait(),report.sourceInputs);rawPath=path.join(initialBaselineOut,'result.json');assert(fs.existsSync(rawPath),'BASELINE_RESULT_MISSING');value=read(rawPath);process.originalResult=pin(rawPath);save(path.join(out,'processes',process.id+'.json'),process);}
-   else{const baselineRoot=path.join(core,'Evidence/DB','b-'+crypto.randomUUID().slice(0,8));assert(!fs.existsSync(baselineRoot),'FRESH_BASELINE_ROOT_REQUIRED');fs.mkdirSync(baselineRoot,{recursive:true});assert.equal(key(fs.realpathSync(baselineRoot)),key(baselineRoot),'BASELINE_REPARSE');const baselineOut=path.join(baselineRoot,'decky-update-recovery');process=exec('original.plugins.decky-update-recovery',processExec,[path.join(repo,'tools/ymcc_sim/global/decky-update-recovery/run.mjs'),'--evidence-dir',baselineOut],240000,{cwd:repo,boundSourceInputs:report.sourceInputs});rawPath=path.join(baselineOut,'result.json');assert(fs.existsSync(rawPath),'BASELINE_RESULT_MISSING');value=read(rawPath);process.originalResult=pin(rawPath);save(path.join(out,'processes',process.id+'.json'),process);}
-   report.rawEvidence.push(pin(rawPath));validateBaselineReceipt(value,process,sourcePins,declaration.baselineRequiredSources);report.originalUpdateRecovery={raw:pin(rawPath),process,sourceVerified:true,reused:!!baselineResult};add('original.plugins.decky-update-recovery',true,{raw:pin(rawPath),reusedBoundReceipt:!!baselineResult});
+   else if(initialBaseline){process=persistRaw(await initialBaseline.wait(),report.sourceInputs);rawPath=path.join(initialBaselineOut,'result.json');assert(fs.existsSync(rawPath),process.timedOut?'BASELINE_PROCESS_TIMEOUT':'BASELINE_RESULT_MISSING');value=read(rawPath);process.originalResult=pin(rawPath);save(path.join(out,'processes',process.id+'.json'),process);}
+   else{const baselineRoot=path.join(core,'Evidence/DB','b-'+crypto.randomUUID().slice(0,8));assert(!fs.existsSync(baselineRoot),'FRESH_BASELINE_ROOT_REQUIRED');fs.mkdirSync(baselineRoot,{recursive:true});assert.equal(key(fs.realpathSync(baselineRoot)),key(baselineRoot),'BASELINE_REPARSE');const baselineOut=path.join(baselineRoot,'decky-update-recovery');process=exec('original.plugins.decky-update-recovery',processExec,[path.join(repo,'tools/ymcc_sim/global/decky-update-recovery/run.mjs'),'--evidence-dir',baselineOut],240000,{cwd:repo,boundSourceInputs:report.sourceInputs});rawPath=path.join(baselineOut,'result.json');assert(fs.existsSync(rawPath),process.timedOut?'BASELINE_PROCESS_TIMEOUT':'BASELINE_RESULT_MISSING');value=read(rawPath);process.originalResult=pin(rawPath);save(path.join(out,'processes',process.id+'.json'),process);}
+   report.rawEvidence.push(pin(rawPath));validateBaselineReceipt(value,process,sourcePins,declaration.baselineRequiredSources,baselineResult?BUDGETS.parent:deadline-startedAt);report.originalUpdateRecovery={raw:pin(rawPath),process,sourceVerified:true,reused:!!baselineResult};add('original.plugins.decky-update-recovery',true,{raw:pin(rawPath),reusedBoundReceipt:!!baselineResult});
   });
   await guard('official-byte-identity',()=>{const p=exec('official-byte-identity',processExec,[path.join(repo,'tools/decky-loader-contract.mjs'),'verify'],45000,{cwd:repo});naturalExit(p,0);add(p.id,true,{rawProcess:pin(path.join(out,'processes',p.id+'.json'))});});
   for(const name of JS_REGRESSIONS)if(name!==HOST_JS_REGRESSION)await runOriginalJs(name);
@@ -721,7 +778,7 @@ export async function runParent({repoRoot=path.resolve(import.meta.dirname,'../.
  report.toolChanges=report.toolArtifacts.filter(row=>currentHash(row.path)!==row.sha256).map(row=>row.path);report.sourceUnchanged=report.sourceChanges.length===0;report.toolsUnchanged=report.toolChanges.length===0;
  if(!report.sourceUnchanged||!report.toolsUnchanged)add('parent.identity-changed',false,{sources:report.sourceChanges,tools:report.toolChanges});
  report.rawEvidenceChanges=report.rawEvidence.filter(row=>currentHash(row.path)!==row.sha256);if(report.rawEvidenceChanges.length)add('parent.raw-evidence-changed',false,{changes:report.rawEvidenceChanges});
- if(Date.now()-startedAt>BUDGETS.parent)add('parent.deadline',false,{elapsedMs:Date.now()-startedAt});
+ if(Date.now()>=deadline)add('parent.deadline',false,{elapsedMs:Date.now()-startedAt});
  if(old&&!onlyStage)save(path.join(out,'REGRESSION-COVERAGE.json'),{historical47:47,current:coverageMap(old.value,report.cases),fullUpdaterBudget:240000,oldFailsNotPromoted:true});
  save(path.join(out,'RAW-EVIDENCE.json'),{files:report.rawEvidence,processes:report.processes.map(p=>pin(path.join(out,'processes',p.id+'.json'))),childEvidence,childWork,rawVerdictsPreserved:true});
  if(onlyStage){

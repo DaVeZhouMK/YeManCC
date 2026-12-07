@@ -17,6 +17,7 @@
 #include <set>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iomanip>
 #include <mutex>
 #include <sstream>
@@ -292,7 +293,8 @@ inline bool legacyRogClass(const std::string& name) {
     return name == "HandheldCompanion.Devices.ROGAlly" || name == "HandheldCompanion.Devices.ROGAllyX";
 }
 inline bool asusCall(std::uint32_t method, std::uint32_t device, std::optional<std::uint32_t> value,
-                     bool large, std::vector<std::uint8_t>& result, Json* diagnostics = nullptr) {
+                     bool large, std::vector<std::uint8_t>& result, Json* diagnostics = nullptr,
+                     const std::function<bool()>& current = {}) {
     if (diagnostics) *diagnostics = Json{{"method",method},{"deviceId",device},{"ioctl",0x0022240c},
         {"requestedRaw",value ? Json(*value) : Json(nullptr)},{"transportOk",false},
         {"returnedBytes",nullptr},{"win32Error",nullptr},{"stage","asus.device.open"},{"api","CreateFileW"}};
@@ -310,6 +312,7 @@ inline bool asusCall(std::uint32_t method, std::uint32_t device, std::optional<s
     }
     std::array<std::uint32_t,5> input{method,large ? 12u : 8u,device,value.value_or(0),0};
     result.assign(large ? 64 : 16,0); DWORD returned = 0;
+    if (current && !current()) return failure("电源状态已变化，未提交固件请求");
     if (diagnostics) { (*diagnostics)["stage"] = "asus.ioctl"; (*diagnostics)["api"] = "DeviceIoControl"; }
     if (!DeviceIoControl(handle.value,0x0022240c,input.data(),large ? 20u : 16u,result.data(),
                          static_cast<DWORD>(result.size()),&returned,nullptr)) {
@@ -365,7 +368,8 @@ inline bool readRogSetting(Probe& p, Json* diagnostics = nullptr) {
     if (diagnostics) (*diagnostics)["asusMemory"]["optionsSource"] = "model-specific-protocol-codes";
     return true;
 }
-inline bool writeRogSetting(const Probe& p, const Option& option, Json* dispatch = nullptr) {
+inline bool writeRogSetting(const Probe& p, const Option& option, Json* dispatch = nullptr,
+                            const std::function<bool()>& current = {}) {
     if (dispatch) *dispatch = Json{{"mechanism","asus-acpi-memory"},{"acknowledgementScope","firmware-method-return"},
         {"driverAcceptance","not_reported"},{"acknowledged",false},{"valueWriteAttempted",false},
         {"operation",p.provider == "rog-apu" ? "rog.apu.write" : "rog.vram.write"},{"stage","rog.write.validate"}};
@@ -376,7 +380,7 @@ inline bool writeRogSetting(const Probe& p, const Option& option, Json* dispatch
     }
     std::vector<std::uint8_t> result; Json reply;
     const auto device = p.provider == "rog-apu" ? 0x000600c1u : 0x000600c4u;
-    const bool transported = asusCall(0x53564544,device,option.raw,false,result,&reply);
+    const bool transported = asusCall(0x53564544,device,option.raw,false,result,&reply,current);
     if (dispatch) {
         dispatch->update(reply);
         // Opening a device is not a mutation. The DEVS request begins at DeviceIoControl.
@@ -626,6 +630,7 @@ inline bool journalDocument(const Json& document,Journal* out = nullptr) noexcep
 class WindowsOps final : public Ops {
     std::wstring root_; std::string deviceClass_; Json* diagnostics_ = nullptr;
     Json* dispatch_ = nullptr; std::string writeBinding_;
+    std::function<bool()> powerCurrent_;
     enum class JournalKind { missing, valid, damaged, future, unreadable };
     struct JournalImage {
         JournalKind kind=JournalKind::unreadable;
@@ -688,8 +693,9 @@ class WindowsOps final : public Ops {
         ~JournalLock() { if (held) ReleaseMutex(handle.value); }
     };
 public:
-    WindowsOps(std::wstring root,std::string deviceClass,Json* diagnostics = nullptr,Json* dispatch = nullptr)
-        : root_(std::move(root)),deviceClass_(std::move(deviceClass)),diagnostics_(diagnostics),dispatch_(dispatch) {}
+    WindowsOps(std::wstring root,std::string deviceClass,Json* diagnostics = nullptr,Json* dispatch = nullptr,
+               std::function<bool()> powerCurrent = {})
+        : root_(std::move(root)),deviceClass_(std::move(deviceClass)),diagnostics_(diagnostics),dispatch_(dispatch),powerCurrent_(std::move(powerCurrent)) {}
     bool matchesWriteBinding(const Probe& p) const { return !writeBinding_.empty() && writeBinding_ == bindingFence(p); }
     Probe probe() override { return probeWindows(deviceClass_,diagnostics_); }
     JournalRead journal() override {
@@ -703,6 +709,7 @@ public:
             const auto path=journalPath(); JournalLock lock(path); if (!lock.held) return false;
             const auto current=loadImage(path); if (!sameImage(current,*observed_)) return false;
             const auto archive=std::filesystem::path(path.wstring()+L".invalid-"+uniqueSuffix());
+            if (powerCurrent_ && !powerCurrent_()) return false;
             if (!MoveFileExW(path.c_str(),archive.c_str(),MOVEFILE_WRITE_THROUGH)) return false;
             const auto preserved=loadImage(archive), remaining=loadImage(path);
             if (!sameImage(current,preserved) || remaining.kind!=JournalKind::missing) return false;
@@ -732,6 +739,8 @@ public:
             if (!WriteFile(file.value,text.data(),static_cast<DWORD>(text.size()),&written,nullptr) || written!=text.size() || !FlushFileBuffers(file.value)) return false;
             CloseHandle(file.value); file.value=INVALID_HANDLE_VALUE;
             if (!sameImage(current,loadImage(path))) return false;
+            // The saved stage settles a submitted firmware call even after retirement.
+            if (j.stage=="prepared" && powerCurrent_ && !powerCurrent_()) return false;
             if (!MoveFileExW(temporary.path.c_str(),path.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH)) return false;
             temporary.owned=false;
             const auto published=loadImage(path);
@@ -744,7 +753,7 @@ public:
         const auto current = probe();
         if (!admitted(current) || fence(current) != fence(expected)) return false;
         if (current.provider == "intel-gmm") { writeBinding_ = bindingFence(current); return writeIntelSetting(current,option,dispatch_); }
-        writeBinding_ = bindingFence(current); return writeRogSetting(current,option,dispatch_);
+        writeBinding_ = bindingFence(current); return writeRogSetting(current,option,dispatch_,powerCurrent_);
     }
 };
 inline Json resultJson(const Result& r) {
@@ -806,13 +815,20 @@ inline Json runtimeRead(const std::wstring& root,const std::string& deviceClass)
         {"deviceClass",deviceClass},{"provider",readResult.snapshot.provider}};
     result["readDiagnostics"] = std::move(diagnostics); return result;
 }
-inline Json runtimeApply(const std::wstring& root,const std::string& deviceClass,const Json& args) {
+inline Json powerRetired(Json dispatch = Json::object()) {
+    if (!dispatch.contains("valueWriteAttempted")) dispatch["valueWriteAttempted"]=false;
+    return Json{{"schema",1},{"readerRevision",readerRevision},{"ok",false},{"available",false},
+        {"reason","电源状态已变化，请重新读取"},{"writeDiagnostics",std::move(dispatch)}};
+}
+inline Json runtimeApply(const std::wstring& root,const std::string& deviceClass,const Json& args,
+                         const std::function<bool()>& powerCurrent = {}) {
     std::lock_guard<std::mutex> guard(runtimeMutex());
+    if (powerCurrent && !powerCurrent()) return powerRetired();
     if (!args.is_object() || !args.contains("fence") || !args["fence"].is_string() || !args.contains("option") ||
         !args["option"].is_string() || !args.contains("confirmed") || !args["confirmed"].is_boolean())
         return Json{{"schema",1},{"readerRevision",readerRevision},{"ok",false},{"available",false},{"reason","显存设置参数无效"}};
     Json dispatch;
-    WindowsOps ops(root,deviceClass,nullptr,&dispatch);
+    WindowsOps ops(root,deviceClass,nullptr,&dispatch,powerCurrent);
     auto before = read(ops);
     if (!before.ok || !knownSettingRoute(before.snapshot)) {
         auto out = knownSettingResult(resultJson(before),before.snapshot); out["ok"] = false;
@@ -821,6 +837,8 @@ inline Json runtimeApply(const std::wstring& root,const std::string& deviceClass
         return out;
     }
     const auto result = applyFromRead(ops,std::move(before),args["fence"].get<std::string>(),args["option"].get<std::string>(),args["confirmed"].get<bool>());
-    return knownSettingResult(writeResultJson(result,ops,std::move(dispatch)),result.snapshot);
+    auto out = knownSettingResult(writeResultJson(result,ops,std::move(dispatch)),result.snapshot);
+    if (powerCurrent && !powerCurrent()) return powerRetired(out.value("writeDiagnostics",Json::object()));
+    return out;
 }
 } // namespace ymcc::dedicatedmemory

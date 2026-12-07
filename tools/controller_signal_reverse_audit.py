@@ -14,9 +14,9 @@ import struct
 import pathlib
 import re
 import zipfile
-from ai_log_reader import COMMON_FRAME_COPIES_MARKER, common_frame_copies_projection, evidence_json_loads
+from ai_log_reader import COMMON_FRAME_COPIES_MARKER, common_frame_copies_projection, evidence_json_loads, idle_empty_channels_projection
 
-FILES = re.compile(r"^(?:virtual-gamepad|input-host-signal)\.log(?:\.(?:\d+|prev))?$", re.I)
+FILES = re.compile(r"^(?:virtual-gamepad(?:-samples)?|input-host-signal)\.log(?:\.(?:\d+|prev))?$", re.I)
 NATIVE_FILES = re.compile(r"^native-(?:lifecycle|detail)(?:\.log(?:\.(?:\d+|prev|previous))?|\.(?:\d+|prev|previous)\.log)$", re.I)
 FOCUS_FILES = re.compile(r"^focus-trace\.log(?:\.(?:\d+|prev))?$", re.I)
 EVENTS = {
@@ -176,6 +176,9 @@ def content_snapshot(value):
     return {k: value[k] for k in ["buttons", "back", "screen", "sticks", "triggers"]}
 
 def window_check(row):
+    projection = idle_empty_channels_projection(row)
+    if projection is not None and projection['state'] == 'restored':
+        row = {**row, **projection['fields']}
     physical = channel(row.get("physicalBeforePublication"))
     attempted = channel(row.get("actualSubmitAttempts"))
     accepted = channel(row.get("hostAcceptedContent"))

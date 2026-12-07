@@ -11,9 +11,10 @@ const externalPriorityOnly=process.argv.includes('--external-priority-global');
 const sidebarStatusOnly=process.argv.includes('--sidebar-status');
 const overlayStartupOnly=process.argv.includes('--overlay-startup');
 const performanceCeilingsOnly=process.argv.includes('--performance-ceilings-only');
+const controlCenterRetryOnly=process.argv.includes('--control-center-retry');
 const fanCommonEditorOnly=process.argv.includes('--fan-common-editor-only');
 const fanCommonOnly=process.argv.includes('--fan-common')||fanCommonEditorOnly;
-if([sleepGuardOnly,externalPriorityOnly,sidebarStatusOnly,overlayStartupOnly,fanCommonOnly,performanceCeilingsOnly].filter(Boolean).length>1)throw Error('Select one bounded browser scope');
+if([sleepGuardOnly,externalPriorityOnly,sidebarStatusOnly,overlayStartupOnly,fanCommonOnly,performanceCeilingsOnly,controlCenterRetryOnly].filter(Boolean).length>1)throw Error('Select one bounded browser scope');
 const report={scope:overlayStartupOnly?'overlay-startup':sidebarStatusOnly?'sidebar-status':externalPriorityOnly?'external-priority-global':sleepGuardOnly?'sleep-guard':'all',wholeSuite:sleepGuardOnly||externalPriorityOnly||sidebarStatusOnly||overlayStartupOnly?'NOT_RUN':'executed',schema:1,suite:'boot-modes-browser',pass:false,isolation:'Startup-only actual PowerView/IntegratedPage with BootModesPanel/Workbench, Dropdown/Toggle/Slider/ScreenTouchpads and original gamepad engine; memory boot bridge and native IO; loopback server only. Browser replay, not installed-app or physical-controller acceptance.',assertions:[],layouts:[],shells:[],initialViewports:[],widthOwnership:[],screenshots:[],sourceHashes:{},pageErrors:[],networkRejected:[]};
 let browser,server;
 const collectFailures=process.argv.includes('--collect-failures');
@@ -23,9 +24,11 @@ const resumeTeardownRequested=resumeWrapperTeardown;
 const COMMON_STARTUP_READS={'common.read.taskExists':3,'common.read.networkTask':1,'common.read.searchState':1,'common.read.bootMirror':1,'common.read.rtss':1,'common.read.settings':1,'common.read.gpuSchedule':1,'common.read.registry':1};
 if(fanCommonOnly){report.scope=fanCommonEditorOnly?'fan-common-editor':'fan-common';report.wholeSuite='NOT_RUN';}
 if(performanceCeilingsOnly){report.scope='performance-ceilings';report.wholeSuite='NOT_RUN_EXPLICIT_SELECTION';report.notRun=['other original browser groups','installed app','physical TDP'];}
+if(controlCenterRetryOnly){report.scope='control-center-retry';report.wholeSuite='NOT_RUN_EXPLICIT_SELECTION';report.notRun=['other original browser groups','real scheduler and settings writes'];}
 const test=async(name,height,run)=>{if(resumeInitialViewport||resumeWrapperTeardown||resumeTouchConditional){const expected=resumeInitialViewport?'initial viewport exposes every core action inside the actually visible app-content without scrolling':resumeWrapperTeardown?'actual wrapper keeps startup and system tools visible and releases width owners and receipt listener on teardown':'SteamDeck touch dual and single layouts expose all mapping, special, rear, feedback and mouse controls with natural visual rows';if(height===720&&name===expected){resumeInitialViewport=false;resumeWrapperTeardown=false;resumeTouchConditional=false;}else{report.notRun.push({name,height,reason:'Earlier successful source epoch; not reexecuted'});return;}}try{const evidence=await run();report.assertions.push({name,height,pass:true,...(evidence?{evidence}:{})});}catch(error){report.assertions.push({name,height,pass:false,error:error.stack||String(error)});if(!collectFailures){report.stoppedAfterFirstUnexpectedFailure=true;throw Object.assign(new Error('Original browser case failed; remaining cases not started'),{bootBrowserCaseFailure:true});}}};
 const command=async(page,action)=>{await page.evaluate(action=>window.__bootGamepad.command(action),action);await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));};
 const focus=async(page,locator)=>{await locator.evaluate(el=>window.__bootGamepad.focus(el));};
+const passiveEditorCall=({op,value})=>op.startsWith('event.')||op.startsWith('common.read.')||op==='window.editorWidth'||op==='ipc.diagnostics.frontendTrace'||op==='ipc.input.shortcutRuntime.get'||(op==='ipc.power.lifecycle'&&!!value&&typeof value==='object'&&!Array.isArray(value)&&Object.keys(value).length===0);
 const shot=async(page,name)=>{const file=path.join(out,name+'.png');await page.screenshot({path:file});report.screenshots.push(file);return file;};
 const assertOverviewQuiet=async(page)=>assert.equal(await page.locator('.boot-panel-content').locator('.boot-status,.boot-boot-notice,.boot-error,[role="status"],[role="alert"],[aria-live]').count(),0,'The four-mode overview must not render status or error notices');
 const assertEditorTopQuiet=async(page)=>{
@@ -77,6 +80,45 @@ try{
   await page.addInitScript(()=>{const active=new Set(),events=[];const add=window.addEventListener.bind(window),remove=window.removeEventListener.bind(window);window.addEventListener=(type,listener,options)=>{if(type==='boot-mode:changed'){active.add(listener);events.push('add');}return add(type,listener,options);};window.removeEventListener=(type,listener,options)=>{if(type==='boot-mode:changed'){active.delete(listener);events.push('remove');}return remove(type,listener,options);};window.__bootReceiptProbe={count:()=>active.size,events};});
   await page.route('**/*',async route=>{if(route.request().url().startsWith(origin+'/')||route.request().url().startsWith('data:'))await route.continue();else{report.networkRejected.push(route.request().url());await route.abort();}});
   await page.goto(origin+'/');await page.waitForSelector('.boot-mode-cards');
+   if(controlCenterRetryOnly){
+    await test('control center retries OFF after deletion without changing the four-mode configuration',height,async()=>{
+     await page.evaluate(()=>{
+      window.__bootCommonFixture={taskOn:true,desiredOn:true,failOnce:true,async applyTask(enabled){
+       this.taskOn=enabled;
+       if(this.failOnce){this.failOnce=false;throw Error('scheduler confirmation lost');}
+       return enabled;
+      },async save(section,value){
+       if(section!=='startupDesired'||typeof value.bootControlCenter!=='boolean')throw Error('Unexpected preferences');
+       this.desiredOn=value.bootControlCenter;
+      }};
+      window.dispatchEvent(new CustomEvent('boot-mirror-changed-fixture'));
+     });
+     const toggle=page.getByRole('switch',{name:'YeManCC野蛮系统控制中心',exact:true});
+     await page.locator('[aria-label="YeManCC野蛮系统控制中心"][aria-checked="true"]').waitFor();
+     const before=await page.evaluate(()=>structuredClone(window.__bootMemory.document));
+     await toggle.click();
+     const retry=page.getByRole('button',{name:'重试停用控制中心开机启动',exact:true});
+     await retry.waitFor();
+     await page.locator('[aria-label="YeManCC野蛮系统控制中心"][aria-checked="false"]').waitFor();
+     assert.match(await page.locator('.boot-common-startup .err-bar').innerText(),/scheduler confirmation lost/);
+     const writes=()=>page.evaluate(()=>window.__bootMemory.nativeCalls.filter(c=>c.op.startsWith('common.write.')));
+     assert.deepEqual((await writes()).map(c=>[c.op,c.value]),[['common.write.bootMirror',false]]);
+     assert.equal(await page.evaluate(()=>window.__bootCommonFixture.desiredOn),true);
+     await retry.scrollIntoViewIfNeeded();
+     const screenshot=await shot(page,height+'-control-center-retry');
+     await focus(page,retry);await command(page,'confirm');
+     await retry.waitFor({state:'detached'});
+     assert.equal(await toggle.getAttribute('aria-checked'),'false');
+     assert.equal(await page.locator('.boot-common-startup .err-bar').count(),0);
+     const calls=await writes();
+     assert.deepEqual(calls.filter(c=>c.op==='common.write.bootMirror').map(c=>c.value),[false,false]);
+     assert.deepEqual(calls.filter(c=>c.op!=='common.write.bootMirror').map(c=>c.value),[{section:'startupDesired',value:{bootControlCenter:false}}]);
+     assert.equal(await page.evaluate(()=>window.__bootCommonFixture.desiredOn),false);
+     assert.deepEqual(await page.evaluate(()=>window.__bootMemory.document),before);
+     return {calls,fourModeDocumentUnchanged:true,screenshot};
+    });
+    await page.close();continue;
+   }
    if(performanceCeilingsOnly){
     await test('four-mode performance ceiling selects current target without saving drafts or crossing sides',height,async()=>{
      const before=await page.evaluate(()=>structuredClone(window.__bootMemory.document));
@@ -164,14 +206,15 @@ try{
    await test('sidebar keeps controller and mouse statuses in their own routes without duplicate icons or navigation changes',height,async()=>{
    await page.goto(origin+'/');await page.waitForSelector('.boot-mode-cards');
    const evidence=await page.evaluate(async()=>{
-    const items=[...document.querySelectorAll('.nav-items .nav-item')],controller=items.find(x=>x.textContent.includes('控制器')),mouse=items.find(x=>x.querySelector('.mouse-status-icon'));
+    const items=[...document.querySelectorAll('.nav-items .nav-item')],controller=items.find(x=>x.querySelector('.nav-controller-status')),mouse=items.find(x=>x.querySelector('.mouse-status-icon'));
+    if(!controller||!mouse)throw Error('Controller and touch mouse must each retain a navigation entry');
     const glyph=controller.querySelector('.app-icon'),label=mouse.querySelector('.nav-label').textContent.trim();
     const base={mode:'on',on:true,stateKnown:true,provider:'ymcc',controlAllowed:true,mappingVerified:false,verification:'process-liveness',scene:'desktop',pending:false,ok:true,sequence:1,policyReason:''};
     window.__bootAcceptMouseMode(base);await new Promise(resolve=>requestAnimationFrame(resolve));const on=mouse.querySelector('.mouse-status-icon').dataset.mouseIconState;
     window.__bootAcceptMouseMode({...base,mode:'off',on:false,provider:'steam',controlAllowed:false,stateKnown:false,sequence:2});await new Promise(resolve=>requestAnimationFrame(resolve));
     return {on,steam:mouse.querySelector('.mouse-status-icon').dataset.mouseIconState,controllerUnchanged:controller.querySelector('.app-icon')===glyph,controllerLabel:controller.textContent.trim(),mouseLabelUnchanged:mouse.querySelector('.nav-label').textContent.trim()===label,controllerIcons:controller.querySelectorAll('.app-icon').length,mouseIcons:mouse.querySelectorAll('.mouse-status-icon').length,ignored:controller.hasAttribute('data-gp-ignore')&&mouse.hasAttribute('data-gp-ignore')};
    });
-   assert.equal(evidence.on,'on');assert.equal(evidence.steam,'sd');assert.equal(evidence.controllerLabel,'控制器');assert.equal(evidence.controllerIcons,1);assert.equal(evidence.mouseIcons,1);assert(evidence.controllerUnchanged&&evidence.mouseLabelUnchanged&&evidence.ignored);return evidence;
+   assert.equal(evidence.on,'on');assert.equal(evidence.steam,'sd');assert.equal(evidence.controllerLabel,'手柄控制');assert.equal(evidence.controllerIcons,1);assert.equal(evidence.mouseIcons,1);assert(evidence.controllerUnchanged&&evidence.mouseLabelUnchanged&&evidence.ignored);return evidence;
   });
   };
   if(sidebarStatusOnly){await sidebarStatus();await page.close();continue;}
@@ -351,7 +394,7 @@ try{
     const previous=await page.evaluate(()=>({current:window.__bootMemory.document.current,active:window.__bootMemory.document.activeSnapshot}));
     const mode=page.locator('.boot-mode-cards button').nth(index);await focus(page,mode);await command(page,'confirm');assert.equal(await page.locator('.boot-summary span').first().locator('b').innerText(),'关闭');
     const choose=page.getByRole('button',{name:'设为开机模式',exact:true});await focus(page,choose);await command(page,'confirm');await page.waitForFunction(id=>window.__bootMemory.document.boot===id,id);
-    assert.equal(await page.locator('[data-gp-modal="boot-mode-connection"]').count(),0);assert.equal(await page.evaluate(()=>window.__bootMemory.connectionQueries),0);
+    assert.equal(await page.locator('[data-gp-modal="boot-mode-connection"]').count(),0);assert.equal(await page.evaluate(()=>window.__bootMemory.connectionQueries),1);
     assert.deepEqual(await page.evaluate(()=>({current:window.__bootMemory.document.current,active:window.__bootMemory.document.activeSnapshot})),previous);
     const edit=page.getByRole('button',{name:'编辑配置',exact:true});await focus(page,edit);await command(page,'confirm');await page.waitForSelector('.boot-workbench');
     await page.locator('[data-boot-category="input"]').click();const dropdown=page.locator('[data-field="input.persona"] button').first();assert.match(await dropdown.innerText(),/关闭虚拟手柄/);assert.equal(await dropdown.isDisabled(),true);assert.equal(await page.locator('[data-boot-module="input"]').getByRole('button',{name:'跟随全局',exact:true}).getAttribute('aria-pressed'),'true');
@@ -439,7 +482,15 @@ try{
    await page.waitForFunction(()=>window.__bootMemory.nativeCalls.some(c=>c.op==='window.editorWidth'&&c.value.enabled));const result=await page.evaluate(()=>{const editor=document.querySelector('.boot-workbench'),r=editor.getBoundingClientRect();const event=window.__bootMemory.nativeCalls.find(c=>c.op==='window.editorWidth'&&c.value.enabled).value;const top=document.elementFromPoint(r.left+r.width/2,r.top+20);return {request:event,editor:r.toJSON(),outsideStage:!editor.closest('.app-stage'),topOwner:!!top.closest('.boot-workbench')};});assert.equal(result.request.factor,2);assert.equal(result.request.expandedWidth,1280);assert(result.editor.width>result.request.collapsedWidth*1.5);assert(result.outsideStage);assert(result.topOwner);return result;
   });
   await test('editor has no running animations or horizontal overflow',height,async()=>{await page.waitForFunction(()=>{const el=document.querySelector('.boot-workbench-overlay');return el&&!el.getAnimations({subtree:true}).some(a=>a.playState==='running');},undefined,{timeout:750});const result=await page.locator('.boot-workbench-overlay').evaluate(el=>({animations:el.getAnimations({subtree:true}).filter(a=>a.playState==='running').map(a=>a.effect?.target?.className),horizontalOverflow:document.documentElement.scrollWidth>innerWidth,box:el.getBoundingClientRect().toJSON()}));assert.deepEqual(result.animations,[]);assert.equal(result.horizontalOverflow,false);return result;});
-  const categories=['性能与充电','优化软件','手柄与陀螺仪','触摸板与屏幕按键','Steam 大屏','睡眠优化','监控与画面'];
+  await test('no four-mode editor exposes the retired sleep category',height,async()=>{
+   for(const id of ['global','xbox','steam','xbox-steam']){
+    await page.locator('[data-preview-mode="'+id+'"]').click();
+    assert.equal(await page.locator('.boot-workbench nav button').filter({hasText:'睡眠优化'}).count(),0);
+    assert.equal(await page.locator('[data-boot-module="sleep"]').count(),0);
+   }
+   await page.locator('[data-preview-mode="global"]').click();
+  });
+  const categories=['性能与充电','优化软件','手柄与陀螺仪','触摸板与屏幕按键','Steam 大屏','监控与画面'];
   for(const category of categories){
    await page.locator('.boot-workbench nav button').filter({hasText:category}).click();
    await test(category+' visual rows: left returns to selected category, right stays in row, up/down visit adjacent row',height,async()=>{
@@ -497,7 +548,7 @@ try{
   await test('saved editor B returns to the panel; hidden and disabled controls never enter candidates',height,async()=>{
    const candidates=await page.evaluate(()=>window.__bootGamepad.focusables().map(el=>({disabled:el.matches(':disabled,[aria-disabled="true"]'),hidden:!!el.closest('[inert],[hidden],[aria-hidden="true"]')})));assert(candidates.length>0);assert(candidates.every(c=>!c.disabled&&!c.hidden));await command(page,'back');await page.waitForSelector('.boot-workbench',{state:'detached'});assert.equal(await page.locator('.boot-mode-cards').count(),1);
   });
-  await test('draft editing and modal interactions invoke no native runtime or settings writes',height,async()=>{const calls=await page.evaluate(()=>window.__bootMemory.nativeCalls);assert.deepEqual(await page.evaluate(()=>window.__bootMemory.applyAttempts),[]);assert.equal(await page.evaluate(()=>window.__bootMemory.document.current),'global');assert(calls.every(c=>c.op.startsWith('event.')||c.op.startsWith('common.read.')||c.op==='window.editorWidth'||c.op==='ipc.diagnostics.frontendTrace'||c.op==='ipc.input.shortcutRuntime.get'),JSON.stringify(calls));return {nativeCalls:calls};});
+  await test('draft editing and modal interactions invoke no native runtime or settings writes',height,async()=>{const calls=await page.evaluate(()=>window.__bootMemory.nativeCalls);assert.deepEqual(await page.evaluate(()=>window.__bootMemory.applyAttempts),[]);assert.equal(await page.evaluate(()=>window.__bootMemory.document.current),'global');assert(calls.every(passiveEditorCall),JSON.stringify(calls));return {nativeCalls:calls};});
   await shot(page,height+'-panel-final');
   await test('actual wrapper keeps startup and system tools visible and releases width owners and receipt listener on teardown',height,async()=>{
     if(height===720&&resumeTeardownRequested){const alreadyOpen=await page.locator('.boot-workbench').count();if(alreadyOpen){await command(page,'back');await page.locator('.boot-workbench').waitFor({state:'detached'});}for(let n=0;n<2;n++){await focus(page,page.getByRole('button',{name:'编辑配置',exact:true}));await command(page,'confirm');await page.locator('.boot-workbench').waitFor();await command(page,'back');await page.locator('.boot-workbench').waitFor({state:'detached'});}report.continuationSetup={height,priorRealEditorClosed:!!alreadyOpen,realEditorOpenBackCycles:2,countedAsNewSuccessfulCases:false};}
@@ -517,7 +568,7 @@ try{
     const save=page.locator('.boot-workbench-top button').filter({hasText:/保存/});await focus(page,save);await command(page,'confirm');await page.waitForFunction(revision=>window.__bootMemory.document.revision===revision+1,before.revision);const saved=await page.evaluate(()=>window.__bootMemory.document),motion=saved.global.gyro.motion;
     assert.equal(motion.enabled,true);assert.equal(motion.outputMode,'virtual-stick');assert.equal(motion.unit,'deg/s');if(action!=='enable')assert.equal(motion.preset,action);assert.deepEqual([saved.current,saved.boot,saved.bootEnabled],[before.current,before.boot,before.bootEnabled]);
     await shot(page,height+'-gyro-'+action+'-native-output');await focus(page,toggle);await command(page,'confirm');assert.equal(await toggle.getAttribute('aria-checked'),'false');assert.deepEqual(await page.evaluate(()=>window.__bootMemory.document),saved);await focus(page,save);await command(page,'confirm');await page.waitForFunction(revision=>window.__bootMemory.document.revision===revision+1,saved.revision);const disabled=await page.evaluate(()=>window.__bootMemory.document);assert.equal(disabled.global.gyro.motion.enabled,false);assert.equal(disabled.global.gyro.motion.outputMode,'virtual-stick');assert.equal(disabled.global.gyro.motion.unit,'deg/s');assert.deepEqual([disabled.current,disabled.boot,disabled.bootEnabled],[before.current,before.boot,before.bootEnabled]);assert.equal(await page.evaluate(()=>window.__bootMemory.calls.some(c=>c.op==='apply')),false);
-    const nativeCalls=await page.evaluate(()=>window.__bootMemory.nativeCalls);assert(nativeCalls.every(c=>c.op.startsWith('event.')||c.op.startsWith('common.read.')||c.op==='window.editorWidth'||c.op==='ipc.diagnostics.frontendTrace'||c.op==='ipc.input.shortcutRuntime.get'),JSON.stringify(nativeCalls));evidence.push({action,initial:{enabled:original.enabled,outputMode:original.outputMode,unit:original.unit},saved:{enabled:motion.enabled,outputMode:motion.outputMode,unit:motion.unit,preset:motion.preset},disabled:false,revisions:[before.revision,saved.revision,disabled.revision],currentBootUnchanged:true,nativeConfigurationWrites:0});await page.evaluate(()=>window.__bootUnmount());
+    const nativeCalls=await page.evaluate(()=>window.__bootMemory.nativeCalls);assert(nativeCalls.every(passiveEditorCall),JSON.stringify(nativeCalls));evidence.push({action,initial:{enabled:original.enabled,outputMode:original.outputMode,unit:original.unit},saved:{enabled:motion.enabled,outputMode:motion.outputMode,unit:motion.unit,preset:motion.preset},disabled:false,revisions:[before.revision,saved.revision,disabled.revision],currentBootUnchanged:true,nativeConfigurationWrites:0});await page.evaluate(()=>window.__bootUnmount());
    }
    return evidence;
   });
@@ -525,13 +576,13 @@ try{
    const modes=[];
    for(const [index,id] of ['global','xbox','steam','xbox-steam'].entries()){
     await page.goto(origin+'/');await page.waitForFunction(()=>!document.querySelector('.boot-panel-actions button')?.disabled);await page.evaluate(()=>window.__bootMemory.connections=[{label:'Steam',connected:false}]);const before=await page.evaluate(()=>({current:window.__bootMemory.document.current,active:window.__bootMemory.document.activeSnapshot}));
-    const card=page.locator('.boot-mode-cards button').nth(index);await focus(page,card);await command(page,'confirm');const choose=page.getByRole('button',{name:'设为开机模式',exact:true});await focus(page,choose);await command(page,'confirm');await page.waitForFunction(id=>window.__bootMemory.document.boot===id&&window.__bootMemory.document.bootEnabled,id);assert.equal(await page.locator('[data-gp-modal="boot-mode-connection"]').count(),0);assert.equal(await page.evaluate(()=>window.__bootMemory.connectionQueries),0);assert.equal(await page.evaluate(()=>window.__bootMemory.applyAttempts.length),0);assert.deepEqual(await page.evaluate(()=>({current:window.__bootMemory.document.current,active:window.__bootMemory.document.activeSnapshot})),before);modes.push({id,noPopup:true,currentUntouched:true});
+    const card=page.locator('.boot-mode-cards button').nth(index);await focus(page,card);await command(page,'confirm');const choose=page.getByRole('button',{name:'设为开机模式',exact:true});await focus(page,choose);await command(page,'confirm');await page.waitForFunction(id=>window.__bootMemory.document.boot===id&&window.__bootMemory.document.bootEnabled,id);assert.equal(await page.locator('[data-gp-modal="boot-mode-connection"]').count(),0);assert.equal(await page.evaluate(()=>window.__bootMemory.connectionQueries),1);assert.equal(await page.evaluate(()=>window.__bootMemory.applyAttempts.length),0);assert.deepEqual(await page.evaluate(()=>({current:window.__bootMemory.document.current,active:window.__bootMemory.document.activeSnapshot})),before);modes.push({id,noPopup:true,currentUntouched:true});
    }
    await page.goto(origin+'/');await page.waitForFunction(()=>!document.querySelector('.boot-panel-actions button')?.disabled);return {modes};
   });
   const conditionalPage=await browser.newPage({viewport:{width:1280,height},reducedMotion:'no-preference'});conditionalPage.setDefaultTimeout(4000);conditionalPage.on('pageerror',error=>report.pageErrors.push({height,branch:'conditional',error:error.message}));await conditionalPage.route('**/*',async route=>{if(route.request().url().startsWith(origin+'/')||route.request().url().startsWith('data:'))await route.continue();else{report.networkRejected.push(route.request().url());await route.abort();}});
   const openConditional=async()=>{await conditionalPage.goto(origin+'/');await conditionalPage.waitForSelector('.boot-mode-cards');const before=await conditionalPage.evaluate(()=>window.__bootMemory.document);await conditionalPage.getByRole('button',{name:'编辑配置',exact:true}).click();await conditionalPage.waitForSelector('.boot-workbench');await conditionalPage.locator('.boot-mode-strip button').nth(0).click();return before;};
-  const finishConditional=async(before)=>{assert.deepEqual(await conditionalPage.evaluate(()=>window.__bootMemory.document),before);assert.deepEqual(await conditionalPage.evaluate(()=>window.__bootMemory.calls),[]);assert.deepEqual(await conditionalPage.evaluate(()=>window.__bootMemory.applyAttempts),[]);const native=await conditionalPage.evaluate(()=>window.__bootMemory.nativeCalls);assert(native.every(c=>c.op.startsWith('event.')||c.op.startsWith('common.read.')||c.op==='window.editorWidth'||c.op==='ipc.diagnostics.frontendTrace'||c.op==='ipc.input.shortcutRuntime.get'),JSON.stringify(native));await conditionalPage.evaluate(()=>window.__bootUnmount());};
+  const finishConditional=async(before)=>{assert.deepEqual(await conditionalPage.evaluate(()=>window.__bootMemory.document),before);assert.deepEqual(await conditionalPage.evaluate(()=>window.__bootMemory.calls),[]);assert.deepEqual(await conditionalPage.evaluate(()=>window.__bootMemory.applyAttempts),[]);const native=await conditionalPage.evaluate(()=>window.__bootMemory.nativeCalls);assert(native.every(passiveEditorCall),JSON.stringify(native));await conditionalPage.evaluate(()=>window.__bootUnmount());};
   for(const side of ['ac','dc'])await test('manual performance '+side.toUpperCase()+' conditional TDP, frequency, turbo, unlimited and core controls use natural visual rows',height,async()=>{
    const before=await openConditional();await conditionalPage.locator('.boot-workbench nav button').filter({hasText:'性能与充电'}).click();const bank=conditionalPage.locator('.boot-power-side button').nth(side==='ac'?0:1);await focus(conditionalPage,bank);await command(conditionalPage,'confirm');assert.equal(await bank.getAttribute('aria-pressed'),'true');await selectOption(conditionalPage,conditionalPage.locator('[data-field="performance.controls.'+side+'.mode"] button'),'手动模式');
    const fields=['mode','tdpCeiling','tdp','manual.frequencyMHz','manual.aggressiveness','manual.turbo','manual.unlimited','manual.coreMode'];for(const name of fields){const field=conditionalPage.locator('[data-field="performance.controls.'+side+'.'+name+'"]');assert.equal(await field.count(),1);assert.equal(await field.locator('button,input').isEnabled(),true);}assert.equal(await conditionalPage.locator('[data-field="performance.controls.'+side+'.auto.bias"]').count(),0);assert.equal(await conditionalPage.locator('[data-field="performance.frames.'+side+'.fps"] input').isEnabled(),true);

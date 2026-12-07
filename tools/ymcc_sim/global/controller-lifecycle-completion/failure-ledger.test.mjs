@@ -6,6 +6,7 @@ import crypto from 'node:crypto';
 import vm from 'node:vm';
 import {fileURLToPath,pathToFileURL} from 'node:url';
 import {simulationCorePath} from '../release-host-environment.mjs';
+import {lifecycleCompletionRunSelection} from './run.mjs';
 
 const here=path.dirname(fileURLToPath(import.meta.url));
 // Complete original modules run with inert dependency ports. These controls prove
@@ -149,3 +150,20 @@ for(const name of ['host-run.mjs','run.mjs'])for(const fault of ['stdout','stder
   }
  });
 }
+
+
+test('lifecycle directed case selection rejects invalid requests before execution',()=>{
+ const name='dequeued-observation-failure';
+ for(const caseNames of [[],[name,name],['unknown'],Array(1)]){
+  assert.throws(()=>lifecycleCompletionRunSelection({phase:'positive',caseNames}),/INVALID_LIFECYCLE_CASE_SELECTION/);
+ }
+ for(const phase of [undefined,'unattempted-cleanup-retention-omitted']){
+  assert.throws(()=>lifecycleCompletionRunSelection({phase,caseNames:[name]}),/CASE_SELECTION_REQUIRES_POSITIVE_PHASE/);
+ }
+ const selected=[name],result=lifecycleCompletionRunSelection({phase:'positive',caseNames:selected});
+ selected[0]='unknown';
+ assert.deepEqual(result,{directed:true,configurations:['Release','Checked'],phases:['positive'],caseNames:[name]});
+ const full=lifecycleCompletionRunSelection();
+ assert.equal(full.directed,false);
+ assert.deepEqual(full.phases,['positive','claim-guard-omitted','unattempted-cleanup-retention-omitted']);
+});

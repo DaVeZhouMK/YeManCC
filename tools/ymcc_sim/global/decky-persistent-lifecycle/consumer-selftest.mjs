@@ -51,7 +51,7 @@ export async function lifecycleConsumerTests(nativeResult,options={}){
    return true;
   }});
   const start=async()=>{f.ready();client.setVisible(true);const socket=sockets.at(-1);f.emit('deckySidebar.mirrorPeer',{connection:socket.connection,runId,connected:true});socket.emit('open');await flush();assert(currentHealth(client.snapshot(),runId,1),'actual host snapshot received by actual client');};
-  const advance=async ms=>{const end=now+ms;for(let steps=0;steps<100;steps++){const found=[...timers].filter(([,t])=>t.due<=end).sort((a,b)=>a[1].due-b[1].due)[0];if(!found)break;const [id,t]=found;now=t.due;timers.delete(id);t.action();await flush();}now=end;};
+  const advance=async ms=>{const end=now+ms;for(let steps=0;steps<100;steps++){const found=[...timers].filter(([,t])=>t.due<=end).sort((a,b)=>a[1].due-b[1].due)[0];if(!found)break;const [id,t]=found;now=t.due;timers.delete(id);t.action();await flush();}assert(![...timers.values()].some(t=>t.due<=end),'SIMULATED_TIMER_CALLBACK_BUDGET_EXHAUSTED');now=end;};
   const counts=()=>({timers:timers.size,subscriptions:resourceTotal(f.observerStats())});
   const stop=()=>{f.stop();client.dispose();};
   return{f,client,runId,timers,sockets,delivered,pendingAttaches,start,advance,counts,stop};
@@ -65,12 +65,15 @@ export async function lifecycleConsumerTests(nativeResult,options={}){
    await assert.rejects(x.client.mutate('performance.setControls',{patch:{tdp:25}}));
    // Also reach the owner directly, with its actual power-held snapshot.
    const beforeReplies=x.f.replies.length;x.f.emit('deckySidebar.mirrorRequest',{connection:x.sockets[0].connection,runId:x.runId,request:{command:'performance.setControls',runId:x.runId,id:'held:1',clientId:'held',sequence:1,generation:held.generation,revision:held.revision,identity:held.game?.identity??'',args:{patch:{tdp:25}}}});await flush();
-   const denial=x.f.replies.slice(beforeReplies).find(r=>r.message.type==='reply');assert.equal(denial?.message.ok,false);assert.equal(x.f.counts.performanceUpdates??0,baseWrites);
+   const denials=x.f.replies.slice(beforeReplies).filter(r=>r.message.type==='reply'&&r.message.id==='held:1'&&r.message.runId===x.runId);
+   assert.equal(denials.length,1);const [denial]=denials;assert.equal(denial.message.ok,false);assert.equal(x.f.counts.performanceUpdates??0,baseWrites);
    const snapshotRequests=x.sockets.flatMap(s=>s.sent).filter(r=>r.command==='snapshot').length,replyMark=x.delivered.length;
    x.f.state.power={...x.f.state.power,phase:'ready',hardwareWritesAllowed:true};x.f.emit('power.resumed',{generation:2});await flush();
    assert.equal(currentHealth(x.client.snapshot(),x.runId,2),false,'compatibility hint alone is not committed Ready');
    x.f.emit('power.lifecycleChanged',{...x.f.state.power,known:true,source:'shared-power-owner-current'});await flush();
-   const after=x.client.snapshot(),newSnapshots=x.delivered.slice(replyMark).filter(r=>r.message.type==='snapshot');assert(currentHealth(after,x.runId,2));assert(after.snapshot.revision>old.snapshot.revision);assert(newSnapshots.length>0);assert.equal(x.sockets.flatMap(s=>s.sent).filter(r=>r.command==='snapshot').length,snapshotRequests);assert.equal(x.f.counts.performanceUpdates??0,baseWrites);
+   const after=x.client.snapshot(),newSnapshots=x.delivered.slice(replyMark).filter(r=>r.message.type==='snapshot');
+   const explicitReadRequestsAfterReady=x.sockets.flatMap(s=>s.sent).filter(r=>r.command==='snapshot').length-snapshotRequests;
+   assert(currentHealth(after,x.runId,2));assert(after.snapshot.revision>old.snapshot.revision);assert(newSnapshots.length>0);assert.equal(explicitReadRequestsAfterReady,0);assert.equal(x.f.counts.performanceUpdates??0,baseWrites);
    // The same original scenario also composes repeated power intents with a
    // transport outage. These are memory S3/S0 signals, not physical sleep proof.
    const compound=[];
@@ -99,17 +102,23 @@ export async function lifecycleConsumerTests(nativeResult,options={}){
     x.f.state.power={...x.f.state.power,phase:'ready',hardwareWritesAllowed:true};
     // The legacy notification is a hint. The native owner publishes the committed fact separately.
     const committedPower={...x.f.state.power,known:true,source:'shared-power-owner-current'};
-    for(let storm=0;storm<16;storm++)x.f.emit('power.resumed',{generation});
+    const hintFirst=cycle%4<2;
+    const emitHints=()=>{for(let storm=0;storm<16;storm++)x.f.emit('power.resumed',{generation});};
+    if(hintFirst)emitHints();
     x.f.emit('power.lifecycleChanged',committedPower);
     x.f.emit('power.lifecycleChanged',committedPower);
     await flush();assert(currentHealth(x.client.snapshot(),x.runId,generation));
+    if(!hintFirst)emitHints();
     for(const callback of late)callback();
     if(retired){retired.emit('open');retired.emit('message',{type:'snapshot',runId:x.runId,snapshot:old.snapshot});retired.close();}
     await flush();assert(currentHealth(x.client.snapshot(),x.runId,generation));
     assert.equal(x.sockets.flatMap(s=>s.sent).filter(r=>r.command==='snapshot').length,requestMark);
-    assert.equal(x.f.counts.performanceUpdates??0,baseWrites);assert.equal(x.timers.size,0);
-    assert.equal(x.delivered.slice(deliveredMark).filter(r=>r.message.type==='snapshot').length,1,'Ready event storm must coalesce the current snapshot');
-    compound.push({kind,generation,reconnect,lateCallbacks:late.length,healthy:true,automaticReadySnapshots:1,writes:0});
+    const writes=(x.f.counts.performanceUpdates??0)-baseWrites;
+    assert.equal(writes,0);assert.equal(x.timers.size,0);
+    const snapshots=x.delivered.slice(deliveredMark).filter(r=>r.message.type==='snapshot');
+    assert.equal(snapshots.length,1,'Ready event storm must coalesce the current snapshot');
+    assert(currentHealth({snapshot:snapshots[0].message.snapshot},x.runId,generation),'the single automatic snapshot must carry current native Ready');
+    compound.push({kind,generation,reconnect,hintFirst,lateCallbacks:late.length,healthy:true,automaticReadySnapshots:snapshots.length,writes});
    }
    const final=x.client.snapshot(),expectedGeneration=14;
    assert(currentHealth(final,x.runId,expectedGeneration));
@@ -140,7 +149,7 @@ export async function lifecycleConsumerTests(nativeResult,options={}){
    assert.equal(terminal.connected,false);assert.equal(terminal.snapshot,null);assert(x.sockets.every(s=>s.closed));
    const exitAfterRecovery={lastHealthyGeneration:expectedGeneration,retiredReadyGeneration:exitingGeneration,heldBeforeExit,remainingAfterExit,remainingAfterLate,
     lateRetryCallbacksDelivered:late.length,lateCommittedReadyDelivered:1,reopenedSockets,newDeliveries,newReplies,newRequests,writes,terminalConnected:terminal.connected};
-   return{desiredEnabled:true,sleepObserved:held.ready===false,readyGranted:true,recovered:true,healthObserved:currentHealth(final,x.runId,expectedGeneration),currentGeneration:final.snapshot.generation===expectedGeneration,observedGeneration:final.snapshot.generation,expectedGeneration,runId:final.snapshot.runId,revisionBefore:old.snapshot.revision,revisionAfter:final.snapshot.revision,initialNativeCommittedGeneration:2,attempts:native.measurements.bindingCallsAfterReady-native.measurements.bindingCallsBefore,maxAttempts:1,attemptBudgetScope:'one rebind per committed generation; native duplicate event also executed',automaticSnapshots:newSnapshots.length,explicitReadRequestsAfterReady:0,writesWhileSleeping:(x.f.counts.performanceUpdates??0)-baseWrites,ownerDenial:denial.message,compoundRecovery:compound,exitAfterRecovery,physicalSleepPerformed:false,unconfirmedWritesReplayed:0,healthOrigin:'production host read -> production relay -> production MirrorClient; memory IPC/socket boundaries'};
+   return{desiredEnabled:true,sleepObserved:held.ready===false,readyGranted:true,recovered:true,healthObserved:currentHealth(final,x.runId,expectedGeneration),currentGeneration:final.snapshot.generation===expectedGeneration,observedGeneration:final.snapshot.generation,expectedGeneration,runId:final.snapshot.runId,revisionBefore:old.snapshot.revision,revisionAfter:final.snapshot.revision,initialNativeCommittedGeneration:2,attempts:native.measurements.bindingCallsAfterReady-native.measurements.bindingCallsBefore,maxAttempts:1,attemptBudgetScope:'one rebind per committed generation; native duplicate event also executed',automaticSnapshots:newSnapshots.length,explicitReadRequestsAfterReady,writesWhileSleeping:(x.f.counts.performanceUpdates??0)-baseWrites,ownerDenial:denial.message,compoundRecovery:compound,exitAfterRecovery,physicalSleepPerformed:false,unconfirmedWritesReplayed:0,healthOrigin:'production host read -> production relay -> production MirrorClient; memory IPC/socket boundaries'};
   }finally{x.stop();}
  });
  check('negative.connected-without-ready-snapshot-is-not-health',async()=>{

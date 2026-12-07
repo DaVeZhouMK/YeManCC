@@ -351,9 +351,9 @@
     },
     {
       "path": "Round/round-outline.css",
-      "sha256": "6ea4a9fb6d03c2a3b1d1199003829938ac95f4964e27a53b0d57d6d1bf95b514",
-      "bytes": 3138,
-      "contentProperty": "--ymcc-content-2d1b1fdf989fd8fb"
+      "sha256": "2b1add1190f6997429f540fdee2ed9af2a1a6a5d649ade0296664418b076d526",
+      "bytes": 3130,
+      "contentProperty": "--ymcc-content-9b7cf28bbbc5e67d"
     },
     {
       "path": "Round/shared.css",

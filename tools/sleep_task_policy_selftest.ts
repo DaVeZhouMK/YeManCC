@@ -2,7 +2,10 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 
-const native = readFileSync(resolve(process.cwd(), 'native/main.cpp'), 'utf8');
+const readSource = (file: string): string => readFileSync(resolve(process.cwd(), file), 'utf8').replace(/\r\n/g, '\n');
+const native = readSource('native/main.cpp');
+const classifier = readSource('native/sleep_resume_classification_native.inc');
+const retryBudget = readSource('native/sleep_retry_budget.h');
 
 function requireNative(token: string): void {
   assert.ok(native.includes(token), `missing sleep policy: ${token}`);
@@ -12,16 +15,16 @@ function rejectNative(token: string): void {
   assert.ok(!native.includes(token), `obsolete sleep policy remains: ${token}`);
 }
 
-function section(start: string, end: string): string {
-  const begin = native.indexOf(start);
+function section(start: string, end: string, source = native): string {
+  const begin = source.indexOf(start);
   assert.ok(begin >= 0, `missing section start: ${start}`);
-  const finish = native.indexOf(end, begin + start.length);
+  const finish = source.indexOf(end, begin + start.length);
   assert.ok(finish > begin, `missing section end: ${end}`);
-  return native.slice(begin, finish);
+  return source.slice(begin, finish);
 }
 
-// One transaction, two evidence reasons, one retry timer.
-requireNative('enum class SgRetryKind : uint8_t { None, EntryFailure, UnexpectedWake };');
+// One transaction and retry timer, with separately attributed triggers.
+requireNative('enum class SgRetryKind : uint8_t { None, EntryFailure, UnexpectedWake, SleepTimeout };');
 requireNative('#define SG_RETRY_TIMER_ID 0xA20C');
 rejectNative('SG_EXTERNAL_DEVICE_RETRY_TIMER_ID');
 rejectNative('SgSleepTaskPhase');
@@ -37,12 +40,28 @@ requireNative('static ymcc::sleeprepair::Budget g_sgAutomaticSleepBudget');
 requireNative('if (!g_sgAutomaticSleepBudget.consume())');
 requireNative('sgFinishSleepRetryFailure("automatic-sleep-chain-limit")');
 const interactive = section('else if (w == PBT_APMRESUMESUSPEND) {', 'else if (w == PBT_APMRESUMECRITICAL) {');
-assert.ok(interactive.indexOf('!sgModernStandbyRepairSupported()') < interactive.indexOf('sgObserveNonUserWake('));
-assert.ok(interactive.indexOf('confirmedUserWake()') < interactive.indexOf('sgObserveNonUserWake('));
-assert.equal((native.match(/g_sgAutomaticSleepBudget\.confirmedUserWake\(\)/g) || []).length, 2,
-  'only confirmed S0 button wake and S3 interactive wake can replenish the budget');
-const capability = section('static bool sgModernStandbyRepairSupported()', 'static bool sgNonUserWakeGuardEnabled()');
-assert.ok(capability.includes('static const bool supported = sgPlatformIsAlwaysOnAlwaysConnected()'));
+assert.match(interactive, /if \(!modernCapability\.value_or\(false\) \|\| classicRequest\) \{[\s\S]*?handlePowerResumeNotification\(SgWork::WakeSuspend, "resume_suspend"\);\s*return TRUE;\s*\}[\s\S]*?sgObserveNonUserWake\(/);
+assert.doesNotMatch(native, /g_sgAutomaticSleepBudget\.confirmedUserWake\(/,
+  'only a verified original power-button wake can refill the shared budget');
+const originalWakeRefill = /\bg_sgAutomaticSleepBudget\s*\.\s*confirmedOriginalUserWake\s*\(/g;
+assert.equal([...native.matchAll(originalWakeRefill)].length, 1,
+  'only the direct S0 wake receipt may refill the shared budget in main');
+requireNative('#include "sleep_retry_budget.h"');
+requireNative('#include "sleep_resume_classification_native.inc"');
+assert.match(retryBudget, /std::uint64_t lastOriginalWake_ = 0;/);
+assert.match(retryBudget, /void confirmedOriginalUserWake\(std::uint64_t fileTime\) noexcept \{\s*if \(fileTime <= lastOriginalWake_\) return;\s*lastOriginalWake_ = fileTime;\s*confirmedUserWake\(\);\s*\}/,
+  'zero, duplicate and older original wakes must not refill the shared budget');
+assert.doesNotMatch(classifier, /g_sgAutomaticSleepBudget\.confirmedUserWake\(/,
+  'the classifier must not bypass original-wake deduplication');
+assert.equal([...classifier.matchAll(originalWakeRefill)].length, 1,
+  'only the admitted original wake receipt may refill the shared budget in the classifier');
+const finishClassification = section('static void sgFinishResumeClassification(', 'static bool sgDeferModernResume(', classifier);
+assert.match(finishClassification, /const auto receiptOrigin=g_sgResumeClassification\.origin;\s*const auto originalButtonWake=g_sgOriginalPowerButtonWakeFileTime\.load\(std::memory_order_acquire\);/);
+assert.match(finishClassification, /acceptedButtonMessage \? \(acceptedButtonWake==originalButtonWake \? acceptedButtonWake : 0\) :\s*\(manual && originalButtonWake==buttonWake \? originalButtonWake : 0\);/);
+assert.match(finishClassification, /const bool confirmedUserWake=receiptWake && receiptWake<=sgNowFileTime\(\) &&\s*\(!origin \|\| manual\) && sgUserWakeCancelsSleepIntent\(receiptOrigin,receiptWake\);/);
+assert.match(finishClassification, /if\(manual\)sgAbortSleepIntent\(reason, receiptWake\);\s*return;\s*\}\s*if\(manual\)\{\s*if\(confirmedUserWake\)g_sgAutomaticSleepBudget\.confirmedOriginalUserWake\(receiptWake\);\s*sgSleepTimeoutStop\("classified-user-wake"\);/);
+const capability = section('static std::optional<bool> sgModernStandbyRepairCapability()', 'static bool sgNonUserWakeGuardEnabled()');
+assert.ok(capability.includes('static const auto capability=') && capability.includes('sgPlatformIsAlwaysOnAlwaysConnected(&known)'));
 
 rejectNative('SgRetryKind::NonUserWake');
 rejectNative('WM_SG_S0_REENTER');
@@ -59,19 +78,11 @@ const markerWriter = section('static bool sgWriteProcessMarker(', 'struct SgSusp
 assert.ok(markerWriter.includes('|generation='),
   'sleep marker must persist power generation');
 
-// main.cpp may be checked out with either LF or CRLF. Locate the definition
-// by structure rather than a newline-specific literal so this guard remains
-// valid after Git/editor line-ending normalization.
-const resumeDefinitionMatch = native.match(
-  /static SgResumeResult sgResumeSleepTargetUnlocked\(\s*unsigned long long expectedGeneration,\s*bool focusResumedGame\)\s*\{/,
+const resumeSleepTarget = section(
+  'static SgResumeResult sgResumeSleepTargetUnlocked(',
+  'static SgResumeResult sgResumeSleepTarget(',
 );
-const resumeDefinition = resumeDefinitionMatch?.index ?? -1;
-assert.ok(resumeDefinition >= 0, 'missing sgResumeSleepTarget definition');
-const resumeSleepTarget = native.slice(
-  resumeDefinition,
-  native.indexOf('// Capture and freeze the current valve lease synchronously.', resumeDefinition),
-);
-requireNative('target.powerGeneration != expectedGeneration');
+assert.match(resumeSleepTarget, /target\.powerGeneration != expectedGeneration\)\s*return rr;/);
 // The resume path reads one checked marker snapshot and compares that snapshot's generation.
 // Require its actual worker and refusal before NT resume; a similarly named token elsewhere is insufficient.
 const markerRead = resumeSleepTarget.indexOf('if (!sgReadResumeMarkerChecked(marker, markerText)) return rr;');
@@ -86,45 +97,62 @@ const lockedResumeWrapper = native.match(/static SgResumeResult sgResumeSleepTar
 assert.ok(lockedResumeWrapper?.includes('std::lock_guard<std::mutex> opLock(g_sgOpMtx);') &&
   lockedResumeWrapper.includes('return sgResumeSleepTargetUnlocked(expectedGeneration, focusResumedGame);'),
   'locked public sleep resume wrapper must delegate to the guarded actual worker');
-requireNative('actualCreated != target.processCreated');
+assert.match(resumeSleepTarget, /actualCreated != target\.processCreated[\s\S]*?OpenProcess\(/);
 requireNative('SG_SLEEP_RESUME_RETRY_DELAYS_MS[] = {0ULL, 100ULL, 300ULL, 600ULL}');
-assert.ok(!resumeSleepTarget.includes('SG_MANUAL_DIR'));
+assert.equal(resumeSleepTarget.match(/\bSG_MANUAL_DIR\b/g)?.length, 1);
+assert.match(resumeSleepTarget, /const bool manualMarker = fspath::exists\(\s*SG_MANUAL_DIR[^;]+;\s*return !manualError && !manualMarker && wakeBoundaryCurrent\(\);[\s\S]*?if \(!wakeCurrent\(\)\) return rr;\s*auto files = sgAcquireResumeFiles\(SG_SLEEP_LEASE_DIR,/);
 assert.ok(!resumeSleepTarget.includes('nativeValveAcquire'));
 
 // The one dispatcher waits for the original pause worker only on EntryFailure.
 requireNative('SG_ENTRY_RETRY_DELAYS_MS[] = {500ULL, 1000ULL, 2000ULL}');
 requireNative('SG_PAUSE_READY_WAIT_MAX_MS = 2000ULL');
 requireNative('SG_PAUSE_READY_POLL_MS = 50U');
-requireNative('SetSuspendState(mode==Mode::Hibernate ? TRUE : FALSE,FALSE,FALSE)');
-requireNative('SendMessageTimeoutW(g_hwnd,WM_SYSCOMMAND,SC_MONITORPOWER,2,');
-requireNative('SE_SHUTDOWN_NAME');
+const sleepSender = section('static SgSystemSleepRequestResult sgRequestSystemSleep(', 'static void sgMarkInternalSleepRequest(');
+assert.match(sleepSender, /if \(mode==Mode::Hibernate\) return \{Outcome::Unsupported,ERROR_NOT_SUPPORTED\};[\s\S]*?sgPrepareSleepPrivilege\(result\)[\s\S]*?SetSuspendState\(FALSE,FALSE,FALSE\)/);
+rejectNative('SendMessageTimeoutW(g_hwnd,WM_SYSCOMMAND,SC_MONITORPOWER,2,');
+assert.match(section('static bool sgPrepareSleepPrivilege(', 'static SgSystemSleepRequestResult sgRequestSystemSleep('), /SE_SHUTDOWN_NAME/);
 const retryDispatch = section(
   'static void sgDispatchSameModeRetry() {',
   'static void sgStartSleepRetry(',
 );
-assert.ok(
-  retryDispatch.indexOf('g_sgPauseWorkCompletedGeneration.load') >= 0 &&
-  retryDispatch.indexOf('g_sgPauseWorkCompletedGeneration.load') <
-    retryDispatch.indexOf('sgRequestSystemSleep()'),
-  'EntryFailure must wait for pause completion before requesting sleep',
-);
-assert.ok(
-  retryDispatch.indexOf('sgMarkInternalSleepRequest(kind)') >= 0 &&
-  retryDispatch.indexOf('sgMarkInternalSleepRequest(kind)') <
-    retryDispatch.indexOf('sgRequestSystemSleep()'),
-  'every internal retry must be tagged before SetSuspendState',
-);
+assert.match(retryDispatch,
+  /if \(g_sgTask\.retryKind == SgRetryKind::EntryFailure &&\s*g_sgPauseWorkCompletedGeneration\.load[\s\S]*?sgArmSleepRetryTimer\(SG_PAUSE_READY_POLL_MS,"pause-ready"\)[\s\S]*?return;[\s\S]*?if \(!g_sgAutomaticSleepBudget\.consume\(\)\)[\s\S]*?sgFinishSleepRetryFailure\("automatic-sleep-chain-limit"\);\s*return;[\s\S]*?sgMarkInternalSleepRequest\(kind\);[\s\S]*?sgRequestSystemSleep\(\s*ymcc::sleeprequest::Mode::ModernStandby,ymcc::sleeprequest::Mode::Sleep,false,\s*&preparationObservation,retryGeneration,retryNotificationAtDispatch\)/,
+  'pause wait, shared budget and original generation/notification must precede the bounded sender');
 assert.ok(retryDispatch.includes('if (request.accepted) return;'),
   'accepted SetSuspendState must wait for real Windows evidence');
 rejectNative('retry-confirm-timeout');
 
-// Physical path 1: 506 Reason=1/3 then 507 Reason=7/8 within 5 seconds.
-requireNative('SG_S0_REASON7_FAILURE_WINDOW_MS = 5000ULL');
-requireNative('if (wakeReason != 7 && wakeReason != 8) return false;');
-requireNative('const bool userIntent506 = sleepReason == 1 || sleepReason == 3;');
+// Physical path 1: original 506 or an owned retry, bounded to 30 seconds.
+requireNative('SG_S0_ENTRY_FAILURE_WINDOW_MS = 30000ULL');
+const entryWindow = section('static bool sgEntryFailureWindowEligible(ULONGLONG nowTick) {', 'static void sgArmMonitorEntryFailureTimer(');
+assert.match(entryWindow, /!ownedRetry &&[\s\S]*?sleepReason != 1 && sleepReason != 3[\s\S]*?\(now-request\)\/10000ULL <= SG_S0_ENTRY_FAILURE_WINDOW_MS/);
+assert.match(entryWindow, /wakeReason >= 0 && wakeReason != 1 && wakeReason != 20 &&\s*sgEntryFailureWindowEligible\(nowTick\)/);
 requireNative('sgStartSleepRetry(SgRetryKind::EntryFailure, "s0-kernel-entry-failure")');
 requireNative('sgObserveUnattributedSleepRetryFailure("s0-retry-entry-failure",wakeReason,wakeAt)');
 const s0Wake = section('case WM_SG_S0_WAKE:', 'case WM_SG_S4_WAKE:');
+const kernelCompletion = section('static DWORD WINAPI sgKernelPowerEventCallback(', 'const auto observe = [&](const char* stage');
+assert.match(kernelCompletion, /const ULONGLONG observedAt = sgNowFileTime\(\);[\s\S]*?const bool originalTimeValid = eventFileTime != 0 && eventFileTime <= observedAt;/,
+  'completion time must be validated against the original callback clock');
+assert.match(kernelCompletion, /const bool originalEntry\s*=\s*entering && originalTimeValid;/,
+  'only a valid original 506 may qualify as a kernel entry');
+for (const [eventId, guard] of [[506, 'originalEntry'], [507, 'leaving && originalTimeValid']] as const) {
+  const reason = `g_sgLastKernel${eventId}Reason`;
+  const time = `g_sgLastKernel${eventId}EventFileTime`;
+  assert.match(kernelCompletion, new RegExp(
+    `if \\(${guard}\\) \\{\\s*${reason}\\.store\\(reason, std::memory_order_release\\);` +
+    `\\s*${time}\\.store\\(eventFileTime, std::memory_order_release\\);\\s*\\}`,
+  ), `retry cache ${eventId} must keep the validated original reason/time pair`);
+  for (const field of [reason, time]) {
+    assert.equal(kernelCompletion.split(`${field}.store(`).length - 1, 1,
+      `retry cache ${field} must not have an unguarded second writer in the callback`);
+  }
+}
+assert.match(kernelCompletion, /if \(leaving && originalTimeValid\) \{\s*try \{\s*sgSleepTimeoutObserveCompleted\(residency,eventFileTime,callbackGeneration,reason\);/,
+  'a future-at-ingress 507 must not become a completed session after parsing');
+assert.match(kernelCompletion, /if\(leaving\)sgSleepTimeoutRecordKernel\(eventId,reason,originalTimeValid\?eventFileTime:0,callbackGeneration,continuingTransition,/,
+  'invalid originals must not establish a kernel exit time');
+assert.match(s0Wake, /const auto originalWakeForReceipt=eventFileTime && eventFileTime<=sgNowFileTime\(\) &&\s*eventFileTime==g_sgOriginalPowerButtonWakeFileTime\.load\(std::memory_order_acquire\) \? eventFileTime : 0ULL;\s*g_sgAutomaticSleepBudget\.confirmedOriginalUserWake\(originalWakeForReceipt\);/);
+assert.match(s0Wake, /sgRecordFact\("s0-user-wake-accepted", \{\{"eventFileTime100ns",originalWakeForReceipt\}/);
 assert.ok(
   s0Wake.indexOf('if (entryFailure) {') >= 0 &&
   s0Wake.indexOf('if (entryFailure) {') <
@@ -138,8 +166,8 @@ requireNative('SG_NON_USER_WAKE_CLASSIFY_MS = 2000ULL');
 requireNative('sgArmNonUserWakeGuard("sleep-trigger")');
 requireNative('sgObserveNonUserWake("pbt-resume-suspend")');
 requireNative('sgObserveNonUserWake("pbt-resume-automatic")');
-requireNative('sgObserveNonUserWake("kernel-power-507-non-power-button")');
-requireNative('buttonWakeFileTime >= intentFileTime');
+requireNative('sgObserveNonUserWake("kernel-power-507-non-power-button",eventFileTime)');
+assert.match(section('static bool sgUserWakeCancelsSleepIntent(', 'static bool sgPrepareSleepPrivilege('), /if \(buttonWake != 0 && buttonWake >= intent\) return true;/);
 requireNative('g_sgTask.unexpectedWakeConsumed = true;');
 requireNative('sgStartSleepRetry(SgRetryKind::UnexpectedWake, "external-device-wake")');
 const externalEvaluate = section(
@@ -154,7 +182,7 @@ assert.ok(deviceChange.includes('DBT_DEVNODES_CHANGED'));
 assert.ok(deviceChange.includes('sgNoteExternalDeviceNodeChange();'));
 const acdcOnly = section(
   'static void sgNoteExternalDeviceAcDcChange()',
-  'static void sgNoteExternalDeviceKernel507Reason5()',
+  'static void sgNoteExternalDeviceKernel507Reason5(ULONGLONG originalExit)',
 );
 assert.ok(!acdcOnly.includes('sgEvaluateExternalDeviceWake();'),
   'AC/DC alone must remain diagnostic-only');
@@ -163,12 +191,12 @@ assert.ok(!acdcOnly.includes('sgEvaluateExternalDeviceWake();'),
 requireNative('sleep automatic wake held for explicit user resume');
 requireNative('handlePowerResumeNotification(SgWork::WakeSuspend, "resume_suspend")');
 requireNative('sgAbortSleepIntent("s0-user-power-button-wake", eventFileTime)');
-requireNative('sgAbortSleepIntent("kernel-s4-wake", static_cast<ULONGLONG>(l))');
+assert.match(section('case WM_SG_S4_WAKE:', 'case WM_POWERBROADCAST:'), /originalWake=static_cast<ULONGLONG>\(l\)[\s\S]*?sgAbortSleepIntent\("kernel-s4-wake", originalWake\)/);
 requireNative('sgAbortSleepIntent("query-canceled", powerReceipt.fileTime100ns)');
-requireNative('static void sgFinishSleepRetryFailure(const char* reason)');
-requireNative('sgResumeTrackedAll();');
+const failureRecovery = section('static void sgFinishSleepRetryFailure(const char* reason,', 'static bool sgArmSleepRetryTimer(');
+assert.match(failureRecovery, /if \(staleCleanup\(\)\) return;[\s\S]*?compare_exchange_strong\(\s*expectedIntent,0,[\s\S]*?sgQueueWork\(SgWork::WakeSuspend, generation\);/);
 
-// Deterministic replay of the two absolute-priority contracts.
+// Small intent/time model; lifecycle and Windows terminals are tested separately.
 type RetryKind = 'none' | 'entry-failure' | 'unexpected-wake';
 type Model = {
   paused: boolean;
@@ -195,8 +223,8 @@ const userSleep = (s: Model, at: number): void => {
   s.unexpectedConsumed = false;
 };
 const entryExit = (s: Model, at: number, reason: number): boolean => {
-  if (s.userIntentAt < 0 || (reason !== 7 && reason !== 8) ||
-      at - s.userIntentAt > 5000) return false;
+  if (s.userIntentAt < 0 || at < s.userIntentAt || reason < 0 || reason === 1 || reason === 20 ||
+      at - s.userIntentAt > 30000) return false;
   s.retryKind = 'entry-failure';
   return true;
 };
@@ -237,10 +265,11 @@ assert.equal(usb4.paused, false);
 assert.equal(usb4.resumeCount, 1);
 
 assert.equal(entryExit(createModel(), 2001, 7), false);
-const fiveSecondBoundary = createModel();
-userSleep(fiveSecondBoundary, 0);
-assert.equal(entryExit(fiveSecondBoundary, 5000, 7), true);
-assert.equal(entryExit(fiveSecondBoundary, 5001, 7), false);
+const entryBoundary = createModel();
+userSleep(entryBoundary, 0);
+for (const reason of [-1, 1, 20]) assert.equal(entryExit(entryBoundary, 1000, reason), false);
+assert.equal(entryExit(entryBoundary, 30000, 5), true);
+assert.equal(entryExit(entryBoundary, 30001, 7), false);
 const tooEarly = createModel();
 userSleep(tooEarly, 0);
 assert.equal(unexpectedWake(tooEarly, 6000, true, 5), false,

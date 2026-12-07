@@ -49,6 +49,44 @@ inline nlohmann::json toPeriodicJson(const Snapshot& s) {
         {"callingThreadQueueError",s.queueReadOk?nlohmann::json(nullptr):nlohmann::json(s.queueError)},
         {"callingThreadQueueDownMask",s.queueReadOk?nlohmann::json(s.callingThreadQueueDownMask):nlohmann::json(nullptr)}};
 }
+
+inline constexpr unsigned CompactPeriodicSchema = 3;
+
+// Apply only to the periodic sink view; selected receipts still expand V2.
+template<class Emit> void emitCompactPeriodicModifiers(nlohmann::json& idle, Emit&& emit) {
+    using Json = nlohmann::json;
+    struct Restore {
+        Json original;
+        Json* slot = nullptr;
+        ~Restore() { if (slot) slot->swap(original); }
+    } restore;
+    try {
+        auto mods = idle.find("keyboardModifiers");
+        if (mods != idle.end() && mods->is_object() && mods->size() == 11) {
+            const auto uintField = [&](const char* key, std::uint64_t max) {
+                const auto it = mods->find(key);
+                return it != mods->end() && it->is_number_unsigned() && it->get<std::uint64_t>() <= max;
+            };
+            const auto same = [&](const char* a, const char* b, std::uint64_t max) {
+                return uintField(a, max) && uintField(b, max) && mods->at(a) == mods->at(b);
+            };
+            if (mods->contains("schemaVersion") && mods->at("schemaVersion").is_number_integer() && mods->at("schemaVersion") == 2 &&
+                same("captureBeginTick", "captureEndTick", UINT64_MAX) && same("foregroundPidBefore", "foregroundPidAfter", UINT32_MAX) &&
+                mods->contains("foregroundStableDuringCapture") && mods->at("foregroundStableDuringCapture") == true &&
+                mods->contains("callingThreadQueueReadOk") && mods->at("callingThreadQueueReadOk") == true &&
+                mods->contains("callingThreadQueueError") && mods->at("callingThreadQueueError").is_null() &&
+                uintField("callingThreadId", UINT32_MAX) && uintField("asyncDownMask", 255) && uintField("callingThreadQueueDownMask", 255)) {
+                restore.original = {{"schemaVersion", CompactPeriodicSchema}, {"captureBeginTick", mods->at("captureBeginTick")},
+                    {"foregroundPidBefore", mods->at("foregroundPidBefore")}, {"callingThreadId", mods->at("callingThreadId")},
+                    {"asyncDownMask", mods->at("asyncDownMask")}, {"callingThreadQueueDownMask", mods->at("callingThreadQueueDownMask")}};
+                mods->swap(restore.original);
+                restore.slot = &*mods;
+            }
+        }
+    } catch (...) {} // Preparation failure leaves the original receipt writable.
+    emit();
+}
+
 inline void addStandaloneFields(nlohmann::json& row,std::uint16_t asyncMask,bool queueReadOk,std::uint16_t queueMask) {
     auto modifiers=nlohmann::json::object();
     for(std::size_t i=0;i<modifierKeys.size();++i){

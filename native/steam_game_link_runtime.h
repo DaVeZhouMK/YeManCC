@@ -1,5 +1,6 @@
 #pragma once
 #include "worker_thread_name.h"
+#include "runtime_build_identity.h"
 #include "steam_game_link_state.h"
 #include "steam_game_link_wait_policy.h"
 #include "steam_game_link_window_observation.h"
@@ -54,6 +55,11 @@ struct Control {
     std::mutex snapshotMx;json snapshot={{"schemaVersion",1},{"phase","idle"},{"linked",false},{"readOnly",true},{"repairAuthorized",false}};
     json history=json::array();
     StartupCaptureDiagnostic startupCaptureDiagnostic; // Protected by snapshotMx; diagnostics only.
+    unsigned bindingStageExtraReportsRemaining=ymcc::steamlink::logpolicy::bindingStageExtraReportLimit; // Protected by snapshotMx.
+    inline static std::atomic<unsigned long long> nextBindingStageControlId{1};
+    const unsigned long long bindingStageControlId=nextBindingStageControlId.fetch_add(1,std::memory_order_relaxed);
+    unsigned long long logPublicationSequence=0; // Protected by snapshotMx.
+    const char* logPublicationDisposition="no-observation"; // Protected by snapshotMx; static literals only.
     ~Control(){if(stopEvent)CloseHandle(stopEvent);if(pokeEvent)CloseHandle(pokeEvent);}
 };
 static json startupCaptureValue(const StartupCaptureDiagnostic& value) {
@@ -77,6 +83,10 @@ static json startupCaptureValue(const StartupCaptureDiagnostic& value) {
         {"lastDirectoryAtTick",value.lastDirectoryAtTick},{"discoveryStartedAtTick",value.discoveryStartedAtTick},
         {"discoveryFinishedAtTick",value.discoveryFinishedAtTick},{"discoveryDurationMs",value.discoveryDurationMs},
         {"diagnosticReportsRemaining",value.diagnosticReportsRemaining}};
+    if(value.capture.rejection){
+        out["firstRejectedRow"]={{"pid",value.capture.rejectedPid},{"reason",value.capture.rejection},
+            {"openError",value.capture.openError}};
+    }
     if(value.clientDiscovery.is_object())out.update(value.clientDiscovery);
     return out;
 }
@@ -86,7 +96,9 @@ static void noteStartupCapture(const std::shared_ptr<Control>& control,
         auto& previous=control->startupCaptureDiagnostic;
         const bool changed=!previous.known||previous.retired||previous.capture.status!=value.status||
             previous.capture.considered!=value.considered||previous.capture.captured!=value.captured||
-            previous.capture.reused!=value.reused||previous.capture.retained!=value.retained;
+            previous.capture.reused!=value.reused||previous.capture.retained!=value.retained||
+            previous.capture.rejectedPid!=value.rejectedPid||previous.capture.openError!=value.openError||
+            std::strcmp(previous.capture.rejection?previous.capture.rejection:"",value.rejection?value.rejection:"")!=0;
         previous.logPending=previous.logPending||changed;previous.known=true;previous.retired=false;previous.retirementReason="";previous.capture=value;
         if(previous.attemptCount!=MAXDWORD)++previous.attemptCount;
         if(!previous.firstAttemptAtTick)previous.firstAttemptAtTick=startedAtTick;
@@ -147,6 +159,7 @@ struct TrackerRead {std::string gameId;Binding binding;json primary=json::object
     ymcc::steamgamefacts::TrackerOwnerCurrent startupHandoffCurrent;
     std::shared_ptr<const ymcc::steamgamefacts::HistoricalStartupHandoffEvidence> historicalStartupHandoff;
     ymcc::steamgamefacts::TrackerOwnerCurrent historicalStartupHandoffCurrent;
+    ymcc::steamgamefacts::StartupRemovalWatch startupRemovalWatch;
 };
 static TrackerRead tracking(const Client& client,const Game& game,TrackingScope scope=TrackingScope::ProcessLifetime,
     ymcc::steamgamefacts::TrackerGroupCapturePolicy groupPolicy=ymcc::steamgamefacts::TrackerGroupCapturePolicy::None,
@@ -163,7 +176,7 @@ static TrackerRead tracking(const Client& client,const Game& game,TrackingScope 
         result.log=ymcc::steamgamefacts::trackerSourceMetadata(fresh.tracker->observation);
     try{if(freshDiagnostic.is_object())result.log["sharedFresh"]=std::move(freshDiagnostic);}catch(...){}
     // Diagnostic memory only, sampled by this existing selected-target read.
-    // PID slots never supply a process birth, source identity or action right.
+    // PID slots are diagnostic and cannot supply source identity or action rights.
     try {
         const auto observed=ymcc::steamgamefacts::startupdiagnostic::ledger().snapshot(game.pid);
         json stages=json::object();
@@ -172,9 +185,14 @@ static TrackerRead tracking(const Client& client,const Game& game,TrackingScope 
         for(std::size_t index=0;index<names.size();++index){const auto& item=observed.stages[index];
             stages[names[index]]={{"count",item.count},{"first",item.first?json(item.first):json(nullptr)},
                 {"last",item.last?json(item.last):json(nullptr)},{"firstTick",item.firstTick},{"lastTick",item.lastTick}};
+            if(item.parentPid){
+                stages[names[index]]["parentPid"]=item.parentPid;
+                stages[names[index]]["parentBirthFileTime"]=std::to_string(item.parentBirth);
+            }
         }
         result.log["startupCapture"]={{"schema","ymcc.startup-capture-memory-diagnostic.v1"},
             {"pid",observed.pid},{"present",observed.present},{"readBusy",observed.readBusy},
+            {"nativeBuildMarker",ymcc::buildidentity::marker()},
             {"evictions",observed.evictions},{"dropped",observed.dropped},{"stages",std::move(stages)},
             {"processBirthProven",false},{"actionAuthority",false}};
     }catch(...){}
@@ -184,15 +202,6 @@ static TrackerRead tracking(const Client& client,const Game& game,TrackingScope 
     const auto& selected=logScope==ymcc::steamgamefacts::TrackerLogScope::RunningListAndProcess
         ?parsed.runningList:parsed.processLifetime;
     if(!selected.inventory.complete)return result;
-
-    // Preserve every member: unique-primary depends on the full AppID/PID set.
-    // nativePrimaryJoin does not consume the inventory's path or timestamp.
-    ymcc::sleepsteam::TrackedProcessInventory inventory;
-    inventory.complete=selected.inventory.complete;
-    inventory.reason=selected.inventory.reason;
-    inventory.rows.reserve(selected.inventory.members.size());
-    for(const auto& member:selected.inventory.members)
-        inventory.rows.push_back({member.appid,member.pid,{},{}});
 
     result.binding.status=selected.binding.status;
     result.binding.at=selected.binding.at;
@@ -209,13 +218,14 @@ static TrackerRead tracking(const Client& client,const Game& game,TrackingScope 
     result.startupHandoffCurrent=fresh.startupHandoffCurrent;
     result.historicalStartupHandoff=fresh.historicalStartupHandoff;
     result.historicalStartupHandoffCurrent=fresh.historicalStartupHandoffCurrent;
+    result.startupRemovalWatch=fresh.startupRemovalWatch;
 
     // Reuse the original unique-tracker fallback and native verified verdicts.
     // Freshness and the console boundary belong to the shared facade.
-    result.primary=SleepSteamRecovery::nativePrimaryJoin(
-        {*fresh.nativePrimary,ymcc::steamgamefacts::trackerSourceMetadata(fresh.consoleObservation)},
-        inventory,result.binding.appid,game.pid);
-    result.complete=fresh.complete&&inventory.complete&&static_cast<bool>(fresh.nativePrimary);
+    result.primary=SleepSteamRecovery::nativePrimaryJoinRows(
+        *fresh.nativePrimary,ymcc::steamgamefacts::trackerSourceMetadata(fresh.consoleObservation),
+        selected.inventory.complete,selected.inventory.members,result.binding.appid,game.pid);
+    result.complete=fresh.complete&&selected.inventory.complete&&static_cast<bool>(fresh.nativePrimary);
     // Keep the original primary booleans untouched. Only explicitly demanded
     // one- or two-object public evidence is retained for original cancellation and native-role checks.
     const auto group=fresh.processGroupCapture?fresh.processGroupCapture->lease:nullptr;
@@ -241,9 +251,8 @@ static TrackerRead trackingOriginal(const Client& client,const Game& game,
     result.log=observed->gameSource()->meta();
     result.binding={facts.binding.status,facts.binding.at,facts.binding.appid,facts.binding.sourceLine,facts.binding.exactPath};
     if(result.binding.status=="tracked")result.gameId=facts.binding.gameIdRaw;
-    ymcc::sleepsteam::TrackedProcessInventory inventory;inventory.complete=facts.inventory.complete;inventory.reason=facts.inventory.reason;
-    for(const auto& member:facts.inventory.members)inventory.rows.push_back({member.appid,member.pid,{},{}});
-    result.primary=SleepSteamRecovery::nativePrimaryJoin({*observed->nativePrimary(),observed->consoleSource()->meta()},inventory,result.binding.appid,game.pid);
+    result.primary=SleepSteamRecovery::nativePrimaryJoinRows(*observed->nativePrimary(),observed->consoleSource()->meta(),
+        facts.inventory.complete,facts.inventory.members,result.binding.appid,game.pid);
     result.complete=facts.inventory.complete&&result.binding.status=="tracked"&&facts.binding.fullGameIdKnown;
     const auto capture=observed->processCapture();
     const auto group=capture?capture->lease:nullptr;
@@ -260,7 +269,7 @@ static TrackerRead trackingOriginal(const Client& client,const Game& game,
 }
 static ValidatorStatus validate(const Game& game,json& receipt) {
     const auto rules=SleepSteamRecovery::captureGameRules();NativeDetectedGame found;
-    const auto verdict=nativeScanGameOnePid(game.pid,L"",rules.excludes,rules.whitelist,rules.configured,&found);
+    const auto verdict=nativeScanGameOnePid(game.pid,L"",rules.snapshot->excludes,rules.snapshot->whitelist,rules.snapshot->configured,&found);
     const bool accepted=verdict==NativeOnePidResult::Ok&&SleepSteamRecovery::sameGameIdentity(game,{found.pid,found.processCreated,found.path})&&
         g_gameRulesEpoch.load(std::memory_order_acquire)==rules.epoch;
     receipt={{"source","nativeScanGameOnePid"},{"pid",game.pid},{"created",std::to_string(game.created)},
@@ -370,8 +379,12 @@ static Game discoverGame(const Client& client,DWORD session,json& evidence,Nativ
     if(admittedSelection)*admittedSelection={};
     evidence=discoveryEvidence();
     NativeGameSelectionReceipt selection;
-    if(!nativeValveReadCachedSelection(&selection)){
-        evidence["reason"]="running-link-selected-target-unavailable";return {};
+    const char* selectionRefusal=nullptr;
+    if(!nativeValveReadCachedSelection(&selection,&selectionRefusal)){
+        evidence["reason"]="running-link-selected-target-unavailable";
+        logpolicy::noteBindingStageV1(evidence,selectionRefusal?selectionRefusal:"selection-unavailable");
+        logpolicy::noteSelectionReadCheckpointV1(evidence,"after-client-discovery");
+        return {};
     }
     const Game game{selection.target.game.pid,selection.target.game.processCreated,selection.target.game.path};
     evidence["selection"]={{"pid",game.pid},{"created",std::to_string(game.created)},{"path",W2U(game.path)},
@@ -379,23 +392,38 @@ static Game discoverGame(const Client& client,DWORD session,json& evidence,Nativ
         {"generation",std::to_string(selection.target.generation)}};
     DWORD gameSession=0;
     if(game.created<client.created||!ProcessIdToSessionId(game.pid,&gameSession)||gameSession!=session){
-        evidence["reason"]="running-link-selected-session-unavailable";return {};
+        evidence["reason"]="running-link-selected-session-unavailable";logpolicy::noteBindingStageV1(evidence,"session-unavailable");return {};
     }
-    const auto ownWindow=focusFindWindowForPid(game.pid);
-    if(!ownWindow||!focusIsRestorableExactWindow(ownWindow,game.pid)){
-        evidence["reason"]="running-link-selected-window-unavailable";return {};
+    const char* lookupStage=nullptr;
+    const auto ownWindow=focusFindWindowForPid(game.pid,nullptr,&lookupStage);
+    const char* windowRejection=nullptr;
+    if(!ownWindow||!focusIsRestorableExactWindow(ownWindow,game.pid,&windowRejection)){
+        evidence["reason"]="running-link-selected-window-unavailable";
+        if(!ownWindow) logpolicy::noteBindingStageV1(evidence,lookupStage?lookupStage:"window-no-eligible-candidate");
+        else logpolicy::noteBindingStageV1(evidence,windowRejection?windowRejection:"window-candidate-rejected");
+        return {};
     }
     // Steam supplies association evidence for this exact YMCC process only.
     // Another tracked/native-primary game must never replace the selected EXE.
     const auto tracker=tracking(client,game,TrackingScope::RunningListAndProcess,ymcc::steamgamefacts::TrackerGroupCapturePolicy::Capture);
     evidence["trackerLog"]=tracker.log;evidence["nativePrimary"]=tracker.primary;
     evidence["trackerStatus"]=tracker.binding.status;
-    if(!tracker.complete||tracker.binding.status!="tracked"||tracker.gameId.empty()||
-        ((!flag(tracker.primary,"nativePrimaryVerified")||!flag(tracker.primary,"originalAllowed"))&&!originalGroupCandidate(tracker,client,game))){
-        evidence["reason"]="running-link-selected-steam-association-unavailable";return {};
+    const char* associationRefusal=nullptr;
+    if(!tracker.complete) associationRefusal="association-tracker-incomplete";
+    else if(tracker.binding.status!="tracked") associationRefusal="association-target-not-tracked";
+    else if(tracker.gameId.empty()) associationRefusal="association-game-id-unavailable";
+    else if((!flag(tracker.primary,"nativePrimaryVerified")||!flag(tracker.primary,"originalAllowed"))&&
+            !originalGroupCandidate(tracker,client,game)) associationRefusal="association-original-evidence-unavailable";
+    if(associationRefusal){
+        evidence["reason"]="running-link-selected-steam-association-unavailable";
+        logpolicy::noteBindingStageV1(evidence,associationRefusal);
+        return {};
     }
-    if(!nativeValveSelectionCurrent(selection)){
-        evidence["reason"]="running-link-selected-identity-changed";return {};
+    const char* recheckRefusal=nullptr;
+    if(!nativeValveSelectionCurrent(selection,&recheckRefusal)){
+        evidence["reason"]="running-link-selected-identity-changed";
+        logpolicy::noteBindingStageV1(evidence,recheckRefusal?recheckRefusal:"selection-changed");
+        return {};
     }
     evidence["acceptedCandidateCount"]=1;evidence["reason"]="running-link-exact-instance-bound";
     if(admittedSelection)*admittedSelection=selection;
@@ -410,7 +438,7 @@ static void publish(const std::shared_ptr<Control>& c,json value,bool logChange)
     const bool contactConnected=value.contains("contactConnected")&&value["contactConnected"].is_boolean()&&value["contactConnected"].get<bool>();
     const bool transportConnected=value.contains("transportConnected")&&value["transportConnected"].is_boolean()&&value["transportConnected"].get<bool>();
     value.update(base());value["contactConnected"]=contactConnected;value["transportConnected"]=transportConnected;value["observedAtTick"]=GetTickCount64();
-    json logged;bool logPrepared=false,captureSelected=false;
+    json logged;bool logPrepared=false,captureSelected=false,bindingStageSelected=false,preparationFailed=false;
     {std::lock_guard<std::mutex> lock(c->snapshotMx);
         try{value["startupLaunchCapture"]=startupCaptureValue(c->startupCaptureDiagnostic);}catch(...){}
         const bool previousContactConnected=flag(c->snapshot,"contactConnected");
@@ -420,19 +448,63 @@ static void publish(const std::shared_ptr<Control>& c,json value,bool logChange)
         if(logChange||contactChanged||transportChanged){c->history.push_back(value);if(c->history.size()>16)c->history.erase(c->history.begin());
             // Prepare only the ordinary log projection while this value is owned.
             // Projection failures keep their original best-effort logging scope.
-            if(logChange)try{logged=ymcc::steamlink::logpolicy::compact(value);logPrepared=true;}catch(...){} }
+            if(logChange)try{logged=ymcc::steamlink::logpolicy::compact(value);logPrepared=true;}catch(...){preparationFailed=true;} }
         // Reuse the original state event and sink, with a hard per-Control cap.
         // Only capture status/result or retirement changes select an extra row;
         // sourceRevision and timing changes alone never produce a heartbeat.
         auto& captureDiagnostic=c->startupCaptureDiagnostic;
         if(captureDiagnostic.logPending&&captureDiagnostic.diagnosticReportsRemaining){
-            if(!logPrepared)try{logged=ymcc::steamlink::logpolicy::compact(value);logPrepared=true;}catch(...){}
+            if(!logPrepared)try{logged=ymcc::steamlink::logpolicy::compact(value);logPrepared=true;}catch(...){preparationFailed=true;}
             if(logPrepared){captureDiagnostic.logPending=false;--captureDiagnostic.diagnosticReportsRemaining;captureSelected=true;}
         }
-        c->snapshot=std::move(value);c->snapshot["history"]=json::array();}
+        // Same-phase refusal changes otherwise disappear after the startup diagnostics go quiet.
+        if(!logChange&&!logPrepared&&c->bindingStageExtraReportsRemaining){
+            try{
+                const auto stage=[](const json& row)->const json*{
+                    if(!(row.contains("phase")&&row["phase"]=="idle"&&
+                         row.contains("reason")&&row["reason"]=="waiting-unique-original-instance"&&
+                         row.contains("active")&&row["active"]==false&&row.contains("linked")&&row["linked"]==false))return nullptr;
+                    const auto binding=row.find("binding");
+                    if(binding==row.end()||!binding->is_object())return nullptr;
+                    const auto found=binding->find("stageV1");
+                    return found!=binding->end()&&ymcc::steamlink::logpolicy::knownBindingStageV1(*found)&&
+                        *found!="binding-started"?&*found:nullptr;
+                };
+                const auto current=stage(value), previous=stage(c->snapshot);
+                if(current&&(!previous||*current!=*previous)){
+                    logged=ymcc::steamlink::logpolicy::compact(value);
+                    if(previous)try{logged.emplace("previousBindingStageV1",*previous);}catch(...){}
+                    logPrepared=bindingStageSelected=true;
+                    --c->bindingStageExtraReportsRemaining;
+                    try{logged.emplace("bindingStageReportSlotV1",ymcc::steamlink::logpolicy::bindingStageExtraReportLimit-c->bindingStageExtraReportsRemaining);}catch(...){}
+                    if(c->bindingStageControlId)try{logged.emplace("bindingStageControlIdV1",std::to_string(c->bindingStageControlId));}catch(...){}
+                }
+            }catch(...){preparationFailed=true;}
+        }
+        // Stamp the paired payloads after log admission. Quiet publications carry no receipt key.
+        const char* disposition=logPrepared?"key-unavailable":preparationFailed?"preparation-failed":"not-admitted";
+        if(logPrepared && c->bindingStageControlId && c->logPublicationSequence != ULLONG_MAX){
+            const auto& writer=ymcc::sleepfactlog::writerIdentity();
+            if(writer.pid && writer.creation100ns){
+                const auto sequence=++c->logPublicationSequence;
+                try{
+                    const json receipt={{"writerPid",writer.pid},
+                        {"writerProcessCreation100ns",ymcc::sleepfactlog::writerCreation100nsJson()},
+                        {"controlId",std::to_string(c->bindingStageControlId)},
+                        {"sequence",std::to_string(sequence)}};
+                    logged["logPublicationV1"]=receipt;
+                    value["logPublicationV1"]=receipt;
+                    disposition="key-stamped";
+                }catch(...){
+                    logged.erase("logPublicationV1");
+                    value.erase("logPublicationV1");
+                }
+            }
+        }
+        c->snapshot=std::move(value);c->logPublicationDisposition=disposition;c->snapshot["history"]=json::array();}
     if(logPrepared){
         // Preserve the original receipt even if optional provenance cannot be added.
-        try{logged.emplace("publicationCauseV1",(logChange?1u:0u)|(captureSelected?2u:0u));}catch(...){}
+        try{logged.emplace("publicationCauseV1",bindingStageSelected?4u:(logChange?1u:0u)|(captureSelected?2u:0u));}catch(...){}
         try{appendNativeLifecycleLog("steam-game-link-state",std::move(logged));}catch(...){}
     }
 }
@@ -496,12 +568,16 @@ static void discoverIdleGame(const std::shared_ptr<Control>& c,unsigned long lon
     NativeGameNoGameReceipt noGame;
     NativeGameSelectionReceipt targetHint;
     const bool qualifiedEmpty=nativeValveCaptureNoGame(&noGame);
-    if(qualifiedEmpty||!nativeValveReadCachedSelection(&targetHint)){
+    const char* selectionRefusal=nullptr;
+    if(qualifiedEmpty||!nativeValveReadCachedSelection(&targetHint,&selectionRefusal)){
         // A missing selection is unknown. The owner posts an immediate hint
         // when it publishes a target we can try to associate.
         client={};game={};
         binding=discoveryEvidence();
         binding["reason"]="running-link-selected-target-unavailable";
+        logpolicy::noteBindingStageV1(binding,qualifiedEmpty?"selection-qualified-no-game":
+            (selectionRefusal?selectionRefusal:"selection-unavailable"));
+        logpolicy::noteSelectionReadCheckpointV1(binding,"before-client-discovery");
         noteStartupClientDiscovery(c,{{"clientDiscoveryOutcome",qualifiedEmpty?
             "skipped-qualified-no-game":"skipped-selection-unavailable"}});
         return;
@@ -509,7 +585,8 @@ static void discoverIdleGame(const std::shared_ptr<Control>& c,unsigned long lon
     json clientDiagnostic;client=discoverClient(epoch,&clientDiagnostic);
     noteStartupClientDiscovery(c,clientDiagnostic);
     // This hint only gates work. Re-read the selection after the Steam call.
-    if(SleepSteamRecovery::validSession(client))game=discoverGame(client,session,binding,&selectedIdentity);else game={};
+    if(SleepSteamRecovery::validSession(client))game=discoverGame(client,session,binding,&selectedIdentity);
+    else{logpolicy::noteBindingStageV1(binding,"client-unavailable");game={};}
 }
 static void run(const std::shared_ptr<Control>& c) {
     ymcc::threadRole::describe(L"YMCC.SteamGameLink");
@@ -559,10 +636,27 @@ static void run(const std::shared_ptr<Control>& c) {
                     const bool gameChanged=updateStamp(logs::Game,logs::names[0],previousGameStamp);
                     const bool consoleChanged=updateStamp(logs::Console,logs::names[1],previousConsoleStamp);
                     const bool connection=updateStamp(logs::Connection,logs::names[2],previousConnectionStamp);
+                    if(gameChanged){
+                        startupCapturePending=true;
+                        waitPolicy.relevantChanged(now);
+                        // The first tracked PID can exit before selection or a
+                        // live Steam UI read finishes. Pin it on this existing
+                        // notification, even while another link is active.
+                        if(enabled&&g_powerLifecycle.load(std::memory_order_acquire)==PowerLifecycle::Ready){
+                            const auto started=GetTickCount64();
+                            const auto observed=SleepSteamRecovery::session();
+                            if(observed.root==watchedRoot){
+                                std::shared_ptr<const ymcc::steamgamefacts::SteamLogSourceView> notice;
+                                const auto capture=nativeSteamCaptureStartupLaunches(observed,&notice);
+                                noteStartupCapture(c,capture,started);
+                                if(notice)steamOriginalRecoveryGameLogChanged(std::move(notice));
+                                startupCapturePending=capture.status!=ymcc::steamgamefacts::StartupLaunchCapture::Status::Observed;
+                            }
+                        }
+                    }else if(consoleChanged)waitPolicy.backgroundChanged(now);
+                    // Recovery sees the retained launch before its first join.
                     // connection_log is a wake hint only, never binding evidence.
                     if(gameChanged||consoleChanged||connection)steamOriginalRecoveryObserveHint();
-                    if(gameChanged){startupCapturePending=true;waitPolicy.relevantChanged(now);}
-                    else if(consoleChanged)waitPolicy.backgroundChanged(now);
                 }
             }
         }
@@ -593,28 +687,43 @@ static void run(const std::shared_ptr<Control>& c) {
                     discoverIdleGame(c,epoch,session,client,game,binding,selectedIdentity);
                 }
                 const bool revokedSameGame=game.pid&&std::any_of(revokedOriginals.begin(),revokedOriginals.end(),[&](const RevokedOriginal& value){return SleepSteamRecovery::sameGameIdentity(value.game,game);});
-                if(revokedSameGame||revokedOriginals.size()>=16){binding["reason"]="running-link-revoked-original-not-rebound";binding["revokedOriginalBlocked"]=true;game={};}
+                if(revokedSameGame||revokedOriginals.size()>=16){binding["reason"]="running-link-revoked-original-not-rebound";binding["revokedOriginalBlocked"]=true;logpolicy::noteBindingStageV1(binding,revokedSameGame?"revoked-original":"revocation-capacity");game={};}
                 if(game.pid){
                     clientHandle=pin(client.pid,client.created,client.root+L"\\steam.exe",session);gameHandle=pin(game.pid,game.created,game.path,session);
                     const auto tracker=tracking(client,game,TrackingScope::RunningListAndProcess,ymcc::steamgamefacts::TrackerGroupCapturePolicy::Capture);
                     steamOriginalRecoveryTrackerObserved(game.pid,game.created,client.pid,client.created,
                         tracker.gameId,tracker.binding.appid,tracker.complete&&tracker.binding.status=="tracked",
                         tracker.complete&&tracker.binding.status=="removed");
-                    if(clientHandle.value&&gameHandle.value&&tracker.complete&&tracker.binding.status=="tracked"&&
-                        !tracker.gameId.empty()&&((flag(tracker.primary,"nativePrimaryVerified")&&flag(tracker.primary,"originalAllowed"))||
-                            originalGroupCandidate(tracker,client,game))&&sameClientProcess(client)&&g_sleepRecoveryAutoEnabled.load()&&g_sleepRecoveryAutoConfigEpoch.load()==epoch&&
-                        g_powerLifecycle.load()==PowerLifecycle::Ready&&nativeValveSelectionCurrent(selectedIdentity)){
+                    // Preserve the gate's evaluation order and short-circuiting.
+                    const char* refused=nullptr;
+                    if(!clientHandle.value)refused="client-pin-unavailable";
+                    else if(!gameHandle.value)refused="game-pin-unavailable";
+                    else if(!tracker.complete)refused="pre-bind-tracker-incomplete";
+                    else if(tracker.binding.status!="tracked")refused="pre-bind-target-not-tracked";
+                    else if(tracker.gameId.empty())refused="pre-bind-game-id-unavailable";
+                    else if(!((flag(tracker.primary,"nativePrimaryVerified")&&flag(tracker.primary,"originalAllowed"))||
+                            originalGroupCandidate(tracker,client,game)))refused="original-association-unavailable";
+                    else if(!sameClientProcess(client))refused="client-changed";
+                    else if(!g_sleepRecoveryAutoEnabled.load()||g_sleepRecoveryAutoConfigEpoch.load()!=epoch)refused="config-changed";
+                    else if(g_powerLifecycle.load()!=PowerLifecycle::Ready)refused="power-not-ready";
+                    else if(!nativeValveSelectionCurrent(selectedIdentity,&refused)){
+                        binding["reason"]="running-link-selected-final-check-refused";
+                        if(!refused)refused="selection-changed";
+                    }
+                    if(refused)logpolicy::notePreBindTrackerReadV1(binding,refused,tracker.log);
+                    if(!refused){
                         diagnosticWindow.invalidate();
                         appid=tracker.binding.appid;gameId=tracker.gameId;sequence=0;identitySequence=0;lastLifetimeEventSequence=0;lastWindow=nullptr;const bool begun=state.begin(nextSerial.fetch_add(1),epoch,GetTickCount64());
+                        logpolicy::noteBindingStageV1(binding,begun?"binding-started":"begin-refused");
                         if(begun){originalSelection=selectedIdentity;publish(c,{{"phase","binding"},{"linked",false},{"active",true},{"binding",binding}},true);phase="binding";}
                         else{clientHandle={};gameHandle={};game={};}
-                    }else{clientHandle={};gameHandle={};game={};}
+                    }else{logpolicy::noteBindingStageV1(binding,refused);clientHandle={};gameHandle={};game={};}
                 }
                 if(!state.active()){publish(c,{{"phase","idle"},{"reason","waiting-unique-original-instance"},{"linked",false},{"active",false},{"binding",binding}},phase!="idle");phase="idle";reason="waiting-unique-original-instance";}
             }
         }
         const bool notified=forceObserve;
-        if(state.active()&&(forceObserve||waitPolicy.readReady(now)||now>=state.snapshot().dueTick||!enabled||state.snapshot().configEpoch!=epoch)){
+        if(state.active()&&(forceObserve||waitPolicy.readReady(now)||now>=state.dueTick()||!enabled||state.configEpoch()!=epoch)){
             forceObserve=false;waitPolicy.observed(now);
             Evidence e;e.sequence=++sequence;e.tick=GetTickCount64();e.enabled=enabled;e.configEpoch=epoch;
             e.game=identity(gameHandle.value,game.pid,game.created,game.path,session);e.steam=identity(clientHandle.value,client.pid,client.created,client.root+L"\\steam.exe",session);
@@ -659,18 +768,20 @@ static void run(const std::shared_ptr<Control>& c) {
                         e.account=AccountStatus::Changed;e.transportAvailable=false;e.ui=UiStatus::Unknown;
                     }}
             };
-            if(e.game==IdentityStatus::Same&&e.steam==IdentityStatus::Same&&enabled&&state.snapshot().configEpoch==epoch){
-                const auto tracker=tracking(client,game,TrackingScope::ProcessLifetime,ymcc::steamgamefacts::TrackerGroupCapturePolicy::Capture);
+            if(e.game==IdentityStatus::Same&&e.steam==IdentityStatus::Same&&enabled&&state.configEpoch()==epoch){
+                auto tracker=tracking(client,game,TrackingScope::ProcessLifetime,ymcc::steamgamefacts::TrackerGroupCapturePolicy::Capture);
                 if(originalGroupCandidate(tracker,client,game))observedGroup=tracker.processGroup;
                 // Revocation hint only; the Running owner still qualifies its
                 // own unique PID and full ID before any native transaction.
                 steamOriginalRecoveryTrackerObserved(game.pid,game.created,client.pid,client.created,
                     tracker.gameId,tracker.binding.appid,tracker.complete&&tracker.binding.status=="tracked",
                         tracker.complete&&tracker.binding.status=="removed");
-                detail["tracker"]={{"complete",tracker.complete},{"status",tracker.binding.status},{"appid",tracker.binding.appid},{"gameIdExactString",tracker.gameId},{"log",tracker.log},{"nativePrimary",tracker.primary}};
                 e.tracker=tracker.complete&&tracker.binding.status=="tracked"&&tracker.binding.appid==appid&&tracker.gameId==gameId?TrackerStatus::Exact:
                     tracker.complete&&tracker.binding.status=="removed"?TrackerStatus::Absent:TrackerStatus::Unknown;
                 e.primary=flag(tracker.primary,"nativePrimaryVerified")?(flag(tracker.primary,"originalAllowed")?PrimaryStatus::Exact:PrimaryStatus::Different):PrimaryStatus::Unknown;
+                // The primary verdict is consumed above; the snapshot owns both diagnostic trees.
+                detail["tracker"]={{"complete",tracker.complete},{"status",tracker.binding.status},{"appid",tracker.binding.appid},
+                    {"gameIdExactString",tracker.gameId},{"log",std::move(tracker.log)},{"nativePrimary",std::move(tracker.primary)}};
                 e.validator=validate(game,validation);detail["ymccPidValidation"]=validation;
                 if(!ymcc::sleepsteam::unsignedDecimal(validation.value("rulesEpoch",std::string()),currentRecordRulesEpoch))currentRecordRulesEpoch=0;
                 if(g_powerLifecycle.load()==PowerLifecycle::Ready){
@@ -683,15 +794,10 @@ static void run(const std::shared_ptr<Control>& c) {
                     currentReadMetadata=SleepSteamRecovery::currentRecordReadMetadata(currentRecordRead,false);
                     currentRecordPre={}; // consume once, including failed POSTs
                     uiStartedTick=GetTickCount64();uiStartedFileTime=sgNowFileTime();uiIdentitySequence=++identitySequence;
-                    const auto read=SleepSteamRecovery::liveRequest(client,{{"operation","sleep.inspect"},{"appids",json::array({appid})},{"runningLinkRead",true},{"nativeFocusFeedbackRead",true},{"nativeAppLifetimeFeedbackRead",true},{"overlayProviderCacheTarget",{{"pid",game.pid},{"gameid64",gameId}}}},{},&privateRecordIdentity);
+                    auto reply=SleepSteamRecovery::liveRequest(client,{{"operation","sleep.inspect"},{"appids",json::array({appid})},{"runningLinkRead",true},{"nativeFocusFeedbackRead",true},{"nativeAppLifetimeFeedbackRead",true},{"overlayProviderCacheTarget",{{"pid",game.pid},{"gameid64",gameId}}}},{},&privateRecordIdentity);
                     uiFinishedTick=GetTickCount64();uiFinishedFileTime=sgNowFileTime();
-                    detail["steamUI"]=read;detail["overviewSource"]="steam-ui-native-overview-store";
-                    // Sanitize only this diagnostic on the log copy; the original
-                    // read and every running/recovery admission stay unchanged.
-                    if(detail["steamUI"].is_object()){
-                        detail["steamUI"].erase("overlayPopupCacheDiagnostic");
-                        detail["steamUI"].erase("overlayProviderCacheDiagnostic");
-                    }
+                    const auto& read=reply;
+                    detail["overviewSource"]="steam-ui-native-overview-store";
                     try{
                         detail["overlayPopupCacheDiagnostic"]=ymcc::steamoverlaycache::summarize(read,appid,game.pid);
                     }catch(...){} // Diagnostic failure cannot reject the existing read.
@@ -715,12 +821,19 @@ static void run(const std::shared_ptr<Control>& c) {
                             else if(status==11)e.ui=UiStatus::NotRunning;
                         }
                     }
+                    // Raw consumers above are finished. Transfer the same sanitized
+                    // reply to the snapshot without copying its diagnostic subtrees.
+                    if(reply.is_object()){
+                        reply.erase("overlayPopupCacheDiagnostic");
+                        reply.erase("overlayProviderCacheDiagnostic");
+                    }
+                    detail["steamUI"]=std::move(reply);
                 }else detail["steamUI"]={{"ok",false},{"mutated",false},{"reason","power-transition-read-deferred"}};
                 // The original pinned handles and enabled epoch bracket every UI read.
                 finishReadIdentity();
             }
             if(e.game==IdentityStatus::Same&&e.steam==IdentityStatus::Same&&e.account==AccountStatus::Same&&
-                e.tracker==TrackerStatus::Exact&&e.primary==PrimaryStatus::Exact&&e.validator==ValidatorStatus::Accepted&&e.enabled&&e.configEpoch==state.snapshot().configEpoch){
+                e.tracker==TrackerStatus::Exact&&e.primary==PrimaryStatus::Exact&&e.validator==ValidatorStatus::Accepted&&e.enabled&&e.configEpoch==state.configEpoch()){
                 // These synchronous consumers only read the sanitized reply.
                 // Borrow it for this scope instead of deep-copying it per call.
                 const auto ui=detail.find("steamUI");
@@ -734,7 +847,7 @@ static void run(const std::shared_ptr<Control>& c) {
                         detail["nativeRecordDiagnostic"]=SleepSteamRecovery::prefetchNativeRecordIdentity(client,game,appid,privateRecordIdentity,nativeRecordReadGeneration,e.configEpoch,gameId,steamUi);
                 }else{
                     auto post=SleepSteamRecovery::currentRecordProof(client,game,appid,privateRecordIdentity,steamUi,
-                        nativeRecordReadGeneration,e.configEpoch,currentRecordRulesEpoch,state.snapshot().serial,uiIdentitySequence,session,gameId,
+                        nativeRecordReadGeneration,e.configEpoch,currentRecordRulesEpoch,state.serial(),uiIdentitySequence,session,gameId,
                         uiStartedTick,uiFinishedTick,uiStartedFileTime,uiFinishedFileTime);
                     json diagnostic;
                     if(SleepSteamRecovery::commitCurrentRecordAfterExistingUi(currentRecordRead,post,steamUi,currentProbeActive,diagnostic))
@@ -765,7 +878,7 @@ static void run(const std::shared_ptr<Control>& c) {
                         }
                         if((baseline.identityPostflightInvoked&&!baseline.postflightIdentityAccepted)||
                             e.game!=IdentityStatus::Same||e.steam!=IdentityStatus::Same||e.account!=AccountStatus::Same||
-                            !e.enabled||e.configEpoch!=state.snapshot().configEpoch||!SleepSteamRecovery::currentRecordOwner(currentRecordPre)){
+                            !e.enabled||e.configEpoch!=state.configEpoch()||!SleepSteamRecovery::currentRecordOwner(currentRecordPre)){
                             currentRecordPre={};detail.erase("nativeRecordDiagnostic");
                             if(currentReadMetadata.is_object()){currentReadMetadata["nativeDiagnosticCommitAccepted"]=false;currentReadMetadata["discarded"]=true;}
                         }
@@ -802,15 +915,15 @@ static void run(const std::shared_ptr<Control>& c) {
             // Includes the optional additional identity POST, when one was made.
             const bool originalIdentityBracketMatched=
                 e.game==IdentityStatus::Same&&e.steam==IdentityStatus::Same&&e.account==AccountStatus::Same&&
-                e.enabled&&e.configEpoch==state.snapshot().configEpoch;
+                e.enabled&&e.configEpoch==state.configEpoch();
             if(originalRecoveryIdentityReady(e,privateRecordIdentity,client.account,appid,gameId,
-                    state.snapshot().configEpoch,currentRecordRulesEpoch,UiStatus::RunningAndListed,nativeGroupRole)){
+                    state.configEpoch(),currentRecordRulesEpoch,UiStatus::RunningAndListed,nativeGroupRole)){
                 steamOriginalRecoveryIdentityReady(game.pid,game.created,client.pid,client.created,gameId,appid,
                     e.configEpoch,currentRecordRulesEpoch);
                 detail["originalRecoveryQualificationReadyHintOffered"]=true;
             }
             if(originalRecoveryIdentityReady(e,privateRecordIdentity,client.account,appid,gameId,
-                    state.snapshot().configEpoch,currentRecordRulesEpoch,UiStatus::NotRunning,nativeGroupRole)){
+                    state.configEpoch(),currentRecordRulesEpoch,UiStatus::NotRunning,nativeGroupRole)){
                 steamOriginalRecoveryRunningLost(game.pid,game.created,client.pid,client.created,gameId,appid,
                     e.configEpoch,currentRecordRulesEpoch);
                 detail["originalRecoveryRunningLossHintOffered"]=true;
@@ -849,7 +962,7 @@ static void run(const std::shared_ptr<Control>& c) {
         const DWORD pokeIndex=count;waits[count++]=c->pokeEvent;
         if(directory.handle()&&!waitPolicy.directoryPending()){dirIndex=count;waits[count++]=directory.handle();}
         if(!state.active()&&!revokedOriginals.empty()){gameIndex=count;waits[count++]=revokedOriginals.front().handle.value;}
-        const auto nowWait=GetTickCount64();const auto due=state.active()?state.snapshot().dueTick:pending?idleDue:ULLONG_MAX;
+        const auto nowWait=GetTickCount64();const auto due=state.active()?state.dueTick():pending?idleDue:ULLONG_MAX;
         const DWORD timeout=waitpolicy::timeout(nowWait,waitPolicy.nextDue(due),state.active()||pending||waitPolicy.scheduled());
         const auto waited=WaitForMultipleObjects(count,waits,FALSE,timeout);
         if(waited==WAIT_OBJECT_0||waited==WAIT_FAILED)break;
@@ -894,13 +1007,19 @@ static void run(const std::shared_ptr<Control>& c) {
     closeDirectory();
     if(c->stop.load())publish(c,{{"phase","stopped"},{"reason","observer-stopped"},{"linked",false},{"active",false}},true);
 }
-static json get() {
+static json get(bool publicationDiagnostics=false) {
     std::shared_ptr<Control> c;{std::lock_guard<std::mutex> lock(lifecycleMx);c=control;}
-    if(!c){auto result=base();result.update({{"phase","not-started"},{"linked",false},{"active",false}});return result;}
+    if(!c){auto result=base();result.update({{"phase","not-started"},{"linked",false},{"active",false}});
+        if(publicationDiagnostics)try{result.emplace("logPublicationDispositionV1","no-observation");}catch(...){}return result;}
     std::lock_guard<std::mutex> lock(c->snapshotMx);auto result=c->snapshot;try{result["startupLaunchCapture"]=startupCaptureValue(c->startupCaptureDiagnostic);}catch(...){}if(result.contains("history"))result["history"]=c->history;const bool contactConnected=flag(result,"contactConnected");const bool transportConnected=flag(result,"transportConnected");result.update(base());result["contactConnected"]=contactConnected;result["transportConnected"]=transportConnected;if(!result.contains("active"))result["active"]=false;const auto now=GetTickCount64();
     const auto observed=number(result,"observedAtTick");const auto due=number(result,"dueTick");
     const bool observedKnown=result.contains("observedAtTick")&&result["observedAtTick"].is_number_unsigned();
     result["snapshotAtTick"]=now;result["fresh"]=observedKnown&&now>=observed&&(!due||due>ULLONG_MAX-5000||now<=due+5000);
+    if(publicationDiagnostics)try{result.emplace("logPublicationDispositionV1",c->logPublicationDisposition);}catch(...){}
+    if(result.contains("logPublicationV1"))try{
+        result.emplace("publishedCoreV1",json{{"phase",result.at("phase")},
+            {"reason",result.at("reason")},{"linked",result.at("linked")}});
+    }catch(...){}
     if(!flag(result,"fresh")){result["contactConnected"]=false;result["transportConnected"]=false;if(flag(result,"linked")){result["linked"]=false;result["phase"]="stale";result["reason"]="current-link-read-not-fresh";}}
     if(!g_sleepRecoveryAutoEnabled.load()){result["phase"]="off";result["reason"]="user-disabled";result["linked"]=false;result["contactConnected"]=false;result["transportConnected"]=false;result["active"]=false;}
     else if(result.contains("configEpoch")&&result["configEpoch"].is_string()&&result["configEpoch"].get<std::string>()!=std::to_string(g_sleepRecoveryAutoConfigEpoch.load())){result["phase"]="cancelled";result["reason"]="config-epoch-changed";result["linked"]=false;result["contactConnected"]=false;result["transportConnected"]=false;result["active"]=false;}
@@ -957,7 +1076,7 @@ static void steamGameLinkShutdown(){
 static json steamGameLinkGet(){return SteamGameLink::get();}
 static std::wstring steamGameLinkExportSnapshot(){
     const auto file=yemancc_data_dir()+L"\\steam-game-link-current.json";
-    try{std::ofstream out(fspath::path(file),std::ios::binary|std::ios::trunc);out<<steamGameLinkGet().dump(2)<<'\n';out.close();if(out)return file;}catch(...){}
+    try{std::ofstream out(fspath::path(file),std::ios::binary|std::ios::trunc);out<<SteamGameLink::get(true).dump(2)<<'\n';out.close();if(out)return file;}catch(...){}
     return {};
 }
 

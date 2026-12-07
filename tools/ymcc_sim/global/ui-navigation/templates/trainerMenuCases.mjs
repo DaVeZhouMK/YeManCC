@@ -15,11 +15,21 @@ export async function trainerMenuCases({height,open,command,press,actionCase,sta
   function contained(g){assert.ok(g.menu.top>=23 && g.menu.bottom<=g.safeBottom+1,JSON.stringify(g));assert.ok(g.menu.left>=7 && g.menu.right<=g.viewport[0]-7,JSON.stringify(g));assert.ok(g.close.top>=g.menu.top && g.close.bottom<=g.menu.bottom-1,JSON.stringify(g));assert.ok(g.heading.top>=g.menu.top && g.heading.bottom<=g.menu.bottom,JSON.stringify(g));assert.ok(g.outerScroll<=1,JSON.stringify(g));}
   {
     if(scope!=='trainer'){
-    const f=await open('/settings',height,{trainerMenu:'lossless-xbox'});
+    const f=await open('/settings',height,{trainerMenu:'lossless-xbox',nativeWidth:'1'});
+    // The XML transaction now requires the complete admitted power stamp.
+    await f.evaluate(()=>{
+      const ready={phase:'ready',known:true,generation:3,suspendSerial:2,observedNotificationSequence:10,
+        publicationRevision:10,notificationPending:false,hardwareWritesAllowed:true,inputReady:true};
+      window.__uiPowerFixture.state=ready;
+      window.__emitNativeEvent('power.lifecycleChanged',ready);
+    });
+    await f.waitForFunction(()=>window.__uiPowerState().powerGeneration===3&&window.__uiPowerState().powerReady);
     await command(f,'edit-game');await f.locator('[data-gp-game-quick-menu]').waitFor();
     const button=f.locator('[data-gp-game-control="lossless-scaling"]');
     await f.waitForFunction(()=>!document.querySelector('[data-gp-game-control="lossless-scaling"]')?.disabled);
     await actionCase('Lossless one-click toggle preserves parameters and unbinds only the current EXE; lamp is process-only',height,async()=>{
+      const pathReads=await f.evaluate(()=>({ipc:window.__losslessMemory.pathReads,shell:window.__losslessMemory.legacyPathQueries}));
+      assert.deepEqual(pathReads,{ipc:1,shell:0},'Read-only panel refresh uses the cached environment IPC path without PowerShell');
       assert.equal(await button.getAttribute('role'),null);assert.equal(await button.getAttribute('aria-checked'),null);
       assert.match(await button.innerText(),/一键插帧-小黄鸭/);assert.match(await button.innerText(),/LosslessScaling未运行/);
       assert.equal(await f.locator('[data-gp-game-control="lossless-remove"]').count(),0,'Remove belongs to the enabled-state popup only');
@@ -34,7 +44,10 @@ export async function trainerMenuCases({height,open,command,press,actionCase,sta
       await state(f,'top-game-menu/lossless-button',height,'[data-gp-game-quick-menu]');
       await f.locator('.app-root').screenshot({path:path.join(task,'evidence','lossless-before-'+height+'.png')});
       await press(f,button);
-      await f.waitForFunction(()=>!document.querySelector('[data-gp-game-control="lossless-scaling"]')?.disabled&&document.querySelector('.quick-lossless')?.innerText.includes('LosslessScaling已运行'));
+      await f.waitForFunction(()=>!document.querySelector('[data-gp-game-control="lossless-scaling"]')?.disabled&&document.querySelector('.quick-lossless')?.innerText.includes('LosslessScaling已运行')).catch(async error=>{
+        const status=await f.locator('.game-recognition-message').allTextContents();
+        throw new Error('Lossless launch or control did not settle: '+status.join(' | '),{cause:error});
+      });
       const snapshot=()=>f.evaluate(()=>({xml:window.__losslessMemory.read(),running:window.__losslessMemory.running,launches:window.__losslessMemory.launches,closes:window.__losslessMemory.closes,writes:[...window.__losslessMemory.writes],focus:[...window.__losslessMemory.focus]}));
       const afterOn=await snapshot();assert.match(afterOn.xml,/Cyberpunk2077/);assert.equal(afterOn.launches,1);assert.equal(afterOn.focus.length,0);
       assert.match(await button.innerText(),/一键插帧-小黄鸭/);assert.equal(await f.locator('[data-lossless-menu]').count(),0,'Enabling is a single click with no popup');

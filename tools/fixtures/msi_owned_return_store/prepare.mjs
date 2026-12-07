@@ -74,7 +74,22 @@ const post=`
         if(deny)c.require(afterIo.value("moves",0u)-beforeIo.value("moves",0u)==6&&afterIo.value("replaces",0u)-beforeIo.value("replaces",0u)==1,"real sharing denial exercises the original six moves and replacement fallback");
         storeEvidence={{"parameter",deny?"sharing-denial":"success"},{"beforeRecord",msiRecovery::encodeRecord(expected)},{"afterRecord",afterBytes},{"beforeIo",beforeIo},{"afterIo",afterIo},{"durableDischarges",g_count.durableDischarges},{"syntheticCanonicalCache",true},{"logicalOnAccepted",false},{"physicalReaderAccepted",false}};
 `;
-const closing=selectedCase.lastIndexOf('}');selectedCase=selectedCase.slice(0,closing)+post+selectedCase.slice(closing);
+const resumeAfterDenial=`
+        if(deny){
+            sample(702,14000);maintain(14000);
+            c.settled();
+            std::string settledBytes;
+            c.require(msiStoreFixture::readOwned(msiCrashRecoveryPath(),settledBytes,error),"read the retried file settlement");
+            auto settledRecord=expected;
+            settledRecord.modeReturnPending=false;settledRecord.modeAttemptOwner.clear();
+            c.require(settledBytes==msiRecovery::encodeRecord(settledRecord),"retry clears only the original mode debt");
+            sample(703,15000);maintain(15000);
+            c.require(g_count.durableDischarges==1,"later maintenance cannot repeat a completed settlement");
+            c.require(g_count.opens==0&&g_count.writes==0,"file settlement retry does not send a controller command");
+            storeEvidence["settledAfterLeaseRelease"]=settledBytes;
+        }
+`;
+const closing=selectedCase.lastIndexOf('}');selectedCase=selectedCase.slice(0,closing)+post+resumeAfterDenial+selectedCase.slice(closing);
 const [ordinaryEntry,...extraEntries]=[...cpp.matchAll(/^int main\(\) \{/gm)];
 assert(ordinaryEntry&&extraEntries.length===0,'EXACT_ORIGINAL_DEFAULT_ENTRY_REQUIRED');
 const alternate=/^int main\(int argc,char\*\* argv\) \{\r?\n#else\r?\nint main\(\) \{\r?\n#endif(?=\r?$)/m.exec(cpp);

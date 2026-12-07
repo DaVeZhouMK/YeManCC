@@ -17,6 +17,38 @@
 #pragma comment(lib,"bcrypt.lib")
 namespace ymcc::logexport {
 using EvidenceJson=nlohmann::json;
+
+// An export-only byte observation, not a substitute for the Host's own gate read.
+inline const char* observeFanHostLoggingFlag(const wchar_t* path) noexcept {
+    const HANDLE file=CreateFileW(path,GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,
+        nullptr,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT,nullptr);
+    if(file==INVALID_HANDLE_VALUE){
+        const auto error=GetLastError();
+        return error==ERROR_FILE_NOT_FOUND||error==ERROR_PATH_NOT_FOUND?"missing":"unreadable";
+    }
+    struct CloseFlag { HANDLE file; ~CloseFlag(){CloseHandle(file);} } closer{file};
+    FILE_ATTRIBUTE_TAG_INFO attributes{};
+    if(GetFileType(file)!=FILE_TYPE_DISK||
+       !GetFileInformationByHandleEx(file,FileAttributeTagInfo,&attributes,sizeof(attributes)))return "unreadable";
+    if(attributes.FileAttributes&(FILE_ATTRIBUTE_REPARSE_POINT|FILE_ATTRIBUTE_DIRECTORY))return "unsupported-file";
+    std::array<char,65> bytes{};
+    DWORD size=0;
+    if(!ReadFile(file,bytes.data(),static_cast<DWORD>(bytes.size()),&size,nullptr))return "unreadable";
+    if(size==bytes.size())return "over-limit";
+    auto value=std::string_view(bytes.data(),size);
+    if(value.starts_with("\xEF\xBB\xBF"))value.remove_prefix(3);
+    constexpr std::string_view spaces=" \t\r\n\f\v";
+    const auto first=value.find_first_not_of(spaces);
+    if(first==value.npos)return "empty";
+    value=value.substr(first,value.find_last_not_of(spaces)-first+1);
+    if(value=="1")return "legacy-one";
+    constexpr std::string_view enabled="enabled";
+    if(value.size()==enabled.size()&&std::equal(value.begin(),value.end(),enabled.begin(),[](char raw,char expected){
+        return (raw>='A'&&raw<='Z'?raw+('a'-'A'):raw)==expected;
+    }))return "enabled-token";
+    return "unrecognized";
+}
+
 struct ArchiveChildFailure {
     const char* completion=nullptr;
     bool unicodeZip=false,ran=false,captureFinalizationEntered=false;
@@ -312,10 +344,12 @@ inline void addPriorSnapshotCopyFailure(EvidenceJson& receipt,const EvidenceJson
             if(baseSize==15){
                 const char* boundary=entry=="monitor-detail.log"?"monitorWriterBoundary":
                     entry=="virtual-gamepad.log"?"virtualGamepadWriterBoundary":
+                    entry=="virtual-gamepad-samples.log"?"virtualGamepadSamplesWriterBoundary":
                     entry=="focus-trace.log"?"focusTraceWriterBoundary":
                     entry=="input-capture.jsonl"?"inputCaptureWriterBoundary":
                     entry=="tdp.log"?"tdpWriterBoundary":entry=="tdp-detail.log"?"tdpDetailWriterBoundary":
-                    entry=="native-detail.log"?"nativeDetailWriterBoundary":nullptr;
+                    entry=="native-detail.log"?"nativeDetailWriterBoundary":
+                    entry=="native-lifecycle.log"?"nativeLifecycleWriterBoundary":nullptr;
                 if(!boundary)return;
                 const auto& state=copy.at(boundary);
                 if(state!="source-open-failed"&&state!="source-size-failed"&&
@@ -477,6 +511,9 @@ inline EvidenceJson bufferedLogEvidence(const char* file,const ymcc::logging::Bu
         {"pendingRows",value.pendingRows},{"streamOpen",value.streamOpen},{"streamGood",value.streamGood},
         {"tailSeparatorEvidence",{{"schemaVersion",1},{"accepted",value.tailSeparators},
             {"last",std::move(last)}}},
+        {"rotationObservationsV1",{{"attempts",value.rotation.attempts},
+            {"reopenedBelowLimit",value.rotation.reopenedBelowLimit},
+            {"reopenedAtOrAboveLimit",value.rotation.reopenedAtOrAboveLimit}}},
         {"first",failure(value.first)},{"last",failure(value.last)}};
 }
 inline EvidenceJson rendererExportCounter(const EvidenceJson& args,const char* key) {
@@ -617,7 +654,7 @@ inline bool jsonLinesEvidenceName(std::string name) {
     name=canonicalLogEvidenceName(std::move(name));
     for(const auto* exact:{"input-capture.jsonl","native-lifecycle.log","model-adaptation.log","virtual-adaptation.log","virtual-adaptation-session.jsonl","model-adaptation-session.jsonl","model-adaptation-signals-session.jsonl","native-detail.log","monitor-detail.log","tdp.log","tdp-detail.log",
         "frontend-errors.log","frontend-trace.log","frontend-trace-detail.log","webview-failures.log","fan-api.log",
-        "fan-lifecycle.log","gyro-motion.log","gyro-motion-samples.log","virtual-gamepad.log","focus-trace.log","hardware-coordinator.log",
+        "fan-lifecycle.log","gyro-motion.log","gyro-motion-samples.log","virtual-gamepad.log","virtual-gamepad-samples.log","focus-trace.log","hardware-coordinator.log",
         "input-host-fatal.log","input-host-rejects.log","input-host-cost.log","input-host-signal.log","input-host-report-chain.log","input-host-xbox-sdk.log","physical-source-reader.log",
         "recovery-service.log","steam-original-recovery.jsonl","fan-host-fault.log","yeman-fan-host-runtime.log","sleep-facts.log",
         "battery-charge-client.log","battery-charge-host.log","msi-controller-visibility.log"})if(name==exact)return true;

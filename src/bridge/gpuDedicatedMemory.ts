@@ -1,4 +1,19 @@
 import { invoke } from './ipc';
+import { getSharedPowerLifecycle, sharedPowerOperationKey, sharedPowerWriteScope } from './powerLifecycleState';
+
+export function captureDedicatedMemoryWrite() {
+  const power = getSharedPowerLifecycle();
+  const powerScope = sharedPowerWriteScope(power), key = sharedPowerOperationKey(power);
+  const powerPublicationRevision = power?.publicationRevision;
+  if (!powerScope || !key || power?.known !== true || power.scopeReadbackPending ||
+      typeof powerPublicationRevision !== 'number' || !Number.isSafeInteger(powerPublicationRevision) || powerPublicationRevision < 0) return null;
+  return { wire: { powerScope, powerPublicationRevision }, current: () => {
+    const live = getSharedPowerLifecycle();
+    return live?.known === true && !live.scopeReadbackPending && live.publicationRevision === powerPublicationRevision &&
+      sharedPowerOperationKey(live) === key;
+  } };
+}
+type DedicatedMemoryWrite = NonNullable<ReturnType<typeof captureDedicatedMemoryWrite>>;
 export type DedicatedMemoryProvider = 'intel-gmm' | 'rog-apu' | 'rog-vram';
 export type DedicatedMemoryVerification = 'none' | 'pending_restart' | 'verified' | 'default_read' | 'unconfirmed' | 'driver_changed' | 'not_effective';
 export interface DedicatedMemoryOption { id: string; raw: number; capacityMiB: number | null; removeOverride: boolean }
@@ -8,6 +23,7 @@ export interface DedicatedMemorySnapshot {
   pnpId: string; luid: string; capacityRead: true; dedicatedBytes: number; selected: string;
   options: DedicatedMemoryOption[]; fence: string; verification: DedicatedMemoryVerification;
   pendingOption?: string;
+  writeDiagnostics?: { configurationReadback?: boolean };
 }
 const object = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
 const uint32 = (v: unknown): v is number => typeof v === 'number' && Number.isInteger(v) && v >= 0 && v <= 0xffffffff;
@@ -57,5 +73,6 @@ export function dedicatedMemoryStatus(state: DedicatedMemorySnapshot): string {
 }
 export const gpuDedicatedMemory = {
   read: () => invoke<unknown>('gpu.dedicatedMemory.get', {}, { timeoutMs: 10000 }),
-  save: (fence: string, option: string) => invoke<unknown>('gpu.dedicatedMemory.set', { fence, option, confirmed: true }, { timeoutMs: 15000 }),
+  save: (fence: string, option: string, permit: DedicatedMemoryWrite) =>
+    permit.current() ? invoke<unknown>('gpu.dedicatedMemory.set', { fence, option, confirmed: true, ...permit.wire }, { timeoutMs: 15000 }) : Promise.resolve(null),
 };

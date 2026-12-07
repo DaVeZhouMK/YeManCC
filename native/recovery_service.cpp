@@ -549,6 +549,11 @@ unsigned long long processStartKeyOf(HANDLE process) {
     return value.QuadPart;
 }
 
+std::string targetIdentityLogFields(DWORD pid, unsigned long long startKey) {
+    return "\"targetPid\":" + std::to_string(pid) + ",\"targetProcessCreation100ns\":" +
+        (startKey ? "\"" + std::to_string(startKey) + "\"" : "null");
+}
+
 std::string boundedText(const char* text, size_t cap) {
     size_t length = 0;
     while (length < cap && text[length]) ++length;
@@ -829,16 +834,28 @@ bool waitForOwnerReleaseAndLaunch(RecoveryOps& ops, const SnapshotObservation& o
             }
         }
         const OwnerProbe probe = ops.ownerProbe();
+        const auto logOwnerTimeout=[&] {
+            writeLog(log, "recovery-restart-owner-timeout",
+                "\"waitMs\":" + std::to_string(kOwnerReleaseWaitMs) + "," + ownerProbeFields(probe) +
+                "," + observationFields(obs));
+        };
         if (!probe.fanHostProcessFound && !probe.port8765Found) {
             writeLog(log, "recovery-fan-owner-state", ownerProbeFields(probe) + "," + observationFields(obs));
-            if(!ops.restartPower) return ops.spawnTarget();
-            bool attempted=false,spawned=false;
+            if(!ops.restartPower) {
+                if(!waitExpired()) return ops.spawnTarget();
+                logOwnerTimeout();
+                return false;
+            }
+            bool attempted=false,spawned=false,expired=false;
             const auto power=ops.restartPower([&](std::uint64_t serial){
                 // A complete sleep/wake during the scan can already admit the
                 // new scope. Its owner still needs a new release observation.
                 if(serial!=probePowerSequence)return;
+                // Recheck inside the fence: both the scan and lock acquisition can outlast the budget.
+                if((expired=waitExpired()))return;
                 attempted=true;spawned=ops.spawnTarget();
             });
+            if(expired){logOwnerTimeout();return false;}
             if(attempted) return spawned;
             if(!waitForPower(power==RecoveryRestartPower::Admitted?RecoveryRestartPower::Deferred:power)) return false;
             continue;
@@ -854,9 +871,7 @@ bool waitForOwnerReleaseAndLaunch(RecoveryOps& ops, const SnapshotObservation& o
             episode.lastOwnerLogTick = now;
         }
         if (waitExpired()) {
-            writeLog(log, "recovery-restart-owner-timeout",
-                "\"waitMs\":" + std::to_string(kOwnerReleaseWaitMs) + "," + ownerProbeFields(probe) +
-                "," + observationFields(obs));
+            logOwnerTimeout();
             return false;
         }
         ops.sleep(kOwnerReleasePollMs);
@@ -1199,6 +1214,12 @@ int runRecoveryModelSelfTest() {
     report << "recovery-selftest (GP-XBOX-2 offline gates; same-source decision core; no install/hardware/sleep)\n";
     report << layoutText() << "\n";
 
+    check("target-log-identity-exact", targetIdentityLogFields(42, 134410271088961195ULL) ==
+          R"("targetPid":42,"targetProcessCreation100ns":"134410271088961195")",
+          "PID and decimal FILETIME stay distinct from the service writer");
+    check("target-log-identity-unknown", targetIdentityLogFields(42, 0) ==
+          "\"targetPid\":42,\"targetProcessCreation100ns\":null", "failed birth query stays unknown");
+
     // 门 1（§7-1）：UI 全失败 + PREPARE_TARGET 进行中 + 心跳新鲜 ⇒ 0 杀 0 启 + deferred。
     {
         SimWorld world;
@@ -1530,9 +1551,10 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int) {
         : OpenEventW(SYNCHRONIZE, FALSE, options.exitEventName.c_str());
 
     const std::wstring log = logPath();
+    const auto targetLogIdentity = targetIdentityLogFields(options.pid, processStartKeyOf(process));
     writeLog(log, "service-started", "\"intervalMs\":3000,\"confirmationSamples\":3,\"confirmationWindowMs\":1000,\"rule\":\"hwnd-or-webview\",\"exitIntentHandle\":\"" +
         std::string(exitEventRetained ? "retained" : "unavailable") +
-        "\",\"deathGate\":\"lifecycle-snapshot\"");
+        "\",\"deathGate\":\"lifecycle-snapshot\"," + targetLogIdentity);
     // R-A（§32 A1）：注册系统电源通知（回调模式，无需消息泵）。**实参修正（2026-09-20）**：
     // Recipient 传的是 DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS 结构体指针（原实现传函数地址，属
     // API 契约违背）。注册失败不致命，退回旧行为（无电源感知），记日志供诊断；失败时显式
@@ -1568,7 +1590,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int) {
     };
     ops.sleep = [](DWORD ms) { Sleep(ms); };
     for (;;) {
-        if (!processAlive(process)) { writeLog(log, "target-exited"); break; }
+        if (!processAlive(process)) { writeLog(log, "target-exited", targetLogIdentity); break; }
         // First inquiry is a cheap single sample. Only an all-fail result
         // escalates to the 1-second / 3-sample confirmation inquiry.
         if (!firstProbe(options, pongEvent, serial++)) {

@@ -27,7 +27,18 @@ export async function invoke(command:string,args:any={},options?:{signal?:AbortS
  }
  if(!command.startsWith('cpu.undervolt.'))return null;
  if(command.endsWith('.state')){
-  stats.reads++;if(stats.failTrialRead){stats.failTrialRead=false;throw Error('trial state temporarily unavailable');}
+  stats.reads++;if(stats.failTrialRead){
+   stats.failTrialRead=false;
+   if(params.has('holdFirstTrialRead')&&stats.reads===1)await new Promise<void>(resolve=>{releaseFirstTrialRead=resolve;});
+   throw Error('trial state temporarily unavailable');
+  }
+  if(params.has('invalidRecoveryTrialRead')&&stats.reads===2)return {ok:false};
+  if(params.has('holdFailedTrialRetry')&&stats.reads===3){
+   await new Promise<void>(resolve=>{releaseRecoveryTrialRead=resolve;});
+   throw Error('held trial retry failed');
+  }
+  if(params.has('failRecoveryTrialReads')&&stats.reads>1&&stats.reads<=1+Number(params.get('failRecoveryTrialReads')))
+   throw Error('trial recovery temporarily unavailable');
   const snapshot={...state};
   if(params.has('holdPresentationRead')&&stats.reads===2)
    await new Promise<void>(resolve=>{releasePresentationRead=resolve;});
@@ -42,14 +53,14 @@ export async function invoke(command:string,args:any={},options?:{signal?:AbortS
   if(command.endsWith('.cancel')&&(args.token!==state.token||!state.pending))return {ok:false,error:'trial_superseded'};
   if(command.endsWith('.begin')&&JSON.stringify(args.powerScope)!==JSON.stringify([power.generation,power.suspendSerial,power.observedNotificationSequence]))
    throw Error('trial begin did not carry the current power scope');
-  if(timer)clearInterval(timer);state.token++;state.pending=false;state.stage=command.endsWith('.cancel')?'cancelled':'applying';
+  if(timer)clearInterval(timer);state.token++;state.pending=false;state.remaining=0;state.candidate=null;state.stage=command.endsWith('.cancel')?'cancelled':'applying';
   const snapshot={...state};
   if(command.endsWith('.begin')&&++beginnings===1&&params.has('holdFirstBegin'))await new Promise<void>(resolve=>{releaseFirstBegin=resolve;});
   return snapshot;
  }
  if(command.endsWith('.arm')){
   if(args.token!==state.token)return {ok:false,error:'stale'};
-  state.pending=true;state.remaining=30;state.stage='pending';const candidate=structuredClone(args.preference);
+  state.pending=true;state.remaining=30;state.stage='pending';const candidate=state.candidate=structuredClone(args.preference);
   timer=setInterval(()=>{state.remaining--;if(state.remaining<=0){clearInterval(timer);state.pending=false;state.stage='saved';state.saved=candidate;stats.saves++;}emit();},1000);emit();return {...state};
  }
  throw Error('Unexpected IPC '+command);
@@ -61,6 +72,8 @@ export async function probeUndervolt(){
   await new Promise<void>(resolve=>{releaseFirstProbe=resolve;});
   return {...capability,available:false,reason:'probe_failed'};
  }
+ if(stats.probe===2&&params.has('failFirstWakeProbe'))return {...capability,available:false,reason:'probe_failed'};
+ if(stats.probe>=2&&params.has('failEveryWakeProbe'))throw Error('fixture wake probe unavailable');
  return capability;
 }
 export async function setUndervolt(value:number){stats.hardware.push(value);if(stats.failNext){stats.failNext=false;return {ok:false,accepted:false,applicationState:'unknown',applied:null,msg:'fixture failure'};}return {ok:true,accepted:true,applicationState:'unknown',applied:null,msg:'',receipt:{accepted:true,vendor:'amd',unit:'co_step',requested:{value,scope:'amd_all_core',planes:[]}}};}
@@ -73,6 +86,7 @@ function settleSleepWithoutTrialNotice(blocked?:boolean|Event){
  for(const fn of listeners.get('power.lifecycleChanged')??[])fn({...power});
 }
 (window as any).__uvPorts={stats,state,settleSleepWithoutTrialNotice,releaseFirstTrialRead:()=>releaseFirstTrialRead?.(),
+ reconcilePower:()=>{for(const fn of listeners.get('window.shown')??[])fn({});},
  releaseInitialPowerRead:()=>releaseInitialPowerRead?.(),
  publishReady:()=>{power={...power,phase:'ready',hardwareWritesAllowed:true,publicationRevision:power.publicationRevision+1};
   for(const fn of listeners.get('power.lifecycleChanged')??[])fn({...power});},

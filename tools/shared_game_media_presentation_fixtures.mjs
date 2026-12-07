@@ -47,6 +47,11 @@ const work={
   'hidden-burst': [make(1000,[[4,40]],[[1,0],[1,20],[1,0],[1,20]]),'high'],
   // Signed offsets reorder the middle samples, but displayed spacing is 40.
   'signed-reorder': [make(1000,[[4,40]],[[1,0],[1,40],[1,-40],[1,0]],1),'low'],
+  // Legacy v0 signed wrap: a complete permutation of the regular presentation grid.
+  'legacy-v0-signed-reorder': [make(30000,[[5,1001]],[[1,0],[1,3003],[1,0],[1,-2002],[1,-1001]]),'low:5005'],
+  'legacy-v0-signed-fast': [make(60000,[[5,1001]],[[1,0],[1,3003],[1,0],[1,-2002],[1,-1001]]),'high:5005'],
+  // Interpreting the high offset as signed duplicates a slot: preserve v0 unsigned semantics.
+  'v0-unsigned-wide-offset': [make(1000,[[4,40]],[[3,0],[1,-40]]),'low:4294967416'],
   'short-decode-only': [make(1000,[[1,20],[1,60],[1,20],[1,60]],[[1,0],[1,20],[1,0],[1,20]]),'low'],
   'offset-short': [make(1000,[[4,40]],[[3,0]]),'unknown'],
   'offset-long': [make(1000,[[4,40]],[[5,0]]),'unknown'],

@@ -18,7 +18,16 @@ export function bindPsExitArmEvidence(out, arm){
  const {checks,assertionTrace,failures,cases}=native.value;
  assert(Number.isSafeInteger(checks)&&checks>0&&assertionTrace.length===checks,'PS_EXIT_ASSERTION_TRACE_INCOMPLETE');
  assert(assertionTrace.every(row=>typeof row.passed==='boolean'),'PS_EXIT_ASSERTION_VERDICT_INVALID');
- assert.deepEqual(assertionTrace.filter(row=>!row.passed).map(row=>row.assertion),failures.map(row=>row.assertion),'PS_EXIT_ASSERTION_TRACE_FAILURE_MISMATCH');
+ assert(assertionTrace.every((row,i)=>row.checkIndex===i+1),'PS_EXIT_ASSERTION_INDEX_MISMATCH');
+ const caseName=cases?.[0]?.name;
+ assert(cases?.length===1&&typeof caseName==='string'&&caseName.length>0&&caseName!=='bootstrap'&&
+  assertionTrace.some(row=>row.case===caseName)&&assertionTrace.every(row=>row.case===caseName||row.case==='bootstrap'),
+  'PS_EXIT_ASSERTION_OWNER_MISMATCH');
+ const failureKey=row=>[row.case,row.assertion];
+ assert.deepEqual(assertionTrace.filter(row=>!row.passed).map(failureKey),failures.map(failureKey),'PS_EXIT_ASSERTION_TRACE_FAILURE_MISMATCH');
+ const negative=arm.mode==='full-pipe-core-negative';
+ assert(native.value.status===(negative?'FAIL':'PASS')&&(failures.length>0)===negative,'PS_EXIT_ARM_VERDICT_MISMATCH');
+ assert(failures.every(row=>row.case===caseName),'PS_EXIT_FAILURE_OWNER_MISMATCH');
  const managed=read('full-pipe-child-1.json');
  const {nativeObservedProcessExit,nativeObservedExitCode,nativeObserverCloseSucceeded,nativeObserverCloseError,...child}=cases[0].managedReceipt;
  assert(nativeObservedProcessExit===true&&nativeObservedExitCode===0&&nativeObserverCloseSucceeded===true&&nativeObserverCloseError===0,'PS_EXIT_NATIVE_CHILD_NOT_RETURNED');
@@ -41,7 +50,10 @@ export function projectPsExitReceipt({text,extract,replace,sha,paired=false}){
  if(receiptCapture.split(currentReceipt?guardedQuery:query+') {').length!==2)throw Error('PS_EXIT_RECEIPT_ADMISSION_SOURCE_DRIFT');
  function transform(name,edit){
   const original=extract(text,name).code,after=edit(original);
-  text=replace(text,original,after,name+' explicit PS exit port');
+  // The extractor returns the verbatim body, including mixed line endings.
+  const at=text.indexOf(original);
+  if(!original||at<0||at!==text.lastIndexOf(original))throw Error('PS_EXIT_EXTRACTED_BODY_NOT_UNIQUE:'+name);
+  text=text.slice(0,at)+after+text.slice(at+original.length);
   receipts.push({symbol:name,beforeSha256:sha(original),afterSha256:sha(after)});
  }
  function port(body,from,to='(void)0;'){return replace(body,from,to,'PS exit external leaf '+from);}
@@ -64,7 +76,7 @@ export function projectPsExitReceipt({text,extract,replace,sha,paired=false}){
  transform('exitCleanupThreadProc',body=>{
   for(const leaf of ['g_optiCatalogStartup.stop();','g_autoCloseWait.requestStop();','recoverySnapSetFanHandoffPending(true);',
    'fanLeaseKeepaliveShutdown();','recoverySnapSetFanHandoffPending(false);','steamMenuGameShutdown();',
-   'physicalFeedbackExitCleanup(true);','oemVendorStackRestore("app-exit");','msiNativeForegroundExitCleanup();',
+   'physicalFeedbackExitCleanup(true);','oemVendorStackRestore("app-exit");','nativeDesktopMouseReleaseForExit();','msiNativeForegroundExitCleanup();',
    'externalControllerPriorityShutdown();','physicalFeedbackExitCleanup(false);','g_steamCommandCoordinator.stop();',
    'g_steamSettingsObserver.finishFactReadsForExit();'])body=port(body,leaf);
   body=port(body,'const auto fanExitHandoff = fanHostCleanupForAppExit();','(void)0;');

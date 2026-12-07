@@ -3,6 +3,7 @@
 #include <string>
 #include <vector>
 #include <stdexcept>
+#include <functional>
 #include "json.hpp"
 #include "sleep_power_state.h"
 using json=nlohmann::json;
@@ -11,6 +12,7 @@ struct {YmccFamily family=YmccFamily::Unknown;std::string deviceClass;} g_machin
 static HWND g_hwnd=nullptr;static bool realTimer=false,timerOn=false,writeOk=true,compatible=true;static ULONGLONG fakeNow=0;static int writes=0,checks=0;static json disk;
 static ymcc::sleeppower::SharedPowerV1 publicPower;
 static bool losePowerOnSettingsLock=false;
+static bool losePowerBeforeReplace=false,losePowerAfterReplace=false;
 static int __cdecl readSharedSystemPower(ymcc::sleeppower::SharedPowerV1* out,std::uint32_t){*out=publicPower;return 1;}
 static bool captureSharedPowerLifecycle(ymcc::sleeppower::SharedPowerV1& out){return ymcc::sleeppower::capturePower(readSharedSystemPower,out);}
 static bool sharedPowerLifecycleCurrent(const ymcc::sleeppower::SharedPowerV1& power){return ymcc::sleeppower::powerCurrent(readSharedSystemPower,power);}
@@ -18,7 +20,13 @@ struct SettingsFileGuard{SettingsFileGuard(){if(losePowerOnSettingsLock)++public
 static std::string ymSettingsReadRaw(const std::wstring&){return disk.dump();}
 static json ymSettingsReadUnlocked(){return disk;}static json ymSettingsRead(){return disk;}
 static bool ymSettingsHasCompatibleWriteBase(const std::string&,const json&){return compatible;}
-static bool ymSettingsWriteDocumentUnlocked(const std::string& next,void*,const json*){if(!writeOk)return false;disk=json::parse(next);++writes;return true;}
+static bool cpuUvCommitTrialDocument(const std::string& next,const json&,const std::function<bool()>& current){
+ if(losePowerBeforeReplace)++publicPower.suspendSerial;
+ if(!writeOk||!current())return false;
+ disk=json::parse(next);++writes;
+ if(losePowerAfterReplace)++publicPower.suspendSerial;
+ return true;
+}
 static void ipc_emit(const std::string&,const json&){}
 static ULONGLONG testNow(){return realTimer?::GetTickCount64():fakeNow;}
 static UINT_PTR testSetTimer(HWND h,UINT_PTR id,UINT ms,TIMERPROC proc){timerOn=true;return realTimer?::SetTimer(h,id,ms,proc):id;}
@@ -33,7 +41,7 @@ static BOOL testKillTimer(HWND h,UINT_PTR id){timerOn=false;return realTimer?::K
 static void check(const char* name,bool pass){++checks;std::cout<<name<<"="<<(pass?"PASS":"FAIL")<<std::endl;if(!pass)throw std::runtime_error(name);}
 static json pref(int value=-5,bool enabled=true){return {{"schema",1},{"enabled",enabled},{"value",value},{"vendor","amd"},{"unit","co_step"},{"identity",{{"vendor","amd"},{"family","fixture"}}}};}
 static json request(const json& p,unsigned long long token){return {{"token",token},{"preference",p},{"receipt",{{"accepted",true},{"vendor","amd"},{"unit","co_step"},{"requested",{{"value",p["enabled"].get<bool>()?p["value"].get<int>():0}}}}}};}
-static void reset(){cpuUvTrialStop("reset");g_cpuUvTrial=CpuUvTrialState{};fakeNow=0;writes=0;writeOk=true;compatible=true;losePowerOnSettingsLock=false;publicPower={};publicPower.generation=1;publicPower.flags=ymcc::sleeppower::kKnown|ymcc::sleeppower::kHardwareAllowed;g_machineIdentity.family=YmccFamily::Unknown;disk={{"schemaVersion",1},{"cpu",{{"otherSetting",44}}},{"input",{{"unchanged",true}}}};}
+static void reset(){cpuUvTrialStop("reset");g_cpuUvTrial=CpuUvTrialState{};fakeNow=0;writes=0;writeOk=true;compatible=true;losePowerOnSettingsLock=false;losePowerBeforeReplace=false;losePowerAfterReplace=false;publicPower={};publicPower.generation=1;publicPower.flags=ymcc::sleeppower::kKnown|ymcc::sleeppower::kHardwareAllowed;g_machineIdentity.family=YmccFamily::Unknown;disk={{"schemaVersion",1},{"cpu",{{"otherSetting",44}}},{"input",{{"unchanged",true}}}};}
 static json beginArgs(){return {{"powerScope",{publicPower.generation,publicPower.suspendSerial,publicPower.observedNotificationSequence}}};}
 static json submitBegin(const json& args){return cpuUvTrialBegin(args);}
 static json cpuUvTrialBegin(){return submitBegin(beginArgs());}
@@ -72,6 +80,8 @@ int main(int argc,char** argv){try{
  check("wake-read-before-projection-retires-old-trial",oldTrial["pending"]==true&&caughtUp["pending"]==false&&caughtUp["stage"]=="suspended"&&caughtUp["token"].get<unsigned long long>()>oldTrial["token"].get<unsigned long long>()&&!timerOn&&writes==0);
  fakeNow=30000;cpuUvTrialTick();check("late-timer-and-projection-cannot-reopen-retired-trial",!cpuUvTrialPowerChanged()&&cpuUvTrialSnapshot()==caughtUp&&writes==0);
  reset();arm(pref());losePowerOnSettingsLock=true;fakeNow=30000;cpuUvTrialTick();check("power-change-while-waiting-for-settings-lock-blocks-save",writes==0&&!timerOn&&g_cpuUvTrial.stage=="suspended");
+ reset();arm(pref());losePowerBeforeReplace=true;fakeNow=30000;cpuUvTrialTick();check("power-change-at-replacement-blocks-save",writes==0&&!timerOn&&g_cpuUvTrial.stage=="suspended"&&cpuUvDiskPreference(disk).is_null());
+ reset();arm(pref());losePowerAfterReplace=true;fakeNow=30000;cpuUvTrialTick();check("power-change-after-replacement-keeps-durable-value-without-trial-success",writes==1&&!timerOn&&g_cpuUvTrial.stage=="suspended"&&g_cpuUvTrial.saved==pref()&&cpuUvDiskPreference(disk)==pref());
  reset();arm(pref());fakeNow=20000;arm(pref(-8));fakeNow=30000;cpuUvTrialTick();check("edit-restarts-full-30s",writes==0);fakeNow=50000;cpuUvTrialTick();check("latest-only-saved",disk["cpu"]["undervolt"]["value"]==-8&&writes==1);
  reset();arm(pref());disk["cpu"]["undervolt"]=pref(-2);fakeNow=30000;cpuUvTrialTick();check("concurrent-voltage-edit-not-overwritten",writes==0&&g_cpuUvTrial.error=="voltage_settings_changed");
  reset();arm(pref());writeOk=false;fakeNow=30000;cpuUvTrialTick();check("save-failure-no-retry-loop",writes==0&&!timerOn&&g_cpuUvTrial.stage=="failed");

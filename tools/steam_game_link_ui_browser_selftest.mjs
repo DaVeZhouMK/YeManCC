@@ -13,8 +13,8 @@ const out = path.resolve(process.argv[2] || 'G:/YeManCC-Work/Deliverables/Steam-
 fs.mkdirSync(out, { recursive: true });
 
 const mocks = {
-  '@/bridge/sleepRecovery': `export const getAutomaticSleepRecovery=async()=>({ok:true,enabled:true,phase:'idle',generation:0,healthVerified:false});export const setAutomaticSleepRecovery=async(enabled)=>{window.__fixture.recoveryWrites++;return {ok:true,enabled,phase:'idle',generation:0,healthVerified:false}};`,
-  '@/bridge/ipc': `export function on(event,fn){const listener=e=>fn(e.detail);window.addEventListener('ipc:'+event,listener);return()=>window.removeEventListener('ipc:'+event,listener)};export async function invoke(cmd){if(cmd!=='power.lifecycle')throw Error('unexpected '+cmd);return structuredClone(window.__fixture.power??{known:true,phase:'ready',generation:1,suspendSerial:1,observedNotificationSequence:1,publicationRevision:1,notificationPending:false,hardwareWritesAllowed:true})}`,
+  '@/bridge/sleepRecovery': `export const getAutomaticSleepRecovery=async()=>({ok:true,enabled:true,phase:'idle',generation:0,healthVerified:false});export const getPendingAutomaticSleepRecoverySave=()=>undefined;export const setAutomaticSleepRecovery=async(enabled)=>{window.__fixture.recoveryWrites++;return {ok:true,enabled,phase:'idle',generation:0,healthVerified:false}};`,
+  '@/bridge/ipc': `export function on(event,fn){const listener=e=>fn(e.detail);window.addEventListener('ipc:'+event,listener);return()=>window.removeEventListener('ipc:'+event,listener)};export async function invoke(cmd){if(cmd!=='power.lifecycle')throw Error('unexpected '+cmd);const f=window.__fixture;f.powerReads=(f.powerReads??0)+1;return structuredClone(f.power??{known:true,phase:'ready',generation:1,suspendSerial:1,observedNotificationSequence:1,publicationRevision:1,notificationPending:false,hardwareWritesAllowed:true})}`,
   '@/bridge/yeman': `
     export const STEAM_ADDONS=[];
     export const steamAddonExists=async()=>false;
@@ -31,7 +31,7 @@ const mocks = {
   '@/bridge/deckySidebar': `export const deckySidebar={get:async()=>({enabled:true,revision:1,phase:'ready'}),subscribe:()=>()=>{},setEnabled:async()=>({enabled:true,revision:2,phase:'ready'}),environment:async()=>({})};export const deckySidebarDescription=()=>'';export const deckySidebarSetupFailure=()=>''`,
   '@/bridge/steamAppearance': `export const steamAppearance={start:async()=>({backendReady:true})}`,
   '@/bridge/steamUi': `export const steamUi={read:async()=>({known:true,running:true,mode:'bigpicture',pid:111,birth:'222',reason:''}),subscribe:()=>()=>{},switchMode:async()=>{window.__fixture.modeSwitches++;return {ok:true}}}`,
-  '@/bridge/steamGameLink': `export async function getSteamGameLink(signal){const f=window.__fixture;f.linkReads++;const value=structuredClone(f.link);if(f.holdNext){f.holdNext=false;await new Promise((resolve,reject)=>{f.releaseOld=resolve;signal?.addEventListener('abort',()=>{f.retired=true;reject(Error('read retired'))},{once:true})})}return value}`,
+  '@/bridge/steamGameLink': `export async function getSteamGameLink(signal){const f=window.__fixture;f.linkReads++;if(f.failLinks>0){f.failLinks--;throw Error('contact unavailable')}const value=structuredClone(f.link);if(f.holdNext){f.holdNext=false;await new Promise((resolve,reject)=>{f.releaseOld=resolve;f.failHeld=()=>reject(Error('contact unavailable'));signal?.addEventListener('abort',()=>{f.retired=true;reject(Error('read retired'))},{once:true})})}return value}`,
   '@/bridge/customSteamLibrary': `export const readCustomSteamLibrarySummary=async()=>({waiting:0,joined:0,needs:0,excluded:0});export const launchCustomSteamLibrary=async()=>({ok:true})`,
   '@/components/SteamAppearanceCard.vue': `export default {template:'<div data-fixture="appearance"></div>'}`,
   '@/components/InlineIcon.vue': `export default {props:['name'],template:'<span aria-hidden="true"></span>'}`,
@@ -149,6 +149,50 @@ try {
     return text.includes('已连通') && text.includes('已联合确认');
   });
   cases.push('a later read updates both independent contact fields without changing Steam mode');
+  const beforeRecovery = await page.evaluate(() => {
+    const f = window.__fixture;
+    const before = f.linkReads;
+    f.failLinks = 2;
+    f.publish('ready', 6);
+    return before;
+  });
+  await page.waitForFunction(before => window.__fixture.linkReads === before + 2, beforeRecovery);
+  await page.getByText('Steam 联系状态读取失败，请重新检查。').waitFor();
+  await page.evaluate(() => window.dispatchEvent(new CustomEvent('ipc:power.resumed', {detail:{generation:6}})));
+  await page.waitForFunction(before => window.__fixture.linkReads === before + 3, beforeRecovery, {timeout:3000});
+  await page.getByText('已联合确认', {exact:true}).waitFor();
+  await page.evaluate(() => {
+    window.dispatchEvent(new CustomEvent('ipc:power.resuming', {detail:{generation:6}}));
+    window.dispatchEvent(new CustomEvent('ipc:power.resumed', {detail:{generation:6}}));
+  });
+  assert.equal(await page.evaluate(() => window.__fixture.linkReads), beforeRecovery + 3);
+  cases.push('a later same-scope public confirmation resumes contact after both reads fail');
+  for (const outcome of ['retry', 'success', 'suspend']) {
+    const edge = {retry:7, success:8, suspend:9}[outcome];
+    const before = await page.evaluate(edge => {
+      const f = window.__fixture;
+      const before = f.linkReads;
+      f.failLinks = 1;
+      f.holdNext = true;
+      f.failHeld = null;
+      f.publish('ready', edge);
+      return before;
+    }, edge);
+    await page.waitForFunction(before => window.__fixture.linkReads === before + 2 && window.__fixture.failHeld, before);
+    const powerReads = await page.evaluate(edge => {
+      const before = window.__fixture.powerReads;
+      window.dispatchEvent(new CustomEvent('ipc:power.resumed', {detail:{generation:edge}}));
+      return before;
+    }, edge);
+    await page.waitForFunction(before => window.__fixture.powerReads > before, powerReads);
+    assert.equal(await page.evaluate(() => window.__fixture.linkReads), before + 2, 'no parallel contact read');
+    if (outcome === 'suspend') await page.evaluate(edge => window.__fixture.publish('suspended', edge + 1), edge);
+    await page.evaluate(outcome => outcome === 'success' ? window.__fixture.releaseOld() : window.__fixture.failHeld(), outcome);
+    await page.getByRole('button',{name:'检查状态',exact:true}).waitFor();
+    if (outcome === 'retry') await page.waitForFunction(before => window.__fixture.linkReads === before + 3, before, {timeout:3000});
+    assert.equal(await page.evaluate(() => window.__fixture.linkReads), before + (outcome === 'retry' ? 3 : 2));
+    cases.push(`a public confirmation held during a contact read: ${outcome}`);
+  }
   assert.equal(await page.evaluate(() => window.__fixture.launches + window.__fixture.modeSwitches), 0);
   assert.ok(await page.evaluate(() => window.__fixture.linkReads >= 3));
   assert.equal(await page.evaluate(() => window.__fixture.recoveryWrites),0);

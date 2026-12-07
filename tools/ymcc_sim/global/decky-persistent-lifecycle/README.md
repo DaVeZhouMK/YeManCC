@@ -12,6 +12,22 @@
 本次仅订正文档索引，不改变原测试 ID、断言、负例、预算、默认选择或产品代码。持续项目仍是 `Docs/Research/Sleep/SteamNonSteamRecovery-20261011/STEAM-SLEEP-EXECUTION-BASELINE.md` 及同名 JSON；完整配套包和真实 S3/S0、离线/换号、额外次数实际派发与可见界面仍按各自原件验收。
 <!-- /DECKY-CURRENT-RECOVERY-SCOPE-20261112 -->
 
+### OFF 与退出单项
+
+2026-12-02 当前来源定向复测：`native.exit-and-ready-batch` 实跑 4/4，外层 22.361 秒，含一次原生编译 14.062 秒、原生执行 1.596 秒、桥接消费者 0.618 秒。147 项源码与 1,458 项工具绑定前后相同，外层 Job 自然归零。原件为核心 `Evidence/DeckyParentMigration-20261023/exit-ready-current-KQ0fy9/n/result.json`；其余时间为准备、守卫及证据处理，不与子阶段重复累计。结果不覆盖完整父组或真实睡眠，输入身份不变时不为刷新时间重复跑。
+
+同时复测退出和当前代恢复时，使用 `--native-case native.exit-and-ready-batch`：共用一次原生编译，保留 OFF、迟到回调、原生 Ready 和桥接 Ready 四条原用例。单独复测仍使用原入口。编译上限 60 秒，原生与桥接执行各 45 秒，组合外层 165 秒；不加入最小集或发布门。2026-12-01 组合实跑 4/4 通过，外层 25.085 秒；此前分别运行两个定向入口合计 46.870 秒。原件见核心 `Evidence/DeckyParentMigration-20261023/exit-ready-batch-1796132794877/n/result.json`。不替代完整父组或实机验收。
+
+当 OFF 与迟到回调都需要复测时，使用同一入口的 `--native-case native.exit-off-and-late-callback-pair`。它共用一次编译，只执行下面两个原场景，按原 ID 分别记录结果；原编译上限 60 秒、原生执行上限 45 秒不变。不替代任一独立入口或完整父组。2026-12-01 实跑 2/2 通过，编译与执行合计 15.633 秒，对比分开运行的 34.108 秒。原件见核心 `Evidence/DeckyParentMigration-20261023/exit-pair-20261201-200241034/result.json`。
+
+沿用 `current-parent-native.mjs` 的有界定向入口：传入 `--native-case native.explicit-off-and-fatal-off-veto-late-wakes`，并指定 `--evidence-dir`（核心 `Evidence/DeckyParentMigration-20261023` 下的新目录）及 `--workspace-dir`（对应 `Workspace/DeckyParentMigration-20261023` 下的已有空目录）。编译上限 60 秒，原生执行上限 45 秒，外层可按本轮 130 秒安排。只运行原 OFF 用例，不调用消费者或父组，不加入 minimum、普通导出或发布门。
+
+该用例同时检查用户 OFF 与故障 OFF，要求迟到请求不能新增启动，且自有进程、句柄及待处理 I/O 在退出前归零。2026-12-01 定向运行耗时 23.733 秒，两个分支各拒绝 80 次迟到请求、额外启动均为 0，自有资源和外层 Job 均归零。原始回执见核心 `Evidence/DeckyParentMigration-20261023/directed-off-20261201/n/result.json`。这是软件模拟，不替代可见 UI 恢复、真实睡眠或实机验收。
+
+同一入口改传 `--native-case native.late-actual-recovery-callback-after-exit`，只运行退出后在途回调场景。2026-12-01 定向运行耗时 27.819 秒：8 次迟到回调交付，40 次迟到请求被拒绝，额外启动 0，自有句柄、待处理 I/O 和 Job 进程归零。见核心 `Evidence/DeckyParentMigration-20261023/directed-late-exit-20261201/n/result.json`。本项不替代 OFF 分支或完整生命周期验收。
+
+同一入口可用 `--native-case native.crash-budget-cannot-renew-on-recovery-or-unknown` 只核崩溃预算。2026-12-01 外层 36.412 秒，编译 14.345 秒，原生 16.167 秒；恢复/未知状态未续预算，明确重启授权与会话切换复位仍通过。证据在核心 `Evidence/DeckyParentMigration-20261023/directed-crash-budget-20261201/n/result.json`。不触发消费者、完整父组与发布门。
+
 <!-- DECKY-HEALTH-REVERSE-20261031 -->
 
 ## 2026-10-31 Decky 反推复测：监视成本、漏检与重连接续

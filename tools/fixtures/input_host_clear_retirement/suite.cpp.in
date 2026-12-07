@@ -65,10 +65,11 @@ struct PsDebt {
  bool confirmRetirement(const std::string&,ULONGLONG){++ports.confirmations;if(!ports.confirm)return false;owed=false;return true;}
  void clear(){owed=false;}
 };static PsDebt g_psEndpointOwnership;
-static struct {bool virtualTargetEnabled=false;} g_realStickTest;
+static struct {bool enabled=true,virtualTargetEnabled=false;} g_realStickTest;
 static struct {void revoke(){++ports.revoke;}} g_inputHostGameMotorInbox;
 static std::atomic<unsigned> g_inputHostGameMotorBindingGeneration{0};
-static bool msiClawKnownBoardAuthority(){return ports.msi;}
+static bool evaluateMsiRearm=false;
+static bool msiClawKnownBoardAuthority(){return ports.msi || (evaluateMsiRearm&&ports.explicitOn);}
 static bool inputHostTargetReturnHistorySettledLocked(){return ports.historySettled;}
 static void inputHostSwitchVerificationForgetAcceptedLocked(){++ports.forget;}
 static void gamepadSerialRevokeGameFeedback(){}
@@ -107,9 +108,21 @@ static bool inputHostTargetReturnBeforeRuntimeRestoreLocked(const std::string&,s
 static bool inputHostTargetReturnAfterRuntimeQuarantineLocked(const std::string&,std::uint64_t,const InputHostRuntimeReturnPower&){return ports.commit;}
 static bool inputHostQueueLifecycleWork(const char*){++ports.queued;return true;}
 static bool cleared(){return g_inputHostRunId.empty()&&g_inputHostEpoch==0&&!g_inputHostHello&&!g_inputHostPrepared&&!g_inputHostPrepareMayHaveReachedHost&&!g_inputHostTransportFault;}
+#include "msi_explicit_rearm_ticket.h"
+static ymcc::msi::rearm::Ticket g_msiExplicitRearmTicket;
+static std::atomic<bool> g_inputHostFaultHoldsStart{false},g_inputReady{true},g_inputHostPowerAdmissionRevoked{false};
+enum class PowerLifecycle { Ready };
+static std::atomic<PowerLifecycle> g_powerLifecycle{PowerLifecycle::Ready};
+static bool inputHostExitFenceRaised(){return false;}
+static std::string inputHostConfiguredPersona(){return "steamdeck";}
+#define msiExplicitRearmRestoredLocked productionMsiExplicitRearmRestoredLocked
+@@MSI_REARM@@
+#undef msiExplicitRearmRestoredLocked
 static bool msiExplicitRearmRestoredLocked(){
- ++ports.rearmCalls;const bool ready=cleared();if(!ready)++ports.rearmBeforeClear;
- if(ports.explicitOn&&ready){g_inputHostStartBlocked=false;++ports.rearmAdmitted;return true;}return false;
+ ++ports.rearmCalls;if(!cleared())++ports.rearmBeforeClear;
+ evaluateMsiRearm=true;const bool admitted=productionMsiExplicitRearmRestoredLocked();evaluateMsiRearm=false;
+ if(admitted)++ports.rearmAdmitted;
+ return admitted;
 }
 static bool inputHostSwitchExecutionReturnedLocked(ULONGLONG epoch,const std::string& run){ports.retiredEpoch=epoch;ports.retiredRun=run;++ports.rearmCalls;if(!cleared())++ports.rearmBeforeClear;return false;}
 static bool inputHostSwitchExecutionPreserveMsiIntentLocked(std::uint64_t,ULONGLONG,const std::string&,bool){++ports.rearmCalls;if(!cleared())++ports.rearmBeforeClear;return false;}
@@ -137,7 +150,7 @@ static json pipeState(){auto* owner=tr::existingProcessRuntime();if(!owner)retur
  {"failedCloseDebt",s.failedCloseDebt},{"stopped",s.stopped}};}
 static void clearCall(){std::lock_guard<InputHostMutex> lock(g_inputHostMx);inputHostClearLocked();}
 static void seed(){
- require(memoryApi::live.empty(),"prior case kernel handles remain");memoryApi::clear();ports=Ports{};
+ require(memoryApi::live.empty(),"prior case kernel handles remain");memoryApi::clear();ports=Ports{};g_msiExplicitRearmTicket.restore({});g_powerGeneration=0;
  require(g_inputHostPrimaryThread==nullptr,"previous primary-thread owner not returned");
  g_inputHostProcess=nullptr;g_inputHostServerPipe=nullptr;g_inputHostUnadoptedPipe=nullptr;
  g_inputHostHello=true;g_inputHostPrepared=true;g_inputHostPrepareMayHaveReachedHost=true;
@@ -304,9 +317,20 @@ static void psCommit(tr::Runtime& owner){seed();adopt(owner,L"clear-ps");g_psEnd
  cases.push_back({{"case","PS-commit-and-confirm-separate-from-pipe-close"}});
 }
 static void explicitIntent(tr::Runtime& owner){seed();adopt(owner,L"clear-rearm");ports.explicitOn=true;g_realStickTest.virtualTargetEnabled=true;
+ g_powerGeneration=9;g_msiExplicitRearmTicket.setting(true,"steamdeck",9);
+ require(g_msiExplicitRearmTicket.started(1),"private initial session owns original ON");
+ g_msiExplicitRearmTicket.setting(false,"disabled",9);
+ g_msiExplicitRearmTicket.released(true,true,true,true,true,9);
+ g_msiExplicitRearmTicket.setting(true,"steamdeck",9);
  memoryApi::failRoles=memoryApi::Original;clearCall();retained("explicit ON does not waive pipe return debt");
  noEarlyRestore("explicit ON cannot overtake unfinished pipe");memoryApi::failRoles=0;
+ check(g_msiExplicitRearmTicket.snapshot().consumedSequence==0,"unfinished pipe cannot consume the newer ON ticket");
  inputHostReconcileQuarantineOnLifecycleThread();reconciled(true);
+ const auto ticket=g_msiExplicitRearmTicket.snapshot();
+ check(ticket.consumedSequence==ticket.sequence&&ticket.consumedSequence==3,"actual Clear permits consumption of the exact newer ON ticket");
+ inputHostReconcileQuarantineOnLifecycleThread();
+ check(ports.rearmAdmitted==1&&g_msiExplicitRearmTicket.snapshot().consumedSequence==ticket.consumedSequence,
+       "repeat quarantine reconciliation cannot consume the ON ticket again");
  check(!inputHostDisabledCleanupProvenLocked(),"ON intent remains distinct from Disabled completion");cleanPrivateOwner();
  cases.push_back({{"case","explicit-intent-rearm-only-after-actual-Clear"}});
 }

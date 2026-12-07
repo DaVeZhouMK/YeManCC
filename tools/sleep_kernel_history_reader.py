@@ -21,6 +21,9 @@ MAX_EVENTS = 64
 MAX_XML = 32 * 1024
 MAX_ALL_XML = 256 * 1024
 WIN_U64_SENTINEL = (1 << 64) - 1
+# Match the shared native diagnostic's duration rule for a closed session.
+LONG_SCREEN_OFF_MIN_US = 240_000_000
+SCREEN_OFF_MAX_REMAINDER_US = 5_000_000
 
 
 def unsigned(raw):
@@ -81,6 +84,12 @@ def decode_event(xml):
                 stage = 'not-entered'
         event.update(windowsSleepStage=stage, sleepEnteredField=entered, sleepDurationUs=sleep_us,
                      sessionInProgressOnExit=open_on_exit)
+        total_us = unsigned(unique.get('DurationInUs'))
+        screen_off_us = unsigned(unique.get('ScreenOffDurationInUs'))
+        if (stage == 'not-entered' and total_us is not None and screen_off_us is not None and
+                screen_off_us >= LONG_SCREEN_OFF_MIN_US and 0 <= total_us - screen_off_us <= SCREEN_OFF_MAX_REMAINDER_US):
+            event['longScreenOffWithoutSleep'] = {'sessionDurationUs': total_us,
+                                                  'screenOffDurationUs': screen_off_us}
     return event
 
 
@@ -126,6 +135,11 @@ def read_archive(path):
     # These are event observations. Missing rows, event limits or a long gap never imply a failed sleep.
     result['windowsExitStages'] = dict(Counter(row['windowsSleepStage'] for row in result['events']
                                                if row.get('eventId') == 507))
+    result['longScreenOffWithoutSleepExits'] = [
+        {'recordId': row['recordId'], 'timeUtc': row['timeUtc'], 'reason': row['reason'],
+         'xmlSha256': row['xmlSha256'], **row['longScreenOffWithoutSleep']}
+        for row in result['events'] if 'longScreenOffWithoutSleep' in row
+    ]
     result['invalidEvents'] = sum(row['status'] != 'decoded' for row in result['events'])
     status = 'no-raw-events' if not rows else 'event-decode-errors' if result['invalidEvents'] else 'decoded'
     return {**result, 'status': status}

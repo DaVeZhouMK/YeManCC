@@ -125,6 +125,12 @@ static Device inspect(HANDLE handle,const std::wstring& slotPath) {
     d.ready=d.maxData>=16 && d.maxData<=64;
     return d;
 }
+static constexpr ULONGLONG fseCacheMs=1000;
+static std::atomic<ULONGLONG> knownInactiveFseAt{0};
+static bool freshInactiveFse(ULONGLONG now) {
+    const auto sampled=knownInactiveFseAt.load(std::memory_order_acquire);
+    return sampled && now>=sampled && now-sampled<fseCacheMs;
+}
 static bool fseActive() {
     // Shared by the existing UI lane and the common BUS data reader.
     // This lock is independent of g_gamepadReadMx and never acquires it.
@@ -132,12 +138,19 @@ static bool fseActive() {
     std::lock_guard cacheLock(cacheMutex);
     static ULONGLONG last=0;static bool active=false;
     const auto now=GetTickCount64();
-    if(!last || now<last || now-last>=1000) {
+    if(!last || now<last || now-last>=fseCacheMs) {
+        knownInactiveFseAt.store(0,std::memory_order_release);
         const auto state=ymcc::bootmode::readPlatform();active=state.activeKnown && state.active;last=now;
+        if(state.activeKnown && !state.active)knownInactiveFseAt.store(now,std::memory_order_release);
     }
     return active;
 }
-static bool eligible() {return gameOverlayEnabled() && (g_gameOverlay.active() || fseActive());}
+static bool eligible() {
+    // A fresh negative platform observation can only deny this lane, not admit it.
+    // Keep the settings-first path whenever a new platform read could matter.
+    if(freshInactiveFse(GetTickCount64()) && !g_gameOverlay.active())return false;
+    return gameOverlayEnabled() && (g_gameOverlay.active() || fseActive());
+}
 static void invalidate() {lane.clear();devices.clear();boundDevice=nullptr;cacheEpoch={};epochStarted=0;registrationFloor=GetTickCount64();}
 } // namespace ymccBackgroundUi
 

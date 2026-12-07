@@ -29,6 +29,7 @@ export function startGameTrainerAutoPrepare(): () => void {
   let paused = true;
   let initialized = false;
   let powerEpoch = 0, preferenceAttempt = -1, preferenceReadPending = false;
+  let preferenceRetryConfirmed = false, preferenceRetryUsed = false;
   let game: DetectedGame | null = null;
   let gameEpoch = 0;
   let catalogEpoch = 0;
@@ -154,7 +155,11 @@ export function startGameTrainerAutoPrepare(): () => void {
   const initializePreferences = () => {
     if (stopped || paused || initialized) return;
     if (uiSettingsLoaded()) { initialized = true; return; }
-    if (preferenceReadPending || preferenceAttempt === powerEpoch) return;
+    if (preferenceReadPending) return;
+    if (preferenceAttempt === powerEpoch) {
+      if (!preferenceRetryConfirmed || preferenceRetryUsed) return;
+      preferenceRetryUsed = true;
+    }
     preferenceAttempt = powerEpoch;
     preferenceReadPending = true;
     void loadUiSettings().then(() => {
@@ -165,8 +170,8 @@ export function startGameTrainerAutoPrepare(): () => void {
       // Until the preferences are known, leave automatic work disarmed.
     }).finally(() => {
       preferenceReadPending = false;
-      if (initialized || preferenceAttempt === powerEpoch || stopped || paused) return;
-      // A confirmed Ready arrived while the old read was still settling.
+      if (initialized || stopped || paused) return;
+      // A confirmed Ready may have arrived while the read was still settling.
       initializePreferences();
       if (initialized) { schedule(); scheduleCatalog(); }
     });
@@ -175,6 +180,7 @@ export function startGameTrainerAutoPrepare(): () => void {
   const stopLifecycle = subscribeTrainerLifecycle(() => {
     paused = true;
     ++powerEpoch;
+    preferenceRetryConfirmed = preferenceRetryUsed = false;
     ++gameEpoch;
     ++catalogEpoch;
     if (timer !== null) clearTimeout(timer);
@@ -182,7 +188,12 @@ export function startGameTrainerAutoPrepare(): () => void {
     timer = catalogTimer = null;
     retireCatalogHint();
     retirePreparation();
-  }, () => { if (paused) { paused = false; initializePreferences(); schedule(); scheduleCatalog(); } });
+  }, () => { if (paused) { paused = false; initializePreferences(); schedule(); scheduleCatalog(); } }, () => {
+    if (stopped || paused || initialized || preferenceAttempt !== powerEpoch || preferenceRetryUsed) return;
+    preferenceRetryConfirmed = true;
+    initializePreferences();
+    if (initialized) { schedule(); scheduleCatalog(); }
+  });
   const stopGame = subscribePolicyGameStatus((next) => {
     const changed = !!game !== !!next || game && next && (game.pid !== next.pid || game.processCreated !== next.processCreated || game.identityGeneration !== next.identityGeneration || trainerTaskKey(detectedGameName(game), game.path) !== trainerTaskKey(detectedGameName(next), next.path));
     if (changed) { gameEpoch++; retirePreparation(); }

@@ -13,6 +13,13 @@ const server=createServer((req,res)=>{
  requests.push({kind,method:req.method,url:req.url,connection:connectionIds.get(req.socket)});
  if(req.method!=='POST'||req.url!=='/api/heartbeat'||!String(token).startsWith('fixture-token-')){res.writeHead(403);res.end('{}');return;}
  if(kind==='denied'){const body=JSON.stringify({ok:false,error:{code:'AUTH_UNAUTHORIZED'}});res.writeHead(401,{'Content-Length':Buffer.byteLength(body)});res.end(body);return;}
+ if(['partial-conflict','untyped-conflict','public-conflict','lease-conflict'].includes(kind)){
+  const code=kind==='lease-conflict'?'LEASE_INVALID':'FAN_PUBLIC_POWER_SUPERSEDED';
+  const body=JSON.stringify(kind==='untyped-conflict'?{ok:false}:{ok:false,error:{code}});
+  res.writeHead(409,{'Content-Length':Buffer.byteLength(body)+(kind==='partial-conflict'?40:0)});
+  if(kind==='partial-conflict'){res.write(body);setTimeout(()=>res.destroy(),40).unref();}else res.end(body);
+  return;
+ }
  if(kind==='undeclared-length'){res.writeHead(200);res.write(JSON.stringify(receipt));res.end();return;}
  if(kind==='wrong-lease'){res.end(JSON.stringify({ok:true,lease:{...receipt.lease,leaseId:'fixture-other-lease'}}));return;}
  if(kind==='malformed'){res.end(JSON.stringify({ok:'true',lease:receipt.lease}));return;}
@@ -42,6 +49,9 @@ try{
  await test('denied',r=>{assert(!r.ok);assert.equal(r.status,401);assert.equal(r.code,'AUTH_UNAUTHORIZED');assert.equal(r.authRejected,1);assert.equal(r.lease,'');});
  await test('large',r=>{assert(!r.ok);assert.equal(r.lease,'');assert.equal(r.displayObserved,0);});
  await test('partial',r=>{assert(!r.ok);assert.equal(r.lease,'');assert.equal(r.displayObserved,0);});
+ await test('partial-conflict',(r,n)=>{assert(!r.ok);assert.equal(r.status,0,'truncated 409 must not be forwarded as a lease refusal');assert.equal(r.code,'');assert.equal(r.displayObserved,0);assert.equal(n,1);});
+ await test('untyped-conflict',(r,n)=>{assert(!r.ok);assert.equal(r.status,0,'untyped 409 cannot distinguish revoked admission from a bad lease');assert.equal(r.code,'');assert.equal(n,1);});
+ for(const [kind,code] of [['public-conflict','FAN_PUBLIC_POWER_SUPERSEDED'],['lease-conflict','LEASE_INVALID']])await test(kind,(r,n)=>{assert(!r.ok);assert.equal(r.status,409);assert.equal(r.code,code);assert.equal(r.lease,'');assert.equal(n,1);});
  await test('undeclared-length',r=>{assert(!r.ok);assert.equal(r.lease,'');assert.equal(r.displayObserved,0);});
  await test('slow-body',r=>{assert(!r.ok);assert(r.elapsed>=1700&&r.elapsed<2700,'one absolute budget, never refreshed by packets');assert(r.retryOk,'same fixture process can perform the next current request after timeout');});
  for(const kind of ['cancel-headers','cancel-body','exit-body'])await test(kind,r=>{assert(!r.ok);assert(r.elapsed<500,'shutdown interrupts pending network work before the 1s exit join bound');assert.equal(r.lease,'');assert.equal(r.displayObserved,0);});

@@ -337,7 +337,19 @@ static void playbackRedownloadProbe(const fs::path& root,const fs::path& mp4,con
  const auto edit=[&](const Json& entry,const char* action,const char* slot){return store.edit({{"key",entry["key"]},{"bindingRevision",entry["bindingRevision"]},{"action",action},{"slot",slot},{"assetId",entry["assets"][slot]["id"]}});};
  const auto oldUrl=server.expose(store,original);
  check(httpGet(oldUrl).starts_with("HTTP/1.1 200"),"original video served before playback failure");
- auto invalid=edit(original,"playback-failed","dynamic");
+ const Json failure={{"key",original["key"]},{"bindingRevision",original["bindingRevision"]},
+                     {"action","playback-failed"},{"slot","dynamic"},{"assetId",video["id"]}};
+ const auto index=root/L"config"/L"game-media.json";
+ const auto before=read(index);
+ for(const unsigned retireAt:{1u,3u}){
+  unsigned checks=0;
+  bool rejected=false;
+  try{store.edit(failure,[&]{return ++checks<retireAt;});}
+  catch(const std::runtime_error& error){rejected=std::string_view(error.what())=="media-power-superseded";}
+  check(rejected&&checks==retireAt&&read(index)==before,"retired playback failure leaves the shared index intact");
+ }
+ check(httpGet(oldUrl).starts_with("HTTP/1.1 200"),"retired playback failure leaves the existing video available");
+ auto invalid=store.edit(failure,[]{return true;});
  const auto fallback=server.expose(store,invalid);
  check(!invalid.value("dynamicReady",true)&&invalid["asset"]==image&&httpGet(fallback).starts_with("HTTP/1.1 200"),"playback failure serves static fallback");
  check(httpGet(oldUrl).starts_with("HTTP/1.1 404"),"old video URL revoked on failure");

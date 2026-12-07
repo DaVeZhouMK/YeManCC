@@ -3,6 +3,7 @@
 #include <tlhelp32.h>
 #include <algorithm>
 #include <cwctype>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -74,7 +75,7 @@ struct WindowsOps {
         return owns(row,window)&&GetForegroundWindow()==window;
     }
 };
-template<class Ops>Result reuse(Ops& ops) {
+template<class Ops>Result reuse(Ops& ops,const std::function<bool()>& current={}) {
     const auto observed=ops.survey();
     if(!observed.known)return {State::unknown,false};
     if(!observed.seen)return {State::absent,false};
@@ -82,12 +83,16 @@ template<class Ops>Result reuse(Ops& ops) {
         if(!ops.alive(row))continue;
         const auto window=ops.windowFor(row);
         if(!window||!ops.owns(row,window))continue;
-        if(ops.iconic(window)&&!ops.restore(row,window))continue;
+        if(ops.iconic(window)){
+            if(current&&!current())return {State::unknown,false};
+            if(!ops.restore(row,window))continue;
+        }
         if(!ops.owns(row,window))continue;
+        if(current&&!current())return {State::unknown,false};
         return {State::running,ops.activate(row,window)};
     }
     // A different, unreadable, starting or exiting client never grants another launch.
     return {State::running,false};
 }
-inline Result reuse(){WindowsOps ops;return reuse(ops);}
+inline Result reuse(const std::function<bool()>& current){WindowsOps ops;return reuse(ops,current); }
 } // namespace ymcc::optiClientWindow

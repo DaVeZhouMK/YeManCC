@@ -5,7 +5,8 @@ import IntegratedPage from '@/components/IntegratedPage.vue';
 import { ref, computed, nextTick, onMounted, onUnmounted, onActivated, onDeactivated } from 'vue';
 import { OPTI_OFFLINE_GUIDE, optiAntiCheatWarning, optiMayOfferLaunch } from '@/bridge/optiImportPolicy';
 import { focusGamepadElement, getGamepadPopupPlacement } from '@/gamepad/focus';
-import { captureKeyFeedbackPower, createPopupKeyFeedback } from '@/bridge/keyFeedback';
+import { gamepadTargetInCurrentLayer, isControlAvailable, topGamepadModal } from '@/gamepad/controlScope';
+import { captureKeyFeedbackAction, captureKeyFeedbackActivationPower, captureKeyFeedbackGamepadPower, captureKeyFeedbackPopupActivation, captureKeyFeedbackPower, createPopupKeyFeedback, feedbackOnChange, sendKeyFeedback, type KeyFeedbackScope } from '@/bridge/keyFeedback';
 import {
   setLosslessScalingEnabled,
   oneClickOptiScaler,
@@ -40,8 +41,8 @@ import {
 } from '@/bridge/gameproc';
 import { tryAcquireQuickAction } from '@/bridge/quickActionLock';
 import { fs, shell, dialog, display, registry, type DisplayMode, type DisplayTopology } from '@/bridge/api';
-import { launchSteamAddon } from '@/bridge/yeman';
-import { readSettingsSection, saveSettingsSection, getSettingsRecoveryState } from '@/bridge/settingsRepository';
+import { captureTaskBatchPower, executePowerScoped, launchSteamAddon } from '@/bridge/yeman';
+import { readSettingsSection, saveQuickAppList, QuickAppListChanged, getSettingsRecoveryState } from '@/bridge/settingsRepository';
 import {
   folder,
   baseUrl,
@@ -49,6 +50,7 @@ import {
   index,
   playing,
   mode,
+  modeSaving,
   error as musicError,
   currentName,
   hasFolder,
@@ -67,8 +69,9 @@ import {
 import InlineIcon from '@/components/InlineIcon.vue';
 import { getOptiDialogPlacement } from '@/components/optiDialogLayout';
 import Dropdown from '@/components/Dropdown.vue';
+import Slider from '@/components/Slider.vue';
 import QuickAppIcon from '@/components/QuickAppIcon.vue';
-import { createDefaultQuickApps } from '@/bridge/quickAppDefaults';
+import { createDefaultQuickApps, quickAppPathKey } from '@/bridge/quickAppDefaults';
 import { quickAppIconKind, quickAppIconVariant } from '@/bridge/quickAppIcons';
 
 // 保留功能实现，仅从快捷应用内页移除入口；不渲染，鼠标/键盘/手柄均不可到达。
@@ -82,6 +85,8 @@ const statusMsg = ref('');
 type FsrDialogKind = 'confirm' | 'message';
 type FsrDialogTone = 'info' | 'error' | 'success';
 interface FsrDialogOptions {
+  feedbackOrigin?: KeyFeedbackScope | null;
+  accept?: (origin: KeyFeedbackScope | null, panel: HTMLElement) => Promise<boolean>;
   kind: FsrDialogKind;
   title: string;
   description: string;
@@ -164,7 +169,7 @@ const fsrDialogIcon = computed(() => {
 
 function focusFsrTrigger(trigger = fsrTriggerEl.value) {
   nextTick(() => {
-    if (!trigger || trigger.hasAttribute('disabled')) return;
+    if (!quickPageActive || !trigger || trigger.hasAttribute('disabled')) return;
     focusGamepadElement(trigger);
   });
 }
@@ -196,6 +201,26 @@ function resizeOptiDialogs(): void {
 const optiPickerFeedback = createPopupKeyFeedback();
 const fsrDialogFeedback = createPopupKeyFeedback();
 let quickPageActive = true;
+let quickPageEpoch = 0;
+const fsrDialogSaving = ref(false);
+const fsrDialogGeneration = ref(0);
+let fsrDialogAccept: FsrDialogOptions['accept'];
+
+function ownsFsrDialog(target?: EventTarget | null): boolean {
+  const panel = fsrPanelEl.value;
+  return !!(quickPageActive && fsrDialogOpen.value && panel?.isConnected && panel === topGamepadModal(document) &&
+    (target === undefined || (target instanceof HTMLElement && panel.contains(target) && isControlAvailable(target) &&
+      (target === panel || gamepadTargetInCurrentLayer(target, panel)))));
+}
+
+function retireFsrPanel() {
+  const panel = fsrPanelEl.value;
+  if (panel) {
+    panel.inert = true;
+    panel.removeAttribute('data-gp-modal');
+  }
+  return panel;
+}
 
 function showOptiBackendPicker(): Promise<OptiAction | null> {
   if (!quickPageActive) return Promise.resolve(null);
@@ -227,7 +252,13 @@ function closeOptiBackendPicker(value: OptiAction | null, userDismissed = true) 
 
 function openFsrDialog(options: FsrDialogOptions): Promise<boolean> {
   if (!quickPageActive) return Promise.resolve(false);
-  if (fsrDialogResolve) fsrDialogResolve(false);
+  if (fsrDialogResolve) {
+    fsrDialogFeedback.close(false);
+    retireFsrPanel();
+    fsrDialogResolve(false);
+  }
+  const generation = ++fsrDialogGeneration.value;
+  fsrDialogSaving.value = false;
   fsrDialogKind.value = options.kind;
   fsrDialogInteractiveHelp.value = options.interactiveHelp === true;
   if (options.kind !== 'confirm' && !fsrDialogInteractiveHelp.value) fsrDialogFeedback.close(false);
@@ -240,11 +271,12 @@ function openFsrDialog(options: FsrDialogOptions): Promise<boolean> {
   fsrDialogTriggerEl.value = options.trigger || fsrTriggerEl.value;
   positionFsrDialog();
   fsrDialogOpen.value = true;
-  const power = captureKeyFeedbackPower();
+  fsrDialogAccept = options.accept;
+  const power = options.feedbackOrigin === undefined ? captureKeyFeedbackPower() : options.feedbackOrigin;
   return new Promise<boolean>((resolve) => {
     fsrDialogResolve = resolve;
     void nextTick(() => {
-      if (!quickPageActive || fsrDialogResolve !== resolve) return;
+      if (fsrDialogResolve !== resolve || generation !== fsrDialogGeneration.value || !ownsFsrDialog()) return;
       positionFsrDialog();
       const target = fsrDialogKind.value === 'confirm'
         ? (fsrDialogConfirmFirst.value ? fsrConfirmEl.value : fsrCancelEl.value)
@@ -256,22 +288,52 @@ function openFsrDialog(options: FsrDialogOptions): Promise<boolean> {
   });
 }
 
-function closeFsrDialog(result: boolean, userDismissed = true) {
+function closeFsrDialog(result: boolean, userDismissed = true, origin?: KeyFeedbackScope | null) {
   if (!fsrDialogOpen.value && !fsrDialogResolve) return;
-  fsrDialogFeedback.close(userDismissed && quickPageActive);
+  fsrDialogFeedback.close(userDismissed && ownsFsrDialog(), origin);
+  const generation = ++fsrDialogGeneration.value;
+  const panel = retireFsrPanel();
+  const trigger = fsrDialogTriggerEl.value;
   fsrDialogOpen.value = false;
+  fsrDialogAccept = undefined;
+  fsrDialogSaving.value = false;
   const resolve = fsrDialogResolve;
   fsrDialogResolve = null;
   resolve?.(result);
-  focusFsrTrigger(fsrDialogTriggerEl.value);
+  void nextTick(() => {
+    const focused = document.activeElement;
+    if (quickPageActive && generation === fsrDialogGeneration.value && trigger && isControlAvailable(trigger) &&
+        gamepadTargetInCurrentLayer(trigger) && (focused === document.body || focused === trigger || panel?.contains(focused))) {
+      focusGamepadElement(trigger);
+    }
+  });
 }
 
-function cancelFsrDialog() {
-  closeFsrDialog(false);
+function cancelFsrDialog(origin: KeyFeedbackScope | null, target?: EventTarget | null) {
+  if (!fsrDialogSaving.value && ownsFsrDialog(target)) closeFsrDialog(false, true, origin);
 }
 
-function confirmFsrDialog() {
-  closeFsrDialog(true);
+async function confirmFsrDialog(event: MouseEvent) {
+  const panel = fsrPanelEl.value;
+  if (!panel || fsrDialogSaving.value || !ownsFsrDialog(event.currentTarget)) return;
+  const origin = captureKeyFeedbackPopupActivation(event);
+  const accept = fsrDialogAccept;
+  if (!accept) { closeFsrDialog(true, true, origin); return; }
+  const owner = fsrDialogResolve;
+  fsrDialogSaving.value = true;
+  try {
+    if (await accept(origin, panel) && fsrDialogResolve === owner) closeFsrDialog(true, false, null);
+  } finally {
+    if (fsrDialogResolve === owner) {
+      fsrDialogSaving.value = false;
+      void nextTick(() => {
+        const focused = document.activeElement;
+        if (fsrDialogResolve === owner && ownsFsrDialog() && (focused === document.body || panel.contains(focused))) {
+          focusGamepadElement(fsrCancelEl.value);
+        }
+      });
+    }
+  }
 }
 
 function onFsrDialogPointer(e: PointerEvent) {
@@ -283,7 +345,7 @@ function onFsrDialogPointer(e: PointerEvent) {
     closeOptiBackendPicker(null);
     return;
   }
-  cancelFsrDialog();
+  cancelFsrDialog(captureKeyFeedbackActivationPower(e));
 }
 
 function showFsrMessage(title: string, description: string, tone: FsrDialogTone = 'info', interactiveHelp = false): Promise<boolean> {
@@ -383,7 +445,7 @@ const displayTopologyOptions: Array<{ value: DisplayTopology; label: string; det
   { value: 'extend', label: '扩展', detail: '扩展桌面到两个屏幕' },
 ];
 
-async function refreshScale() {
+async function readScale() {
   try {
     const v = await registry.read('HKCU', 'Control Panel\\Desktop', 'LogPixels');
     const raw = Number(v) || 96;
@@ -395,45 +457,90 @@ async function refreshScale() {
   }
 }
 
-async function applyScale(value: string | number) {
+async function refreshScale() {
+  if (scaleBusy.value) return;
+  scaleBusy.value = true;
+  try { await readScale(); }
+  finally { scaleBusy.value = false; }
+}
+
+async function applyScale(value: string | number, accepted: () => void) {
   const pct = Number(value);
-  if (!scaleOptions.some((option) => option.value === pct)) return;
+  if (scaleBusy.value || pct === scalePct.value || !scaleOptions.some((option) => option.value === pct)) return;
+  const epoch = quickPageEpoch;
+  let saved = false;
   scaleBusy.value = true;
   errMsg.value = '';
+  statusMsg.value = '';
   try {
-    const ok = await registry.write('HKCU', 'Control Panel\\Desktop', 'LogPixels', Math.round(pct * 96 / 100));
-    if (!ok) throw new Error('注册表写入失败');
-    await registry.write('HKCU', 'Control Panel\\Desktop', 'Win8DpiScaling', 1);
+    if (!await display.setScale(pct)) throw new Error('注册表写入未确认');
     scalePct.value = pct;
+    saved = true;
     statusMsg.value = `Windows缩放已设置为 ${pct}%，注销或重启后完全生效`;
   } catch (e) {
     errMsg.value = 'Windows缩放设置失败：' + (e as Error).message;
-    await refreshScale();
+    await readScale();
   } finally {
     scaleBusy.value = false;
   }
+  if (saved) {
+    await nextTick();
+    if (quickPageActive && epoch === quickPageEpoch && !scaleBusy.value && scalePct.value === pct) accepted();
+  }
 }
 
-async function refreshDisplayModes() {
-  displayBusy.value = true;
+async function readDisplayModes() {
   try {
     const r = await display.getModes();
     displayModes.value = Array.isArray(r.modes) ? r.modes : [];
     displayCurrent.value = r.current || '';
+    return r.known === true && !!currentDisplayMode.value;
   } catch (e) {
     errMsg.value = '读取当前显示器分辨率失败：' + (e as Error).message;
+    return false;
+  }
+}
+
+async function refreshDisplayModes(event?: MouseEvent) {
+  if (displayBusy.value) return;
+  const confirm = event && captureKeyFeedbackAction(event);
+  const epoch = quickPageEpoch;
+  displayBusy.value = true;
+  try {
+    if (await readDisplayModes() && quickPageActive && epoch === quickPageEpoch) confirm?.();
   } finally {
     displayBusy.value = false;
   }
 }
 
-async function applyDisplayMode(selected: DisplayMode | null, fields: readonly ('resolution' | 'hz')[] = ['resolution', 'hz']) {
-  if (!selected) return;
+const musicScanBusy = ref(false);
+function runMusicAction(event: MouseEvent, action: (accepted?: () => void) => void | Promise<void>) {
+  if (!quickPageActive) return;
+  const confirm = captureKeyFeedbackAction(event), epoch = quickPageEpoch;
+  return action(confirm && (() => {
+    if (quickPageActive && epoch === quickPageEpoch) confirm();
+  }));
+}
+
+async function rescanMusic(event: MouseEvent) {
+  if (musicScanBusy.value || busy.value || !hasFolder.value || !quickPageActive) return;
+  const confirm = captureKeyFeedbackAction(event), epoch = quickPageEpoch;
+  musicScanBusy.value = true;
+  try {
+    if (await scanFolder() && quickPageActive && epoch === quickPageEpoch) confirm?.();
+  } finally { musicScanBusy.value = false; }
+}
+
+async function applyDisplayMode(selected: DisplayMode | null, fields: readonly ('resolution' | 'hz')[], accepted: () => void) {
+  if (!selected || displayBusy.value) return;
   const current = currentDisplayMode.value;
   if (!current || selected.orientation !== current.orientation) {
     errMsg.value = '当前屏幕方向未确认或已变化';
     return;
   }
+  if (selected.id === current.id) return;
+  const epoch = quickPageEpoch;
+  let saved = false;
   displayBusy.value = true;
   errMsg.value = '';
   try {
@@ -443,38 +550,54 @@ async function applyDisplayMode(selected: DisplayMode | null, fields: readonly (
       throw new Error('当前显示器实际回读尚未确认');
     displayCurrent.value = applied.id;
     statusMsg.value = `已切换当前显示器：${applied.width} × ${applied.height} · ${applied.refresh}Hz`;
-    if (applied.preferenceSaved === false) errMsg.value = applied.preferenceReason || '显示模式已生效，但开机全局偏好未保存';
+    if (applied.preferenceSaved !== true) errMsg.value = applied.preferenceReason || '显示模式已生效，但开机全局偏好未保存';
+    saved = applied.changed === true && applied.preferenceSaved === true;
   } catch (e) {
     errMsg.value = '分辨率切换失败：' + (e as Error).message;
-    await refreshDisplayModes();
+    await readDisplayModes();
   } finally {
     displayBusy.value = false;
   }
+  if (saved) {
+    await nextTick();
+    if (quickPageActive && epoch === quickPageEpoch && !displayBusy.value && displayCurrent.value === selected.id) accepted();
+  }
 }
 
-async function applyDisplayResolution(value: string | number) {
-  await applyDisplayMode(modeForResolution(String(value)), ['resolution']);
+function applyDisplayResolution(value: string | number, accepted: () => void) {
+  return applyDisplayMode(modeForResolution(String(value)), ['resolution'], accepted);
 }
 
-async function applyDisplayRefresh(value: string | number) {
+function applyDisplayRefresh(value: string | number, accepted: () => void) {
   const refresh = Number(value);
   if (!Number.isFinite(refresh)) return;
-  await applyDisplayMode(modeForRefresh(refresh), ['hz']);
+  return applyDisplayMode(modeForRefresh(refresh), ['hz'], accepted);
 }
 
-async function applyDisplayTopology(topology: DisplayTopology) {
+async function applyDisplayTopology(topology: DisplayTopology, event: MouseEvent) {
+  if (displayBusy.value) return;
+  const epoch = quickPageEpoch, origin = captureKeyFeedbackPopupActivation(event), target = event.currentTarget as HTMLElement;
+  const changed = displayTopology.value !== topology;
   displayBusy.value = true;
   errMsg.value = '';
+  statusMsg.value = '';
   try {
-    await display.setTopology(topology);
+    if (await display.setTopology(topology) !== true) throw new Error('系统未确认接收切换请求');
     displayTopology.value = topology;
     const label = displayTopologyOptions.find((o) => o.value === topology)?.label || topology;
-    statusMsg.value = `已切换显示器模式：${label}`;
+    statusMsg.value = `已请求切换显示器模式：${label}`;
   } catch (e) {
     errMsg.value = '显示器切换失败：' + (e as Error).message;
+    return;
   } finally {
     displayBusy.value = false;
   }
+  if (!changed || !origin) return;
+  await nextTick();
+  if (!quickPageActive || epoch !== quickPageEpoch || displayBusy.value || displayTopology.value !== topology ||
+      !target.isConnected || !isControlAvailable(target)) return;
+  const modal = topGamepadModal(document);
+  if (!modal || modal.contains(target)) sendKeyFeedback('DefaultOk', target, origin);
 }
 
 const game = ref<DetectedGame | null>(null);
@@ -627,6 +750,7 @@ async function onOptiScalerCurrent() {
     if (!picked) { statusMsg.value = '已取消 OptiScaler 操作。'; return; }
     if (picked === 'client') { await onOpenOptiConsole(); return; }
     if (picked === 'help') { await showFsrMessage('反作弊离线使用说明', OPTI_OFFLINE_GUIDE, 'info', true); return; }
+    const power = captureTaskBatchPower();
     // A button click must use a fresh detection result. refreshGameStatus may
     // intentionally retain the last shared state after a transient poll error;
     // that is useful for the page, but unsafe for a destructive file operation.
@@ -687,6 +811,7 @@ async function onOptiScalerCurrent() {
         antiCheatAcknowledged = true;
       }
     }
+    const restartPower = !uninstall && !antiCheatAcknowledged ? power : undefined;
     if (current && gamePid > 0) {
       const terminate = await showFsrConfirm(
         '需要结束当前游戏',
@@ -699,13 +824,16 @@ async function onOptiScalerCurrent() {
       }
 
       statusMsg.value = `正在结束 ${gameName}…`;
-      const closed = await closeGame(gamePid, gameName, current.processCreated, current);
+      power.check();
+      const closed = await closeGame(gamePid, gameName, current.processCreated, current, power);
       if (!closed.ok) {
         errMsg.value = '关闭游戏失败：' + (closed.msgs?.join('；') || '未知错误');
         await showFsrMessage('OptiScaler 操作失败', errMsg.value, 'error');
         return;
       }
-      if (!(await waitForProcessExit(gamePid, current.processCreated))) {
+      const exited = await waitForProcessExit(gamePid, current.processCreated, power);
+      power.check();
+      if (!exited) {
         errMsg.value = `已发送结束命令，但原游戏 PID ${gamePid} 仍在运行，已终止${action}。`;
         await showFsrMessage('OptiScaler 操作失败', errMsg.value, 'error');
         return;
@@ -715,13 +843,15 @@ async function onOptiScalerCurrent() {
     if (gamePid > 0 && game.value?.pid === gamePid) game.value = null;
 
     statusMsg.value = `${action}中，请稍候…`;
-    const result = await oneClickOptiScaler(gamePath, uninstall, selectedBackend, { acknowledgeAntiCheatRisk: antiCheatAcknowledged });
+    power.check();
+    const result = await oneClickOptiScaler(gamePath, uninstall, selectedBackend, { acknowledgeAntiCheatRisk: antiCheatAcknowledged, power });
     if (!result.ok) {
       errMsg.value = `${action}失败：${result.msgs?.join('；') || '未知错误'}`;
       await showFsrMessage(`OptiScaler ${action}失败`, errMsg.value, 'error');
       return;
     }
 
+    power.check();
     let detail = uninstall
       ? `已卸载当前游戏的 OptiScaler。${result.restored ? `\n还原 ${result.restored} 个原文件。` : ''}${result.removed ? `\n清理 ${result.removed} 个文件。` : ''}`
       : `已为当前游戏安装 OptiScaler（${result.backend ? backendLabel(result.backend) : selectedBackendLabel}）。${result.written ? `\n写入 ${result.written} 个文件。` : ''}${result.version ? `\n版本：${result.version}` : ''}`;
@@ -731,7 +861,8 @@ async function onOptiScalerCurrent() {
     statusMsg.value = detail.replace(/\n/g, '');
     await showFsrMessage(`OptiScaler ${action}成功`, detail, 'success');
 
-    if (!uninstall && optiMayOfferLaunch(antiCheatAcknowledged, result.antiCheat === true)) {
+    if (restartPower && optiMayOfferLaunch(antiCheatAcknowledged, result.antiCheat === true)) {
+      restartPower.check();
       const restart = await showFsrConfirm(
         '是否重启游戏',
         `「${gameName}」已安装完成。\n是否现在启动游戏？`,
@@ -739,7 +870,7 @@ async function onOptiScalerCurrent() {
       );
       if (restart) {
         try {
-          await shell.executeGame(gamePath);
+          if (!await executePowerScoped(gamePath, [], undefined, restartPower)) throw new Error('系统未接受启动请求');
           statusMsg.value = `已启动：${gameName}`;
         } catch (e) {
           errMsg.value = '重启游戏失败：' + (e as Error).message;
@@ -767,6 +898,9 @@ interface LaunchApp {
   [key: string]: unknown;
 }
 const launchApps = ref<LaunchApp[]>([]);
+const launchSection = ref<HTMLElement | null>(null);
+const restoreLaunchAppsButton = ref<HTMLButtonElement | null>(null);
+let launchAppsBaseline: unknown;
 const launchBusy = ref(false);
 const launchAppsReady = ref(false);
 const menuOpen = ref(false);
@@ -798,8 +932,8 @@ function normalizeLaunchApp(value: unknown): LaunchApp | null {
   return { ...item, name, path };
 }
 
-async function loadLaunchApps() {
-  if (launchBusy.value) return;
+async function loadLaunchApps(): Promise<boolean> {
+  if (launchBusy.value) return false;
   launchBusy.value = true;
   errMsg.value = '';
   statusMsg.value = '';
@@ -811,28 +945,46 @@ async function loadLaunchApps() {
       : parsed && typeof parsed === 'object' && Array.isArray((parsed as any).apps)
         ? (parsed as any).apps : null;
     if (!items) throw new Error('应用列表格式无效，请保留配置文件并重试');
+    launchAppsBaseline = parsed;
     launchApps.value = items
       .map(normalizeLaunchApp)
       .filter((app): app is LaunchApp => app !== null);
     launchAppsReady.value = true;
+    return true;
   } catch (e) {
     // Keep the previous list, and never treat a failed read as a saved empty list.
     launchAppsReady.value = false;
     errMsg.value = '读取自定义应用失败：' + (e as Error).message;
+    return false;
   } finally {
     launchBusy.value = false;
   }
 }
 
-async function saveLaunchApps(next: LaunchApp[]): Promise<boolean> {
+async function retryLaunchApps(event: MouseEvent) {
+  const trigger = event.currentTarget;
+  if (!quickPageActive || launchBusy.value || launchAppsReady.value || !(trigger instanceof HTMLElement) ||
+      !isControlAvailable(trigger) || topGamepadModal(document)) return;
+  const epoch = quickPageEpoch, origin = captureKeyFeedbackPopupActivation(event);
+  const wasFocused = document.activeElement === trigger;
+  if (!await loadLaunchApps()) return;
+  await nextTick();
+  if (!quickPageActive || epoch !== quickPageEpoch || !launchAppsReady.value || launchBusy.value || topGamepadModal(document)) return;
+  if (wasFocused && document.activeElement === document.body) focusGamepadElement(restoreLaunchAppsButton.value);
+  confirmLaunchAction(epoch, origin);
+}
+
+async function saveLaunchApps(next: LaunchApp[], isCurrent?: () => boolean): Promise<boolean | null> {
   try {
     // Own a JSON snapshot; neither live Vue proxies nor later edits may enter
     // the durable settings cache. Update the page only after native write ACK.
     const snapshot = JSON.parse(JSON.stringify(next)) as LaunchApp[];
-    await saveSettingsSection('quickApps', { apps: snapshot });
+    if (!await saveQuickAppList(launchAppsBaseline, snapshot, isCurrent)) return null;
+    launchAppsBaseline = snapshot;
     launchApps.value = snapshot;
     return true;
   } catch (e) {
+    if (e instanceof QuickAppListChanged) launchAppsReady.value = false;
     statusMsg.value = '';
     errMsg.value = '保存自定义应用失败，修改未保存：' + (e as Error).message;
     return false;
@@ -840,9 +992,11 @@ async function saveLaunchApps(next: LaunchApp[]): Promise<boolean> {
 }
 
 async function restoreDefaultLaunchApps(event: MouseEvent) {
-  if (launchBusy.value || !launchAppsReady.value || fsrDialogOpen.value || optiPickerOpen.value) return;
-  const trigger = event.currentTarget as HTMLElement;
-  const confirmed = await openFsrDialog({
+  const trigger = event.currentTarget;
+  if (!quickPageActive || launchBusy.value || !launchAppsReady.value || fsrDialogOpen.value || optiPickerOpen.value ||
+      !(trigger instanceof HTMLElement) || !isControlAvailable(trigger) || !gamepadTargetInCurrentLayer(trigger)) return;
+  const epoch = quickPageEpoch;
+  await openFsrDialog({
     kind: 'confirm',
     title: '确认恢复默认应用',
     description: '将用默认的 5 个应用替换当前自定义应用列表。是否恢复？',
@@ -851,24 +1005,42 @@ async function restoreDefaultLaunchApps(event: MouseEvent) {
     cancelLabel: '取消',
     confirmFirst: false,
     trigger,
+    feedbackOrigin: captureKeyFeedbackPopupActivation(event),
+    async accept(origin, panel) {
+      if (launchBusy.value || !launchAppsReady.value) return false;
+      launchBusy.value = true;
+      errMsg.value = '';
+      statusMsg.value = '';
+      try {
+        const defaults = DEFAULT_LAUNCH_APPS.map((app) => ({ ...app }));
+        const saved = await saveLaunchApps(defaults);
+        if (saved === false) return false;
+        if (saved) {
+          statusMsg.value = '已恢复默认应用（5 个）';
+          if (fsrPanelEl.value === panel && ownsFsrDialog()) confirmLaunchAction(epoch, origin, panel);
+        }
+        return true;
+      } finally { launchBusy.value = false; }
+    },
   });
-  if (!confirmed || launchBusy.value || !launchAppsReady.value) return;
-  launchBusy.value = true;
-  errMsg.value = '';
-  statusMsg.value = '';
-  try {
-    const defaults = DEFAULT_LAUNCH_APPS.map((app) => ({ ...app }));
-    if (await saveLaunchApps(defaults)) statusMsg.value = '已恢复默认应用（5 个）';
-  } catch (e) {
-    errMsg.value = '恢复默认应用失败：' + (e as Error).message;
-  } finally {
-    launchBusy.value = false;
-    focusFsrTrigger(trigger);
-  }
 }
 
-async function addLaunchApp() {
-  if (launchBusy.value || !launchAppsReady.value) return;
+function confirmLaunchAction(epoch: number, origin: KeyFeedbackScope | null, target = launchSection.value) {
+  if (!origin || !quickPageActive || epoch !== quickPageEpoch || !target?.isConnected || !isControlAvailable(target)) return;
+  const modal = topGamepadModal(document);
+  if (!modal || modal.contains(target)) sendKeyFeedback('DefaultOk', target, origin);
+}
+
+async function addLaunchApp(event: MouseEvent) {
+  const trigger = event.currentTarget;
+  const section = launchSection.value;
+  if (launchBusy.value || !(trigger instanceof HTMLElement) || !section) return;
+  const epoch = quickPageEpoch;
+  const stillOwnsPicker = () => quickPageActive && epoch === quickPageEpoch && launchAppsReady.value &&
+    launchSection.value === section && section.contains(trigger) && isControlAvailable(section) &&
+    !fsrDialogOpen.value && !optiPickerOpen.value && !menuOpen.value && gamepadTargetInCurrentLayer(trigger);
+  if (!isControlAvailable(trigger) || !stillOwnsPicker()) return;
+  const origin = captureKeyFeedbackPopupActivation(event);
   launchBusy.value = true;
   errMsg.value = '';
   statusMsg.value = '';
@@ -880,37 +1052,48 @@ async function addLaunchApp() {
       { name: '快捷方式', extensions: ['lnk'] },
       { name: '脚本/批处理', extensions: ['bat', 'cmd', 'ps1'] },
     ]);
-    if (!picked) return;
+    if (!picked || !stillOwnsPicker()) return;
     const name = basename(picked);
-    if (launchApps.value.some(app => app.path === picked)) {
+    const key = quickAppPathKey(picked);
+    if (launchApps.value.some(app => quickAppPathKey(app.path) === key)) {
       errMsg.value = '该应用已在列表中。';
       return;
     }
-    if (await saveLaunchApps([...launchApps.value, { name, path: picked }])) {
+    if (await saveLaunchApps([...launchApps.value, { name, path: picked }], stillOwnsPicker)) {
       statusMsg.value = `已添加：${name}`;
+      if (stillOwnsPicker()) sendKeyFeedback('DefaultOk', trigger, origin);
     }
   } catch (e) {
-    errMsg.value = '添加自定义应用失败：' + (e as Error).message;
+    if (stillOwnsPicker()) errMsg.value = '添加自定义应用失败：' + (e as Error).message;
   } finally {
     launchBusy.value = false;
   }
 }
 
 const launchMenuEl = ref<HTMLElement | null>(null);
+const launchMenuMaskEl = ref<HTMLElement | null>(null);
 const launchMenuFeedback = createPopupKeyFeedback('menu');
-let launchMenuGeneration = 0;
+const launchMenuGeneration = ref(0);
+
+function ownsLaunchMenu(target?: EventTarget | null): boolean {
+  const panel = launchMenuEl.value;
+  return !!(quickPageActive && menuOpen.value && panel?.isConnected && panel === topGamepadModal(document) &&
+    (target === undefined || (target instanceof HTMLElement && panel.contains(target) && isControlAvailable(target))));
+}
 
 function openMenu(index: number, event: MouseEvent) {
-  menuAppIndex.value = index;
+  if (!quickPageActive || menuOpen.value || launchBusy.value || !launchAppsReady.value || !launchApps.value[index]) return;
   const target = event.currentTarget instanceof HTMLElement ? event.currentTarget : null;
+  if (!target || !isControlAvailable(target) || topGamepadModal(document)) return;
+  menuAppIndex.value = index;
   menuTriggerEl.value = target;
-  const rect = target?.getBoundingClientRect();
+  const rect = target.getBoundingClientRect();
   // 手柄 A 键/键盘触发 HTMLElement.click() 时，合成 MouseEvent 的 clientX/clientY 为 0。
   // 此时用启动卡片中心定位；真实鼠标/触摸点击仍优先使用事件坐标。
   const hasPointerPosition = Number.isFinite(event.clientX) && Number.isFinite(event.clientY)
     && (event.clientX !== 0 || event.clientY !== 0);
-  const rawX = hasPointerPosition ? event.clientX : (rect ? rect.left + rect.width / 2 : window.innerWidth / 2);
-  const rawY = hasPointerPosition ? event.clientY : (rect ? rect.top + rect.height / 2 : window.innerHeight / 2);
+  const rawX = hasPointerPosition ? event.clientX : rect.left + rect.width / 2;
+  const rawY = hasPointerPosition ? event.clientY : rect.top + rect.height / 2;
   // Treat the pointer as a tiny anchor. Shared placement keeps the full menu
   // above the bottom safe area when the card is near the taskbar.
   const anchor = new DOMRect(
@@ -926,24 +1109,45 @@ function openMenu(index: number, event: MouseEvent) {
     8,
   ).style;
   menuOpen.value = true;
-  const generation = ++launchMenuGeneration;
-  const power = captureKeyFeedbackPower();
+  const generation = ++launchMenuGeneration.value;
+  const power = captureKeyFeedbackPopupActivation(event);
   void nextTick(() => {
-    if (!quickPageActive || !menuOpen.value || generation !== launchMenuGeneration) return;
+    if (generation !== launchMenuGeneration.value || !ownsLaunchMenu()) return;
     if (!hasPointerPosition) focusGamepadElement(launchMenuEl.value?.querySelector<HTMLElement>('.launch-menu-item') ?? null);
     launchMenuFeedback.show(launchMenuEl.value, power);
   });
 }
-function closeMenu(restoreFocus = false, event?: MouseEvent, userDismissed = true) {
-  launchMenuFeedback.close(userDismissed && quickPageActive);
-  ++launchMenuGeneration;
+function closeMenu(restoreFocus = false, origin: KeyFeedbackScope | null = null, userDismissed = true) {
+  launchMenuFeedback.close(userDismissed && quickPageActive, origin);
+  const generation = ++launchMenuGeneration.value;
+  const panel = launchMenuEl.value;
+  // Vue retains the leaving node. It must stop owning input before that animation.
+  if (panel) {
+    panel.inert = true;
+    panel.removeAttribute('data-gp-modal');
+  }
   menuOpen.value = false;
   menuAppIndex.value = -1;
-  const fromPointer = Boolean(event && (event.clientX !== 0 || event.clientY !== 0));
-  if (restoreFocus && !fromPointer) {
+  if (restoreFocus) {
     const trigger = menuTriggerEl.value;
-    nextTick(() => focusGamepadElement(trigger));
+    void nextTick(() => {
+      const focused = document.activeElement;
+      if (quickPageActive && generation === launchMenuGeneration.value && !topGamepadModal(document) &&
+          (focused === document.body || focused === trigger || panel?.contains(focused))) focusGamepadElement(trigger);
+    });
   }
+}
+
+function dismissLaunchMenu(event: MouseEvent | KeyboardEvent) {
+  const target = event.currentTarget;
+  const mask = launchMenuMaskEl.value;
+  // Only the current mask sits outside its own panel.
+  const owner = target === mask && mask?.isConnected ? undefined : target;
+  if (!ownsLaunchMenu(owner)) return;
+  const power = event instanceof MouseEvent ? captureKeyFeedbackPopupActivation(event) : captureKeyFeedbackActivationPower(event);
+  closeMenu(true, power);
+  event.preventDefault();
+  if (event.type === 'keydown') event.stopPropagation();
 }
 
 function onGamepadBack(e: Event) {
@@ -954,27 +1158,32 @@ function onGamepadBack(e: Event) {
     return;
   }
   if (fsrDialogOpen.value) {
-    cancelFsrDialog();
+    if (!ownsFsrDialog()) return;
+    cancelFsrDialog(captureKeyFeedbackGamepadPower());
     e.preventDefault();
     return;
   }
-  if (!menuOpen.value) return;
-  closeMenu(true);
+  if (!ownsLaunchMenu()) return;
+  closeMenu(true, captureKeyFeedbackGamepadPower());
   // 菜单打开时，B 只做取消，不继续执行全局失焦/返回。
   e.preventDefault();
 }
 
-async function launchApp(index: number) {
-  if (launchBusy.value || !launchAppsReady.value) return;
-  closeMenu();
+async function launchApp(index: number, event: MouseEvent) {
+  if (launchBusy.value || !launchAppsReady.value || !ownsLaunchMenu(event.currentTarget)) return;
+  const epoch = quickPageEpoch, origin = captureKeyFeedbackPopupActivation(event);
+  closeMenu(false, null, false);
   const app = launchApps.value[index];
   if (!app) return;
   errMsg.value = '';
   statusMsg.value = '';
   launchBusy.value = true;
   try {
-    await launchSteamAddon(app.path, { userInitiated: true });
+    if (!await launchSteamAddon(app.path, { userInitiated: true,
+      isCurrent: () => quickPageActive && epoch === quickPageEpoch,
+    })) throw new Error('原生组件未确认启动请求');
     statusMsg.value = `已发送启动请求：${app.name}`;
+    confirmLaunchAction(epoch, origin);
   } catch (e) {
     errMsg.value = `启动失败：${(e as Error).message}`;
   } finally {
@@ -982,28 +1191,34 @@ async function launchApp(index: number) {
   }
 }
 
-async function renameApp(index: number) {
-  if (launchBusy.value || !launchAppsReady.value) return;
-  closeMenu();
+async function renameApp(index: number, event: MouseEvent) {
+  if (launchBusy.value || !launchAppsReady.value || !ownsLaunchMenu(event.currentTarget)) return;
+  const epoch = quickPageEpoch, origin = captureKeyFeedbackPopupActivation(event);
+  closeMenu(false, null, false);
   const app = launchApps.value[index];
   if (!app) return;
   const input = window.prompt('自定义显示名称（留空则使用原文件名）', app.name);
   if (input === null) return;
   const name = input.trim() || basename(app.path);
+  if (name === app.name) return;
   launchBusy.value = true;
   errMsg.value = '';
   statusMsg.value = '';
   try {
     const next = launchApps.value.map((item, i) => i === index ? { ...item, name } : item);
-    if (await saveLaunchApps(next)) statusMsg.value = `已重命名：${name}`;
+    if (await saveLaunchApps(next)) {
+      statusMsg.value = `已重命名：${name}`;
+      confirmLaunchAction(epoch, origin);
+    }
   } finally {
     launchBusy.value = false;
   }
 }
 
-async function deleteApp(index: number) {
-  if (launchBusy.value || !launchAppsReady.value) return;
-  closeMenu();
+async function deleteApp(index: number, event: MouseEvent) {
+  if (launchBusy.value || !launchAppsReady.value || !ownsLaunchMenu(event.currentTarget)) return;
+  const epoch = quickPageEpoch, origin = captureKeyFeedbackPopupActivation(event);
+  closeMenu(false, null, false);
   const app = launchApps.value[index];
   if (!app) return;
   launchBusy.value = true;
@@ -1011,7 +1226,10 @@ async function deleteApp(index: number) {
   statusMsg.value = '';
   try {
     const next = launchApps.value.filter((_, i) => i !== index);
-    if (await saveLaunchApps(next)) statusMsg.value = `已删除：${app.name}`;
+    if (await saveLaunchApps(next)) {
+      statusMsg.value = `已删除：${app.name}`;
+      confirmLaunchAction(epoch, origin);
+    }
   } finally {
     launchBusy.value = false;
   }
@@ -1027,17 +1245,55 @@ function sleep(ms: number): Promise<void> {
 }
 
 // ── 音乐播放：顺序/随机切换 ──
-async function toggleMusicMode() {
-  await setMode(mode.value === 'sequential' ? 'random' : 'sequential');
+async function toggleMusicMode(event: MouseEvent) {
+  if (!quickPageActive || modeSaving.value) return;
+  const epoch = quickPageEpoch, origin = captureKeyFeedbackPopupActivation(event), target = event.currentTarget as HTMLElement;
+  if (!await setMode(mode.value === 'sequential' ? 'random' : 'sequential')) return;
+  if (!origin || !quickPageActive || epoch !== quickPageEpoch || !target.isConnected || !isControlAvailable(target)) return;
+  const modal = topGamepadModal(document);
+  if (!modal || modal.contains(target)) sendKeyFeedback('DefaultOk', target, origin);
 }
 
-// ── 音量：拖动实时调（不落盘），松手落盘 ──
-function onVolumeInput(e: Event) {
-  const el = e.target as HTMLInputElement;
-  setVolume(Number(el.value) / 100);
+let musicMuteRevision = 0;
+function onMusicMute(event: MouseEvent) {
+  if (!quickPageActive) return;
+  feedbackOnChange(event, 'switch', !muted.value, () => muted.value, () => {
+    ++musicMuteRevision;
+    toggleMute();
+  });
 }
-function onVolumeChange() {
-  persistVolume();
+
+const musicVolumeSaving = ref(false);
+let musicVolumeStart: number | undefined;
+function beginMusicVolume() {
+  if (quickPageActive && !musicVolumeSaving.value && musicVolumeStart === undefined) musicVolumeStart = volume.value;
+}
+function previewMusicVolume(value: number) {
+  if (musicVolumeStart !== undefined) setVolume(value / 100, false);
+}
+function cancelMusicVolume() {
+  const start = musicVolumeStart;
+  musicVolumeStart = undefined;
+  if (start !== undefined) setVolume(start, false);
+}
+async function commitMusicVolume(value: number) {
+  const start = musicVolumeStart;
+  if (start === undefined) return;
+  musicVolumeStart = undefined;
+  if (!quickPageActive || value === Math.round(start * 100)) {
+    setVolume(start, false);
+    return;
+  }
+  const muteRevision = musicMuteRevision;
+  const epoch = quickPageEpoch;
+  musicVolumeSaving.value = true;
+  try {
+    setVolume(value / 100, false);
+    if (!await persistVolume()) setVolume(start, false);
+    else if (quickPageActive && epoch === quickPageEpoch && muteRevision === musicMuteRevision) setVolume(value / 100);
+  } finally {
+    musicVolumeSaving.value = false;
+  }
 }
 
 onMounted(async () => {
@@ -1061,18 +1317,22 @@ onActivated(() => {
 
 onDeactivated(() => {
   quickPageActive = false;
+  ++quickPageEpoch;
+  cancelMusicVolume();
   // 离开本页退订，停止轮询（避免后台空转 PowerShell）
   if (unsubGame) {
     unsubGame();
     unsubGame = null;
   }
-  closeMenu(false, undefined, false);
+  closeMenu(false, null, false);
   if (fsrDialogOpen.value) closeFsrDialog(false, false);
   if (optiPickerOpen.value) closeOptiBackendPicker(null, false);
 });
 
 onUnmounted(() => {
   quickPageActive = false;
+  ++quickPageEpoch;
+  cancelMusicVolume();
   if (unsubGame) {
     unsubGame();
     unsubGame = null;
@@ -1090,13 +1350,13 @@ onUnmounted(() => {
     <div v-if="statusMsg" class="ok-bar">{{ statusMsg }}</div>
 
     <!-- 第一排：自定义应用启动与添加 -->
-    <section class="card launch-apps-card">
+    <section ref="launchSection" class="card launch-apps-card">
       <div class="sub-head launch-apps-head">
         <span class="sub-title"><InlineIcon name="rocket" /> 添加自定义应用</span>
         <div class="launch-app-actions">
-          <button v-if="!launchAppsReady" class="add-app-btn" :disabled="launchBusy" @click="loadLaunchApps">重试读取</button>
-          <button class="add-app-btn restore-default-btn" :disabled="launchBusy || !launchAppsReady" @click="restoreDefaultLaunchApps">恢复默认</button>
-          <button class="add-app-btn" :disabled="launchBusy || !launchAppsReady" @click="addLaunchApp">+ 添加应用</button>
+          <button v-if="!launchAppsReady" class="add-app-btn" :disabled="launchBusy" data-key-feedback-own-cue @click="retryLaunchApps">重试读取</button>
+          <button ref="restoreLaunchAppsButton" class="add-app-btn restore-default-btn" :disabled="launchBusy || !launchAppsReady" data-key-feedback-own-cue @click="restoreDefaultLaunchApps">恢复默认</button>
+          <button class="add-app-btn" :disabled="launchBusy || !launchAppsReady" data-key-feedback-own-cue @click="addLaunchApp">+ 添加应用</button>
         </div>
       </div>
       <div class="launch-grid">
@@ -1118,13 +1378,13 @@ onUnmounted(() => {
       </div>
       <!-- 点击/右键弹出菜单 -->
       <Teleport to="body">
-        <div v-if="menuOpen" class="launch-menu-mask" @click="closeMenu()" @contextmenu.prevent="closeMenu()"></div>
+        <div v-if="menuOpen" :key="launchMenuGeneration" ref="launchMenuMaskEl" class="launch-menu-mask" @click="dismissLaunchMenu" @contextmenu="dismissLaunchMenu"></div>
         <Transition name="pop">
-          <div v-if="menuOpen" ref="launchMenuEl" class="launch-menu" :style="menuStyle" data-gp-modal data-key-feedback-own-cue>
-            <button class="launch-menu-item" @click="launchApp(menuAppIndex)"><InlineIcon name="play" /> 启动</button>
-            <button class="launch-menu-item" @click="renameApp(menuAppIndex)"><InlineIcon name="edit" /> 重命名</button>
-            <button class="launch-menu-item launch-menu-danger" @click="deleteApp(menuAppIndex)"><InlineIcon name="close" /> 删除</button>
-            <button class="launch-menu-item launch-menu-cancel" @click="closeMenu(true, $event)"><InlineIcon name="close" /> 取消</button>
+          <div v-if="menuOpen" :key="launchMenuGeneration" ref="launchMenuEl" class="launch-menu" :style="menuStyle" data-gp-modal data-key-feedback-own-cue @keydown.esc="dismissLaunchMenu">
+            <button class="launch-menu-item" @click="launchApp(menuAppIndex, $event)"><InlineIcon name="play" /> 启动</button>
+            <button class="launch-menu-item" @click="renameApp(menuAppIndex, $event)"><InlineIcon name="edit" /> 重命名</button>
+            <button class="launch-menu-item launch-menu-danger" @click="deleteApp(menuAppIndex, $event)"><InlineIcon name="close" /> 删除</button>
+            <button class="launch-menu-item launch-menu-cancel" @click="dismissLaunchMenu"><InlineIcon name="close" /> 取消</button>
           </div>
         </Transition>
       </Teleport>
@@ -1135,7 +1395,7 @@ onUnmounted(() => {
       <h3 class="card-title"><InlineIcon name="music" /> 音乐播放</h3>
 
       <div v-if="!hasFolder" class="music-empty">
-        <button class="quick-btn music-folder-btn" :disabled="busy" @click="chooseFolder">
+        <button class="quick-btn music-folder-btn" :disabled="busy" data-key-feedback-own-cue @click="runMusicAction($event, chooseFolder)">
           <InlineIcon name="folder" />
           <span class="music-folder-label">选择音乐文件夹</span>
           <span class="quick-sub music-folder-desc">播放该目录内的音乐文件<br>(MP3/M4A/WAV/OGG/FLAC)</span>
@@ -1148,19 +1408,21 @@ onUnmounted(() => {
           <span class="music-folder">{{ folder }}</span>
         </div>
         <div class="music-ctrl">
-          <button class="music-btn" @click="playPrev" title="上一首"><InlineIcon name="prev" /></button>
-          <button class="music-btn play" @click="togglePlay" :title="playing ? '暂停' : '播放'"><InlineIcon :name="playing ? 'pause' : 'play'" /></button>
-          <button class="music-btn" @click="playNext" title="下一首"><InlineIcon name="next" /></button>
-          <button class="music-btn mode" :class="{ on: mode === 'random' }" @click="toggleMusicMode" title="播放模式">{{ mode === 'random' ? '随机' : '顺序' }}</button>
+          <button class="music-btn" data-key-feedback-own-cue @click="runMusicAction($event, playPrev)" title="上一首"><InlineIcon name="prev" /></button>
+          <button class="music-btn play" data-key-feedback-own-cue @click="runMusicAction($event, togglePlay)" :title="playing ? '暂停' : '播放'"><InlineIcon :name="playing ? 'pause' : 'play'" /></button>
+          <button class="music-btn" data-key-feedback-own-cue @click="runMusicAction($event, playNext)" title="下一首"><InlineIcon name="next" /></button>
+          <button class="music-btn mode" :class="{ on: mode === 'random' }" :aria-busy="modeSaving" data-key-feedback-own-cue @click="toggleMusicMode" title="播放模式">{{ mode === 'random' ? '随机' : '顺序' }}</button>
         </div>
         <div class="music-volume">
-          <button class="vol-btn" @click="toggleMute" :title="muted || volume === 0 ? '取消静音' : '静音'"><InlineIcon :name="muted || volume === 0 ? 'mute' : 'volume'" /></button>
-          <input class="vol-slider" type="range" min="0" max="100" step="1" :value="Math.round(volume * 100)" @input="onVolumeInput" @change="onVolumeChange" />
+          <button class="vol-btn" role="switch" aria-label="音乐静音" :aria-checked="muted" data-key-feedback-own-cue @click="onMusicMute" :title="muted ? '取消静音' : '静音'"><InlineIcon :name="muted || volume === 0 ? 'mute' : 'volume'" /></button>
+          <div class="vol-slider" data-gp-slider-draft @gp:slider-edit-start="beginMusicVolume" @gp:slider-edit-cancel="cancelMusicVolume">
+            <Slider aria-label="音乐音量" :model-value="Math.round(volume * 100)" :accelerate="false" :disabled="musicVolumeSaving" @update:model-value="previewMusicVolume" @commit="commitMusicVolume"/>
+          </div>
           <span class="vol-num">{{ Math.round(volume * 100) }}%</span>
         </div>
         <div class="music-actions">
-          <button class="quick-btn slim" @click="chooseFolder"><InlineIcon name="folder" /> 更换文件夹</button>
-          <button class="quick-btn slim" :disabled="busy" @click="scanFolder"><InlineIcon name="refresh" /> 重新扫描</button>
+          <button class="quick-btn slim" data-key-feedback-own-cue @click="runMusicAction($event, chooseFolder)"><InlineIcon name="folder" /> 更换文件夹</button>
+          <button class="quick-btn slim" :disabled="busy || musicScanBusy" data-key-feedback-own-cue @click="rescanMusic"><InlineIcon name="refresh" /> 重新扫描</button>
         </div>
       </template>
       <div v-if="musicError" class="music-err">{{ musicError }}</div>
@@ -1171,20 +1433,20 @@ onUnmounted(() => {
       <section class="card display-block">
         <div class="sub-head">
           <span class="sub-title"><InlineIcon name="fullscreen" /> 屏幕分辨率调节</span>
-          <button class="add-app-btn" :disabled="displayBusy" @click="refreshDisplayModes">刷新</button>
+          <button class="add-app-btn" :disabled="displayBusy" data-key-feedback-own-cue @click="refreshDisplayModes">刷新</button>
         </div>
         <div class="display-row">
           <div class="display-control display-control-resolution">
             <span class="display-control-label">分辨率</span>
-            <Dropdown :model-value="displayResolution" :options="displayResolutionOptions" :disabled="displayBusy || displayResolutionOptions.length === 0" color="accent" aria-label="当前显示器分辨率" @change="applyDisplayResolution" />
+            <Dropdown :model-value="displayResolution" :options="displayResolutionOptions" :disabled="displayBusy || displayResolutionOptions.length === 0" color="accent" aria-label="当前显示器分辨率" :commit="applyDisplayResolution" />
           </div>
           <div class="display-control display-control-refresh">
             <span class="display-control-label">刷新率 (hz)</span>
-            <Dropdown :model-value="displayRefresh" :options="displayRefreshOptions" :disabled="displayBusy || displayRefreshOptions.length === 0" color="accent" aria-label="当前显示器刷新率" @change="applyDisplayRefresh" />
+            <Dropdown :model-value="displayRefresh" :options="displayRefreshOptions" :disabled="displayBusy || displayRefreshOptions.length === 0" color="accent" aria-label="当前显示器刷新率" :commit="applyDisplayRefresh" />
           </div>
           <div class="display-control display-control-scale">
             <span class="display-control-label">缩放和布局</span>
-            <Dropdown :model-value="scalePct" :options="scaleOptions" :disabled="scaleBusy" color="accent" aria-label="Windows缩放和布局" @change="applyScale" />
+            <Dropdown :model-value="scalePct" :options="scaleOptions" :disabled="scaleBusy" color="accent" aria-label="Windows缩放和布局" :commit="applyScale" />
           </div>
         </div>
         <span class="quick-sub display-tip">只调整本程序所在显示器，支持横屏/竖屏模式</span>
@@ -1195,7 +1457,7 @@ onUnmounted(() => {
           <span class="sub-title"><InlineIcon name="monitor" /> 多显示器切换</span>
         </div>
         <div class="topology-grid">
-          <button v-for="option in displayTopologyOptions" :key="option.value" class="topology-btn" :class="{ on: displayTopology === option.value }" :disabled="displayBusy" @click="applyDisplayTopology(option.value)">
+          <button v-for="option in displayTopologyOptions" :key="option.value" class="topology-btn" :class="{ on: displayTopology === option.value }" :disabled="displayBusy" data-key-feedback-own-cue @click="applyDisplayTopology(option.value, $event)">
             <strong>{{ option.label }}</strong><small>{{ option.detail }}</small>
           </button>
         </div>
@@ -1298,6 +1560,7 @@ onUnmounted(() => {
       <Transition name="fsr-pop">
         <div
           v-if="fsrDialogOpen"
+          :key="fsrDialogGeneration"
           ref="fsrPanelEl"
           class="reset-confirm fsr-confirm"
           :class="[{ above: fsrDialogAbove }, `tone-${fsrDialogTone}`]"
@@ -1307,22 +1570,23 @@ onUnmounted(() => {
           :aria-label="fsrDialogTitle"
           data-gp-modal
           @pointerdown.stop
-          @keydown.esc.prevent="cancelFsrDialog"
+          @keydown.esc.prevent.stop="cancelFsrDialog(captureKeyFeedbackActivationPower($event), $event.currentTarget)"
         >
           <div class="rc-title"><InlineIcon :name="fsrDialogIcon" />{{ fsrDialogTitle }}</div>
           <p class="rc-desc">{{ fsrDialogDescription }}</p>
+          <p v-if="fsrDialogAccept && errMsg" class="rc-desc" role="alert">{{ errMsg }}</p>
           <div class="rc-actions" data-gp-group="fsr-dialog" :data-key-feedback-own-cue="fsrDialogKind === 'confirm' || fsrDialogInteractiveHelp ? '' : undefined">
             <template v-if="fsrDialogKind === 'confirm'">
               <template v-if="fsrDialogConfirmFirst">
-                <button ref="fsrConfirmEl" type="button" data-gp-group="fsr-dialog" :class="{ danger: fsrDialogTone === 'error' }" @click="confirmFsrDialog">{{ fsrDialogConfirmLabel }}</button>
-                <button ref="fsrCancelEl" type="button" data-gp-group="fsr-dialog" @click="cancelFsrDialog">{{ fsrDialogCancelLabel }}</button>
+                <button ref="fsrConfirmEl" type="button" data-gp-group="fsr-dialog" :class="{ danger: fsrDialogTone === 'error' }" :disabled="fsrDialogSaving || (fsrDialogAccept && !launchAppsReady)" @click="confirmFsrDialog">{{ fsrDialogConfirmLabel }}</button>
+                <button ref="fsrCancelEl" type="button" data-gp-group="fsr-dialog" :disabled="fsrDialogSaving" @click="cancelFsrDialog(captureKeyFeedbackPopupActivation($event), $event.currentTarget)">{{ fsrDialogCancelLabel }}</button>
               </template>
               <template v-else>
-                <button ref="fsrCancelEl" type="button" data-gp-group="fsr-dialog" @click="cancelFsrDialog">{{ fsrDialogCancelLabel }}</button>
-                <button ref="fsrConfirmEl" type="button" data-gp-group="fsr-dialog" :class="{ danger: fsrDialogTone === 'error' }" @click="confirmFsrDialog">{{ fsrDialogConfirmLabel }}</button>
+                <button ref="fsrCancelEl" type="button" data-gp-group="fsr-dialog" :disabled="fsrDialogSaving" @click="cancelFsrDialog(captureKeyFeedbackPopupActivation($event), $event.currentTarget)">{{ fsrDialogCancelLabel }}</button>
+                <button ref="fsrConfirmEl" type="button" data-gp-group="fsr-dialog" :class="{ danger: fsrDialogTone === 'error' }" :disabled="fsrDialogSaving || (fsrDialogAccept && !launchAppsReady)" @click="confirmFsrDialog">{{ fsrDialogConfirmLabel }}</button>
               </template>
             </template>
-            <button v-else ref="fsrMessageActionEl" type="button" data-gp-group="fsr-dialog" @click="confirmFsrDialog">{{ fsrDialogConfirmLabel }}</button>
+            <button v-else ref="fsrMessageActionEl" type="button" data-gp-group="fsr-dialog" :disabled="fsrDialogSaving || (fsrDialogAccept && !launchAppsReady)" @click="confirmFsrDialog">{{ fsrDialogConfirmLabel }}</button>
           </div>
         </div>
       </Transition>
@@ -1943,13 +2207,6 @@ onUnmounted(() => {
 .vol-slider {
   flex: 1 1 auto;
   min-width: 0;
-  accent-color: var(--accent);
-  height: 4px;
-  cursor: pointer;
-}
-.vol-slider:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 3px;
 }
 .vol-num {
   flex: 0 0 auto;

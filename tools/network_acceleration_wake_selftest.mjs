@@ -98,6 +98,18 @@ for (const reply of [accepted(10), defer(9), { ...defer(10), submitted: true },
   requests[0].resolve(reply); await Promise.resolve();
   assert.equal(timers.size, 0);
 }
+{
+  const { scheduler, schedule, requests, timers, fire, readbacks, confirmations } = fixture();
+  schedule(10, 3, 7); fire();
+  scheduler.cancel(10, 3);
+  schedule(10, 3, 8);
+  requests[0].resolve({ ...defer(10, 3, 7), reason: 'launch-request-failed', submitted: true });
+  await Promise.resolve();
+  scheduler.observe(10, 3, 9);
+  assert.equal(timers.size, 0, 'Run failed after submission; late Ready cannot replay it');
+  assert.equal(requests.length, 1);
+  assert.equal(readbacks.length + confirmations.length, 0);
+}
 for (const reason of ['startup-state-unavailable', 'process-state-unavailable']) {
   const { scheduler, schedule, requests, timers, fire } = fixture();
   schedule(10, 2); fire(); scheduler.cancel();
@@ -198,7 +210,9 @@ for (const change of ['before-reply', 'after-reply', 'after-denial', 'next-suspe
   schedule(10, requests[1].suspendSerial, 9);
   assert.equal(timers.size, 0, 'a later sequence must not refund an accepted launch');
 }
-for (const newerScopeWhileConfirming of [false, true]) {
+for (const scenario of ['same-scope-confirmation', 'new-scope-confirmation', 'reentrant-readmission', 'late-submitted', 'late-deferred']) {
+  const newerScopeWhileConfirming = scenario === 'new-scope-confirmation';
+  const reentrantReadmission = scenario === 'reentrant-readmission';
   const sourceBytes = fs.readFileSync(new URL('../src/bridge/powerLifecycleState.ts', import.meta.url), 'utf8');
   const importLine = "import {invoke,on} from './ipc';", singleton = 'const shared=createSharedPowerLifecycleSource({';
   assert(sourceBytes.startsWith(importLine));
@@ -223,7 +237,7 @@ for (const newerScopeWhileConfirming of [false, true]) {
   assert(app.indexOf(routeEnd) > app.indexOf(routeStart));
   const route = app.slice(app.indexOf(routeStart), app.indexOf(routeEnd));
   const dispatch = new Function('networkAccelerationWake', `
-    let sharedPowerSeen = false, sharedPowerKey = '';
+    let sharedPowerSeen = false, sharedPowerKey = '', networkWakeAdmissionRevision = 0;
     return (state, admitted, confirmedF5, admissionRestored, f5Restored, suspendScopeChanged) => {
       ${route}
       sharedPowerSeen = true; sharedPowerKey = key;
@@ -238,8 +252,15 @@ for (const newerScopeWhileConfirming of [false, true]) {
   ));
   const routePower = dispatch(scheduler);
   const confirmedF5 = s => s && !s.scopeReadbackPending && s.known === true && s.notificationPending !== true && s.resumeReady === true;
+  const publish = state => listeners.get('power.lifecycleChanged')(state);
+  let restored;
+  const stopEarly = reentrantReadmission ? power.onSharedPowerLifecycle(state => {
+    if (restored && state.notificationPending) publish(restored);
+  }) : () => {};
+  const delivered = [];
   let prior;
   const stop = power.onSharedPowerLifecycle(state => {
+    delivered.push(state);
     const admitted = isSharedPowerLifecycleAdmitted(state);
     routePower(state, admitted, confirmedF5(state), admitted && !isSharedPowerLifecycleAdmitted(prior),
       confirmedF5(state) && !confirmedF5(prior), !!prior &&
@@ -247,11 +268,51 @@ for (const newerScopeWhileConfirming of [false, true]) {
     prior = state;
   }, { observeNotificationSequence: true, observeSuspendSerial: true });
   const settle = async () => { for (let i = 0; i < 20; ++i) await Promise.resolve(); };
-  const ready = { phase: 'ready', known: true, hardwareWritesAllowed: true, notificationPending: false, resumeReady: true,
+  const ready = { phase: 'ready', known: true, hardwareWritesAllowed: true, notificationPending: false, resumeReady: !reentrantReadmission,
     generation: 10, suspendSerial: 3, observedNotificationSequence: 7, publicationRevision: 1 };
   try {
     await settle(); assert.equal(reads.length, 1);
-    reads[0].resolve(ready); await settle(); fire();
+    reads[0].resolve(ready); await settle();
+    if (reentrantReadmission) {
+      assert.equal(timers.size, 0, 'cold Ready is idle');
+      publish({ ...ready, publicationRevision: 2 });
+      assert.equal(timers.size, 0, 'plain republication is idle');
+      restored = { ...ready, publicationRevision: 4 };
+      publish({ ...ready, publicationRevision: 3, notificationPending: true, hardwareWritesAllowed: false });
+      assert.deepEqual(delivered.map(state => [state.notificationPending, state.admissionRevision]), [[false, 0], [false, 1]]);
+      assert.equal(timers.size, 1, 'same-scope Ready after a hidden denial must schedule the original check');
+      fire();
+      assert.deepEqual(requests.map(r => [r.generation, r.suspendSerial, r.notificationSequence]), [[10, 3, 7]]);
+      requests[0].resolve(accepted(10, 3, 7)); await settle();
+      restored = { ...ready, publicationRevision: 6 };
+      publish({ ...ready, publicationRevision: 5, notificationPending: true, hardwareWritesAllowed: false });
+      publish(restored);
+      assert.equal(timers.size, 0, 'readmission must not replay an accepted request in the same scope');
+      continue;
+    }
+    fire();
+    if (scenario === 'late-submitted' || scenario === 'late-deferred') {
+      publish({ ...ready, publicationRevision: 2, notificationPending: true, hardwareWritesAllowed: false });
+      assert.equal(isSharedPowerLifecycleAdmitted(power.getSharedPowerLifecycle()), false);
+      requests[0].resolve(scenario === 'late-submitted' ? accepted(10, 3, 7) : defer(10, 3, 7));
+      await settle();
+      assert.equal(timers.size, 0, 'the old reply cannot reopen the revoked gate');
+      const reopened = { ...ready, publicationRevision: 3 };
+      publish(reopened); await settle();
+      assert.equal(timers.size, 0, 'same-cycle readmission alone cannot repeat the request');
+      if (scenario === 'late-deferred') {
+        assert.equal(power.getSharedPowerLifecycleDiagnostics().read.pendingReadyConfirmations, 1);
+        assert.equal(reads.length, 2);
+        reads[1].resolve(reopened); await settle();
+        fire();
+        requests[1].resolve(accepted(10, 3, 7)); await settle();
+      }
+      assert.deepEqual(requests.map(({generation, suspendSerial, notificationSequence}) => [generation, suspendSerial, notificationSequence]),
+        scenario === 'late-submitted' ? [[10, 3, 7]] : [[10, 3, 7], [10, 3, 7]]);
+      assert.equal(power.getSharedPowerLifecycleDiagnostics().read.pendingReadyConfirmations, 0);
+      assert.equal(timers.size, 0);
+      continue;
+    }
     power.requestSharedPowerLifecycleReconcile('older-read'); await settle(); assert.equal(reads.length, 2);
     requests[0].resolve(defer(10, 3, 7)); await settle();
     assert.equal(power.getSharedPowerLifecycleDiagnostics().read.pendingReadyConfirmations, 1);
@@ -277,7 +338,7 @@ for (const newerScopeWhileConfirming of [false, true]) {
     assert.equal(requests.length, 2); assert.equal(timers.size, 0);
     assert.equal(power.getSharedPowerLifecycleDiagnostics().read.pendingReadyConfirmations, 0);
   } finally {
-    scheduler.dispose(); stop(); assert.equal(listeners.size, 0);
+    scheduler.dispose(); stop(); stopEarly(); assert.equal(listeners.size, 0);
   }
 }
-console.log('network acceleration wake scheduler: 27 cases passed');
+console.log('network acceleration wake scheduler: 31 cases passed');

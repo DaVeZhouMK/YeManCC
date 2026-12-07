@@ -140,7 +140,7 @@ internal static class Tests
             generation:field=="controller"?1:0,run:field=="run"?"run2":"run",host:field=="host"?"host2":"host",
             persona:field=="persona"?"xbox360":"steamdeck"));
         var deferred=r.GetProperty("msiCostWindowDeferred");
-        Check(deferred.GetProperty("version").GetInt32()==3 &&
+        Check(deferred.GetProperty("version").GetInt32()==4 &&
             !deferred.TryGetProperty("hostInstanceId",out _) && !deferred.TryGetProperty("epoch",out _) &&
             !deferred.TryGetProperty("powerGeneration",out _), "window identity is written once");
         Check(r.GetProperty("hostInstanceId").GetString()==(field=="host"?"host2":"host") &&
@@ -234,10 +234,10 @@ internal static class Tests
         var threadObservation = row.GetProperty("threadIdentityObservation");
         var deferred = row.GetProperty("msiCostWindowDeferred");
         Check(threadObservation.GetProperty("version").GetInt32() == 2 && !threadObservation.TryGetProperty("scope", out _) &&
-            deferred.GetProperty("version").GetInt32() == 3 && !deferred.TryGetProperty("scope", out _) &&
+            deferred.GetProperty("version").GetInt32() == 4 && !deferred.TryGetProperty("scope", out _) &&
             !deferred.TryGetProperty("queueScope", out _), "periodic scope text uses the export guide schema");
-        Check(!deferred.GetProperty("queueSnapshotAtomic").GetBoolean() && deferred.GetProperty("queue").ValueKind == JsonValueKind.Object &&
-            !deferred.GetProperty("controllerWrites").GetBoolean() && !deferred.GetProperty("pipeWrites").GetBoolean(), "queue counters and original observation boundaries survive compact text");
+        Check(!deferred.TryGetProperty("queueSnapshotAtomic", out _) && deferred.GetProperty("queue").ValueKind == JsonValueKind.Object &&
+            !deferred.TryGetProperty("controllerWrites", out _) && !deferred.TryGetProperty("pipeWrites", out _), "v4 retains queue counters and omits three fixed false fields");
         Check(row.GetProperty("msiCostWindowDeferred").GetProperty("stageTimingUs").GetProperty("threadIdentityRead").GetInt64() >= 0, "query overhead emitted");
         GoodRate(row, 300, "identity failure preserves process CPU");
         Check(h.Diagnostic.QueueCounters.Failed == 0, "metadata failure does not fail cost window");
@@ -253,6 +253,7 @@ internal static class Tests
 
     private static void IdentityBudget()
     {
+        ExactRecordBudgetBoundary();
         foreach (var variant in new[] { "observed", "unsupported", "bounded-malformed", "empty-primary", "missing-primary", "invalid-primary",
             "button-null", "button-string", "button-negative", "button-overflow" })
         {
@@ -410,6 +411,63 @@ internal static class Tests
             Check(h.SdkReads==2 && h.Diagnostic.QueueCounters.Failed==0, variant+": one original SDK capture, no retry");
             IdentityWitnesses.Add(row);
         }
+    }
+
+    private static void ExactRecordBudgetBoundary()
+    {
+        using var h = new Harness();
+        var target = new object();
+        var window = new D.Window(1700000000000, Environment.TickCount64, 1000, 1, [],
+            0, 0, 0, 0, 0, 0, 0, 0, 0, [], "Active", "host", "run", 1, 1, "steamdeck",
+            "fixture-profile", 1, 0, new(target), null, true);
+        var apply = typeof(D).GetMethod("ApplyRecordBudget", System.Reflection.BindingFlags.Instance |
+            System.Reflection.BindingFlags.NonPublic) ?? throw new Exception("missing production budget method");
+        byte[] Apply(byte[] payload) => (byte[])apply.Invoke(h.Diagnostic, [window, payload])!;
+        static byte[] AtSize(int size, bool removable)
+        {
+            byte[] Serialize(int count)
+            {
+                var padding = new string('x', count);
+                return JsonSerializer.SerializeToUtf8Bytes(new
+                {
+                    writerPid = 19, frames = 1,
+                    steamDeckPadSubmissions = removable ? new { Entries = new[] { padding } } : null,
+                    usbipTransport = (object?)null,
+                    msiCostWindowDeferred = new { version = 4, queue = new { completed = 1 } },
+                    fixtureNonBulk = removable ? "" : padding
+                });
+            }
+            return Serialize(size - Serialize(0).Length);
+        }
+
+        int limit = D.DiagnosticRecordMaxBytes;
+        var atLimit = AtSize(limit, true);
+        Check(atLimit.Length == limit && ReferenceEquals(Apply(atLimit), atLimit), "exact cap keeps original payload bytes");
+
+        var justOver = AtSize(limit + 1, true);
+        var reduced = Apply(justOver);
+        using var reducedDoc = JsonDocument.Parse(reduced);
+        var row = reducedDoc.RootElement;
+        var receipt = row.GetProperty("diagnosticBudget");
+        Check(justOver.Length == limit + 1 && reduced.Length <= limit &&
+            receipt.GetProperty("originalRecordBytes").GetInt32() == limit + 1 &&
+            receipt.GetProperty("state").GetString() == "bulk-evidence-omitted" &&
+            !receipt.GetProperty("completePayloadRetained").GetBoolean(), "cap plus one preserves exact omission receipt");
+        Check(row.GetProperty("steamDeckPadSubmissions").ValueKind == JsonValueKind.Null &&
+            row.GetProperty("steamDeckPadSubmissionSummary").GetProperty("entriesOmittedByRecordBudget").GetInt32() == 1 &&
+            row.GetProperty("msiCostWindowDeferred").GetProperty("queue").GetProperty("completed").GetInt32() == 1,
+            "cap plus one omits bulk while retaining queue and omission counts");
+
+        var overNonBulk = AtSize(limit + 1, false);
+        var summary = Apply(overNonBulk);
+        using var summaryDoc = JsonDocument.Parse(summary);
+        var terminal = summaryDoc.RootElement;
+        var terminalReceipt = terminal.GetProperty("diagnosticBudget");
+        Check(overNonBulk.Length == limit + 1 && summary.Length <= limit &&
+            terminal.GetProperty("kind").GetString() == "cost-window-summary" &&
+            terminalReceipt.GetProperty("reason").GetString() == "non-bulk-metadata-over-budget" &&
+            terminalReceipt.GetProperty("originalRecordBytes").GetInt32() == limit + 1,
+            "non-bulk overflow remains a bounded explicit summary");
     }
 
     private static void NativeIdentity()

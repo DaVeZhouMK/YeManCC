@@ -23,6 +23,7 @@ static class Program
         if (args.Length == 1 && args[0] == "--self-test-liveness") return SelfTests.RunLiveness();
         if (args.Length == 1 && args[0] == "--self-test-saved-sample") return SavedSampleTests.Run();
         if (args.Length > 0 && args[0] == "--peak-sweep") return PeakSweep.Run(args[1..]);
+        if (args.Length > 0 && args[0] == "--startup-factory") return StartupFactoryTimeline.Run(args[1..]);
         if (args.Length == 1 && args[0] == "--self-test-peak-sweep") return PeakSweep.SelfTest();
         if (args.Length < 4 || args[2] != "--target-pid") { Console.Error.WriteLine("PreciseCpu <captureRoot> <freshOutputRoot> --target-pid PID [--warmup-seconds 15] [--sample ID] | --self-test"); return 2; }
         string? output = null; bool outputCreated = false;
@@ -204,7 +205,7 @@ sealed class Thr
     public long? Start, Stop;
 }
 sealed record Open(long A, Thr Thread);
-sealed record Run(int Cpu, long A, long B, long RawA, long RawB, Thr Thread);
+sealed record Run(int Cpu, long A, long B, long RawA, long RawB, Thr Thread, long? OwnerStopAtSwitchOut = null);
 sealed record Irq(long A, long B, string Kind);
 sealed record Range(long A, long B);
 sealed record Ranking(int Pid, string ProcessKey, string Name, int ParentPid, string? ParentKey, int? Tid, string? ThreadKey, string OwnerEvidence, decimal ScheduledMs, decimal InterruptOverlapMs, decimal AdjustedMs, decimal PercentAllMachine, decimal AdjustedPercentAllMachine);
@@ -331,7 +332,10 @@ sealed class Model
                 if (a < b)
                 {
                     if (Runs.Count >= 2_000_000) throw new InvalidDataException("Peak interval memory bound exceeded.");
-                    Runs.Add(new Run(cpu, a, b, o.A, time, o.Thread));
+                    var ownerStop = o.Thread.Owner?.Stop;
+                    // Save the edge now: a later PID reuse must not retrofit termination evidence.
+                    Runs.Add(new Run(cpu, a, b, o.A, time, o.Thread,
+                        o.Thread.PendingFinalOut && oldPid == o.Thread.Owner?.Pid && ownerStop > o.A && ownerStop < time ? ownerStop : null));
                 }
             }
             else Count("mismatchedSwitchOutGap");

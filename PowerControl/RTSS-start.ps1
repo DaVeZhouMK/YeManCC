@@ -42,6 +42,7 @@ function Resolve-RTSS {
 }
 
 $rtss = Resolve-RTSS
+& (Join-Path $PSScriptRoot 'RTSS-InjectionBlacklist.ps1') -RtssDirectory $rtss.Dir
 # YMCC's documented x86 RTSS client plugin invokes OverlayEditor's official
 # PostOverlayMessage("Load") inside the RTSS host. Install before a normal
 # launch only; NEVER stop/restart RTSS here while it is hooked into a game.

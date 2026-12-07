@@ -5,6 +5,8 @@ export interface DesktopHudFrame {
   preferences:MonitorOutputPreferences;data:HudData;
   mouseMode?:MouseModePresentation|null;
   policyGame?:{pid:number;processCreated:string}|null;
+  templateReceipt?:number; // Native carrier consumes it; renderer never needs it.
+  templateRejected?:number;
 }
 type AdmittedDesktopHudFrame = Omit<DesktopHudFrame, 'preferences'> & { preferences: HudDisplayPreferences };
 export function admitDesktopHudFrame(raw:unknown,id:number,nonce:string,now:number,lastSeq:number):AdmittedDesktopHudFrame|null {

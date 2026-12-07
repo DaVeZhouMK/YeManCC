@@ -39,6 +39,14 @@ compiler inputs and searched linker libraries must match that capture, tools
 are hash checked before/after, and live source drift prevents a current PASS.
 No frozen pins or earlier receipts are rewritten.
 
+After a source change, use `--out <fresh absolute directory> --compare-generated
+<prior matrix output>` to compare all eight generated translation units without
+compiling or running them. The comparison requires the source hash recorded by
+each executed matrix row and rechecks the previously observed tool inputs. Old
+receipts without those per-row hashes cannot establish equivalence. Exit 0 means
+the offline comparison matched; `COMPARISON.json` always reports `pass: false`
+and zero newly executed cases. This is not a cache hit or current acceptance.
+
 Release/Checked each execute current plus three compiled semantic controls:
 remove both Clear pipe gates; remove the lifecycle early pipe gate; move Clear
 after rearm checks. Each control must compile and hit its specified original

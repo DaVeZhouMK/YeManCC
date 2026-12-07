@@ -87,7 +87,7 @@ public:
         // move/reset/destruction, callers serialize changes to this object's
         // lifetime; Native registry revocation can run concurrently.
         void cancel() noexcept {if(node_)signal(*node_);}
-        std::shared_ptr<CancellationLink> linkEvent(HANDLE borrowed) noexcept {
+        std::shared_ptr<CancellationLink> linkEvent(HANDLE borrowed) const noexcept {
             if(!node_||!state_||!borrowed||borrowed==INVALID_HANDLE_VALUE)return {};
             HANDLE duplicate=nullptr;
             if(!DuplicateHandle(GetCurrentProcess(),borrowed,GetCurrentProcess(),&duplicate,

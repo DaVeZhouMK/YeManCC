@@ -24,6 +24,8 @@ static HANDLE WINAPI fixtureObserverSourceMutex(LPSECURITY_ATTRIBUTES sa,BOOL ow
 #define RegGetValueW countedRegGetValueW
 #define CreateMutexW fixtureObserverSourceMutex
 #include "steam_session_observer.h"
+#include "steam_game_link_log_watch.h"
+#include "steam_game_link_wait_policy.h"
 #undef CreateMutexW
 #undef RegGetValueW
 
@@ -178,24 +180,7 @@ struct Session {
     bool accountPinned=false,liveAccountPinned=false,foreignRegistryAccountIgnored=false;
 };
 struct NativePrimaryRead {NativePrimaryProcessInventory inventory;json log;};
-static json nativePrimaryJoin(const NativePrimaryRead& primary,const TrackedProcessInventory& tracker,std::uint32_t app,DWORD pid) {
-    json result={{"source","steam-local-native-procid-diagnostic"},{"status","unknown"},{"originalAllowed",false},{"nativePrimaryVerified",false},{"expectedPid",pid},{"appid",app},{"log",primary.log}};
-    unsigned members=0;bool originalTracked=false;for(const auto& row:tracker.rows)if(row.appid==app){++members;if(row.pid==pid)originalTracked=true;}
-    result["trackedMemberCount"]=members;
-    if(!tracker.complete||!primary.inventory.complete){result["status"]="unverifiable";result["reason"]=primary.inventory.reason;return result;}
-    const auto found=primary.inventory.rows.find(app);
-    if(found==primary.inventory.rows.end()){
-        // Existing exact single-member authority is retained, explicitly without
-        // claiming native-primary proof. Multiple members never use this fallback.
-        result["status"]=members==1&&originalTracked?"unique-tracker-native-primary-unobserved":"unknown";
-        result["reason"]=primary.inventory.reason.empty()?"steam-native-primary-not-observed":primary.inventory.reason;
-        result["originalAllowed"]=members==1&&originalTracked;return result;
-    }
-    const auto& row=found->second;result["nativePrimaryPid"]=row.pid;result["at"]=row.at;result["lineInTail"]=row.line;result["label"]=row.label;
-    if(row.removed){result["status"]="removed";return result;}
-    if(!row.local){result["status"]="non-local-record";return result;}
-    result["nativePrimaryVerified"]=true;result["status"]=row.pid==pid?"matched":"different-instance";result["originalAllowed"]=row.pid==pid&&originalTracked;return result;
-}
+#include "steam-observer-primary-join.inc"
 static std::string localSecond(ULONGLONG created) {
     ULARGE_INTEGER raw{};raw.QuadPart=created;FILETIME utc{raw.LowPart,raw.HighPart},local{};SYSTEMTIME at{};
     if(!FileTimeToLocalFileTime(&utc,&local)||!FileTimeToSystemTime(&local,&at))return {};
@@ -218,6 +203,7 @@ static ULONGLONG sgNowFileTime() {
 }
 static std::function<void()> fixtureProjectionAfterRead;
 #include "steam_game_tracker_facts.h"
+#include "steam_original_recovery_handoff.h"
 namespace ymcc::steamgamefacts {
 SteamLogSourceIdentity MainTrackerFactsAdapter::sourceKey(const SteamLogIdentity& expected){
     const auto actual=trackerSteamReceipt(g_steamSettingsObserver.identitySnapshot());
@@ -440,6 +426,23 @@ template<class Check> static void trackerSourceProjectionCases(Check check){
     check("scope-labels-remain-explicit",source->processLifetime.binding.scope==TrackerLogScope::ProcessLifetime&&source->processLifetime.inventory.scope==TrackerLogScope::ProcessLifetime&&source->runningList.binding.scope==TrackerLogScope::RunningListAndProcess&&source->runningList.inventory.scope==TrackerLogScope::RunningListAndProcess);
     check("complete-membership-keeps-other-pid",source->runningList.inventory.complete&&source->runningList.inventory.members.size()==2&&source->processLifetime.inventory.members.size()==2&&source->runningList.inventory.members[1].pid==456);
     check("full-decimal-from-exact-selected-row",source->processLifetime.binding.status=="tracked"&&source->processLifetime.binding.fullGameIdKnown&&source->processLifetime.binding.fullGameId==full&&source->processLifetime.binding.gameIdRaw==std::to_string(full)&&source->processLifetime.binding.sourceLine==1&&source->processLifetime.binding.exactPath);
+    const auto alias="d:/GAME/SELECTED.EXE";
+    const auto repeated=tracker_detail::projectSource(33,{add(full,123,path),add(full,123,alias)},123,path,earliest,latest);
+    check("repeated-normalized-path-keeps-both-bindings-without-conflict",repeated&&
+        repeated->runningList.binding.sourceLine==2&&repeated->processLifetime.binding.sourceLine==2&&
+        repeated->runningList.inventory.members.size()==1&&repeated->processLifetime.inventory.members.size()==1&&
+        !repeated->runningList.inventory.members[0].identityConflict&&!repeated->processLifetime.inventory.members[0].identityConflict);
+    const auto collision=tracker_detail::projectSource(34,{add(full,123,path),add(full,123,"D:\\Game\\different.exe")},123,path,earliest,latest);
+    check("repeated-pid-with-different-path-keeps-both-conflicts",collision&&
+        collision->runningList.binding.sourceLine==1&&collision->processLifetime.binding.sourceLine==1&&
+        collision->runningList.inventory.members.size()==1&&collision->processLifetime.inventory.members.size()==1&&
+        collision->runningList.inventory.members[0].identityConflict&&collision->processLifetime.inventory.members[0].identityConflict);
+    const auto readded=tracker_detail::projectSource(35,{add(full,123,path),
+        "["+at+"] Remove "+std::to_string(full)+" from running list",add(full,123,"D:\\Game\\different.exe")},123,path,earliest,latest);
+    check("running-remove-and-readd-does-not-share-lifetime-conflict",readded&&
+        readded->runningList.binding.status=="removed"&&readded->processLifetime.binding.sourceLine==1&&
+        readded->runningList.inventory.members.size()==1&&readded->processLifetime.inventory.members.size()==1&&
+        !readded->runningList.inventory.members[0].identityConflict&&readded->processLifetime.inventory.members[0].identityConflict);
     lines.push_back("[2026-11-13 10:01:00] Remove "+std::to_string(full)+" from running list");
     auto removed=tracker_detail::projectSource(20,lines,123,path,earliest,latest);
     check("running-remove-is-not-process-death",removed->runningList.binding.status=="removed"&&removed->runningList.inventory.members.empty()&&removed->processLifetime.binding.status=="tracked"&&removed->processLifetime.inventory.members.size()==2);
@@ -565,7 +568,8 @@ static void trackerSourceRealCases(const std::wstring& root,const std::wstring& 
 namespace SteamGameLink {
 using namespace ymcc::sleepsteam;
 using Game=SleepSteamRecovery::Game;using Client=SleepSteamRecovery::Session;
-struct TrackerRead {std::string gameId;Binding binding;json primary=json::object(),log=json::object();bool complete=false;};
+struct TrackerRead {std::string gameId;Binding binding;json primary=json::object(),log=json::object();bool complete=false;
+    std::shared_ptr<ymcc::steamgamefacts::ProcessGroupLease> processGroup;};
 static TrackerRead tracking(const Client& client,const Game& game,TrackingScope scope=TrackingScope::ProcessLifetime) {
     TrackerRead result;
     const auto logScope=scope==TrackingScope::RunningListAndProcess
@@ -585,15 +589,6 @@ static TrackerRead tracking(const Client& client,const Game& game,TrackingScope 
         ?parsed.runningList:parsed.processLifetime;
     if(!selected.inventory.complete)return result;
 
-    // Preserve every member: unique-primary depends on the full AppID/PID set.
-    // nativePrimaryJoin does not consume the inventory's path or timestamp.
-    ymcc::sleepsteam::TrackedProcessInventory inventory;
-    inventory.complete=selected.inventory.complete;
-    inventory.reason=selected.inventory.reason;
-    inventory.rows.reserve(selected.inventory.members.size());
-    for(const auto& member:selected.inventory.members)
-        inventory.rows.push_back({member.appid,member.pid,{},{}});
-
     result.binding.status=selected.binding.status;
     result.binding.at=selected.binding.at;
     result.binding.appid=selected.binding.appid;
@@ -607,10 +602,10 @@ static TrackerRead tracking(const Client& client,const Game& game,TrackingScope 
 
     // Reuse the original unique-tracker fallback and native verified verdicts.
     // Freshness and the console boundary belong to the shared facade.
-    result.primary=SleepSteamRecovery::nativePrimaryJoin(
-        {*fresh.nativePrimary,ymcc::steamgamefacts::trackerSourceMetadata(fresh.consoleObservation)},
-        inventory,result.binding.appid,game.pid);
-    result.complete=fresh.complete&&inventory.complete&&static_cast<bool>(fresh.nativePrimary);
+    result.primary=SleepSteamRecovery::nativePrimaryJoinRows(
+        *fresh.nativePrimary,ymcc::steamgamefacts::trackerSourceMetadata(fresh.consoleObservation),
+        selected.inventory.complete,selected.inventory.members,result.binding.appid,game.pid);
+    result.complete=fresh.complete&&selected.inventory.complete&&static_cast<bool>(fresh.nativePrimary);
     return result;
 }
 }
@@ -618,6 +613,71 @@ static TrackerRead tracking(const Client& client,const Game& game,TrackingScope 
 static void trackerFreshSourceCases(const std::wstring& root,const std::wstring& childPath,Registry& registry){
     using namespace ymcc::steamgamefacts;
     using namespace ymcc::sleepsteam;
+    const auto ids=trackedProcessInventories({
+        "[2001-01-02 00:00:00] AppID 000730 adding PID 5 as a tracked process \"game.exe\"",
+        "[2001-01-02 00:00:00] AppID -1895035161 adding PID 6 as a tracked process \"alias.exe\"",
+        "[2001-01-02 00:00:00] AppID 10307630032478011392 adding PID 7 as a tracked process \"shortcut.exe\"",
+        "[2001-01-02 00:00:00] AppID 18446744073709551616 adding PID 8 as a tracked process \"overflow.exe\""});
+    const auto exactIds=[](const TrackedProcessInventory& view){
+        const auto& r=view.rows;
+        return view.complete&&r.size()==3&&r[0].appid==730&&r[0].gameIdRaw=="000730"&&
+            r[0].fullGameIdKnown&&r[0].fullGameId==730&&r[1].appid==2399932135U&&
+            r[1].gameIdRaw=="-1895035161"&&!r[1].fullGameIdKnown&&r[2].appid==2399932135U&&
+            r[2].fullGameIdKnown&&r[2].fullGameId==10307630032478011392ULL;
+    };
+    freshCheck("tracker-reused-decimal-preserves-legacy-and-exact-game-ids",exactIds(ids[0])&&exactIds(ids[1]));
+    const std::string prefix="[2001-01-02 00:00:00] ";
+    const auto add=[&](unsigned app,const char* image){return prefix+"AppID "+std::to_string(app)+" adding PID 5 as a tracked process \""+image+"\"";};
+    const auto firstAdd=add(730,"game.exe");
+    std::vector<std::vector<std::string>> routes={{},{firstAdd},{firstAdd,add(731,"game.exe")},
+        {firstAdd,prefix+"Remove 730 from running list",add(730,"other.exe")},
+        {firstAdd,prefix+"AppID 730 no longer tracking PID 5, exit code 0"},
+        {firstAdd,prefix+"Client version: fixture-reset",firstAdd}};
+    auto& capped=routes.emplace_back();
+    for(unsigned app=700;app<733;++app)capped.push_back(add(app,"game.exe"));
+    routes.push_back({"",firstAdd+"\r","",prefix+"Remove 730 from running list\r"});
+    routes.push_back({std::string(trackerMaximumBytes,'x')});
+    routes.push_back({std::string(trackerMaximumBytes+1,'x')});
+    const auto count=routes.size();
+    const auto memberKey=[](const auto& m){return std::tie(m.appid,m.pid,m.gameIdRaw,m.fullGameId,m.fullGameIdKnown,m.path,m.at,m.sourceLine,m.identityConflict);};
+    bool parity=true;
+    for(const auto& route:routes){
+        const auto expected=trackedProcessInventories(route);
+        const auto old=tracker_detail::projectSource(1,route,5,"game.exe","2001-01-02 00:00:00","2001-01-02 00:00:02",&expected[1],&expected[0]);
+        tracker_detail::TrackerSourceInventories combined;
+        const auto now=tracker_detail::projectSourceImpl(1,route,5,"game.exe","2001-01-02 00:00:00","2001-01-02 00:00:02",nullptr,nullptr,&combined);
+        const auto equalScope=[&](const TrackerScopeProjection& a,const TrackerScopeProjection& b){
+            const auto bk=[](const auto& x){return std::tie(x.status,x.at,x.appid,x.sourceLine,x.exactPath,x.gameIdRaw,x.fullGameId,x.fullGameIdKnown);};
+            return bk(a.binding)==bk(b.binding)&&a.inventory.complete==b.inventory.complete&&a.inventory.reason==b.inventory.reason&&
+                std::equal(a.inventory.members.begin(),a.inventory.members.end(),b.inventory.members.begin(),b.inventory.members.end(),
+                    [&](const auto& l,const auto& r){return memberKey(l)==memberKey(r)&&l.gameIdKind==r.gameIdKind;});
+        };
+        std::string raw;
+        for(const auto& line:route){raw+=line;raw+='\n';}
+        tracker_detail::TrackerSourceInventories direct;
+        const auto view=tracker_detail::projectSourceImpl(1,TrackerTextLines(raw),5,"game.exe","2001-01-02 00:00:00","2001-01-02 00:00:02",nullptr,nullptr,&direct);
+        parity=parity&&old&&now&&view&&equalScope(old->runningList,now->runningList)&&equalScope(old->processLifetime,now->processLifetime)&&
+            equalScope(old->runningList,view->runningList)&&equalScope(old->processLifetime,view->processLifetime);
+        for(std::size_t i=0;i<2;++i){
+            const auto& a=expected[i];const auto& b=combined[i];
+            parity=parity&&a.complete==b.complete&&a.reason==b.reason&&std::equal(a.rows.begin(),a.rows.end(),b.rows.begin(),b.rows.end(),
+                [&](const auto& l,const auto& r){return memberKey(l)==memberKey(r);});
+            const auto& d=direct[i];
+            parity=parity&&a.complete==d.complete&&a.reason==d.reason&&std::equal(a.rows.begin(),a.rows.end(),d.rows.begin(),d.rows.end(),
+                [&](const auto& l,const auto& r){return memberKey(l)==memberKey(r);});
+        }
+    }
+    freshCheck("original-and-direct-byte-source-projections-match-two-pass",count==10&&parity);
+    const auto lines=nativePrimaryProcessInventoryText(
+        "[2001-01-01 00:00:00] Game process added : AppID 123 old, ProcID 4, IP 0.0.0.0:0\r\n"
+        "\r\n[2001-01-02 00:00:00] Game process unrelated\n"
+        "[2001-01-02 00:00:01] Game process added : AppID 123 current, ProcID 5, IP 0.0.0.0:0\n"
+        "unrelated\n[2001-01-02 00:00:02] Game process removed: AppID 123 current, ProcID 5",
+        "2001-01-02 00:00:00","2001-01-02 00:00:02");
+    const auto finalLine=lines.rows.find(123);
+    freshCheck("console-physical-line-survives-skipped-history-and-blank-lines",
+        lines.complete&&lines.rows.size()==1&&finalLine!=lines.rows.end()&&
+        finalLine->second.line==6&&finalLine->second.removed&&finalLine->second.pid==5);
     const auto gamePath=root+L"\\fresh-game.exe",helperPath=root+L"\\fresh-helper.exe";
     if(!CopyFileW(childPath.c_str(),gamePath.c_str(),TRUE)||!CopyFileW(childPath.c_str(),helperPath.c_str(),TRUE))throw std::runtime_error("fresh child copies");
     Child steam(childPath);Sleep(15);Child gameChild(gamePath);Sleep(15);Child helper(helperPath);
@@ -832,8 +892,15 @@ static NativePrimaryRead readNativePrimary(const Session& client,ULONGLONG bound
 }
 }
 #ifndef YMCC_STEAM_LOG_SOURCE_ONLY
+static int __cdecl readSharedSystemPower(ymcc::sleeppower::SharedPowerV1*,std::uint32_t);
+#include "steam-observer-original.inc"
 #include "steam_native_observation_tracking.h"
 #include "steam_session_observer_native_read_scope_cases.inc"
+static int __cdecl readSharedSystemPower(ymcc::sleeppower::SharedPowerV1* output,std::uint32_t bytes){
+    if(!NativeReadScopeFixture::readPower(output,bytes))return 0;
+    output->phase=static_cast<std::uint32_t>(g_powerLifecycle.load());
+    return 1;
+}
 #endif
 #include "steam_game_group_role_cases.inc"
 static void historicalStartupRetentionCases(const std::wstring& root,const std::wstring& childPath,Registry& registry){
@@ -853,6 +920,8 @@ static void historicalStartupRetentionCases(const std::wstring& root,const std::
     if(!key)throw std::runtime_error("historical startup source identity");
     using Tree=SteamGameGroupRoleFixture::InertTree;
     Tree exact(root,launcher,gamePath),wrongImage(root,launcher,gamePath),contradicted(root,launcher,gamePath);
+    Tree sameImage(root,gamePath,gamePath);
+    Tree unrelated(root,gamePath,gamePath);
     ymcc::steamsession::WindowProcessCache cache;
     const TrackerOwnerCurrent current=[] {return true;};
     const auto capture=[&](Tree& tree){
@@ -873,15 +942,39 @@ static void historicalStartupRetentionCases(const std::wstring& root,const std::
         return "["+SleepSteamRecovery::localSecond(sgNowFileTime())+"] AppID "+std::to_string(id)+" no longer tracking PID "+
             std::to_string(tree.rootPid)+", exit code 0\n";
     };
-    write(row(exact,launcher,full)+row(wrongImage,gamePath,full)+row(contradicted,launcher,full));
+    // Steam's real shortcut log wraps an already quoted executable in a second pair.
+    const auto sameImageRow="["+SleepSteamRecovery::localSecond(sameImage.rootCreated)+"] AppID "+
+        std::to_string(full)+" adding PID "+std::to_string(sameImage.rootPid)+
+        " as a tracked process \"\""+W2U(gamePath)+"\"\"\n";
+    namespace logWatch=ymcc::steamlink::logs;
+    namespace waitPolicy=ymcc::steamlink::waitpolicy;
+    const auto logs=root+L"\\logs";
+    logWatch::Watch watch;
+    if(!watch.open(logs))throw std::runtime_error("historical startup directory watch");
+    write(row(exact,launcher,full)+row(wrongImage,gamePath,full)+row(contradicted,launcher,full)+sameImageRow);
+    if(WaitForSingleObject(watch.handle(),2000)!=WAIT_OBJECT_0)
+        throw std::runtime_error("historical startup directory event");
+    waitPolicy::Policy coalesce;
+    const auto notifiedAt=GetTickCount64();
+    coalesce.directoryNotified(notifiedAt);
+    while(!coalesce.directoryReady(GetTickCount64()))Sleep(5);
+    unsigned changes=0;
+    const bool sourceSignalled=watch.consume(logs,changes)&&(changes&logWatch::Game);
+    sourceCheck("early-source-real-directory-event-identifies-game-log",sourceSignalled);
+    sourceCheck("early-source-first-process-alive-after-directory-debounce",
+        WaitForSingleObject(sameImage.rootProcess.value,0)==WAIT_TIMEOUT);
     const auto before=fixtureFreshGameReads;
-    const auto early=owner.captureStartupLaunches(key,current);
+    const auto early=sourceSignalled?owner.captureStartupLaunches(key,current):StartupLaunchCapture{};
     sourceCheck("historical-startup-uses-existing-one-source-read",early.status==StartupLaunchCapture::Status::Observed&&fixtureFreshGameReads==before+1);
-    const bool rootsStopped=exact.finishRoot()&&wrongImage.finishRoot()&&contradicted.finishRoot();
+    sourceCheck("startup-capture-reports-first-image-mismatch",
+        early.rejectedPid==wrongImage.rootPid&&early.openError==0&&early.rejection&&
+        std::string_view(early.rejection)=="process-image-mismatch");
+    const bool rootsStopped=exact.finishRoot()&&wrongImage.finishRoot()&&contradicted.finishRoot()&&sameImage.finishRoot();
     sourceCheck("historical-startup-parent-exits-exact-child-still-live",rootsStopped&&
         WaitForSingleObject(exact.shippingProcess.value,0)==WAIT_TIMEOUT);
     const auto exactRow=row(exact,launcher,full),wrongRow=row(wrongImage,gamePath,full),endRows=drop(exact,full)+drop(wrongImage,full);
-    write(exactRow+wrongRow+row(contradicted,launcher,other)+endRows+drop(contradicted,other));
+    const auto sameImageDrop=drop(sameImage,full);
+    write(exactRow+wrongRow+row(contradicted,launcher,other)+sameImageRow+endRows+drop(contradicted,other)+sameImageDrop);
     const auto refresh=owner.captureStartupLaunches(key,current);
     sourceCheck("historical-startup-source-refresh-reuses-one-read",refresh.status==StartupLaunchCapture::Status::Observed&&fixtureFreshGameReads==before+2);
     const auto earlySourceTrace=[](const Tree& tree){return startupdiagnostic::ledger().snapshot(tree.shippingPid).stages[
@@ -891,8 +984,11 @@ static void historicalStartupRetentionCases(const std::wstring& root,const std::
     sourceCheck("historical-startup-diagnostic-distinguishes-retain-conflict-and-revocation",
         reasonIs(exactTrace.first,"early-source-exact-parent-retained")&&reasonIs(exactTrace.last,"early-source-match-unchanged")&&
         reasonIs(wrongTrace.last,"early-source-parent-row-conflict")&&reasonIs(revokedTrace.last,"early-source-revoked"));
+    sourceCheck("historical-startup-reports-held-parent-tuple",
+        exactTrace.parentPid==exact.rootPid&&exactTrace.parentBirth==exact.rootCreated&&
+        wrongTrace.parentPid==wrongImage.rootPid&&wrongTrace.parentBirth==wrongImage.rootCreated);
     // A reverted log must not resurrect the revoked early witness.
-    write(exactRow+row(wrongImage,launcher,full)+row(contradicted,launcher,full)+endRows+drop(contradicted,full));
+    write(exactRow+row(wrongImage,launcher,full)+row(contradicted,launcher,full)+sameImageRow+endRows+drop(contradicted,full)+sameImageDrop);
     // A real elapsed interval: do not advance the owner's clock or waive the 15 s floor.
     const auto now=GetTickCount64();
     if(now-capturedBy<15200)Sleep(static_cast<DWORD>(15200-(now-capturedBy)));
@@ -908,10 +1004,119 @@ static void historicalStartupRetentionCases(const std::wstring& root,const std::
         proof->historicalParent()->parentPid()==exact.rootPid&&proof->historicalParent()->child()->witness().pid==exact.shippingPid&&proof->retainedChildCurrent());
     sourceCheck("historical-startup-early-image-mismatch-never-extends-ttl",!lookup(wrongImage));
     sourceCheck("historical-startup-later-different-card-revokes-early-source",!lookup(contradicted));
+    SleepSteamRecovery::Session fixtureClient;
+    fixtureClient.pid=steam.pi.dwProcessId;
+    fixtureClient.created=SteamGameGroupRoleFixture::birth(steam.pi.hProcess);
+    fixtureClient.root=root;
+    fixtureClient.account=42;
+    const auto freshExact=nativeSteamGameTrackerReadFresh(fixtureClient,
+        {exact.shippingPid,exact.shippingCreated,gamePath},TrackerLogScope::ProcessLifetime);
+    sourceCheck("startup-handoff-coalesces-two-owner-proofs-from-one-fresh-read",
+        freshExact.startupHandoff&&freshExact.historicalStartupHandoff&&
+        ymcc::steamOriginalRecovery::equivalentStartupHandoffs(freshExact.startupHandoff,freshExact.historicalStartupHandoff));
+    const auto sameImageLease=processOwner().acquire(g_steamSettingsObserver,g_steamSettingsObserver.identitySnapshot(),
+        {sameImage.shippingPid,sameImage.shippingCreated,gamePath});
+    const auto earlyLaunch=owner.observeStartupHandoff(key,sameImageLease,current);
+    sourceCheck("early-source-same-image-real-child-survives-steam-removal-without-window-capture",
+        earlyLaunch&&earlyLaunch->launcherRemoved()&&earlyLaunch->retainedChildCurrent()&&earlyLaunch->launch()->fullGameId()==full&&
+        earlyLaunch->launch()->launcher()->witness().pid==sameImage.rootPid&&earlyLaunch->relation()->child()->witness().pid==sameImage.shippingPid);
+    sourceCheck("startup-handoff-keeps-disagreement-closed-even-for-the-same-card",
+        earlyLaunch&&freshExact.historicalStartupHandoff&&
+        earlyLaunch->launch()->fullGameId()==freshExact.historicalStartupHandoff->fullGameId()&&
+        !ymcc::steamOriginalRecovery::equivalentStartupHandoffs(earlyLaunch,freshExact.historicalStartupHandoff));
+    const auto unrelatedLease=processOwner().acquire(g_steamSettingsObserver,g_steamSettingsObserver.identitySnapshot(),
+        {unrelated.shippingPid,unrelated.shippingCreated,gamePath});
+    sourceCheck("early-source-unrelated-same-image-process-has-no-handoff",
+        unrelatedLease&&WaitForSingleObject(unrelated.shippingProcess.value,0)==WAIT_TIMEOUT&&
+        !owner.observeStartupHandoff(key,unrelatedLease,current));
+    Tree late(root,launcher,gamePath);
+    if(!late.finishRoot())throw std::runtime_error("late historical startup root exit");
+    DWORD actualSession=0;
+    if(!ProcessIdToSessionId(GetCurrentProcessId(),&actualSession))throw std::runtime_error("historical fixture session");
+    const auto latePin=processParentEvidenceOwner().captureExitedSteamChild(late.rootProcess.value,GetCurrentProcessId(),
+        detail::birth(GetCurrentProcess()),actualSession);
+    sourceCheck("exited-source-pin-retains-object-without-live-authority",
+        latePin&&latePin->witness().pid==late.rootPid&&latePin->exited()&&!latePin->stillAlive());
+    sourceCheck("exited-source-pin-rejects-wrong-steam-parent",
+        !processParentEvidenceOwner().captureExitedSteamChild(late.rootProcess.value,steam.pi.dwProcessId,
+            SteamGameGroupRoleFixture::birth(steam.pi.hProcess),actualSession));
+    const auto lateRead=[&](const Tree& tree){return nativeSteamGameTrackerReadFresh(fixtureClient,
+        {tree.shippingPid,tree.shippingCreated,gamePath},TrackerLogScope::ProcessLifetime);};
+    write(row(late,launcher,full));
+    sourceCheck("late-historical-startup-requires-steam-removal",!lateRead(late).historicalStartupHandoff);
+    write(row(late,launcher,full)+drop(late,full>>32));
+    sourceCheck("late-historical-startup-rejects-short-id-removal-alias",!lateRead(late).historicalStartupHandoff);
+    write(row(late,launcher,full)+drop(late,full));
+    const auto lateExact=lateRead(late);
+    const auto lateProof=lateExact.historicalStartupHandoff;
+    sourceCheck("late-historical-startup-joins-exited-parent-without-window-capture",
+        !lateExact.startupHandoff&&lateProof&&lateProof->fullGameId()==full&&lateProof->sourceLine()==1&&
+        lateProof->launcherRemoved()&&lateProof->historicalParent()->parentPid()==late.rootPid&&
+        lateProof->historicalParent()->child()->witness().pid==late.shippingPid&&lateProof->retainedChildCurrent());
+    sourceCheck("late-historical-startup-rejects-unrelated-same-image",!lateRead(unrelated).historicalStartupHandoff);
+    sourceCheck("late-historical-startup-new-source-revokes-old-proof",lateProof&&!lateProof->retainedChildCurrent());
+    const auto lateBeforeRetirement=lateRead(late).historicalStartupHandoff;
+    Tree bridged(root,launcher,gamePath,launcher);
+    if(!capture(bridged))throw std::runtime_error("bridged startup fixture");
+    const auto bridgeRow=row(bridged,launcher,full);
+    logWatch::Watch bridgeWatch;
+    if(!bridgeWatch.open(logs))throw std::runtime_error("bridged startup directory watch");
+    write(bridgeRow);
+    waitPolicy::Policy bridgeCoalesce;
+    auto bridgeChanges=0u;
+    const bool bridgeNotified=WaitForSingleObject(bridgeWatch.handle(),2000)==WAIT_OBJECT_0;
+    if(bridgeNotified){
+        bridgeCoalesce.directoryNotified(GetTickCount64());
+        while(!bridgeCoalesce.directoryReady(GetTickCount64()))Sleep(5);
+    }
+    const auto bridgeCapture=bridgeNotified&&bridgeWatch.consume(logs,bridgeChanges)&&(bridgeChanges&logWatch::Game)
+        ?owner.captureStartupLaunches(key,current):StartupLaunchCapture{};
+    sourceCheck("multi-hop-startup-real-log-notification-holds-original-before-exit",bridgeCapture.captured==1);
+    if(!bridged.finishRoot()||!bridged.rootProcess.close())throw std::runtime_error("bridged startup original handle retirement");
+    const auto awaiting=lateRead(bridged);
+    sourceCheck("multi-hop-startup-before-removal-arms-watch-without-binding",
+        awaiting.complete&&!awaiting.historicalStartupHandoff&&static_cast<bool>(awaiting.startupRemovalWatch));
+    const auto readNotice=[&](std::string bytes){
+        write(bytes);
+        std::shared_ptr<const SteamLogSourceView> view;
+        if(WaitForSingleObject(bridgeWatch.handle(),2000)==WAIT_OBJECT_0){
+            unsigned changes=0;
+            if(bridgeWatch.consume(logs,changes)&&(changes&logWatch::Game))owner.captureStartupLaunches(key,current,&view);
+        }
+        return view;
+    };
+    const auto unrelatedNotice=readNotice(bridgeRow+"[2025-01-01 00:00:00] SSGL: unrelated update\n");
+    sourceCheck("multi-hop-startup-real-directory-unrelated-write-keeps-watch-parked",
+        unrelatedNotice&&awaiting.startupRemovalWatch&&!awaiting.startupRemovalWatch(*unrelatedNotice));
+    const auto wrongNotice=readNotice(bridgeRow+drop(bridged,full>>32));
+    sourceCheck("multi-hop-startup-watch-rejects-short-id-removal-alias",
+        wrongNotice&&awaiting.startupRemovalWatch&&!awaiting.startupRemovalWatch(*wrongNotice));
+    const auto removalNotice=readNotice(bridgeRow+drop(bridged,full));
+    sourceCheck("multi-hop-startup-real-directory-exact-removal-wakes-same-object-join",
+        removalNotice&&awaiting.startupRemovalWatch&&awaiting.startupRemovalWatch(*removalNotice));
+    const auto bridgedProof=lateRead(bridged).historicalStartupHandoff;
+    sourceCheck("multi-hop-startup-joins-original-row-through-live-unregistered-launcher",
+        bridgedProof&&bridgedProof->historicalParent()->parentPid()==bridged.rootPid&&
+        bridgedProof->historicalParent()->child()->witness().pid==bridged.shippingPid&&bridgedProof->retainedChildCurrent());
+    write(row(bridged,gamePath,full)+drop(bridged,full));
+    sourceCheck("multi-hop-startup-rejects-original-image-mismatch",!lateRead(bridged).historicalStartupHandoff);
+    for(const unsigned bridges:{2u,3u}){
+        Tree chain(root,launcher,gamePath,launcher,bridges);
+        if(!chain.finishRoot())throw std::runtime_error("bounded ancestry root exit");
+        write(row(chain,launcher,full)+drop(chain,full));
+        const auto history=lateRead(chain).historicalStartupHandoff;
+        if(bridges==2)sourceCheck("multi-hop-startup-accepts-three-verified-edges",
+            history&&history->historicalParent()->parentPid()==chain.rootPid&&history->historicalParent()->child()->witness().pid==chain.shippingPid);
+        else sourceCheck("multi-hop-startup-refuses-fourth-edge",!history);
+        sourceCheck("multi-hop-bounded-tree-returns",chain.finish());
+    }
     owner.retireStartupLaunches();
+    sourceCheck("late-historical-startup-retirement-revokes-proof",lateBeforeRetirement&&!lateBeforeRetirement->retainedChildCurrent());
     sourceCheck("historical-startup-scope-retirement-revokes-proof",!proof||!proof->retainedChildCurrent());
+    sourceCheck("early-source-retirement-revokes-live-child-handoff",earlyLaunch&&!earlyLaunch->retainedChildCurrent()&&
+        WaitForSingleObject(sameImage.shippingProcess.value,0)==WAIT_TIMEOUT);
     cache.clear();
-    sourceCheck("historical-startup-fixture-trees-return",exact.finish()&&wrongImage.finish()&&contradicted.finish());
+    sourceCheck("historical-startup-fixture-trees-return",exact.finish()&&wrongImage.finish()&&contradicted.finish()&&sameImage.finish()&&unrelated.finish()&&late.finish()&&bridged.finish());
 }
 int wmain(int argc, wchar_t** argv) {
     if(const auto result=SteamGameGroupRoleFixture::childMain(argc,argv))return *result;

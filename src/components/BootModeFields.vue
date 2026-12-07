@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref } from 'vue';
+import { computed, nextTick, onBeforeUnmount, ref } from 'vue';
 import { feedbackOnChange } from '@/bridge/keyFeedback';
 import Dropdown from './Dropdown.vue';
 import { CONTROL_POWER_SCHEMES, normalizeContinuousControls } from '@/bridge/performanceControls';
@@ -13,7 +13,9 @@ import { STEAM_APPEARANCE_THEMES } from '@/bridge/steamAppearance';
 import { switchMonitorHudTemplate } from '@/bridge/monitorHudModel';
 import { screenTouchpadProfile } from '@/bridge/screenTouchpads';
 import { gyroMotionParamsForPreset, isGyroPresetKey, isSteamControlledGyro } from '@/bridge/gyroPresetModel';
+import { mousePresetNames } from '@/bridge/desktopMouseProfile';
 const props = defineProps<{
+    scene: boolean;
     module: BootModeModule;
     value: BootConfig;
     disabled: boolean;
@@ -26,7 +28,7 @@ const props = defineProps<{
 }>();
 const emit = defineEmits<{
     (event: 'change', value: BootConfig): void;
-    (event: 'shared-apps'): void;
+    (event: 'shared-apps', activation: MouseEvent): void;
 }>();
 const data = computed<any>(() => {
     if (props.module === 'performance') return { ...props.value, controls: normalizeContinuousControls(props.value.controls) };
@@ -69,6 +71,7 @@ function gyroParams(motion: any): Record<string, unknown> {
     return params;
 }
 function get(path: string): any {
+    if (path === 'desktopMousePreset') return data.value.desktopMousePreset ?? -1;
     if (props.module === 'gyro' && path === 'motion.motionMode') return gyroUiMode(data.value.motion);
     return path.split('.').reduce((value, key) => value?.[key], data.value);
 }
@@ -106,6 +109,7 @@ function set(path: string, value: unknown) {
         next.motion.unit = 'deg/s';
     }
     if (props.module === 'input') {
+        if (path === 'desktopMousePreset' && value === -1) delete next.desktopMousePreset;
         if (path === 'mouse' && value === 'steamdeck') next.persona = 'steamdeck';
         if (path === 'persona' && value === 'steamdeck' && next.mouse && next.mouse !== 'off') next.mouse = 'steamdeck';
         if (path === 'persona' && value !== 'steamdeck' && next.mouse === 'steamdeck') next.mouse = 'off';
@@ -119,6 +123,22 @@ function set(path: string, value: unknown) {
     }
     emit('change', next);
 }
+function commitScheduleMode(value: string | number, accepted: () => void) {
+    if (props.module !== 'performance' || props.disabled || (value !== 'manual' && value !== 'auto')) return;
+    const path = 'controls.' + side.value + '.mode';
+    if (get(path) === value) return;
+    set(path, value);
+    accepted(); // Dropdown confirms only after the new draft value reaches its model.
+}
+const scheduleModeSelection = { commit: commitScheduleMode, selectionCue: 'InnerTabs' } as const;
+function changePowerScheme(event: MouseEvent, value: typeof CONTROL_POWER_SCHEMES[number]['value']) {
+    if (!performanceManual.value || props.disabled || powerScheme.value === value) return;
+    const bank = side.value;
+    return feedbackOnChange(event, 'DefaultOk', value, () => side.value === bank && performanceManual.value && !props.disabled ? powerScheme.value : undefined, async () => {
+        set('powerSchemes.' + bank, value);
+        await nextTick();
+    });
+}
 const fields = computed<Field[]>(() => {
     if (props.module === 'performance') {
         const prefix = 'controls.' + side.value + '.', bank = data.value.controls?.[side.value];
@@ -128,8 +148,13 @@ const fields = computed<Field[]>(() => {
     }
     if (props.module === 'charge')
         return [t('随模式设置充电上限', 'enabled'), s('充电上限', 'limit', options([...new Set([...Array.from({ length: 11 }, (_, i) => 50 + 5 * i), ...(props.support.charge?.choices || [])])]).map(item => ({ ...item, label: item.label + '%' })))];
-    if (props.module === 'input')
-        return [s('虚拟手柄', 'persona', personas), s('模拟鼠标', 'mouse', [{ value: 'off', label: '关闭' }, ...(data.value.persona === 'steamdeck' ? [] : [{ value: 'ymcc', label: 'YMCC 鼠标' }, { value: 'joyxoff', label: 'JoyXoff' }]), { value: 'steamdeck', label: 'SteamDeck 鼠标' }])];
+    if (props.module === 'input') {
+        const ymcc = data.value.persona !== 'steamdeck' && (data.value.mouse === 'ymcc' ||
+            data.value.mouse === 'auto' && data.value.mouseBackend === 'ymcc');
+        const presets = [{ value: -1, label: '沿用全局模板' }, ...mousePresetNames.map((label, value) => ({ value, label }))];
+        return [s('虚拟手柄', 'persona', personas), s('模拟鼠标', 'mouse', [{ value: 'off', label: '关闭' }, ...(data.value.persona === 'steamdeck' ? [] : [{ value: 'auto', label: '自动' }, { value: 'ymcc', label: 'YMCC 鼠标' }, { value: 'joyxoff', label: 'JoyXoff' }]), { value: 'steamdeck', label: 'SteamDeck 鼠标' }]),
+            ...(props.scene && ymcc ? [s('YMCC 鼠标模板', 'desktopMousePreset', presets)] : [])];
+    }
     if (props.module === 'gyro') {
         const steering = data.value.motion?.motionInput === 'joystick-steering';
         const triggers = [{ value: '', label: '未设置' }, ...options(['LT', 'RT', 'LB', 'RB'])];
@@ -183,7 +208,8 @@ const sliderDrafts = new Map<HTMLInputElement, BootConfig>();
 let activeSlider: HTMLInputElement | null = null;
 function beginSliderDraft(event: Event) {
     const input = event.target;
-    if (props.disabled || !(input instanceof HTMLInputElement) || input.type !== 'range') return;
+    // Screen touchpad fields own their drafts and commit only a single field.
+    if (props.module === 'touch' || props.disabled || !(input instanceof HTMLInputElement) || input.type !== 'range') return;
     if (!sliderDrafts.has(input)) sliderDrafts.set(input, cloneBootValue(props.value));
     activeSlider = input;
     input.dataset.bootSliderEditing = 'true';
@@ -214,18 +240,18 @@ onBeforeUnmount(() => {
  <div v-else class="boot-fields" :class="{'monitor-fields':module==='monitor'}">
   <template v-for="field in fields" :key="field.path">
   <div v-if="performanceManual && field.path==='controls.'+side+'.tdpCeiling'" class="boot-power-schemes" role="group" aria-label="电源方案" :data-field="'performance.powerSchemes.'+side">
-   <button v-for="option in CONTROL_POWER_SCHEMES" :key="option.value" :aria-pressed="powerScheme===option.value" :disabled="disabled" @click="set('powerSchemes.'+side,option.value)">{{option.value==='yeman'?'野蛮系统电源':option.label}}</button>
+   <button v-for="option in CONTROL_POWER_SCHEMES" :key="option.value" :aria-pressed="powerScheme===option.value" :disabled="disabled" data-key-feedback-own-cue @click="changePowerScheme($event,option.value)">{{option.value==='yeman'?'野蛮系统电源':option.label}}</button>
   </div>
-  <div class="boot-field" :data-field="module+'.'+field.path">
+  <div class="boot-field" :style="field.path === 'desktopMousePreset' ? { gridColumn: '2' } : undefined" :data-field="module+'.'+field.path">
    <Toggle v-if="field.type==='toggle'" :model-value="get(field.path)===true" :label="field.label" :disabled="disabled||field.disabled" @update:model-value="set(field.path,$event)"/>
    <Slider v-else-if="field.type==='range'" :model-value="typeof get(field.path)==='number'?get(field.path):field.min" :label="field.label" :min="field.min" :max="field.max" :step="field.step" :unit="field.unit" :disabled="disabled||field.disabled" @update:model-value="set(field.path,$event)"/>
-   <label v-else><span>{{field.label}}</span><Dropdown :model-value="get(field.path)??''" :options="field.options||[]" :aria-label="field.label" :disabled="disabled||field.disabled" @update:model-value="set(field.path,$event)"/></label>
+   <label v-else><span>{{field.label}}</span><Dropdown :model-value="get(field.path)??''" :options="field.options||[]" :aria-label="field.label" :disabled="disabled||field.disabled" v-bind="field.path==='controls.'+side+'.mode' ? scheduleModeSelection : undefined" @update:model-value="set(field.path,$event)"/></label>
   </div>
   </template>
  </div>
  <p v-if="module==='gyro'&&isSteamControlledGyro(data.motion)" class="boot-field-note">触发与输出交由 Steam 设置，本地映射已关闭。</p>
  <p v-if="module==='display'&&data.brightness==null" class="boot-field-note">当前亮度尚未读取；调整目标值后才会写入草稿。</p>
- <template v-if="module==='softwareLaunch'"><div class="boot-app-list"><Toggle v-for="app in apps" :key="app.path" :model-value="Array.isArray(data.paths)&&data.paths.includes(app.path)" :label="app.name" :disabled="disabled" @update:model-value="toggleApp(app.path)"/></div><button class="boot-action" :disabled="disabled" @click="emit('shared-apps')">管理全局快捷应用</button></template>
+ <template v-if="module==='softwareLaunch'"><div class="boot-app-list"><Toggle v-for="app in apps" :key="app.path" :model-value="Array.isArray(data.paths)&&data.paths.includes(app.path)" :label="app.name" :disabled="disabled" @update:model-value="toggleApp(app.path)"/></div><button class="boot-action" :disabled="disabled" data-key-feedback-own-cue @click="emit('shared-apps', $event)">管理全局快捷应用</button></template>
  </div>
 </template>
 <style scoped>

@@ -9,6 +9,7 @@ const terminal29Contract='current105-terminal29-shared-input-power-v1';
 const terminal29File=new URL('./r3-terminal29-runtime-expectations.json',import.meta.url);
 function terminal29Data(){const bytes=fs.readFileSync(terminal29File);need(hashSource(bytes)==='2afe29cc6995c8ddc343a189cfe33820d0b9166b831bddffab147d23638c7b03','TERMINAL29_CONTRACT_CHANGED');const value=JSON.parse(bytes.toString('utf8'));need(value.kind==='EXACT_TERMINAL29_SHARED_POWER_SOFTWARE_RUNTIME_EXPECTATIONS'&&value.managedInputContract===terminal29Contract&&value.publicRuntimeAccepted===false&&value.sourceApprovalGranted===false,'TERMINAL29_SCOPE_REQUIRED');return value;}
 const terminal29PsPauseFile=new URL('./r3-terminal29-ps-pause-expectations.json',import.meta.url);
+export const terminal29RecreateRevocationPipeSha256='af8e05bc242dcef1bf6ca1fc8af5691d74c052adf8af5a9c157ec1a80cb4c591';
 function terminal29PsPauseData(){
  const bytes=fs.readFileSync(terminal29PsPauseFile);
  need(hashSource(bytes)==='d3e80924e0356ccf8ecc73110f37f9bff94dcde061cb2bf3eef119bf4774f029','TERMINAL29_PS_PAUSE_CONTRACT_CHANGED');
@@ -24,7 +25,34 @@ export function terminal29RuntimeExpected(role,options={}){
  const baseline=terminal29Data(),wanted=(options.psPowerPauseContinuation===true?terminal29PsPauseData():baseline).expectations[role];
  need(wanted,'TERMINAL29_ROLE_NOT_QUALIFIED');
  const expected=structuredClone(wanted);
- if(options.psSuspendScope===true){
+ const deferredPsStop=options.pipeCasesSourceSha256==='22124869e16f5e4929721e83252f1417d3d9b1e15d3da4cd1e1452214592a576'||
+  (role==='positive'&&options.pipeCasesSourceSha256===terminal29RecreateRevocationPipeSha256);
+ if(deferredPsStop)need(options.prepareAckCasesSourceSha256==='7829d42f980b234c4b875d359a64e5b8e61ef3913f9c844858f10496ea570a05','TERMINAL29_DEFERRED_PS_STOP_FIXTURE_PAIR_REQUIRED');
+ const pcHelloExpiryChecks=role==='positive'&&options.psPowerPauseContinuation===true&&[
+  'd93fb1b79604647f89620c35d4444ace823a0e9524e2e7a61d424e0064cd6bd2',
+  // The return transaction IDs add report fields without changing the assertions.
+  '6d4fbd4a52c274c3736b2bf0f0a979ae1d1f3b727b12109caee0788411c72abf',
+  '6a082f627bca2abb92303cde58419a8a703218bedb2806d5fe0a49fda6c2a079',
+  // The separately selected PC wake case does not change the default trace.
+  '92a44a772f434bcc421e028425ed2d4ef6496c51ae3642a77b7629f3f4ecaf95',
+  '473876cc550f74ced27b90c7fcab46ac4fa84b80160f7b508bed39d8e48e37ca',
+  // The offline mouse handoff stops the current owner without changing the trace.
+  'cc2fffe6570270df6a7e373027124e33f6f9f1e4cbfc6cd830e9c0638f878767',
+ ].includes(options.pipeCasesSourceSha256);
+ if(role==='positive'&&options.psPowerPauseContinuation===true&&deferredPsStop){
+  expected.checks=7291;
+  expected.traceIdentitySha256='919367ac68f0f960edf324536000013ffeb5b0389d92841559952f666bc68124';
+  expected.boundaries.pre.checks=6670;
+  expected.boundaries.post.checks=7291;
+  expected.countsOrigin='Deferred PS Stop receipt and exact owner settlement through the original OFF verification, including the queued lifecycle drains.';
+ }else if(pcHelloExpiryChecks){
+  // Three PC HELLO expiry assertions precede both resource boundaries.
+  expected.checks=7276;
+  expected.traceIdentitySha256='84901badc830c80fc6d8149233659d23f56171d9c24812332d89d88bd7e9ee16';
+  expected.boundaries.pre.checks=6658;
+  expected.boundaries.post.checks=7276;
+  expected.countsOrigin='PS suspend continuation plus three reviewed PC HELLO expiry assertions (case 68).';
+ }else if(options.psSuspendScope===true){
   need(role==='positive'&&options.psPowerPauseContinuation===true,'TERMINAL29_PS_SUSPEND_SCOPE_REQUIRED');
   // The only changed ordered occurrence is case 12. Both debt boundaries stay fixed.
   expected.checks=7273;

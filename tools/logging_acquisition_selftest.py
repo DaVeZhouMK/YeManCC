@@ -351,6 +351,7 @@ def domain_writer_fixture(source):
         ('GATE','static bool domainLogEnabled(const char* domain) {'),
         ('PATH','static std::wstring domainLogPath(const char* domain) {'),
         ('INDEX','static int domainLogStreamIndex(const char* domain) {'),
+        ('ROTATE','static void rotateOneLogFile(const std::wstring& path, unsigned long long maxBytes) {'),
         ('FLUSH','static void flushDomainLogs(bool closeStreams) {'),
         ('APPEND','static void appendDomainLog(const char* domain, const char* event, const json& detail) {')]
     template=(ROOT/'tools/fixtures/logging_domain_writer.cpp.in').read_text('utf-8-sig')

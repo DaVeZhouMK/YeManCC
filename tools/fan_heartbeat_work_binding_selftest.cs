@@ -33,8 +33,8 @@ static class Checks {
   host=AssemblyLoadContext.Default.LoadFromAssemblyPath(dll);backend=host.GetType("YeManFanHost.RealHcBackend",true)!;host.GetType("YeManFanHost.Program",true)!.GetProperty("IsSelfTestProcess",F)!.SetValue(null,true);
   var method=backend.GetMethod("VerifyActiveCurveSession",F)!;var instructions=Instructions(method);
   var delegateNews=instructions.Count(x=>x.Op==OpCodes.Newobj&&x.Method?.DeclaringType is {} t&&typeof(Delegate).IsAssignableFrom(t));
-  var wrappers=instructions.Count(x=>x.Method is MethodInfo m&&m.Name=="OnStaBounded"&&!m.IsGenericMethod&&m.GetParameters()[0].ParameterType==typeof(Action));
-  var genericCalls=instructions.Count(x=>x.Method is MethodInfo m&&m.Name=="OnStaBounded"&&m.IsGenericMethod&&m.GetGenericArguments().Single()==typeof(bool));
+  var wrappers=instructions.Count(x=>x.Method is MethodInfo m&&(m.Name is "OnStaBounded" or "OnStaPowerBounded")&&!m.IsGenericMethod&&m.GetParameters()[0].ParameterType==typeof(Action));
+  var genericCalls=instructions.Count(x=>x.Method is MethodInfo m&&m.Name=="OnStaPowerBounded"&&m.IsGenericMethod&&m.GetGenericArguments().Single()==typeof(bool));
   var field=backend.GetField("heartbeatVerificationWork",F);
   Check("steady verifier has no per-call delegate construction in IL",()=>Require(delegateNews==0,$"delegate constructors per public method IL={delegateNews}"));
   Check("steady verifier avoids the Action-to-Func adapter",()=>Require(wrappers==0&&genericCalls==1,$"Action wrapper calls={wrappers}, bool generic calls={genericCalls}"));
@@ -97,13 +97,104 @@ static class Checks {
   Exception? TypedVerify(){var error=Verify(b);((System.Windows.Threading.Dispatcher)Get(b,"staDispatcher")!).Invoke(()=>{},System.Windows.Threading.DispatcherPriority.Send);return error;}
   backend.GetMethod("BindStaOperationDiagnostics",F)!.Invoke(b,[logger]);
   Check("production typed sink avoids all routine payloads with the live log gate closed",()=>{if(File.Exists(flag))File.Delete(flag);var start=TypedCount();var count=fixture.Device.Reads;var lines=RoutineLines();for(int i=0;i<10;i++)Require(TypedVerify() is null,"typed closed-gate heartbeat failed");Require(TypedCount()==start&&RoutineLines()==lines,"closed gate materialized/dispatched routine payloads");Require(fixture.Device.Reads==count+10,"typed gate skipped live readiness");});
-  Check("production typed sink keeps exact open-gate begin and return shape",()=>{File.WriteAllText(flag,"enabled");var start=TypedCount();var lines=RoutineLines();Require(TypedVerify() is null,"typed open-gate heartbeat failed");Require(TypedCount()==start+2&&RoutineLines()==lines+2,"typed open gate lost or duplicated evidence");var pair=File.ReadLines(runtimePath).Select(x=>JsonDocument.Parse(x).RootElement.Clone()).Where(x=>x.GetProperty("eventName").GetString() is "hc-operation.begin" or "hc-operation.return").TakeLast(2).ToArray();Require(pair[0].GetProperty("details").GetProperty("operation").GetString()=="heartbeat-session-verify"&&pair[1].GetProperty("details").GetProperty("timedOut").GetBoolean()==false&&(!pair[1].GetProperty("details").TryGetProperty("error",out var noError)||noError.ValueKind==JsonValueKind.Null),"typed payload shape changed");File.Delete(flag);});
+  JsonElement[] RoutineRowsAfter(int count)=>File.ReadLines(runtimePath).Select(x=>JsonDocument.Parse(x).RootElement.Clone())
+      .Where(x=>x.GetProperty("eventName").GetString() is "hc-operation.begin" or "hc-operation.return").Skip(count).ToArray();
+  Check("production typed sink records one exact return per live open-gate heartbeat",()=>{
+   File.WriteAllText(flag,"enabled");try{
+    var start=TypedCount();var lines=RoutineLines();var reads=fixture.Device.Reads;
+    for(int i=0;i<3;i++)Require(TypedVerify() is null,"typed open-gate heartbeat failed");
+    var rows=RoutineRowsAfter(lines);
+    Require(fixture.Device.Reads==reads+3&&TypedCount()==start+3&&rows.Length==3,"typed gate skipped verification or duplicated evidence");
+    foreach(var row in rows){var detail=row.GetProperty("details");Require(row.GetProperty("eventName").GetString()=="hc-operation.return"&&detail.GetProperty("operation").GetString()=="heartbeat-session-verify"&&!detail.GetProperty("timedOut").GetBoolean()&&(!detail.TryGetProperty("error",out var noError)||noError.ValueKind==JsonValueKind.Null),"heartbeat terminal payload changed");
+     Require(row.GetProperty("runtimeEnvelopeDefaultsV1").GetInt32()==1&&!row.TryGetProperty("phase",out _)&&!row.TryGetProperty("error",out _)&&detail.EnumerateObject().Count()==2,"exact heartbeat return did not compact");}
+   }finally{File.Delete(flag);}
+  });
+  Check("open-gate heartbeat error and next healthy return are both retained",()=>{
+   File.WriteAllText(flag,"enabled");try{
+    var lines=RoutineLines();fixture.Device.Throw=true;
+    Require(TypedVerify()?.ToString().Contains("fixture-open-probe-failure")==true,"typed sink changed verification failure");
+    fixture.Device.Throw=false;Require(TypedVerify() is null,"typed sink changed recovery");
+    var rows=RoutineRowsAfter(lines);Require(rows.Length==2&&rows.All(x=>x.GetProperty("eventName").GetString()=="hc-operation.return"),"expected exactly two returns");
+    Require(rows[0].GetProperty("details").GetProperty("error").GetString()?.Contains("fixture-open-probe-failure")==true,"heartbeat failure evidence lost");
+    Require(!rows[0].TryGetProperty("runtimeEnvelopeDefaultsV1",out _)&&rows[0].GetProperty("error").GetString()?.Contains("fixture-open-probe-failure")==true,"heartbeat failure envelope changed");
+    var healthy=rows[1].GetProperty("details");Require(!healthy.TryGetProperty("error",out var noError)||noError.ValueKind==JsonValueKind.Null,"healthy return inherited error");
+   }finally{fixture.Device.Throw=false;File.Delete(flag);}
+  });
+  Check("typed sink preserves a late heartbeat return and other operations' start and return",()=>{
+   File.WriteAllText(flag,"enabled");try{
+    var write=logType.GetMethod("WriteStaOperation",F)!;var lines=RoutineLines();
+    write.Invoke(logger,[false,"heartbeat-session-verify","Ready",true,null]);
+    write.Invoke(logger,[true,"fan-open","Ready",false,null]);
+    write.Invoke(logger,[false,"fan-open","Ready",false,null]);
+    var rows=RoutineRowsAfter(lines);Require(rows.Length==3,"nonroutine STA evidence lost");
+    Require(rows[0].GetProperty("eventName").GetString()=="hc-operation.return"&&rows[0].GetProperty("details").GetProperty("timedOut").GetBoolean(),"late heartbeat return lost timeout");
+    Require(rows.All(row=>!row.TryGetProperty("runtimeEnvelopeDefaultsV1",out _)),"late heartbeat or other operation envelope was compacted");
+    Require(rows[1].GetProperty("eventName").GetString()=="hc-operation.begin"&&rows[2].GetProperty("eventName").GetString()=="hc-operation.return"&&rows.Skip(1).All(x=>x.GetProperty("details").GetProperty("operation").GetString()=="fan-open"),"other STA operation pair was compacted");
+   }finally{File.Delete(flag);}
+  });
   Check("typed sink unreadable or malformed flag cannot block a live heartbeat",()=>{var start=TypedCount();var lines=RoutineLines();File.WriteAllText(flag,"enabled");using(var held=new FileStream(flag,FileMode.Open,FileAccess.ReadWrite,FileShare.None))Require(TypedVerify() is null,"typed unreadable flag poisoned heartbeat");File.WriteAllText(flag,"not-enabled");Require(TypedVerify() is null,"typed malformed flag poisoned heartbeat");Require(TypedCount()==start&&RoutineLines()==lines,"unreadable/malformed gate built payloads");File.Delete(flag);});
   Check("typed sink retains selftest capture when ordinary disk logging is closed",()=>{var start=TypedCount();var lines=RoutineLines();logType.GetMethod("ResetSelfTestCapture",F)!.Invoke(null,null);capture.SetValue(null,true);try{Require(TypedVerify() is null,"typed capture heartbeat failed");var events=((System.Collections.IEnumerable)logType.GetProperty("SelfTestCaptured",F)!.GetValue(null)!).Cast<object>().ToArray();Require(TypedCount()==start+2&&events.Length==2&&RoutineLines()==lines,"typed selftest capture changed gate or evidence");}finally{capture.SetValue(null,false);logType.GetMethod("ResetSelfTestCapture",F)!.Invoke(null,null);}});
   Check("replaced diagnostic observer retains the original eager callback contract",()=>{var observed=0;var start=TypedCount();backend.GetProperty("Diagnostic",F)!.SetValue(b,(Action<string,object?>)((name,data)=>{if(name is "hc-operation.begin" or "hc-operation.return")observed++;}));Require(TypedVerify() is null&&observed==2&&TypedCount()==start,"typed sink bypassed a replacement observer");});
   backend.GetProperty("Diagnostic",F)!.SetValue(b,previousDiagnostic);
+  Check("runtime sample compacts only the all-default outer envelope",()=>{
+   var fields=new[]{"source","phase","deviceType","sku","provider","protocolResult","transportResult","callbackResult","readback","readbackMatch","physicalObservation","physicalWindow","owner","ownerPid","generation","error","timeout"};
+   var before=Lines(runtimePath);
+   logWrite.Invoke(logger,["host.runtime-sample",new{intervalMs=1000}]);
+   Require(Lines(runtimePath)==before,"runtime sample escaped the closed gate");
+   File.WriteAllText(flag,"enabled");try{
+    logWrite.Invoke(logger,["host.runtime-sample",new{intervalMs=1000,hcReadyWaitEvidence=new{polls=3}}]);
+    logWrite.Invoke(logger,["host.runtime-sample",new{intervalMs=1001,phase="observed-phase"}]);
+    logWrite.Invoke(logger,["host.cpu-warning",new{cpuPercent=4}]);
+    var rows=File.ReadLines(runtimePath).Skip(before).Select(line=>{using var doc=JsonDocument.Parse(line);return doc.RootElement.Clone();}).ToArray();
+    Require(rows.Length==3,"expected three retained rows");
+    Require(rows[0].GetProperty("runtimeEnvelopeDefaultsV1").GetInt32()==1&&fields.All(f=>!rows[0].TryGetProperty(f,out _)),"default sample envelope was not fully compacted");
+    Require(rows[0].GetProperty("operation").GetString()=="host.runtime-sample"&&rows[0].GetProperty("details").GetProperty("hcReadyWaitEvidence").GetProperty("polls").GetInt32()==3,"sample evidence changed");
+    Require(!rows[1].TryGetProperty("runtimeEnvelopeDefaultsV1",out _)&&rows[1].GetProperty("phase").GetString()=="observed-phase"&&fields.All(f=>rows[1].TryGetProperty(f,out _)),"observed envelope was compacted");
+    Require(!rows[2].TryGetProperty("runtimeEnvelopeDefaultsV1",out _)&&fields.All(f=>rows[2].TryGetProperty(f,out _)),"CPU warning envelope was compacted");
+   }finally{File.Delete(flag);}
+  });
+  Check("started STA timeout reaches the fault ledger with the detailed gate off",()=>{
+   const string operation="heartbeat-session-verify", phase="fixture-running";
+   var beforeFault=Lines(faultPath);var beforeRuntime=Lines(runtimePath);
+   var detail=new{operation,phase,timeoutSeconds=15};
+   logWrite.Invoke(logger,["hc-operation.timeout",detail]);
+   logWrite.Invoke(logger,["hc-operation.return",new{operation,phase,timedOut=true}]);
+   logWrite.Invoke(logger,["api.request-failure",new{code="HC_OPERATION_TIMEOUT",httpStatus=504}]);
+   Require(Lines(faultPath)==beforeFault+1&&Lines(runtimePath)==beforeRuntime,"closed gate lost the timeout or admitted unrelated events");
+   using var receipt=JsonDocument.Parse(File.ReadLines(faultPath).Last());
+   var row=receipt.RootElement;var fields=row.GetProperty("details");
+   Require(row.GetProperty("eventName").GetString()=="hc-operation.timeout"&&fields.GetProperty("operation").GetString()==operation&&fields.GetProperty("phase").GetString()==phase&&fields.GetProperty("timeoutSeconds").GetInt32()==15,"timeout operation evidence changed");
+   File.WriteAllText(flag,"enabled");try{
+    logWrite.Invoke(logger,["hc-operation.timeout",detail]);
+    Require(Lines(faultPath)==beforeFault+2&&Lines(runtimePath)==beforeRuntime+1,"open gate did not retain the two destination copies");
+   }finally{File.Delete(flag);}
+  });
+  Check("real STA timeout writes once; refusals and the late return are not new starts",()=>{
+   using var timeoutFixture=new Fixture();var target=timeoutFixture.Backend;
+   var entry=backend.GetMethods(F).Single(m=>m.Name=="OnStaBounded"&&m.IsGenericMethodDefinition).MakeGenericMethod(typeof(bool));
+   var actualWrite=(Action<string,object?>)logWrite.CreateDelegate(typeof(Action<string,object?>),logger);
+   backend.GetProperty("Diagnostic",F)!.SetValue(target,actualWrite);
+   Call(target,"BindStaOperationDiagnostics",logger);
+   var beforeFault=Lines(faultPath);var beforeRuntime=Lines(runtimePath);
+   var calls=0;using var release=new ManualResetEventSlim(false);
+   Exception? Invoke(Func<bool> work){try{entry.Invoke(target,[work,"heartbeat-session-verify"]);return null;}catch(TargetInvocationException ex){return ex.InnerException;}}
+   bool IsTimeout(Exception? ex)=>ex?.GetType().GetProperty("Code",F)?.GetValue(ex) is "HC_OPERATION_TIMEOUT";
+   try{
+    Require(IsTimeout(Invoke(()=>{Interlocked.Increment(ref calls);return release.Wait(TimeSpan.FromSeconds(25));}))&&calls==1,"inert work did not reach the real started timeout branch");
+    Require(Get(target,"suspendWriteBlocked") is 1&&Lines(faultPath)==beforeFault+1&&Lines(runtimePath)==beforeRuntime,"timed-out call did not block writes and retain exactly one low-frequency receipt");
+    for(var i=0;i<3;i++)Require(IsTimeout(Invoke(()=>{Interlocked.Increment(ref calls);return false;})),"parallel dispatch was not rejected");
+    Require(calls==1&&Lines(faultPath)==beforeFault+1,"rejected calls ran or duplicated the timeout receipt");
+   }finally{
+    release.Set();
+    if(Get(target,"staDispatcher") is System.Windows.Threading.Dispatcher pump)pump.Invoke(()=>{},System.Windows.Threading.DispatcherPriority.Send);
+   }
+   using var receipt=JsonDocument.Parse(File.ReadLines(faultPath).Last());
+   var row=receipt.RootElement;var detail=row.GetProperty("details");
+   Require(row.GetProperty("eventName").GetString()=="hc-operation.timeout"&&detail.GetProperty("operation").GetString()=="heartbeat-session-verify"&&detail.GetProperty("timeoutSeconds").GetInt32()==15,"actual writer lost the original operation and budget");
+   Require(Lines(faultPath)==beforeFault+1&&Lines(runtimePath)==beforeRuntime,"late return was counted as another timeout or leaked to closed runtime");
+  });
   Check("no HC assembly was loaded",()=>Require(!AppDomain.CurrentDomain.GetAssemblies().Any(x=>x.GetName().Name=="HandheldCompanion"),"real HC dependency loaded"));
-  var result=new{ok=failures.Count==0,checks,failures,results,il=new{delegateConstructors=delegateNews,actionAdapterCalls=wrappers,boolGenericCalls=genericCalls},hostSha256=Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(dll))).ToLowerInvariant(),hardwareCalls=0,cpuBenchmark=false,scope="compiled public VerifyActiveCurveSession on real bounded STA; inert route/device marker only, no Host Main, HC assembly, device writes or CPU/allocation benchmark"};
+  var result=new{ok=failures.Count==0,checks,failures,results,il=new{delegateConstructors=delegateNews,actionAdapterCalls=wrappers,boolGenericCalls=genericCalls},hostSha256=Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(dll))).ToLowerInvariant(),hardwareCalls=0,cpuBenchmark=false,scope="compiled heartbeat and timed-out inert work on real bounded STA; no Host Main, HC assembly, device writes or CPU/allocation benchmark"};
   File.WriteAllText(args[1],JsonSerializer.Serialize(result,new JsonSerializerOptions{WriteIndented=true}));Console.WriteLine(JsonSerializer.Serialize(new{result.ok,result.checks,result.failures,result.il}));return result.ok?0:1;
  }catch(Exception e){Console.Error.WriteLine(e);return 2;}}
 }

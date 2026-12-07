@@ -30,7 +30,7 @@ export class GameMediaPreparationPolicy {
   private stopped=false;private suspended=false;private gameRunning:boolean|null=null;private snapshot:MediaPreparationSnapshot={};
   private epoch=0;private known=false;private reading:AbortController|null=null;private recovering:number|null=null;private again=false;
   private retryResumeRead=false;
-  private capacityReadFailed=false;private readyRepairUsed=false;
+  private capacityReadFailed=false;private readyRepairActive=false;private readyRepairPending=false;
   private timer:ReturnType<typeof setTimeout>|null=null;private retry:ReturnType<typeof setTimeout>|null=null;
   constructor(port:Omit<Ports,'schedule'|'cancel'>&Partial<Pick<Ports,'schedule'|'cancel'>>){this.port={schedule:(...args)=>globalThis.setTimeout(...args),cancel:(timer)=>globalThis.clearTimeout(timer),...port};this.apply();}
   private apply(){if(!this.stopped){
@@ -43,7 +43,7 @@ export class GameMediaPreparationPolicy {
   private retirePending(cancel=abortPolicyRead){
     const read=this.reading;
     ++this.epoch;this.reading=null;this.recovering=null;this.again=this.retryResumeRead=false;
-    this.capacityReadFailed=this.readyRepairUsed=false;
+    this.capacityReadFailed=this.readyRepairActive=this.readyRepairPending=false;
     if(this.timer!==null)this.port.cancel(this.timer);if(this.retry!==null)this.port.cancel(this.retry);
     this.timer=this.retry=null;
     if(read)cancel(read);
@@ -52,6 +52,8 @@ export class GameMediaPreparationPolicy {
   resume(cancel=abortPolicyRead){if(this.stopped)return;this.suspended=false;this.retirePending(cancel);this.retryResumeRead=true;this.known=false;this.apply();this.request();}
   notificationAdvanced(cancel=abortPolicyRead){
     if(this.stopped||this.suspended)return;
+    // Confirmation and repair suppression belong to the retired notice.
+    this.readyRepairActive=this.readyRepairPending=false;
     const read=this.reading;
     if(!read){
       if(this.capacityReadFailed)this.request();
@@ -61,8 +63,12 @@ export class GameMediaPreparationPolicy {
     this.reading=null;this.again=false;this.request();cancel(read);
   }
   readyRechecked(){
-    if(this.stopped||this.suspended||!this.capacityReadFailed||this.readyRepairUsed||this.reading||this.timer!==null)return;
-    this.readyRepairUsed=true;this.request();
+    if(this.stopped||this.suspended||this.readyRepairActive)return;
+    // Keep an early confirmation until the in-flight read and its retry settle.
+    if(this.reading||this.timer!==null){this.readyRepairPending=true;return;}
+    if(!this.capacityReadFailed)return;
+    this.readyRepairPending=false;
+    this.readyRepairActive=true;this.request();
   }
   request(){
     if(this.stopped||this.suspended)return;
@@ -82,11 +88,16 @@ export class GameMediaPreparationPolicy {
     finally{if(current()){
       const retryResumeRead=this.retryResumeRead;this.retryResumeRead=false;
       this.capacityReadFailed=failed;
+      // A failed repair can use a later public confirmation, but not one
+      // received while the repair itself was queued or in flight.
+      this.readyRepairActive=false;
+      if(!failed)this.readyRepairPending=false;
       this.reading=null;this.apply();
       if(this.current(epoch)){
         this.demand();
         // A lost wake read can leave admission closed before any work queues.
         if(this.again||failed&&retryResumeRead){this.again=false;this.request();}
+        else if(failed&&this.readyRepairPending)this.readyRechecked();
       }
     }}
   }

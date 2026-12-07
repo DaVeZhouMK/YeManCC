@@ -34,6 +34,9 @@ static BOOL testSetEvent(HANDLE event){
 }
 static void expect(bool b,const char* text){++checks;if(!b)throw std::runtime_error(text);}
 static void steamOriginalRecoveryObserveHint(){++hints;}
+static std::uint64_t gameLogRevision=0;
+namespace ymcc::steamgamefacts {struct SteamLogSourceView {struct {std::uint64_t sourceRevision;} observation;};}
+static void steamOriginalRecoveryGameLogChanged(std::shared_ptr<const ymcc::steamgamefacts::SteamLogSourceView> source){gameLogRevision=source->observation.sourceRevision;}
 static ULONGLONG testTick(){return kernelClock?::GetTickCount64():clockTick;}
 [[maybe_unused]] static DWORD predicateWait(HANDLE handle,DWORD timeout){++predicatePolls;return ::WaitForSingleObject(handle,timeout);}
 static DWORD consumerWait(DWORD count,const HANDLE* handles,BOOL all,DWORD timeout){
@@ -88,6 +91,20 @@ struct DirectoryFake {
     operator HANDLE() const {return value;}
     bool consume(const std::wstring&,unsigned& mask){mask=changes;return ResetEvent(value)!=FALSE;}
 };
+enum class PowerLifecycle { Ready, Suspended };
+static std::atomic<PowerLifecycle> g_powerLifecycle{PowerLifecycle::Ready};
+namespace SleepSteamRecovery {
+struct Session { std::wstring root; };
+static Session observedSession{L"fixture"};
+static Session session(){return observedSession;}
+}
+namespace ymcc::steamgamefacts {
+struct StartupLaunchCapture {
+    enum class Status { Observed, Busy };
+    Status status;
+    std::uint64_t sourceRevision=0;
+};
+}
 struct Consumer {
     State state;std::shared_ptr<Control> c=std::make_shared<Control>();
     Handle clientHandle{true},gameHandle{true},dirHandle{true};
@@ -99,7 +116,18 @@ struct Consumer {
     bool qualifiedNoGame=false;
     ULONGLONG configEpoch=7;
     ULONGLONG idleDue=0;
+    std::wstring watchedRoot=L"fixture";
     std::wstring watchedLogs=L"fixture\\logs";
+    unsigned startupCaptures=0, hintsAtCapture=0;
+    bool captureBusy=false;
+    ymcc::steamgamefacts::StartupLaunchCapture nativeSteamCaptureStartupLaunches(const SleepSteamRecovery::Session&,
+        std::shared_ptr<const ymcc::steamgamefacts::SteamLogSourceView>* notice){
+        ++startupCaptures;hintsAtCapture=hints;
+        if(notice)*notice=std::make_shared<const ymcc::steamgamefacts::SteamLogSourceView>(ymcc::steamgamefacts::SteamLogSourceView{{37}});
+        using Status=ymcc::steamgamefacts::StartupLaunchCapture::Status;
+        return {captureBusy?Status::Busy:Status::Observed,37};
+    }
+    void noteStartupCapture(const std::shared_ptr<Control>&,ymcc::steamgamefacts::StartupLaunchCapture,ULONGLONG){}
     std::string previousGameStamp="g",previousConsoleStamp="c",previousConnectionStamp="n",gameValue="g",consoleValue="c",connectionValue="n";
     std::string stamp(const std::wstring& file){++stampReads;if(file.find(L"gameprocess")!=std::wstring::npos)return gameValue;if(file.find(L"console")!=std::wstring::npos)return consoleValue;return connectionValue;}
     void closeDirectory(){directory.value=nullptr;waitPolicy.directoryChecked();startupCapturePending=true;}
@@ -231,6 +259,10 @@ static void idleWindowCases(){
 }
 namespace idleDiscoveryFixture {
 using json=std::map<std::string,std::string>;
+namespace logpolicy {
+static void noteBindingStageV1(json& out,const char* stage){out["stageV1"]=stage;}
+static void noteSelectionReadCheckpointV1(json& out,const char* stage){out["checkpointV1"]=stage;}
+}
 using Client=unsigned;
 using Game=unsigned;
 struct NativeGameSelectionReceipt { unsigned pid=0; };
@@ -238,7 +270,11 @@ static bool qualifiedEmpty=false, clientAvailable=true, dropDuringClientRead=fal
 static unsigned selected=0, clientReads=0, gameReads=0;
 static std::string outcome;
 static bool nativeValveCaptureNoGame(NativeGameNoGameReceipt*){return qualifiedEmpty;}
-static bool nativeValveReadCachedSelection(NativeGameSelectionReceipt* receipt){receipt->pid=selected;return selected!=0;}
+static bool nativeValveReadCachedSelection(NativeGameSelectionReceipt* receipt,const char** refusalStage){
+    receipt->pid=selected;
+    *refusalStage=selected?nullptr:"selection-observation-pending";
+    return selected!=0;
+}
 static json discoveryEvidence(){return {{"bindingPolicy","fixture"}};}
 static void noteStartupClientDiscovery(const std::shared_ptr<Control>&,const json& diagnostic){outcome=diagnostic.at("clientDiscoveryOutcome");}
 static Client discoverClient(unsigned long long epoch,json* diagnostic){
@@ -260,9 +296,11 @@ static void run(){
         expect(wait.pending,"unqualified window hint keeps discovery available");wait.pending=false;read();}
     expect(clientReads==0&&gameReads==0&&!client&&!game&&!receipt.pid&&outcome=="skipped-selection-unavailable"&&
         binding.at("reason")=="running-link-selected-target-unavailable","no selected target skips Steam round trip without proving absence");
+    expect(binding.at("stageV1")=="selection-observation-pending","skipped discovery publishes cached refusal stage");
     wait.waitOnce();expect(lastTimeout==INFINITE,"selection wait adds no heartbeat");
     qualifiedEmpty=true;read();qualifiedEmpty=false;
-    expect(clientReads==0&&outcome=="skipped-qualified-no-game","qualified empty keeps original skip");
+    expect(clientReads==0&&outcome=="skipped-qualified-no-game"&&binding.at("stageV1")=="selection-qualified-no-game",
+        "qualified empty keeps original skip");
     selected=29;clockTick=15000;wait.normalHint();wait.waitOnce();
     expect(wait.pending&&wait.idleDue==clockTick,"selection notification wakes without a deadline");
     read();expect(clientReads==1&&gameReads==1&&game==29&&receipt.pid==29,"selection starts the original two reads");
@@ -409,7 +447,17 @@ int main(int argc,char** argv){try{
     {Consumer x;clockTick=0;x.healthy();auto h=hints;x.normalHint();x.enabled=false;x.waitOnce();expect(hints==h+1&&x.observeDue(),"poke hints and accelerates disable");x.sample();expect(x.state.snapshot().phase=="cancelled","disable immediate");}
     {Consumer x;clockTick=0;x.healthy();auto h=hints,reads=stampReads;SetEvent(x.directory);x.waitOnce();expect(x.waitPolicy.directoryPending(),"directory event queued");expect(x.c->directoryNotices==1&&x.c->lastDirectoryTick==0,"observed directory signal records one timestamp");for(int i=0;i<1000;++i)x.waitPolicy.directoryNotified(i%100);x.waitOnce();expect(lastTimeout==100&&lastCount==4,"signalled directory excluded until fixed merge deadline");x.directoryCheck();expect(stampReads==reads+3&&hints==h&&!x.observeDue(),"unrelated log noise no hint or reparse");expect(!x.startupCapturePending&&x.c->directoryNotices==1,"directory noise does not queue startup capture");x.waitOnce();expect(lastTimeout==9900,"noise keeps remaining healthy deadline");}
     {Consumer x;clockTick=0;x.healthy();auto h=hints;x.connectionValue="connection changed";SetEvent(x.directory);x.waitOnce();x.waitOnce();x.directoryCheck();expect(hints==h+1&&!x.waitPolicy.readReady(clockTick)&&!x.observeDue(),"connection stamp hint only");}
-    {Consumer x;clockTick=0;x.healthy();auto h=hints;x.gameValue="changed";SetEvent(x.directory);x.waitOnce();x.waitOnce();x.directoryCheck();expect(hints==h+1&&!x.observeDue(),"gameprocess burst throttled");expect(x.startupCapturePending,"gameprocess change queues startup capture");x.waitOnce();expect(lastTimeout==400&&x.observeDue(),"gameprocess reads within 500ms");x.sample();expect(x.state.snapshot().dueTick==10500,"event read resets healthy due");}
+    {Consumer x;clockTick=0;x.healthy();auto h=hints;x.gameValue="changed";gameLogRevision=0;SetEvent(x.directory);x.waitOnce();x.waitOnce();x.directoryCheck();expect(hints==h+1&&!x.observeDue(),"gameprocess burst throttled");expect(x.startupCaptures==1&&x.hintsAtCapture==h&&!x.startupCapturePending,"short-lived launch is pinned before recovery hint even with an active link");expect(gameLogRevision==37,"gameprocess event forwards completed source revision");x.waitOnce();expect(lastTimeout==400&&x.observeDue(),"gameprocess reads within 500ms");x.sample();expect(x.state.snapshot().dueTick==10500,"event read resets healthy due");}
+    for(unsigned mode=0;mode<4;++mode){
+        Consumer x;clockTick=0;x.healthy();x.gameValue="new launch";
+        x.captureBusy=mode==0;
+        if(mode==1)SleepSteamRecovery::observedSession.root=L"other";
+        if(mode==2)g_powerLifecycle.store(PowerLifecycle::Suspended);
+        if(mode==3)x.enabled=false;
+        SetEvent(x.directory);x.waitOnce();x.waitOnce();x.directoryCheck();
+        expect(x.startupCaptures==(mode==0?1u:0u)&&x.startupCapturePending,"early capture refuses changed root, sleep or OFF and preserves existing pending path when busy");
+        SleepSteamRecovery::observedSession.root=L"fixture";g_powerLifecycle.store(PowerLifecycle::Ready);
+    }
     // Drive 200 console writes at 50ms intervals through the production wait,
     // merge and observation predicate. Count the initial read as a full read.
     {Consumer x;clockTick=0;x.healthy();unsigned fullReads=1;ULONGLONG lastRead=0;
@@ -424,7 +472,7 @@ int main(int argc,char** argv){try{
         }
         expect(clockTick==10000&&fullReads==2,"200 console-only writes/10s permit just initial + one full read");
         expect(hints>beforeHints,"console-only changes still hint active wake");
-        expect(!x.startupCapturePending,"console-only storm does not queue startup capture");
+        expect(!x.startupCapturePending&&!x.startupCaptures,"console-only storm does not run startup capture");
         std::cout<<"PASS console-only storm events=200 durationMs=10000 fullReads="<<fullReads<<" (includes initial)\n";
     }
     {Consumer x;clockTick=0;x.healthy();x.consoleValue="primary changed";x.primaryValue=PrimaryStatus::Different;
@@ -451,7 +499,7 @@ int main(int argc,char** argv){try{
         expect(stampReads==reads+1&&hints==h+1&&!x.observeDue(),"connection batch reads one timestamp and still hints recovery");
         x.directory.changes=logs::Game|logs::Console;x.gameValue="new game";x.consoleValue="new console";
         SetEvent(x.directory);x.waitOnce();x.waitOnce();x.directoryCheck();
-        expect(stampReads==reads+3&&hints==h+2&&x.startupCapturePending,"mixed batch reads both changed log timestamps");}
+        expect(stampReads==reads+3&&hints==h+2&&x.startupCaptures==1&&!x.startupCapturePending,"mixed batch reads both changed log timestamps");}
     {Consumer x;clockTick=0;x.healthy();x.configEpoch=8;SetEvent(x.c->pokeEvent);x.waitOnce();expect(!x.forceObserve&&x.observeDue(),"epoch bypasses deadline without normal hint");x.sample();expect(x.state.snapshot().reason=="config-epoch-changed","epoch cancellation consumed immediately");}
     {Consumer x;clockTick=0;x.healthy();unsigned samples=0;for(unsigned i=0;i<20;++i){x.gameValue=std::to_string(i);SetEvent(x.directory);x.waitOnce();x.waitOnce();x.directoryCheck();if(x.observeDue()){x.sample();++samples;}}expect(clockTick==2000&&samples==4,"sustained burst bounded to one read per 500ms without starvation");}
     using namespace waitpolicy;expect(timeout(0,10000,true)==10000,"no fixed 250 or 1000 clamp");expect(timeout(42,41,true)==0,"overdue immediate");expect(timeout(0,maximum,true)==MAXDWORD-1,"finite overflow clamp");expect(timeout(0,0,false)==INFINITE,"idle infinite");expect(add(maximum-5,10)==maximum,"saturated addition");expect(timeout(maximum,maximum,true)==0,"saturated deadline ready");

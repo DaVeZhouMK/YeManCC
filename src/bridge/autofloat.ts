@@ -2,6 +2,7 @@ import { getPolicyGame } from './gamePolicyTarget';
 import { SAVING_RULES, automaticCpuControls, stepContinuousFloat, beginInvalidTdpRecovery, finishInvalidTdpRecovery, type InvalidTdpRecovery, type ContinuousSideControls, type ContinuousFloatState, type ControlSide } from './performanceControls';
 import { displayedFramerateForControl } from './monitorControlFramerate';
 import { monitorProofFresh, monitorCpuFresh } from './monitorSnapshotSignals';
+import { observePerformanceReceipt } from './tdpStaticDiagnostics';
 // autofloat.ts — 自动浮动优化桥层（CPU主频调度 + TDP节能联动）
 //
 // 架构（196 后）：数据经统一入口 src/bridge/monitorData.ts（新 native 走内存快照 monitor.snapshot；
@@ -25,6 +26,7 @@ import { monitorProofFresh, monitorCpuFresh } from './monitorSnapshotSignals';
 // 与展示端需求互不干扰；fps-status.json/fps-monitor.hb 契约仅在兼容（文件）通路存在。
 
 import { invoke } from './ipc';
+import { getSharedPowerLifecycle, sharedPowerOperationKey, sharedPowerWriteScope, type SharedPowerWriteScope } from './powerLifecycleState';
 import { acquireMonitorDemand, subscribeMonitorControlSnapshot, monitorDemandConfirmed, monitorSnapshotEpoch, readMonitorSnapshot, setMonitorDataPowerControlDir, type MonitorSnapshotView } from './monitorData';
 import { getSettingsGeneration, assertSettingsGeneration, readSettingsSection, saveSettingsSection } from './settingsRepository';
 import {
@@ -44,7 +46,7 @@ import {
   type Vendor,
   ensureTdpDaemon,
   getActiveScheme,
-  setActiveScheme,
+  setActiveSchemeForPowerScope,
   PW,
 } from './yeman';
 
@@ -160,7 +162,8 @@ export function getTdpTarget(tdpMax: number, strategy: TdpFloatStrategy): number
   return Math.max(getTdpHardwareMinimum(), Math.floor(maximum * (1 - p.ratio)));
 }
 
-async function applyTdpLimit(next: number, reassert = false, recoveryCurrent?: () => boolean): Promise<number> {
+async function applyTdpLimit(next: number, reassert = false, recoveryCurrent?: () => boolean, power = captureFloatWritePower()): Promise<number> {
+  if (!power?.current()) return 0;
   const runId = floatRunId, targetRevision = tdpTargetRevision, owner = continuousOwner;
   const game = getPolicyGame(), gamePid = game?.pid ?? 0, gameBirth = String(game?.processCreated || '');
   // This owner's validated full budget is the fallback, never a missing value,
@@ -182,7 +185,7 @@ async function applyTdpLimit(next: number, reassert = false, recoveryCurrent?: (
     owner.tdpSafetyReason = '设备解析目标越过设定TDP区间，已暂停浮动';
     notify(); return 0;
   }
-  const isCurrent = () => runId === floatRunId && targetRevision === tdpTargetRevision && continuousOwner === owner && !owner.revoked && (!owner.tdpEditPaused || recoveryCurrent?.() === true) &&
+  const isCurrent = () => power.current() && runId === floatRunId && targetRevision === tdpTargetRevision && continuousOwner === owner && !owner.revoked && (!owner.tdpEditPaused || recoveryCurrent?.() === true) &&
     (owner.current.isCurrent?.() ?? true) && (getPolicyGame()?.pid ?? 0) === gamePid && String(getPolicyGame()?.processCreated || '') === gameBirth &&
     Number.isFinite(owner.safeTdp) && owner.bank.tdp === owner.safeTdp && value <= Math.min(owner.safeTdp, owner.pendingTdpMax ?? owner.safeTdp) && value >= getTdpTarget(owner.safeTdp, owner.bank.auto.saving);
   if (value <= 0 || (!reassert && value === tdpLimit)) return tdpLimit;
@@ -193,9 +196,10 @@ async function applyTdpLimit(next: number, reassert = false, recoveryCurrent?: (
   // Share the already authenticated resident pipe; no marker/ping/process probe.
   // The native write lease remains authoritative at actual dispatch.
   if (continuousOwner && (continuousOwner.revoked || !await continuousOwner.current())) return tdpLimit;
+  if (!isCurrent()) return 0;
   let accepted: number | null = null;
   const applied = await setTdp(tdpMode, value, { apply: true, save: false, vendor, source: 'autofloat', minWatts: floor, maxWatts: owner.safeTdp,
-    currentMaxWatts: owner.current.tdpMaximum, isCurrent, onAccepted: w => { accepted = w; } });
+    currentMaxWatts: owner.current.tdpMaximum, isCurrent, power, onAccepted: w => { accepted = w; } });
   if (runId !== floatRunId || targetRevision !== tdpTargetRevision) return tdpLimit;
   if (!isCurrent()) return 0; // Keep old/cancelled receipts out of this owner's state.
   if (!applied) { tdpLimit = 0; notify(); return 0; }
@@ -403,7 +407,7 @@ let monitorLaunched = false; // 守护已被前端拉起（未显式停止）→
 const RESTART_BURST_MAX = 6; // 连续 6 次重拉仍无状态 → 冷却拉长到 30s，避免守护持续故障时 5s 一次的进程风暴
 let starting = false;    // 启用流程进行中标志（防并发双启动守护 + 双控制循环）
 let stopping = false;    // disableFloat 在 enableFloat 启动期间被调用 → 等启动完成后自动关闭
-let stoppingUnlockRtss = false;
+let stoppingUnlockRtss: FloatRtssWrite | null = null;
 let tickRunning = false; // 控制循环重入锁：tick 内含多个 await（读状态/电源模式/下发硬件），
                          // 防止 setInterval 重叠触发多个 tick 交错争抢 UI 线程消息泵与进程池
                          // （鼠标旁转圈 IDC_APPSTARTING 的根因之一）。
@@ -470,47 +474,37 @@ export function onFloatUpdate(cb: (info: FloatInfo) => void): () => void {
 // 否则 OS 在 C++ UI 线程判定"持续忙" → 鼠标旁 IDC_APPSTARTING 转圈
 // （手动调 CPU/TDP 只写一次不转，正是此差异）。仅 HWiNFO 提供真帧率时才进控制循环，
 // 故「只有浮动 + HWiNFO 开才转圈」的根因在此。
-let ctlDirty = false;
-let ctlFlushTimer: ReturnType<typeof setTimeout> | null = null;
-// 浮动值变化后最多等待 200ms 合并提交；只有 ctlDirty 时才会写入，
-// 因此不是固定 200ms 轮询，也不会在数值未变化时反复激活电源策略。
-const CTL_FLUSH_MS = 200;
-let ctlApplyPending: { params: PowerParams; runId: number } | null = null;
+let ctlApplyPending: FloatCpuRequest | null = null;
 let ctlApplyRunning = false;
 let floatRunId = 0;
 let snapshotLoad: Promise<PowerParams | null> | null = null;
 let peripheralInit: Promise<void> | null = null;
 
-function markCtlDirty(): void {
-  ctlDirty = true;
-  if (ctlFlushTimer !== null) window.clearTimeout(ctlFlushTimer);
-  ctlFlushTimer = window.setTimeout(() => {
-    ctlFlushTimer = null;
-    if (!ctlDirty || (!starting && timer === null)) return;
-    ctlDirty = false;
-    void applyCtl().catch(() => {});
-  }, CTL_FLUSH_MS);
+interface FloatWritePower {
+  scope: SharedPowerWriteScope;
+  publication: number;
+  current(): boolean;
 }
 
-// powercfg /setXvalueindex 写入的是方案数据；CPU 浮动首次接管后必须重新
-// 激活一次当前的野蛮方案，Windows 才会把三类 CPU 参数装载到活动策略。
-// 只在启用时做一次，不放进 1 秒控制循环，避免高频广播造成卡顿或重入。
-async function activateFloatPolicyOnce(): Promise<void> {
-  const owner = continuousOwner, run = floatRunId;
-  const active = await getActiveScheme().catch(() => '');
-  if (!owner || continuousOwner !== owner || run !== floatRunId || !await owner.current() || active.toLowerCase() !== PW.YEMAN.toLowerCase()) return;
-  await setActiveScheme(PW.YEMAN).catch(() => {});
+function captureFloatWritePower(): FloatWritePower | null {
+  const state = getSharedPowerLifecycle();
+  const scope = sharedPowerWriteScope(state), key = sharedPowerOperationKey(state), publication = state?.publicationRevision;
+  if (!scope || !key || publication === undefined || state?.scopeReadbackPending) return null;
+  return { scope, publication, current() {
+    const latest = getSharedPowerLifecycle();
+    return !latest?.scopeReadbackPending && sharedPowerOperationKey(latest) === key && latest?.publicationRevision === publication;
+  } };
 }
 
-// powercfg /setXvalueindex 只修改野蛮方案的保存值；Windows 对活动策略
-// 仍可能继续使用旧的已加载值。手动 CPU 页面每次提交后都会 /setactive，
-// 浮动动态提交也必须复用同一条刷新链路，否则会出现“注册表变化、实际频率不变”。
-// 这里保留当前方案保护：如果用户/其它程序已经切走，不强制切回野蛮电源。
-async function reactivateFloatPolicyAfterWrite(): Promise<void> {
-  const owner = continuousOwner, run = floatRunId;
+// CPU batch updates change saved indices. Reload only while the same operation
+// still owns the active scheme and its original power publication.
+async function reactivateFloatPolicyAfterWrite(power: FloatWritePower, current: () => Promise<boolean>): Promise<'not-requested' | 'command-ack' | 'unconfirmed'> {
   const active = await getActiveScheme().catch(() => '');
-  if (!owner || continuousOwner !== owner || run !== floatRunId || !await owner.current() || active.toLowerCase() !== PW.YEMAN.toLowerCase()) return;
-  await setActiveScheme(PW.YEMAN).catch(() => {});
+  if (active.toLowerCase() !== PW.YEMAN.toLowerCase() || !await current()) return 'not-requested';
+  try {
+    await setActiveSchemeForPowerScope(PW.YEMAN, power.scope, power.publication);
+    return await current() ? 'command-ack' : 'unconfirmed';
+  } catch { return 'unconfirmed'; }
 }
 
 interface FloatTdpHealth { writtenAt: number; observedAt: number; highSince: number; retryAt: number }
@@ -519,7 +513,7 @@ interface ContinuousFloatOwner {
   tdpHealth?: FloatTdpHealth;
   safeTdp: number; pendingTdpMax?: number; tdpSafetyReason?: string;
   bank: ContinuousSideControls; side: ControlSide; revoked?: boolean; tdpEditPaused?: boolean; retryAfter?: number; current: (() => Promise<boolean>) & { revoke?: () => void; isCurrent?: () => boolean; tdpMaximum?: () => number | null };
-  applyCore: (watts: number) => Promise<void>; state: ContinuousFloatState; targetPid: number; targetCreated?: string; initialTdp?: { requested: number; accepted: number };
+  applyCore: (watts: number, power: FloatWritePower) => Promise<void>; state: ContinuousFloatState; targetPid: number; targetCreated?: string; initialTdp?: { requested: number; accepted: number };
   onTdpAccepted?: (receipt: { requested: number; accepted: number }) => void;
 }
 let continuousOwner: ContinuousFloatOwner | null = null;
@@ -530,15 +524,16 @@ let continuousOwner: ContinuousFloatOwner | null = null;
 export async function reassertContinuousFloatTdp(): Promise<boolean | null> {
   const owner = continuousOwner, run = floatRunId;
   if (!owner) return null;
-  if (owner.revoked || owner.tdpEditPaused || starting) return false;
+  const power = captureFloatWritePower();
+  if (!power || owner.revoked || owner.tdpEditPaused || starting) return false;
   owner.tdpEditPaused = true;
-  const current = () => continuousOwner === owner && run === floatRunId && !owner.revoked && owner.tdpEditPaused === true;
+  const current = () => power.current() && continuousOwner === owner && run === floatRunId && !owner.revoked && owner.tdpEditPaused === true;
   try {
     if (tickWork) await tickWork;
     await ctlApplyQueue;
     if (!current() || !await owner.current() || !current()) return false;
     const target = tdpLimit >= getTdpTarget(owner.safeTdp, owner.bank.auto.saving) && tdpLimit <= owner.safeTdp ? tdpLimit : owner.safeTdp;
-    return await applyTdpLimit(target, true, current) > 0 && current();
+    return await applyTdpLimit(target, true, current, power) > 0 && current();
   } finally {
     if (continuousOwner === owner && run === floatRunId) owner.tdpEditPaused = false;
   }
@@ -553,8 +548,6 @@ export function invalidateFloatPowerSource(side: ControlSide): void {
   owner.current.revoke?.();
   ++floatRunId;
   ctlApplyPending = null;
-  ctlDirty = false;
-  if (ctlFlushTimer !== null) { window.clearTimeout(ctlFlushTimer); ctlFlushTimer = null; }
 }
 
 
@@ -612,16 +605,18 @@ export function updateContinuousFloatCoreRules(bank: ContinuousSideControls): vo
   if (!continuousOwner) return;
   Object.assign(continuousOwner.bank.auto, { coreSplit: bank.auto.coreSplit, coreLow: bank.auto.coreLow, coreHigh: bank.auto.coreHigh });
 }
-async function tickContinuous(owner: ContinuousFloatOwner, sample: Parameters<typeof stepContinuousFloat>[2]): Promise<void> {
+async function tickContinuous(owner: ContinuousFloatOwner, sample: Parameters<typeof stepContinuousFloat>[2], power: FloatWritePower): Promise<void> {
   const run = floatRunId;
-  if (continuousOwner !== owner || owner.revoked || !await owner.current() || sample.now < (owner.retryAfter ?? 0)) return;
+  const isCurrent = () => power.current() && run === floatRunId && continuousOwner === owner && !owner.revoked;
+  const current = async () => isCurrent() && await owner.current() && isCurrent();
+  if (!await current() || sample.now < (owner.retryAfter ?? 0)) return;
   if (owner.tdpSafetyReason) {
     if (tdpLimit > 0 && tdpLimit < getTdpTarget(owner.safeTdp, owner.bank.auto.saving)) {
-      const accepted = await applyTdpLimit(owner.safeTdp, true).catch(() => 0);
-      if (run === floatRunId && continuousOwner === owner && accepted !== owner.safeTdp) owner.retryAfter = sample.now + 30000;
+      const accepted = await applyTdpLimit(owner.safeTdp, true, undefined, power).catch(() => 0);
+      if (isCurrent() && accepted !== owner.safeTdp) owner.retryAfter = sample.now + 30000;
       return; // Restore an acknowledged under-floor value, never optimize on missing FPS.
     }
-    const recovery = reconcileInvalidFloatData(owner, sample);
+    const recovery = reconcileInvalidFloatData(owner, sample, power);
     if (recovery && await recovery) return;
     const at = sample.observedAt;
     const valid = typeof sample.fps === 'number' && Number.isFinite(sample.fps) && sample.fps > 0 &&
@@ -629,8 +624,8 @@ async function tickContinuous(owner: ContinuousFloatOwner, sample: Parameters<ty
       monitorProofFresh(at, sample.now, 6000) && at! > (owner.state.observedAt ?? 0) && Number.isFinite(owner.safeTdp);
     if (!valid) return;
     if (tdpLimit !== owner.safeTdp) {
-      const accepted = await applyTdpLimit(owner.safeTdp, true).catch(() => 0);
-      if (run !== floatRunId || continuousOwner !== owner || owner.revoked) return;
+      const accepted = await applyTdpLimit(owner.safeTdp, true, undefined, power).catch(() => 0);
+      if (!isCurrent()) return;
       if (accepted !== owner.safeTdp) { owner.retryAfter = sample.now + 30000; return; }
     }
     owner.tdpSafetyReason = undefined;
@@ -638,43 +633,44 @@ async function tickContinuous(owner: ContinuousFloatOwner, sample: Parameters<ty
     notify(); return;
   }
   if (tdpLimit <= 0) {
-    if (owner.invalidDataRecovery) { const recovery = reconcileInvalidFloatData(owner, sample); if (recovery && await recovery) return; }
-    const accepted = await applyTdpLimit(owner.bank.tdp).catch(() => {
-      if (run === floatRunId && continuousOwner === owner && !owner.revoked) tdpLimit = 0;
+    if (owner.invalidDataRecovery) { const recovery = reconcileInvalidFloatData(owner, sample, power); if (recovery && await recovery) return; }
+    const accepted = await applyTdpLimit(owner.bank.tdp, false, undefined, power).catch(() => {
+      if (isCurrent() && !owner.revoked) tdpLimit = 0;
       return 0;
     });
-    if (run !== floatRunId || continuousOwner !== owner || !await owner.current()) return;
+    if (!await current()) return;
     if (accepted <= 0) { if (!owner.tdpSafetyReason || tdpLimit <= 0) owner.retryAfter = sample.now + (owner.tdpSafetyReason ? 30000 : 3000); return; }
     owner.state = { ...owner.state, watts: accepted, trial: null, stable: 0, recoverUntil: sample.now + 5000 };
     return;
   }
-  const recovery = reconcileInvalidFloatData(owner, sample);
+  const recovery = reconcileInvalidFloatData(owner, sample, power);
   if (recovery && await recovery) return;
   const next = stepContinuousFloat(owner.bank, owner.state, sample), prior = owner.state;
-  if (run !== floatRunId || continuousOwner !== owner || !await owner.current()) return;
+  if (!await current()) return;
   if (next.watts !== prior.watts) {
-    const accepted = await applyTdpLimit(next.watts).catch(() => {
-      if (run === floatRunId && continuousOwner === owner && !owner.revoked) tdpLimit = 0;
+    const accepted = await applyTdpLimit(next.watts, false, undefined, power).catch(() => {
+      if (isCurrent() && !owner.revoked) tdpLimit = 0;
       return 0;
     });
+    if (!isCurrent()) return;
     if (accepted <= 0) { owner.retryAfter = sample.now + 3000; return; }
     if (owner.tdpSafetyReason) return;
     next.watts = accepted;
   }
-  if (run !== floatRunId || continuousOwner !== owner || !await owner.current()) return;
+  if (!await current()) return;
   if (next.frequencyMHz !== prior.frequencyMHz || next.aggressiveness !== prior.aggressiveness) {
     ctl = { freq: next.frequencyMHz, aggr: next.aggressiveness };
-    if (!await applyCtl()) {
+    if (!await applyCtl({ observedCpuMHzBeforeWrite: sample.cpuClockMHz ?? null, action: next.action }, power, owner, run)) {
       ctl = { freq: prior.frequencyMHz, aggr: prior.aggressiveness };
-      if (run !== floatRunId || continuousOwner !== owner || !await owner.current()) return;
+      if (!await current()) return;
       if (next.action === 'probe-both' && next.watts < prior.watts) {
         // The CPU half failed: undo the acknowledged TDP half once. Do not
         // retain a joint success or keep lowering on a partial write receipt.
-        const restored = await applyTdpLimit(prior.watts, true).catch(() => {
-          if (run === floatRunId && continuousOwner === owner && !owner.revoked) tdpLimit = 0;
+        const restored = await applyTdpLimit(prior.watts, true, undefined, power).catch(() => {
+          if (isCurrent() && !owner.revoked) tdpLimit = 0;
           return 0;
         });
-        if (run !== floatRunId || continuousOwner !== owner || !await owner.current()) return;
+        if (!await current()) return;
         owner.state = { ...prior, watts: restored > 0 ? restored : prior.watts, trial: null, stable: 0,
           savingBackoff: true, probeMHz: 100, cpuBlockedUntil: sample.now + 5000,
           tdpBlockedUntil: sample.now + 5000, recoverUntil: sample.now + 5000, action: 'rollback' };
@@ -682,10 +678,10 @@ async function tickContinuous(owner: ContinuousFloatOwner, sample: Parameters<ty
       owner.retryAfter = sample.now + 3000; notify(); return;
     }
   }
-  if (run !== floatRunId || continuousOwner !== owner || !await owner.current()) return;
+  if (!await current()) return;
   owner.state = next;
-  if (tdpLimit > 0 && !owner.state.trial && sample.fps !== null && owner.state.observedAt !== prior.observedAt) await owner.applyCore(next.watts);
-  if (run !== floatRunId || continuousOwner !== owner) return;
+  if (tdpLimit > 0 && !owner.state.trial && sample.fps !== null && owner.state.observedAt !== prior.observedAt) await owner.applyCore(next.watts, power);
+  if (!isCurrent()) return;
   lastTdpAction = next.watts < prior.watts ? 'down-tdp' : next.watts > prior.watts ? 'up-tdp' : 'hold';
   const cpuBefore = prior.frequencyMHz || Infinity, cpuAfter = next.frequencyMHz || Infinity;
   lastAction = cpuAfter < cpuBefore || next.aggressiveness < prior.aggressiveness ? 'down-freq' :
@@ -695,7 +691,7 @@ async function tickContinuous(owner: ContinuousFloatOwner, sample: Parameters<ty
 
 /** Missing control data pauses savings, but never abandons the committed TDP.
  * Only the invalid branch compares receipts; healthy ticks do no maintenance. */
-function reconcileInvalidFloatData(owner: ContinuousFloatOwner, sample: Parameters<typeof stepContinuousFloat>[2]): boolean | Promise<boolean> {
+function reconcileInvalidFloatData(owner: ContinuousFloatOwner, sample: Parameters<typeof stepContinuousFloat>[2], power: FloatWritePower): boolean | Promise<boolean> {
   // An owner admitted without a game has no missing game telemetry to recover.
   // Preserve its original fresh-power overshoot protection instead.
   if (owner.bank.auto.saving === 'none' || owner.targetPid === 0 && getPolicyGame() === null) { owner.invalidDataRecovery = undefined; return false; }
@@ -725,15 +721,15 @@ function reconcileInvalidFloatData(owner: ContinuousFloatOwner, sample: Paramete
   // The sole owner's full committed budget is the UI target; never a prior
   // savings trial, stale tdp.txt, measured package power or selectable ceiling.
   if (sample.now < recovery.nextWrite && tdpLimit === owner.safeTdp) return true;
-  return writeInvalidFloatTdp(owner, recovery, sample.now);
+  return writeInvalidFloatTdp(owner, recovery, sample.now, power);
 }
-async function writeInvalidFloatTdp(owner: ContinuousFloatOwner, recovery: InvalidTdpRecovery, now: number): Promise<boolean> {
+async function writeInvalidFloatTdp(owner: ContinuousFloatOwner, recovery: InvalidTdpRecovery, now: number, power: FloatWritePower): Promise<boolean> {
   const run = floatRunId, revision = tdpTargetRevision;
-  const current = () => continuousOwner === owner && run === floatRunId && revision === tdpTargetRevision &&
+  const current = () => power.current() && continuousOwner === owner && run === floatRunId && revision === tdpTargetRevision &&
     !owner.revoked && !owner.tdpEditPaused && owner.current.isCurrent?.() !== false && owner.invalidDataRecovery === recovery &&
     getPolicyGame()?.pid === owner.targetPid && String(getPolicyGame()?.processCreated || '') === owner.targetCreated;
   if (!current() || !await owner.current() || !current()) return true;
-  const accepted = await applyTdpLimit(owner.safeTdp, true, current).catch(() => 0);
+  const accepted = await applyTdpLimit(owner.safeTdp, true, current, power).catch(() => 0);
   if (!current()) return true;
   finishInvalidTdpRecovery(recovery, now, accepted === owner.safeTdp);
   if (accepted > 0) owner.state = { ...owner.state, watts: accepted, trial: null, stable: 0 };
@@ -741,29 +737,40 @@ async function writeInvalidFloatTdp(owner: ContinuousFloatOwner, recovery: Inval
 }
 
 export async function enableContinuousFloat(bank: ContinuousSideControls, side: ControlSide, target: number,
-  current: () => Promise<boolean>, applyCore: (watts: number) => Promise<void>,
-  initialTdp?: { requested: number; accepted: number }, onTdpAccepted?: ContinuousFloatOwner['onTdpAccepted']): Promise<void> {
+  current: () => Promise<boolean>, applyCore: (watts: number, power: FloatWritePower) => Promise<void>,
+  initialTdp?: { requested: number; accepted: number }, onTdpAccepted?: ContinuousFloatOwner['onTdpAccepted'],
+  power = captureFloatWritePower()): Promise<void> {
   if (!bank || bank.cpuValid === false || bank.tdpValid === false || !Number.isFinite(bank.tdp) || bank.tdp < floatTdpMinimum() || bank.tdp > getTdpHardwareMaximum()) {
     if (continuousOwner) { continuousOwner.tdpSafetyReason = '启动目标无效，保留原TDP并等待有效数据'; notify(); }
     return;
   }
+  if (!power?.current()) return;
   await disableFloat();
-  if (!await current()) return;
+  if (!await current() || !power.current()) return;
   const cpu = automaticCpuControls(bank);
 
   const receipt = initialTdp && Number.isFinite(initialTdp.requested) && Number.isFinite(initialTdp.accepted) &&
     initialTdp.accepted >= floatTdpMinimum() && initialTdp.accepted <= Math.min(bank.tdp, initialTdp.requested, getTdpHardwareMaximum()) && initialTdp.accepted >= getTdpTarget(bank.tdp, bank.auto.saving) ? initialTdp : undefined;
   const owner: ContinuousFloatOwner = { bank: structuredClone(bank), safeTdp: receipt?.accepted ?? bank.tdp, side, current, applyCore, initialTdp: receipt, onTdpAccepted, tdpSafetyReason: initialTdp && !receipt ? '启动TDP回执无效，保留设定目标并等待有效数据' : undefined, targetPid: getPolicyGame()?.pid || 0, targetCreated: String(getPolicyGame()?.processCreated || ''),
     state: { watts: bank.tdp, frequencyMHz: cpu.maxMHz, aggressiveness: cpu.aggressiveness, stable: 0, lastDown: Date.now(), recoverUntil: 0 } };
-  await startFloatRuntime(target, owner, bank.auto.saving, false);
+  await startFloatRuntime(target, owner, bank.auto.saving, false, power);
 }
 
-let ctlLastApplied = false;
-async function applyCtl(): Promise<boolean> {
+
+type FloatCpuSampleEvidence = { observedCpuMHzBeforeWrite: number | null; action?: ContinuousFloatState['action'] };
+interface FloatCpuRequest {
+  params: PowerParams;
+  owner: ContinuousFloatOwner;
+  runId: number;
+  power: FloatWritePower;
+  evidence?: FloatCpuSampleEvidence;
+  applied: boolean;
+}
+
+async function applyCtl(evidence?: FloatCpuSampleEvidence, power = captureFloatWritePower(), owner = continuousOwner, runId = floatRunId): Promise<boolean> {
   // Every active float owner is continuous. There is no legacy profile branch
   // that can write a second CPU/TDP policy.
-  const owner = continuousOwner;
-  if (!owner || owner.revoked || !await owner.current()) return false;
+  if (!owner || owner.revoked || !power?.current() || runId !== floatRunId || owner !== continuousOwner) return false;
   const cpu = automaticCpuControls(owner.bank);
   const side = owner.side;
   const params: PowerParams = {
@@ -779,45 +786,43 @@ async function applyCtl(): Promise<boolean> {
     restoreMaxState: false,
   };
 
-  const runId = floatRunId;
-  // Keep only the newest target. A slow powercfg call must not create a stale
-  // backlog, but a request is never silently discarded before it is run.
-  ctlApplyPending = { params, runId };
-  if (ctlApplyRunning) {
-    await ctlApplyQueue;
-    return ctlLastApplied;
+  const request: FloatCpuRequest = { params, owner, runId, power, evidence, applied: false };
+  // Coalesce to the latest target. Each caller reads its own result, including
+  // requests replaced in the queue before dispatch.
+  ctlApplyPending = request;
+  if (!ctlApplyRunning) {
+    ctlApplyRunning = true;
+    ctlApplyQueue = drainFloatCpuWrites();
   }
-
-  ctlApplyRunning = true;
-  const run = (async () => {
-    try {
-      while (ctlApplyPending) {
-        const next = ctlApplyPending;
-        ctlApplyPending = null;
-        if (next.runId !== floatRunId || (!starting && timer === null)) continue;
-        // Every CPU value is submitted directly. The manual CPU path reloads
-        // the active policy after its write; floating must do the same after
-        // each coalesced dynamic write, otherwise only the saved values move.
-        if (owner.revoked || continuousOwner !== owner || !await owner.current()) continue;
-        ctlLastApplied = false;
-        const applied = await applyFloatPowerParams(next.params, { maxMHz: automaticCpuControls(owner.bank).maxMHz,
-          isCurrent: () => next.runId === floatRunId && continuousOwner === owner && !owner.revoked &&
-            (owner.current.isCurrent?.() ?? true) }).catch(() => false);
-        ctlLastApplied = applied;
-        if (applied && next.runId === floatRunId && continuousOwner === owner && await owner.current()) await reactivateFloatPolicyAfterWrite();
-      }
-    } finally {
-      ctlApplyRunning = false;
-    }
-  })();
-  ctlApplyQueue = run.catch(() => {});
-  await run;
-  return ctlLastApplied;
+  await ctlApplyQueue;
+  return request.applied && power.current();
 }
 
-// A write receipt is not a lasting hardware limit. Reuse the monitor packet
-// already read by this tick; never query AC/DC, registers or another sensor here.
-async function reconcileFloatTdp(owner: ContinuousFloatOwner, view: MonitorSnapshotView | null): Promise<boolean> {
+async function drainFloatCpuWrites(): Promise<void> {
+  try {
+    while (ctlApplyPending) {
+      const { owner, runId, params, power, evidence } = ctlApplyPending;
+      const request = ctlApplyPending;
+      ctlApplyPending = null;
+      const isCurrent = () => runId === floatRunId && (starting || timer !== null) && continuousOwner === owner && !owner.revoked &&
+        power.current() && (owner.current.isCurrent?.() ?? true);
+      const current = async () => isCurrent() && await owner.current().catch(() => false) && isCurrent();
+      if (!await current()) continue;
+      const applied = await applyFloatPowerParams(params, { maxMHz: automaticCpuControls(owner.bank).maxMHz,
+        isCurrent, power }).catch(() => false);
+      const activationReceipt = applied && isCurrent() ? await reactivateFloatPolicyAfterWrite(power, current) : 'not-requested';
+      request.applied = applied && isCurrent();
+      if (evidence && isCurrent()) observePerformanceReceipt('performance.float-cpu', { source: 'autofloat',
+        requestedMode: owner.side, maxMHz: params.acFreq, aggressiveness: params.acAggr,
+        cpuReceipt: applied ? 'batch-ack' : 'batch-unconfirmed', activationReceipt,
+        ...evidence, verificationScope: 'policy-commands-and-pre-write-monitor-sample' });
+    }
+  } finally {
+    ctlApplyRunning = false;
+  }
+}
+
+async function reconcileFloatTdp(owner: ContinuousFloatOwner, view: MonitorSnapshotView | null, power: FloatWritePower): Promise<boolean> {
   const now = Date.now(), game = getPolicyGame();
   const health = owner.tdpHealth ??= { writtenAt: now, observedAt: 0, highSince: 0, retryAt: 0 };
   if ((owner.targetPid ? game?.pid !== owner.targetPid : game !== null) || owner.revoked || owner.tdpEditPaused) {
@@ -850,10 +855,10 @@ async function reconcileFloatTdp(owner: ContinuousFloatOwner, view: MonitorSnaps
   }
   if (!overdue || now < health.retryAt || now < (owner.retryAfter ?? 0)) return false;
   const run = floatRunId, revision = tdpTargetRevision;
-  const current = () => run === floatRunId && revision === tdpTargetRevision && continuousOwner === owner && !owner.revoked && !owner.tdpEditPaused;
+  const current = () => power.current() && run === floatRunId && revision === tdpTargetRevision && continuousOwner === owner && !owner.revoked && !owner.tdpEditPaused;
   if (!current() || !await owner.current() || !current()) return false;
   health.retryAt = now + 30000; health.highSince = 0;
-  const accepted = await applyTdpLimit(target, true).catch(() => {
+  const accepted = await applyTdpLimit(target, true, undefined, power).catch(() => {
     if (current()) tdpLimit = 0;
     return 0;
   });
@@ -864,22 +869,24 @@ async function reconcileFloatTdp(owner: ContinuousFloatOwner, view: MonitorSnaps
 }
 
 let tickWork: Promise<void> | null = null;
-let pendingControlSnapshot: { view: MonitorSnapshotView | null; run: number } | null = null;
+let pendingControlSnapshot: { view: MonitorSnapshotView | null; run: number; power: FloatWritePower } | null = null;
 function tick(published?: MonitorSnapshotView | null): Promise<void> {
+  const power = captureFloatWritePower();
+  if (!power) return Promise.resolve();
   // Native notifications must not start a parallel writer while an old read or
   // hardware request is pending. Retain only the newest admitted observation.
   if (tickWork) {
-    if (published !== undefined) pendingControlSnapshot = { view: published, run: floatRunId };
+    if (published !== undefined) pendingControlSnapshot = { view: published, run: floatRunId, power };
     return tickWork;
   }
   const run = floatRunId;
   pendingControlSnapshot = null;
   const work = (async () => {
-    await tickOnce(published);
+    await tickOnce(published, power);
     while (pendingControlSnapshot) {
       const next = pendingControlSnapshot; pendingControlSnapshot = null;
       if (next.run !== run || run !== floatRunId) break;
-      await tickOnce(next.view);
+      await tickOnce(next.view, next.power);
     }
   })();
   tickWork = work;
@@ -888,14 +895,14 @@ function tick(published?: MonitorSnapshotView | null): Promise<void> {
   }).catch(() => {});
   return work;
 }
-async function tickOnce(published?: MonitorSnapshotView | null): Promise<void> {
-  if (tickRunning || continuousOwner?.revoked || continuousOwner?.tdpEditPaused) return;
+async function tickOnce(published: MonitorSnapshotView | null | undefined, power: FloatWritePower): Promise<void> {
+  if (!power.current() || tickRunning || continuousOwner?.revoked || continuousOwner?.tdpEditPaused) return;
   tickRunning = true;
   try {
     const readRun = floatRunId, readDir = PC_DIR, readEpoch = monitorSnapshotEpoch();
     const readAt = performance.now(), readWallAt = Date.now();
     const view = published === undefined ? await readMonitorSnapshot() : published;
-    if (readRun !== floatRunId || readDir !== PC_DIR) return;
+    if (!power.current() || readRun !== floatRunId || readDir !== PC_DIR) return;
     lastControlObservedAt = Date.now();
     const st = statusFromSnapshot(view);
     lastStatus = st;
@@ -907,18 +914,18 @@ async function tickOnce(published?: MonitorSnapshotView | null): Promise<void> {
     if (!continuousOwner) {
       lastAction = 'idle'; lastTdpAction = 'idle'; notify(); return;
     }
-    if (!continuousOwner.invalidDataRecovery && await reconcileFloatTdp(continuousOwner, view)) { notify(); return; }
+    if (!continuousOwner.invalidDataRecovery && await reconcileFloatTdp(continuousOwner, view, power)) { notify(); return; }
     // A live heartbeat without Displayed is a missing sample. Keep the existing
     // trial deadline running; tickContinuous still checks the current owner.
     if (!st || st.idle) {
-      await tickContinuous(continuousOwner, {now: Date.now(), fps: null, low: null, target: curTarget, minimum: getTdpHardwareMinimum(), cpuBusy: null}).catch(() => {});
+      await tickContinuous(continuousOwner, {now: Date.now(), fps: null, low: null, target: curTarget, minimum: getTdpHardwareMinimum(), cpuBusy: null}, power).catch(() => {});
       lastAction = 'wait'; lastTdpAction = 'wait'; notify(); return;
     }
     const top = view?.top, now = Date.now(), game = getPolicyGame();
     const correctCreation = !!st.processCreated && st.processCreated === game?.processCreated;
     // A foreign/unconfirmed game is not a measured zero-FPS game.
     if (!game || !st.game || st.pid !== continuousOwner.targetPid || !correctCreation) {
-      await tickContinuous(continuousOwner, { now, fps: null, low: null, target: curTarget, minimum: getTdpHardwareMinimum(), cpuBusy: null }).catch(() => {});
+      await tickContinuous(continuousOwner, { now, fps: null, low: null, target: curTarget, minimum: getTdpHardwareMinimum(), cpuBusy: null }, power).catch(() => {});
       return;
     }
     const cpuBusy = monitorCpuFresh(top, now, false, true) ? top!.cpuUsage : null;
@@ -929,27 +936,32 @@ async function tickOnce(published?: MonitorSnapshotView | null): Promise<void> {
     await tickContinuous(continuousOwner, { now, fps: st.fps, low: st.fps1 > 0 ? st.fps1 : null, target: curTarget,
       minimum: getTdpHardwareMinimum(), cpuBusy, gpuBusy: gpu, observedAt: st.observedAt ?? st.ts,
       lowObservedAt: st.fps1ObservedAt ?? st.ts, gpuObservedAt: gpu === null ? undefined : top!.ts,
-      cpuClockMHz: hardwareFresh && top!.cpuClockValid !== false && top!.freqMhz > 0 ? top!.freqMhz : null }).catch(() => {});
+      cpuClockMHz: hardwareFresh && top!.cpuClockValid !== false && top!.freqMhz > 0 ? top!.freqMhz : null }, power).catch(() => {});
   } finally {
     tickRunning = false;
   }
 }
 
 // 帧数目标是固定值：开启（含程序启动自动启用）时立即把 RTSS 锁帧应用到目标值。
-// 无条件应用——即使当前限制为 0（用户原本未锁帧）也启用；关闭时恢复启用前原值。
 let floatRtssLinked = true; // legacy direct-float callers; performance/standalone FPS explicitly detach it
 export function setFloatRtssLinked(linked:boolean):void {
   floatRtssLinked=linked;
-  if(!linked){cancelPendingRtssSync();rtssOriginalReady=false;}
+  if(!linked)cancelPendingRtssSync();
 }
-let rtssOriginal = 0; // 启用浮动前 RTSS 锁帧值（可为 0），关闭时恢复
-let rtssOriginalReady = false;
+type FloatRtssWrite = { power: FloatWritePower; current(): boolean };
+let rtssIntent = 0;
 let rtssSyncQueue: Promise<void> = Promise.resolve();
-async function syncRtssLimit(target: number): Promise<void> {
-  if(!floatRtssLinked)return;
+function beginRtssSync(power = captureFloatWritePower()): FloatRtssWrite | null {
+  cancelPendingRtssSync();
+  const intent = rtssIntent;
+  if (!floatRtssLinked || !power?.current()) return null;
+  return { power, current: () => intent === rtssIntent && floatRtssLinked && power.current() };
+}
+async function syncRtssLimit(target: number, request: FloatRtssWrite | null): Promise<void> {
+  if (!request?.current()) return;
   const next = rtssSyncQueue.then(async () => {
     try {
-      if(floatRtssLinked)await setRtssLimit(target,()=>floatRtssLinked);
+      if (request.current()) await setRtssLimit(target, request.current, undefined, request.power.scope, false, request.power.publication);
     } catch {
       /* 忽略：RTSS 不可用不影响其它流程 */
     }
@@ -962,25 +974,26 @@ async function syncRtssLimit(target: number): Promise<void> {
 const RTSS_SYNC_SETTLE_MS = 120;
 let rtssSyncTimer: number | null = null;
 export function cancelPendingRtssSync(): void {
+  ++rtssIntent;
   if (rtssSyncTimer !== null) {
     window.clearTimeout(rtssSyncTimer);
     rtssSyncTimer = null;
   }
 }
 
-function scheduleRtssSync(target: number): void {
-  if(!floatRtssLinked)return;
-  if (rtssSyncTimer !== null) window.clearTimeout(rtssSyncTimer);
-  rtssSyncTimer = window.setTimeout(() => {
+function scheduleRtssSync(target: number, request: FloatRtssWrite | null): void {
+  if (!request?.current()) return;
+  const timer = rtssSyncTimer = window.setTimeout(() => {
+    if (rtssSyncTimer !== timer) return;
     rtssSyncTimer = null;
-    void syncRtssLimit(target).catch(() => {});
+    void syncRtssLimit(target, request).catch(() => {});
   }, RTSS_SYNC_SETTLE_MS);
 }
 
 // 外围能力初始化不参与 CPU 浮动的首个写入。
 // TDP、RTSS、native 监控或 HWiNFO 任一异常，都只能影响各自功能，不能阻止
 // CPU 三类参数先通过 powercfg 写入并激活。
-async function initializeFloatPeripherals(runId: number, target: FpsTarget): Promise<void> {
+async function initializeFloatPeripherals(runId: number, target: FpsTarget, power: FloatWritePower, rtss: FloatRtssWrite | null): Promise<void> {
   try {
     const mode = await detectPowerMode().catch(() => tdpMode);
     if (runId !== floatRunId) return;
@@ -1013,14 +1026,10 @@ async function initializeFloatPeripherals(runId: number, target: FpsTarget): Pro
     }
     if (runId !== floatRunId) return;
 
-    // 先保存原值；只有保存成功后才允许浮动改写 RTSS，关闭时才有安全恢复依据。
-    const original = floatRtssLinked ? await readRtssLimit().catch(() => null) : null;
+    // Only initialize the limit after confirming the profile can be read.
+    const original = rtss?.current() ? await readRtssLimit().catch(() => null) : null;
     if (runId !== floatRunId) return;
-    if (original !== null) {
-      rtssOriginal = original;
-      rtssOriginalReady = true;
-      await syncRtssLimit(target).catch(() => {});
-    }
+    if (original !== null) await syncRtssLimit(target, rtss);
 
     await startMonitor().catch(() => {});
     if (runId !== floatRunId) {
@@ -1031,10 +1040,9 @@ async function initializeFloatPeripherals(runId: number, target: FpsTarget): Pro
     // already returned after CPU powercfg writes are complete.
     await ensureTdpDaemon().catch(() => {});
     if (runId !== floatRunId) return;
-    if (capability?.selected && tdpOriginal > 0 && tdpLimit === 0) await applyTdpLimit(tdpOriginal).catch(() => {});
+    if (capability?.selected && tdpOriginal > 0 && tdpLimit === 0) await applyTdpLimit(tdpOriginal, false, undefined, power).catch(() => {});
     if (runId !== floatRunId) return;
     void ensureHwiNfo().then(() => notify()).catch(() => {});
-    scheduleRtssSync(curTarget);
   } catch {
     // 外围初始化是 best-effort；CPU 参数已经在进入此函数前完成写入。
   }
@@ -1042,23 +1050,22 @@ async function initializeFloatPeripherals(runId: number, target: FpsTarget): Pro
 
 // 唯一浮动运行入口。旧页面的 enableFloat 只保留为参数适配器，
 // 实际监控、TDP、CPU、恢复和 AC/DC 门控全部走这个连续运行时。
-async function startFloatRuntime(target: FpsTarget, owner: ContinuousFloatOwner, tdpStrategy: TdpFloatStrategy, persistLegacy: boolean): Promise<void> {
+async function startFloatRuntime(target: FpsTarget, owner: ContinuousFloatOwner, tdpStrategy: TdpFloatStrategy, persistLegacy: boolean, power: FloatWritePower | null): Promise<void> {
+  const rtss = (!starting && timer === null || target <= 0) && power?.current() ? beginRtssSync(power) : null;
   continuousOwner = owner;
   curTarget = target;
   curProfile = 'none';
   curTdpStrategy = tdpStrategy;
   if (persistLegacy) await writeConfig();
   if (target <= 0) {
-    if (timer !== null || starting) await disableFloat({ unlockRtss: true });
-    else { await syncRtssLimit(0).catch(() => {}); notify(); }
+    if (timer !== null || starting) await disableFloatRuntime(rtss);
+    else { await syncRtssLimit(0, rtss); notify(); }
     return;
   }
-  if (timer !== null || starting) return;
+  if (timer !== null || starting || !power?.current()) return;
   starting = true;
   const runId = ++floatRunId;
   try {
-    rtssOriginalReady = false;
-    rtssOriginal = 0;
     snapshot = null;
     snapshotLoad = readPowerParams().catch(() => null);
     void snapshotLoad.then((value) => {
@@ -1079,11 +1086,13 @@ async function startFloatRuntime(target: FpsTarget, owner: ContinuousFloatOwner,
     hwinfoRecoveryAttempted = false;
     hwinfoDown = false;
     hwinfoErr = false;
-    if (runId !== floatRunId || continuousOwner !== owner || !await owner.current()) return;
-    await applyCtl();
-    if (runId !== floatRunId || continuousOwner !== owner || !await owner.current()) return;
-    await activateFloatPolicyOnce();
-    if (runId !== floatRunId || continuousOwner !== owner || !await owner.current()) return;
+    const current = async () => runId === floatRunId && continuousOwner === owner && !owner.revoked &&
+      power.current() && await owner.current() && power.current() && runId === floatRunId && continuousOwner === owner && !owner.revoked;
+    if (!await current()) return;
+    await applyCtl(undefined, power, owner, runId);
+    if (!await current()) return;
+    await reactivateFloatPolicyAfterWrite(power, current);
+    if (!await current()) return;
     lastControlPushAt = 0; lastControlObservedAt = 0;
     timer = setInterval(() => {
       // Legacy/no-push fallback only. Healthy notifications do not cause an
@@ -1097,7 +1106,7 @@ async function startFloatRuntime(target: FpsTarget, owner: ContinuousFloatOwner,
       void tick(view).catch(() => {});
     });
     notify();
-    const init = initializeFloatPeripherals(runId, target);
+    const init = initializeFloatPeripherals(runId, target, power, rtss);
     peripheralInit = init;
     void init.finally(() => { if (peripheralInit === init) peripheralInit = null; });
   } finally {
@@ -1105,8 +1114,8 @@ async function startFloatRuntime(target: FpsTarget, owner: ContinuousFloatOwner,
     if (stopping) {
       stopping = false;
       const unlockRtss = stoppingUnlockRtss;
-      stoppingUnlockRtss = false;
-      void Promise.resolve().then(() => disableFloat({ unlockRtss }));
+      stoppingUnlockRtss = null;
+      void Promise.resolve().then(() => disableFloatRuntime(unlockRtss));
     }
   }
 }
@@ -1122,6 +1131,7 @@ function legacyContinuousBank(profile: FloatProfile, strategy: TdpFloatStrategy,
 }
 
 export async function enableFloat(target: FpsTarget, profile: FloatProfile, tdpStrategy: TdpFloatStrategy = curTdpStrategy, owner: ContinuousFloatOwner | null = null): Promise<void> {
+  const power = captureFloatWritePower();
   const side = owner?.side ?? await detectPowerModeReliable() ?? 'ac';
   const tdp = owner?.bank.tdp ?? await readTdp(side).catch(() => NaN);
   if (target > 0 && (!Number.isFinite(tdp) || tdp < floatTdpMinimum() || tdp > getTdpHardwareMaximum())) {
@@ -1133,7 +1143,7 @@ export async function enableFloat(target: FpsTarget, profile: FloatProfile, tdpS
     bank, safeTdp: tdp, side, targetPid: 0, current: async () => true, applyCore: async () => {},
     state: { watts: tdp, frequencyMHz: 0, aggressiveness: 100, stable: 0, lastDown: Date.now(), recoverUntil: 0 },
   };
-  await startFloatRuntime(target, legacyOwner, tdpStrategy, true);
+  await startFloatRuntime(target, legacyOwner, tdpStrategy, true, power);
 }
 
 // 关闭：停止 CPU 浮动控制；外围浮动资源保持不动，CPU 参数交给 CPU 挡位基线。
@@ -1141,6 +1151,11 @@ export async function enableFloat(target: FpsTarget, profile: FloatProfile, tdpS
 // 帧数目标 + 调度档位 是用户「偏好选择」，必须跨开关/跨电源态持久记忆在 autofloat.json。
 // 归零会导致拔插电源 / 切到「从不」时把记住的 45/aggressive 洗成 0，下次启用回退 60（用户实测"没记忆"）。
 export async function disableFloat(options: { unlockRtss?: boolean } = {}): Promise<void> {
+  if (!options.unlockRtss) cancelPendingRtssSync();
+  await disableFloatRuntime(options.unlockRtss ? beginRtssSync() : null);
+}
+
+async function disableFloatRuntime(unlockRtss: FloatRtssWrite | null): Promise<void> {
   continuousOwner = null;
   ++floatRunId; // Invalidate initialization and in-flight observations before any await.
   stopControlSnapshots?.(); stopControlSnapshots = null;
@@ -1149,17 +1164,12 @@ export async function disableFloat(options: { unlockRtss?: boolean } = {}): Prom
   // 等 enableFloat 完成后自动执行关闭，避免在此刻强行停止导致守护/daemon/RTSS 状态交叉。
   if (starting) {
     stopping = true;
-    stoppingUnlockRtss = stoppingUnlockRtss || options.unlockRtss === true;
+    stoppingUnlockRtss = unlockRtss;
     await ctlApplyQueue.catch(() => {});
     if (tickWork) await tickWork.catch(() => {});
     return;
   }
   ctlApplyPending = null;
-  if (ctlFlushTimer !== null) {
-    window.clearTimeout(ctlFlushTimer);
-    ctlFlushTimer = null;
-  }
-  ctlDirty = false;
   // 等正在执行的旧 CPU 写入结束，避免取消后旧浮动命令晚到，覆盖随后
   // 由 CPU 挡位提交的新值。
   await ctlApplyQueue.catch(() => {});
@@ -1173,8 +1183,7 @@ export async function disableFloat(options: { unlockRtss?: boolean } = {}): Prom
   if (timer !== null) { clearInterval(timer); timer = null; }
   // 结束所有浮动控制：取消尚未执行的 RTSS 尾随更新并移除活动标志。
   // 不恢复 RTSS/TDP/CPU 快照，不重制任何当前参数；TDP daemon 保持常驻。
-  if (rtssSyncTimer !== null) { window.clearTimeout(rtssSyncTimer); rtssSyncTimer = null; }
-  if (options.unlockRtss) await syncRtssLimit(0).catch(() => {});
+  await syncRtssLimit(0, unlockRtss);
   // 注意：curTarget / curProfile 保持不变，不再写 config（选择未变，也不能洗掉记忆）
   lastAction = 'idle';
   lastStatus = null;
@@ -1194,7 +1203,9 @@ export async function applyFloatSettings(
   profile: FloatProfile,
   strategy: TdpFloatStrategy,
 ): Promise<void> {
-  curTarget = clampFpsTarget(target);
+  const power = captureFloatWritePower(), owner = continuousOwner, run = floatRunId;
+  const rtss = beginRtssSync(power), requested = clampFpsTarget(target);
+  curTarget = requested;
   curProfile = profile;
   curTdpStrategy = safeTdpStrategy(strategy);
   await writeConfig();
@@ -1205,22 +1216,23 @@ export async function applyFloatSettings(
       // 无浮动只停止 CPU 浮动控制，不恢复快照、不额外写 CPU。
       // CPU 挡位由性能调度入口负责提交。
     } else if (timer !== null) {
-      await applyCtl();
+      await applyCtl(undefined, power, owner, run);
     }
   }
-  scheduleRtssSync(curTarget);
+  scheduleRtssSync(requested, rtss);
   notify();
 }
 
 // 切换档位：立即钳到新范围
 export async function setFloatProfile(profile: FloatProfile): Promise<void> {
+  const power = captureFloatWritePower(), owner = continuousOwner, run = floatRunId;
   curProfile = profile;
   await writeConfig();
   if (timer !== null || starting) {
     if (profile === 'none') {
       // 无压制：只取消浮动控制；CPU 挡位写入由调度入口负责。
     } else {
-      if (timer !== null) await applyCtl().catch(() => {});
+      if (timer !== null) await applyCtl(undefined, power, owner, run).catch(() => {});
     }
   }
   notify();
@@ -1238,13 +1250,14 @@ export async function setFloatTarget(target: FpsTarget, intent: 'preference' | '
     if (curTarget <= 0) { continuousOwner.state.trial = null; }
     notify(); return;
   }
-  curTarget = clampFpsTarget(target);
+  const rtss = beginRtssSync(), requested = clampFpsTarget(target);
+  curTarget = requested;
   await writeConfig();
-  if (curTarget <= 0) {
-    if (timer !== null || starting) await disableFloat({ unlockRtss: true });
-    else await syncRtssLimit(0).catch(() => {});
+  if (requested <= 0 && curTarget === requested) {
+    if (timer !== null || starting) await disableFloatRuntime(rtss);
+    else await syncRtssLimit(0, rtss);
   } else if (timer !== null) {
-    scheduleRtssSync(curTarget);
+    scheduleRtssSync(requested, rtss);
   }
   notify();
 }
@@ -1265,10 +1278,11 @@ export async function adjustFloatTarget(dir: 1 | -1): Promise<number> {
   let next = Math.round((base + dir * FPS_TARGET_STEP) / FPS_TARGET_STEP) * FPS_TARGET_STEP;
   next = Math.max(FPS_TARGET_MIN, Math.min(FPS_TARGET_MAX, next));
   if (next === curTarget) return curTarget;
+  const rtss = beginRtssSync();
   curTarget = next;
   await writeConfig();
   notify();
-  scheduleRtssSync(next); // 尾随 2 秒防抖，避免手柄连发时每步重载 RTSS 卡顿
+  scheduleRtssSync(next, rtss);
   return next;
 }
 

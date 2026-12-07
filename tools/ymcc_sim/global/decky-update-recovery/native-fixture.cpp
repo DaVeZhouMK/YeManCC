@@ -105,6 +105,7 @@ namespace ymcc::steamcss {static bool appearanceModeReady(const Session&,const j
 static struct {std::optional<ULONGLONG> authenticatedPeerTick(){return std::nullopt;}} g_deckyMirrorBroker;
 static void steamWallpaperForegroundWake(){}
 static std::atomic<bool>g_exitRequested{false};
+static thread_local bool g_nativeQuitPosted=false;
 static std::wstring POWER_CONTROL_DIR;
 static ymcc::steamlink::Admission g_steamLinkAdmission{134369000000000000ULL};
 static ymcc::deckyupdate::Recovery g_deckyUpdateRecovery;

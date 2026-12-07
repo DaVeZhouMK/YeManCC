@@ -65,8 +65,9 @@ int wmain(int argc, wchar_t** argv) {
         expect(!modeWindow.confirmed(500,{UiMode::BigPicture,"first-bigpicture:2"}),"a same-document manual entry still coalesces");
         modeWindow.manualEntry(600);
         expect(!modeWindow.finish(650,UiMode::Unknown),"unknown does not consume replacement coverage or create an entry");
-        expect(modeWindow.confirmed(700,{UiMode::BigPicture,"replacement:1"}),"a real Big Picture replacement is not covered by manual prewarm");
-        expect(!modeWindow.confirmed(800,{UiMode::BigPicture,"replacement:1"}),"the replacement is consumed only once");
+        bool replaced=false;
+        expect(modeWindow.confirmed(700,{UiMode::BigPicture,"replacement:1"},&replaced)&&replaced,"a real Big Picture replacement is not covered by manual prewarm and is classified separately");
+        expect(!modeWindow.confirmed(800,{UiMode::BigPicture,"replacement:1"},&replaced)&&!replaced,"the replacement is consumed only once");
         modeWindow.resumeEntry(900);
         expect(modeWindow.confirmed(1000,{UiMode::BigPicture,"wake-replacement:1"}),"a real Big Picture replacement is not covered by old-document resume");
         modeWindow.resumeEntry(1100);
@@ -81,8 +82,8 @@ int wmain(int argc, wchar_t** argv) {
         modeWindow.take(5701);modeWindow.finish(5702,UiMode::Unknown);modeWindow.take(10702);modeWindow.finish(10703,UiMode::Unknown);
         modeWindow.request(41000);modeWindow.take(41600);
         expect(modeWindow.finish(41601,{UiMode::BigPicture,"late:1"}),"a late real mode entry after the prewarm expires cannot be suppressed forever");
-        expect(modeWindow.finish(42000,{UiMode::BigPicture,"new-document:1"}),"new CEF document requires one CSS reapply without granting Steam or Decky startup");
-        expect(modeWindow.finish(42001,{UiMode::BigPicture,"new-document:2"}),"same-document higher entry counter retains fast leave/re-entry detection");
+        expect(modeWindow.finish(42000,{UiMode::BigPicture,"new-document:1"},&replaced)&&replaced,"new CEF document requires one CSS reapply and is distinguished from mode entry");
+        expect(modeWindow.finish(42001,{UiMode::BigPicture,"new-document:2"},&replaced)&&!replaced,"same-document higher entry counter retains fast leave/re-entry detection");
         for(const auto& invalid: {"new-document:2", "new-document:1", "new-document:02", "other-document:99", "new-document:-1", "new-document:2x", "new-document:18446744073709551616", "new-document:", "new-document:3:4"})
             expect(!ymcc::steamui::laterModeEntry("new-document:2",invalid),"invalid/reset/foreign epoch cannot authorize CSS");
         expect(ymcc::steamui::laterModeEntry("new-document:2","new-document:3"),"canonical monotonic counter authorizes one real same-document entry");

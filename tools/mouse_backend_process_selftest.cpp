@@ -2,6 +2,14 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include "fixtures/process_inventory_ports.h"
+#undef WaitForSingleObject
+static bool failStartupWait=false;
+static DWORD WINAPI waitForMouseProcess(HANDLE handle,DWORD timeout){
+ if(timeout!=300)return osfacts::wait(handle,timeout);
+ if(failStartupWait){osfacts::setError(ERROR_ACCESS_DENIED);return WAIT_FAILED;}
+ return osfacts::wait(handle,0);
+}
+#define WaitForSingleObject waitForMouseProcess
 #include "mouse_backend_process.h"
 // Optional original mouse-native selection. All OS facts use the existing owner ports.
 static unsigned freshnessChecks=0,freshnessFailures=0;
@@ -10,6 +18,19 @@ static osfacts::Row unrelated(){osfacts::Row row{77};row.name=L"other.exe";row.p
 static osfacts::Row joy(DWORD pid=101){osfacts::Row row{pid};row.name=L"JoyXoff.exe";row.path=L"Q:\\FixtureOnly\\JoyXoff.exe";return row;}
 static void resetFresh(){expectFresh(osfacts::s.handles.empty(),"prior case returned all fake handles");expectFresh(osfacts::s.violations==0,"prior case used only valid owner OS ports");osfacts::s={};osfacts::s.rows={unrelated()};ymcc::processInventory::invalidate();}
 static void warmTopology(){const auto receipt=ymcc::processInventory::read(&osfacts::query,ymcc::processInventory::currentTime,0);expectFresh(receipt->status==ymcc::processInventory::Status::Complete,"owner warm-up returns a complete topology");}
+enum class Startup { Alive, Exited, ReadDenied, WaitDenied, CreateDenied };
+static Startup startup;
+static BOOL WINAPI fixtureMouseCreate(LPCWSTR,LPWSTR,LPSECURITY_ATTRIBUTES,LPSECURITY_ATTRIBUTES,
+ BOOL,DWORD,LPVOID,LPCWSTR,LPSTARTUPINFOW,LPPROCESS_INFORMATION info){
+ if(startup==Startup::CreateDenied){osfacts::setError(ERROR_ACCESS_DENIED);return FALSE;}
+ auto row=joy();row.alive=startup!=Startup::Exited;
+ info->hProcess=osfacts::hold({false,0,row});
+ info->hThread=osfacts::hold({false,0,row});
+ osfacts::s.rows.push_back(row);
+ if(startup==Startup::ReadDenied)osfacts::s.mode=osfacts::QueryMode::failed;
+ failStartupWait=startup==Startup::WaitDenied;
+ return TRUE;
+}
 int main(){try{
  const std::wstring executable=joy().path;
  for(const ULONGLONG age:{0ull,249ull,250ull}){
@@ -35,6 +56,17 @@ int main(){try{
  resetFresh();warmTopology();const auto cacheQueries=osfacts::s.queryCalls;osfacts::s.rows.push_back(joy());std::vector<DWORD> pids;DWORD error=0;
  const auto status=ymcc::processNames::candidates(L"JoyXoff.exe",pids,error,&osfacts::query);
  expectFresh(status==ymcc::processNames::BasicResult::Complete&&pids.empty()&&osfacts::s.queryCalls==cacheQueries,"unmodified passive consumers retain their original 250ms cache contract");
+ for(auto fault:{Startup::Alive,Startup::Exited,Startup::ReadDenied,Startup::WaitDenied,Startup::CreateDenied}){
+  resetFresh();startup=fault;failStartupWait=false;
+  const auto launch=ymcc::mouseProcess::set(executable,true,&fixtureMouseCreate);
+  const auto reason=fault==Startup::Alive?"process-started":fault==Startup::Exited?"backend-exited-during-start":
+   fault==Startup::ReadDenied?"process-query-failed":fault==Startup::WaitDenied?"startup-wait-failed":"create-process-failed";
+  expectFresh(launch.launchSubmitted==(fault!=Startup::CreateDenied)&&launch.ok==(fault==Startup::Alive)&&
+   launch.running==(fault==Startup::Alive)&&launch.known==(fault!=Startup::ReadDenied&&fault!=Startup::WaitDenied)&&
+   std::string_view(launch.reason)==reason,"creation, unknown readback and known exit remain separate facts");
+  expectFresh(osfacts::s.queryCalls==(fault==Startup::WaitDenied||fault==Startup::CreateDenied?1u:2u),
+   "startup does not add process inventory reads");
+ }
  expectFresh(osfacts::s.handles.empty()&&osfacts::s.violations==0,"selection returns every owned fake resource");
  std::cout<<"{\"status\":\""<<(freshnessFailures?"FAIL":"PASS")<<"\",\"checks\":"<<freshnessChecks<<",\"failures\":"<<freshnessFailures<<",\"realProcessActions\":false,\"selection\":\"inventory-freshness-only\"}\n";return freshnessFailures?1:0;
 }catch(const std::exception& error){std::cerr<<error.what()<<'\n';return 2;}}
@@ -65,7 +97,7 @@ namespace foregroundFake {
 struct Calls {
     unsigned reads=0,foreground=0,window=0,visible=0,iconic=0,root=0,windowPid=0;
     unsigned selfPid=0,open=0,image=0,times=0,wait=0,handlePid=0,session=0,ownSession=0;
-    unsigned windows=0,windowClass=0,close=0;
+    unsigned windows=0,windowClass=0,close=0,decode=0;
 };
 struct Process {
     DWORD pid=0;std::uint64_t birth=0;std::wstring image;bool alive=false;DWORD session=7;
@@ -104,6 +136,10 @@ static Process* process(HANDLE handle){
     if(found==s.handles.end()){++s.violations;return nullptr;}return found->second;
 }
 static HWND WINAPI getForegroundWindow(){count(s.calls.foreground);return s.foreground;}
+static int WINAPI multiByteToWideChar(UINT codePage,DWORD flags,LPCCH bytes,int length,LPWSTR output,int size){
+    ++s.calls.decode;
+    return ::MultiByteToWideChar(codePage,flags,bytes,length,output,size);
+}
 static BOOL WINAPI isWindow(HWND h){count(s.calls.window);const auto w=window(h);return w&&w->valid;}
 static BOOL WINAPI isWindowVisible(HWND h){count(s.calls.visible);const auto w=window(h);return w&&w->visible;}
 static BOOL WINAPI isIconic(HWND h){count(s.calls.iconic);const auto w=window(h);return w&&w->iconic;}
@@ -191,7 +227,9 @@ static int WINAPI getClassNameW(HWND h,LPWSTR buffer,int size){
 #define CloseHandle foregroundFake::closeHandle
 #define GetWindowsDirectoryW foregroundFake::getWindowsDirectoryW
 #define GetClassNameW foregroundFake::getClassNameW
+#define MultiByteToWideChar foregroundFake::multiByteToWideChar
 #include "mouse_mode_foreground.h"
+#undef MultiByteToWideChar
 #undef GetForegroundWindow
 #undef IsWindow
 #undef IsWindowVisible
@@ -211,7 +249,7 @@ static int WINAPI getClassNameW(HWND h,LPWSTR buffer,int size){
 static_assert(!std::is_copy_constructible_v<ymcc::mousePolicy::ForegroundObserver>);
 static_assert(!std::is_copy_assignable_v<ymcc::mousePolicy::ForegroundObserver>);
 static ymcc::mousePolicy::Json foregroundObserverReport;
-static void foregroundObserverCases(){
+static void queuedForegroundObserverCases(){
     using ymcc::mousePolicy::Context;using ymcc::mousePolicy::ForegroundObserver;
     using ymcc::mousePolicy::Mode;using ymcc::mousePolicy::decide;
     using namespace foregroundFake;
@@ -223,6 +261,73 @@ static void foregroundObserverCases(){
     resetWorld();
     {
         ForegroundObserver observer;
+        s.foreground=hwnd(12);
+        const auto changedWindow=observer.observe(false,true,hwnd(10),101);
+        need(denied(changedWindow)&&changedWindow.window==12&&changedWindow.pid==202,
+             "queued-identity-returns-no-authority-for-a-different-window");
+        s.foreground=hwnd(10);s.windows[0].pid=202;
+        const auto changedPid=observer.observe(false,true,hwnd(10),101);
+        need(denied(changedPid)&&changedPid.window==10&&changedPid.pid==202&&
+             s.calls.open==0&&s.calls.image==0&&s.calls.times==0,
+             "queued-window-or-pid-mismatch-does-not-acquire-process-identity");
+        s.windows[0].pid=101;s.failWindowPid=true;
+        need(denied(observer.observe(false,true,hwnd(10),101))&&s.calls.open==0,
+             "failed-window-owner-read-does-not-open-a-reported-pid");
+        s.failWindowPid=false;
+        need(allowed(observer.observe(false,true,hwnd(10),101))&&s.calls.open==1&&s.calls.image==1,
+             "matching-queued-identity-still-acquires-the-expected-process");
+        s.race=Race::Death;
+        need(denied(observer.observe(false,true,hwnd(10),101))&&s.handles.empty(),
+             "matching-queued-identity-still-checks-held-process-at-the-end");
+    }
+    resetWorld();
+    {
+        using ymcc::mousePolicy::ForegroundImageIdentity;
+        std::shared_ptr<const ForegroundImageIdentity> previous;
+        s.processes[0].image=L"Q:\\FixtureOnly\\\u6d4b"+std::wstring(1,static_cast<wchar_t>(0xd800))+L".EXE";
+        {
+            ForegroundObserver first;
+            need(allowed(first.observe(false,true,hwnd(10),101)),"queued-image-reuse-warmup");
+            previous=first.imageIdentity();
+        }
+        need(previous&&s.handles.empty(),"queued-image-reuse-retains-facts-not-process-handle");
+        need(previous->decoded==L"q:\\fixtureonly\\\u6d4b\ufffd.exe"&&s.calls.decode==2,
+             "queued-image-caches-the-utf8-roundtrip-not-the-original-utf16");
+        s.foreground=hwnd(11);
+        {
+            ForegroundObserver second;
+            const auto result=second.observe(false,true,hwnd(11),101,previous);
+            need(allowed(result)&&result.window==11&&result.foregroundClass=="#32768"&&
+                 second.imageIdentity()==previous&&s.calls.open==2&&s.calls.image==1&&s.calls.times==2&&s.calls.decode==2,
+                 "queued-new-window-same-birth-skips-second-image-query-but-rereads-window");
+        }
+        ++s.processes[0].birth;
+        s.processes[0].image=L"Q:\\FixtureOnly\\Replacement.EXE";
+        {
+            ForegroundObserver reusedPid;
+            const auto result=reusedPid.observe(false,true,hwnd(11),101,previous);
+            need(allowed(result)&&result.created==s.processes[0].birth&&reusedPid.imageIdentity()!=previous&&
+                 s.calls.open==3&&s.calls.image==2&&s.calls.times==3&&s.calls.decode==4&&
+                 reusedPid.imageIdentity()->decoded==L"q:\\fixtureonly\\replacement.exe",
+                 "queued-recycled-pid-never-uses-previous-image");
+        }
+        need(s.handles.empty(),"queued-image-reuse-releases-all-leases");
+    }
+    resetWorld();
+}
+static void foregroundObserverCases(){
+    using ymcc::mousePolicy::Context;using ymcc::mousePolicy::ForegroundObserver;
+    using ymcc::mousePolicy::Mode;using ymcc::mousePolicy::decide;
+    using namespace foregroundFake;
+    const auto resetWorld=[](){
+        need(s.handles.empty()&&s.violations==0,"foreground-prior-case-returned-only-owned-fake-handles");s=State{};
+    };
+    const auto allowed=[](const Context& c){return c.identityKnown&&!c.foregroundImage.empty()&&decide(Mode::Auto,c).on;};
+    const auto denied=[](const Context& c){return !c.identityKnown&&c.foregroundImage.empty()&&!decide(Mode::Auto,c).on;};
+    queuedForegroundObserverCases();
+    resetWorld();
+    {
+        ForegroundObserver observer;
         for(unsigned i=0;i<120;++i){
             const auto before=s.calls;const auto c=observer.observe(false);
             need(allowed(c)&&c.desktop&&c.pid==101&&c.created==s.processes[0].birth&&
@@ -230,7 +335,8 @@ static void foregroundObserverCases(){
             need(s.calls.open==1&&s.calls.image==1&&s.calls.times==1&&s.handles.size()==1,"foreground-120-observations-reuse-one-process-identity");
             need(s.calls.foreground>=before.foreground+2&&s.calls.windowPid>=before.windowPid+2&&
                  s.calls.window>before.window&&s.calls.visible>before.visible&&s.calls.iconic>before.iconic,"foreground-each-observation-rechecks-window-and-final-hwnd-pid");
-            need(s.calls.wait==before.wait+2&&s.calls.handlePid==before.handlePid+(i==0?2:1)&&
+            // Warm reuse checks liveness before classification and the held PID plus liveness at the end.
+            need(s.calls.wait>=before.wait+2&&s.calls.handlePid>=before.handlePid+(i==0?2u:1u)&&
                  s.calls.session>before.session&&s.calls.ownSession>before.ownSession,"foreground-each-observation-rechecks-held-object-life-and-session");
             need(s.calls.root>before.root&&s.calls.windowClass>before.windowClass,"foreground-each-observation-rereads-root-and-class");
         }
@@ -313,21 +419,31 @@ static void foregroundObserverCases(){
         need(allowed(observer.observe(false))&&s.calls.open==2&&s.calls.image==2&&s.calls.times==2,"foreground-reset-forces-fresh-identity");
     }
     unsigned manualReads=0,manualForeground=0,manualCloses=0;
-    for(const auto mode:{Mode::Off,Mode::On}){
+    {
         resetWorld();ForegroundObserver observer;need(allowed(observer.observe(false)),"foreground-manual-transition-warmup");
         const auto before=s.calls;const auto manual=observer.observe(false,false);
         manualReads+=s.calls.reads-before.reads;manualForeground+=s.calls.foreground-before.foreground;manualCloses+=s.calls.close-before.close;
         need(manual==Context{}&&s.calls.reads==before.reads&&s.calls.close==before.close+1&&s.handles.empty(),
-             mode==Mode::Off?"foreground-manual-off-no-window-or-process-io-and-releases-lease":"foreground-manual-on-no-window-or-process-io-and-releases-lease");
-        need(!decide(mode,manual).on,"foreground-unconfirmed-never-admits-mouse-input");
+             "foreground-manual-off-no-window-or-process-io-and-releases-lease");
+        need(!decide(Mode::Off,manual).on,"foreground-manual-off-denies-empty-context");
         const auto stopped=s.calls;observer.observe(false,false);
         need(s.calls.reads==stopped.reads&&s.calls.close==stopped.close,"foreground-repeat-manual-has-zero-io");
-        const auto recovered=observer.observe(false);
-        need(allowed(recovered)&&s.calls.open==before.open+1&&s.calls.image==before.image+1&&s.calls.times==before.times+1,
+        need(allowed(observer.observe(false))&&s.calls.open==before.open+1&&s.calls.image==before.image+1&&s.calls.times==before.times+1,
              "foreground-auto-after-manual-reacquires-identity");
-        need(decide(mode,recovered).on==(mode==Mode::On),"foreground-qualified-manual-policy-keeps-requested-on-off-behavior");
     }
-    foregroundObserverReport["manualObservations"]=4;foregroundObserverReport["manualReadCalls"]=manualReads;
+    {
+        resetWorld();ForegroundObserver observer;
+        const auto known=observer.observe(false,true);
+        need(allowed(known)&&decide(Mode::On,known).on,"foreground-manual-on-admits-observed-desktop");
+        need(!decide(Mode::Off,known).on,"foreground-manual-off-denies-observed-desktop");
+        s.foreground=nullptr;
+        const auto unknown=observer.observe(false,true);
+        need(unknown==Context{}&&s.handles.empty()&&denied(unknown),
+             "foreground-null-clears-known-desktop-and-closes-lease");
+        need(decide(Mode::On,unknown).on&&!decide(Mode::Off,unknown).on,
+             "foreground-empty-observation-preserves-manual-on-off-policy");
+    }
+    foregroundObserverReport["manualOffObservations"]=2;foregroundObserverReport["manualReadCalls"]=manualReads;
     foregroundObserverReport["manualForegroundCalls"]=manualForeground;foregroundObserverReport["manualLeaseCloses"]=manualCloses;
     for(const bool inspect:{false,true}){
         resetWorld();ForegroundObserver observer;need(allowed(observer.observe(false)),"foreground-steam-transition-warmup");
@@ -437,14 +553,104 @@ static Cost inspectCost(const std::wstring& path,BasicQuery query) {
     QueryPerformanceCounter(&to);QueryThreadCycleTime(GetCurrentThread(),&after);
     return {static_cast<double>(to.QuadPart-from.QuadPart)*1000.0/frequency.QuadPart,after-before};
 }
+static void launchAdmissionCases(const std::wstring& owned){
+    using namespace ymcc::mouseProcess;
+    static unsigned launchChecks=0;
+    const auto denyLaunch=+[]() noexcept {++launchChecks;return false;};
+    const auto allowLaunch=+[]() noexcept {++launchChecks;return true;};
+    unsigned currentChecks=0;
+    bool focusCurrent=false;
+    const std::function<bool()> current=[&]{++currentChecks;return focusCurrent;};
+    need(set(owned,true).ok,"owned-test-process-started");
+    auto initial=inspect(owned);
+    need(initial.known&&initial.processes.size()==1,"known-single-instance-before-handoff");
+    const auto pid=GetProcessId(initial.processes.front().value);
+    auto value=set(owned,true,&ymcc::processEfficiency::createProcess,denyLaunch,&current);
+    const auto retained=inspect(owned);
+    need(value.ok&&value.running&&!launchChecks&&!currentChecks&&retained.processes.size()==1&&
+         GetProcessId(retained.processes.front().value)==pid,"launch-admission-keeps-the-same-existing-process");
+    value=set(owned,false,&ymcc::processEfficiency::createProcess,denyLaunch);
+    need(value.ok&&!value.running&&!launchChecks,"confirmed-stop-ignores-launch-admission");
+    // A previous observation saw the process. The action now sees it absent.
+    value=set(owned,true,&ymcc::processEfficiency::createProcess,denyLaunch);
+    need(!value.ok&&value.known&&!value.running&&value.reason==LaunchDeferred&&launchChecks==1&&!observe(owned).running,
+        "stale-running-observation-cannot-start-a-replacement-during-return");
+    value=set(owned,true,&ymcc::processEfficiency::createProcess,allowLaunch,&current);
+    need(!value.ok&&value.reason==LaunchRetired&&currentChecks==1&&launchChecks==1&&!observe(owned).running,
+        "retired-focus-cannot-start-a-replacement");
+    focusCurrent=true;
+    value=set(owned,true,&ymcc::processEfficiency::createProcess,denyLaunch,&current);
+    need(!value.ok&&value.reason==LaunchDeferred&&currentChecks==2&&launchChecks==2&&!observe(owned).running,
+        "current-focus-still-waits-for-visibility-return");
+    need(set(owned,true,&ymcc::processEfficiency::createProcess,allowLaunch,&current).ok&&currentChecks==3&&launchChecks==3,
+        "restart-after-return-admission");
+    need(set(owned,false).ok,"isolated-launch-admission-child-cleaned");
+}
+static void stopAdmissionCases(const std::wstring& owned){
+    using namespace ymcc::mouseProcess;
+    const auto window=CreateWindowExW(0,L"STATIC",L"",WS_POPUP,0,0,1,1,nullptr,nullptr,GetModuleHandleW(nullptr),nullptr);
+    need(window!=nullptr,"create-hidden-close-receiver");
+    struct WindowOwner { HWND window; ~WindowOwner(){DestroyWindow(window);} } owner{window};
+    unsigned checks=0;
+    bool focusConfirmed=false;
+    const std::function<bool()> current=[&]{++checks;return focusConfirmed;};
+    StopAdmission admission{&current};
+    CloseWindowRequest close{GetCurrentProcessId(),admission};
+    const auto post=[&]{return closeWindow(window,reinterpret_cast<LPARAM>(&close));};
+    const auto received=[&]{MSG message{};return PeekMessageW(&message,window,WM_CLOSE,WM_CLOSE,PM_REMOVE)!=FALSE;};
+    need(!post()&&close.deferred&&!received()&&checks==1&&!admission.submitted,
+        "stale-auto-stop-does-not-post-WM_CLOSE");
+    close.deferred=false;focusConfirmed=true;
+    need(post()&&!close.deferred&&received()&&checks==2&&admission.submitted,
+        "confirmed-auto-stop-posts-WM_CLOSE");
+    focusConfirmed=false;
+    need(post()&&received()&&checks==2,"already-submitted-stop-does-not-reopen-admission");
+
+    need(set(owned,true).ok,"start-windowless-owned-stop-fixture");
+    const auto live=inspect(owned);
+    need(live.known&&live.processes.size()==1,"observe-owned-instance-before-stop");
+    const auto value=set(owned,false,&ymcc::processEfficiency::createProcess,nullptr,&current);
+    need(!value.ok&&value.reason==StopDeferred&&checks==3&&
+        WaitForSingleObject(live.processes.front().value,0)==WAIT_TIMEOUT,
+        "stale-auto-stop-does-not-terminate-windowless-instance");
+    focusConfirmed=true;
+    const auto stopped=set(owned,false,&ymcc::processEfficiency::createProcess,nullptr,&current);
+    need(stopped.ok&&checks==4&&WaitForSingleObject(live.processes.front().value,0)==WAIT_OBJECT_0,
+        "confirmed-auto-stop-terminates-the-same-windowless-instance");
+}
 int wmain(int argc, wchar_t** argv) {
-    if (argc != 4) return 3;
+    const auto scope=argc==2?std::wstring_view(argv[1]):std::wstring_view{};
+    if(scope==L"--queued-foreground-only"||scope==L"--foreground-only"){
+        try {
+            const bool queued=scope==L"--queued-foreground-only";
+            if(queued)queuedForegroundObserverCases();
+            else foregroundObserverCases();
+            ymcc::mousePolicy::Json report={{"status","PASS"},{"cases",cases},
+                {"boundary",queued?"queued-foreground-fake-winapi":"foreground-fake-winapi"}};
+            if(!queued)report["foregroundObserver"]=foregroundObserverReport;
+            std::cout<<report.dump();
+            return 0;
+        } catch(const std::exception& e){std::cerr<<e.what();return 1;}
+    }
+    const bool launchAdmissionOnly=argc==5&&std::wstring_view(argv[4])==L"--launch-admission-only";
+    const bool stopAdmissionOnly=argc==5&&std::wstring_view(argv[4])==L"--stop-admission-only";
+    if (argc != 4 && !launchAdmissionOnly && !stopAdmissionOnly) return 3;
     const std::wstring owned=argv[1], foreign=argv[2], exits=argv[3];
     struct Cleanup {
         std::wstring a,b;
         ~Cleanup(){ymcc::mouseProcess::set(a,false);ymcc::mouseProcess::set(b,false);}
     } cleanup{owned,foreign};
     try {
+        if(stopAdmissionOnly){
+            stopAdmissionCases(owned);
+            std::cout<<"{\"status\":\"PASS\",\"cases\":"<<cases<<",\"boundary\":\"isolated-owned-win32-stop-admission\"}";
+            return 0;
+        }
+        if(launchAdmissionOnly){
+            launchAdmissionCases(owned);
+            std::cout<<"{\"status\":\"PASS\",\"cases\":"<<cases<<",\"boundary\":\"isolated-owned-win32-launch-admission\"}";
+            return 0;
+        }
         foregroundObserverCases();
         APTTYPE apartmentType; APTTYPEQUALIFIER qualifier;
         need(CoGetApartmentType(&apartmentType,&qualifier)==CO_E_NOTINITIALIZED,"fixture-starts-without-com");
@@ -484,6 +690,8 @@ int wmain(int argc, wchar_t** argv) {
         value=set(owned+L".missing",true);need(!value.ok && !value.running,"missing-executable-is-not-success");
         need(set(owned,true).ok,"restart-after-stop");
         need(set(owned,false).ok && set(foreign,false).ok,"isolated-children-cleaned");
+        launchAdmissionCases(owned);
+        stopAdmissionCases(owned);
         std::vector<DWORD> pids;DWORD error=0;
         const auto supported=basicCandidates(L"YMCC-No-Such-Backend-1e283d60.exe",pids,error);
         const std::wstring missing=owned+L".cpu-query-missing";

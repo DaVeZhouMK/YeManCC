@@ -5,7 +5,7 @@ import { emptyRadialFan, normalizeRadialFan, type RadialFanIntent } from '@/radi
 import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue';
 import RadialWheel from '@/components/RadialWheel.vue';
 import { emitNativeEvent, invoke, on, isNativeRuntime } from '@/bridge/ipc';
-import { defaultRadialSettings, normalizeRadialSettings, emptyTdp, type TdpDraft } from '@/radial/model';
+import { defaultRadialSettings, normalizeRadialSettings, emptyTdp, type RadialActionCue, type TdpDraft } from '@/radial/model';
 import { emptyRadialPerformance, normalizeRadialPerformance, type RadialPerformanceFrame, type RadialPerformanceIntent } from '@/radial/performance';
 const params=new URLSearchParams(location.search),wheelId=Number(params.get('wheelId')),nonce=params.get('nonce')??'';
 const trusted=isNativeRuntime&&Number.isSafeInteger(wheelId)&&wheelId>0&&/^[a-zA-Z0-9-]{16,80}$/.test(nonce);
@@ -30,7 +30,7 @@ const offPointer=on<{id:number;nonce:string;phase:string;x:number;y:number;conta
   wheel.value?.pointer(data.phase,data.x,data.y,data.contact,data.cancelled);
   if(ended)pointerContact=null;
 });
-const offPad=on<{lx?:number;ly?:number;action?:string;x?:number;y?:number;phase?:string;heldMs?:number}>('radial.gamepad',input=>{if(!disposed&&phase.value!=='closing'&&phase.value!=='closed'&&(!pending.value||input.action==='back'))wheel.value?.gamepad(input);});
+const offPad=on<{lx?:number;ly?:number;action?:string;x?:number;y?:number;phase?:string;heldMs?:number;confirm?:boolean}>('radial.gamepad',input=>{if(!disposed&&phase.value!=='closing'&&phase.value!=='closed'&&(!pending.value||input.action==='back'))wheel.value?.gamepad(input);});
 const offResult=on<{requestId:string;ok:boolean;message:string;tdp?:TdpDraft;performance?:unknown;fan?:unknown;input?:unknown;utilities?:unknown}>('radial.result',result=>{if(disposed||result.requestId!==pendingId)return;pending.value=false;status.value=result.message;if(result.tdp)tdp.value=result.tdp;if(result.performance)performance.value=normalizeRadialPerformance(result.performance);if(result.fan)fan.value=normalizeRadialFan(result.fan);if(result.input)input.value=normalizeRadialInput(result.input);if(result.utilities)utilities.value=normalizeRadialUtilities(result.utilities);});
 function regions(polygons:number[][][]){if(trusted&&!disposed)void invoke('radial.regions',{...identity,polygons},{timeoutMs:2500}).catch(()=>close(false));}
 async function execute(itemId:string,value?:number,control?:RadialPerformanceIntent,fanIntent?:RadialFanIntent,inputIntent?:RadialInputIntent,utilityIntent?:RadialUtilityIntent){if(!trusted||pending.value)return;const group=settings.value.pages.flatMap(page=>page.items).find(item=>item.id===itemId)?.action;lastUtilityRequest=utilityIntent&&isUtilityGroup(group)?group:null;lastFanRequest=!!fanIntent;lastInputRequest=!!inputIntent;pending.value=true;pendingId=crypto.randomUUID();const now=Date.now();try{await invoke('radial.intent',{...identity,intent:{requestId:pendingId,itemId,revision:settings.value.revision,issuedAt:now,expiresAt:now+5000,...(value===undefined?{}:{value}),...(control?{control:control.key,controlRevision:control.sourceRevision,value:control.value}:{}),...(fanIntent?{fanChoice:fanIntent.choice,fanRevision:fanIntent.sourceRevision}:{}),...(inputIntent?{inputField:inputIntent.field,inputValue:inputIntent.value,inputRevision:inputIntent.sourceRevision}:{}),...(utilityIntent?{utilityChoice:utilityIntent.choice,utilityRevision:utilityIntent.sourceRevision}:{})}},{timeoutMs:2500});}catch(e){pending.value=false;status.value=(e as Error).message;}}
@@ -52,7 +52,7 @@ const offClosing=on<{wheelId:number;nonce:string;durationMs:number}>('radial.clo
 function close(userInitiated=true){if(disposed||phase.value==='closing'||phase.value==='closed')return;startClosing();if(trusted)void invoke('radial.close',{...identity,userInitiated},{timeoutMs:1500}).catch(()=>undefined);}
 function animationEnd(event:AnimationEvent){if(event.animationName==='wheel-close')completeClose();}
 function feedback(){if(trusted&&settings.value.feedback&&pointerContact===null&&phase.value==='open')void invoke('radial.feedback',identity,{timeoutMs:1000}).catch(()=>undefined);}
-function keyFeedback(cue:'ShowModal'|'HideModal'|'DefaultOk'){if(trusted&&!disposed&&phase.value==='open')emitNativeEvent('keyFeedback.radialAction',{...identity,cue});}
+function keyFeedback(cue:RadialActionCue){if(trusted&&!disposed&&phase.value==='open')emitNativeEvent('keyFeedback.radialAction',{...identity,cue});}
 function changePage(delta:number){const next=(page.value+delta+settings.value.pages.length)%settings.value.pages.length;if(next===page.value)return;page.value=next;if(trusted&&phase.value==='open')emitNativeEvent('keyFeedback.radialPage',{...identity,page:next});}
 function resize(){scale.value=Math.min(innerWidth/496,innerHeight/584);}
 onMounted(async()=>{resize();window.addEventListener('resize',resize);if(trusted)try{await invoke('radial.ready',identity,{timeoutMs:5000});await nextTick();}catch{phase.value='closing';}else{phase.value='open';status.value='使用端界面预览';tdp.value={available:true,min:5,max:30,value:15,label:'预览 · 接电'};}});

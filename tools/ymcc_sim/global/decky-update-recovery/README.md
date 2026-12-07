@@ -191,6 +191,8 @@ The original typed gate requires the nested `afterDeferredBootstrap` evidence, i
 
 The existing shared-power producer accepts `--recovery-shared-power-only`, optional `--case exact-name` or `--case from:exact-name`, and a fresh explicit evidence directory. The canonical ID remains `plugins.decky-update-recovery`; this explicit native consumer does not join the default baseline or module minimum. `committed-delivery.mjs` forwards to `tools/fixtures/recovery_shared_power.mjs`; the original baseline entry and source collector also declare this selection. No original Decky parent acceptance is implied.
 
+Use `--recovery-shared-power-only --case missed-resume-pair --evidence-dir <fresh-path>` to run `missed-resume-uses-current-native-commit` and `old-commit-cannot-release-current-suspend` in that order with one Native fixture build. This selection requires both original cases on success; a failure still stops the run and preserves the executed prefix. It covers only the isolated recovery pair, not physical sleep, the default Decky baseline, or release acceptance.
+
 The original `tools/recovery_ui_progress_win32_selftest.cpp` includes the complete current recovery service. The new explicit variant extracts the original native power reader, recovery projection capture, Ready commit, copy helper and complete one-shot recovery publisher. Real private mappings are read through the production reader; the final power callback is also extracted byte for byte from the production service. Native device/Steam/UI fanout leaves, termination and spawn are inert. The new cases use a declared clock port. The original default Win32 fixture still uses its real hidden window, message pump, production mapping reader and real Windows clock, with its original mocked kill/spawn. Neither entry runs normal YMCC, real sleep or recovery actions.
 
 The old 152-byte RecoveryState/schema-1 prefix remains fixed. Its optional 72-byte tail carries the existing 48-byte shared Native power facts and a paired commit generation/tick; the complete mapping is 224 bytes. A missing Resume can clear only the local watchdog protection after an identity-bound coherent fresh Native Ready commit newer than the local Suspend. Unknown, stale, future, torn, legacy and mismatched observations cannot create this witness. The original 15-second grace uses the commit tick once. A newer Suspend at the original final termination boundary returns Continue, preserving the observer.
@@ -211,3 +213,30 @@ The eight new cases execute real private wait children. The existing fixture lau
 Original raw `killAndSpawnMocked`/`physicalSleepOrKill` labels were inherited from the earlier memory-only cases and are invalid for the new real-child executions. They are preserved and explicitly superseded by `SCOPE-METADATA-CORRECTION.json`; the formal producer now emits separate owned-child kernel scope. The metadata consumer was evaluated on the original raw results, without recompiling or rerunning passed business. The old21/default UI groups were not rerun, and no complete29-parent PASS is asserted.
 
 Current Native cross-process immediate revocation and contradictory late Resume/Suspend evidence remain separate open work. The current projection is not a live revocation lease; this fence proves completed local-callback ordering at the final action boundary. It does not establish physical Modern Standby, a whole application build or installed recovery.
+## CSS 唤醒恢复定向复测
+
+For the existing startup Ready and MSI private-hold Ready cases together, select `--shared-power-projection-only --case ready-startup-msi-pair --evidence-dir <fresh-path>` under the owned deadline guard. It builds once, runs each original case in a separate process, and stops on the first unsuccessful exit. `RESULT.json` distinguishes executed results from `notRun`. This opt-in pair does not run the parent or change default selection.
+
+The committed-delivery entry requires a fresh output directory within the workspace and rejects redirected ancestors. Its compiler and scenario children use that directory for `TEMP`, `TMP` and `TMPDIR`. On Windows, append `--compact-evidence` to compress the generated EXE, object, translation unit and JSON header in place; this option requires an existing evidence parent under `Testing/YMCC`. Compression runs after scenario execution, allows at most 20 seconds for `compact.exe`, and leaves a two-second deadline reserve for hash readback and the receipt. When there is no budget beyond that reserve, `RESULT.json` records `SKIPPED_DEADLINE` for storage without changing the behavior result. File hashes are checked before and after compression; original evidence bytes are not replaced or deleted.
+
+改动仅涉及 CSS 唤醒恢复时，从当前 Git 根运行原恢复夹具。不加入默认最小集或发布门。以下命令使用本机固定工具和新证据目录：
+
+```powershell
+$out = Join-Path 'G:\YeManCC-Work\Testing\YMCC\Evidence' ('css-resume-' + [guid]::NewGuid().ToString('N').Substring(0,8))
+New-Item -ItemType Directory $out | Out-Null
+$script = (Resolve-Path -LiteralPath 'tools/steam_cssloader_resume_selftest.ps1').Path
+ConvertTo-Json -InputObject @('-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',$script,'-Out',$out) -Compress | Set-Content -LiteralPath "$out\argv.json" -Encoding UTF8
+& 'G:\YeManCC-Work\Environment\Toolchains\PowerShell\7.4.6\pwsh.exe' -NoProfile -File tools/ymcc_sim/global/host-process.ps1 -ProgramPath "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -ArgumentsPath "$out\argv.json" -DeadlineEpochMs ([datetimeoffset]::UtcNow.ToUnixTimeMilliseconds()+50000) -CleanupReserveMs 3000 -DeadlineReceiptPath "$out\job.json"
+```
+
+核收 `result.json`、`negative-result.json`、`account-stale-result.json` 和 `job.json`；两个变异须各在原语义断言以退出码 1 被拒绝，守卫须观测到 Job 已归零且未强制终止。2026-12-02 的定向实跑约 24.6 秒，正例 92 项检查；只覆盖 CSS 唤醒恢复，不替代 CSS 子链或 Decky 联测。
+
+## 定向联测：Decky Ready 与持续风扇曲线
+
+从主线根目录显式执行，单次外层上限 59 秒；不纳入 minimum、默认全局测试或发布门：
+
+```powershell
+node -e "const r=require('node:child_process').spawnSync(process.execPath,['tools/decky_wake_chain_selftest.mjs','--fan-committed-wake-only'],{stdio:'inherit',timeout:59000});if(r.error)throw r.error;process.exitCode=r.status??1"
+```
+
+两边消费同一模拟 committed wake。正例要求 Decky 保持原连接并恢复 Ready，风扇恢复睡前曲线一次；精确负例仅截断 App 的风扇唤醒回调，要求 Decky 仍 Ready、风扇保持挂起且适配器零调用。只验证进程内接线，不执行原生电源消息块、真实睡眠或设备写入。原完整链路仍要求有效的 `native-wake-commit.json`，不能以本定向结果替代。

@@ -48,6 +48,7 @@ public:
         std::function<bool()> verifyDisplay;
         std::function<bool()> orderInput;
         std::function<bool()> ownPeerOccluded; // Optional floating-surface display ordering only.
+        bool disposableWindow=false; // Consumer destroys it or retains it hidden for return retry.
     };
 private:
     HWND window=nullptr;
@@ -362,7 +363,7 @@ public:
         // The consumer arms return ownership and releases any editor width
         // before we restore desktop geometry or unpublish the active session.
         try{if(ports.changed)ports.changed(false,reason);}catch(...){}
-        if(h&&IsWindow(h)){
+        if(!ports.disposableWindow&&h&&IsWindow(h)){
             auto desktopEx=(GetWindowLongPtrW(h,GWL_EXSTYLE)&~addedEx)|removedEx;
             desktopEx=desktopLayered?(desktopEx|WS_EX_LAYERED):(desktopEx&~WS_EX_LAYERED);
             SetWindowLongPtrW(h,GWL_EXSTYLE,desktopEx);

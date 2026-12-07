@@ -113,11 +113,13 @@ static void cpuUvTrialTick() {
         auto next=all;if(!next.contains("cpu")||!next["cpu"].is_object())next["cpu"]=json::object();next["cpu"]["undervolt"]=s.candidate;
         const auto serialized=next.dump();
         // Also check after waiting for the settings lock and preparing the write.
-        if(!sharedPowerLifecycleCurrent(s.power))cpuUvTrialStop("suspended");
-        else{
-            if(!ymSettingsWriteDocumentUnlocked(serialized,nullptr,&all))throw std::runtime_error("voltage_save_failed");
-            s.saved=s.candidate;s.stage="saved";s.error.clear();
-        }
+        const auto power=s.power;
+        const auto current=[&]{return sharedPowerLifecycleCurrent(power);};
+        const bool committed=current()&&cpuUvCommitTrialDocument(serialized,all,current);
+        if(committed)s.saved=s.candidate;
+        if(!current())cpuUvTrialStop("suspended");
+        else if(!committed)throw std::runtime_error("voltage_save_failed");
+        else {s.stage="saved";s.error.clear();}
     }catch(const std::exception& e){s.stage="failed";s.error=e.what();}
     s.pending=false;s.power={};
     cpuUvTrialEmit();

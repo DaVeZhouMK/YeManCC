@@ -4,15 +4,17 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {createHash} from 'node:crypto';
 import {createRequire} from 'node:module';
+import {preparePerformanceEvidence} from '../performance_entry_evidence.mjs';
 import {createPerformanceMemoryFixture as fixture,evaluatePerformanceModule as evaluate,models,frames} from '../performance_memory_fixture.mjs';
 const require=createRequire(path.resolve('package.json')),ts=require('typescript');
 const read=file=>fs.readFileSync(file,'utf8'),clone=x=>structuredClone(x),plain=x=>JSON.parse(JSON.stringify(x));
 const schemes=['yeman','besteff','bal','bestperf'],sides=['ac','dc'];
 const tracked=[
  'tools/performance_entry_parity_selftest.mjs','tools/fixtures/performance_memory_fixture.mjs','tools/fixtures/performance_power_schemes/verify.mjs',
+ 'tools/fixtures/performance_entry_evidence.mjs',
  'src/bridge/performanceControls.ts','src/bridge/frameRateModel.ts','src/bridge/controllerPersona.ts','src/bridge/settingsSnapshot.ts',
- 'src/bridge/performanceSchedule.ts','src/bridge/gamePolicyRuntime.ts','src/bridge/deckyPerformanceActions.ts','decky-plugin/src/performanceModel.ts',
- 'src/App.vue','src/bridge/yeman.ts','src/bridge/quickActionLock.ts','src/bridge/bootModes.ts','src/bridge/bootModeModel.ts','src/bridge/bootModeSharedShortcuts.ts','src/bridge/screenTouchpadDefaults.ts',
+ 'src/bridge/performanceSchedule.ts','src/bridge/gamePolicyRuntime.ts','src/bridge/gameCorePolicy.ts','src/bridge/deckyPerformanceActions.ts','decky-plugin/src/performanceModel.ts','src/components/ContinuousPerformancePanel.vue',
+ 'src/App.vue','src/bridge/yeman.ts','src/bridge/pcieLinkSavings.ts','src/bridge/quickActionLock.ts','src/bridge/bootModes.ts','src/bridge/bootModeModel.ts','src/bridge/bootModeSharedShortcuts.ts','src/bridge/screenTouchpadDefaults.ts',
  'src/bridge/powerLifecycleState.ts','src/bridge/inputConfigHash.ts','src/bridge/inputApplicationReceipt.ts','src/bridge/settingsBaseline.ts','PowerControl/settings-baseline.json',
 ];
 const hash=file=>({path:path.resolve(file),bytes:fs.statSync(file).size,sha256:createHash('sha256').update(fs.readFileSync(file)).digest('hex')});
@@ -31,8 +33,21 @@ function seedPair(f,pair){f.settings.performanceSchedule.powerSchemes=clone(pair
 function clear(f){f.effects.length=0;f.hardwareWrites.length=0;f.schemeAttempts.length=0;f.corePolicyCalls.length=0}
 function counts(f){return {tdp:f.hardwareWrites.filter(w=>w.kind==='tdp').length,cpu:f.hardwareWrites.filter(w=>w.kind==='cpu').length,core:f.hardwareWrites.filter(w=>w.kind==='core').length,
  schemeAttempts:clone(f.schemeAttempts),schemeWrites:f.hardwareWrites.filter(w=>w.kind==='selected-scheme'),floating:f.floating,ownerSide:f.ownerSide,activeScheme:f.activeScheme,effects:clone(f.effects),tasks:[...f.tasks.keys()],corePolicy:clone(f.corePolicyCalls)}}
-function noCpuTdp(f){assert.equal(f.hardwareWrites.filter(w=>['cpu','tdp','core','active-scheme'].includes(w.kind)).length,0);assert(!f.effects.includes('start-float'))}
+function noCpuTdp(f){assert.deepEqual(f.hardwareWrites.filter(w=>['cpu','tdp','core','active-scheme'].includes(w.kind)),[]);assert(!f.effects.includes('start-float'))}
 async function settle(f,retry=false){for(let i=0;i<1800;i++)await Promise.resolve();if(retry)for(const run of [...f.tasks.values()])await run();for(let i=0;i<1800;i++)await Promise.resolve()}
+async function settleResidentTdp(f,ports){
+ const steps=[];
+ for(const ms of [3000,7000,30000]){
+  const before=f.hardwareWrites.length;ports.now+=ms;await settle(f,true);
+  steps.push({ms,writes:clone(f.hardwareWrites.slice(before)),tasks:[...f.tasks.keys()]});
+ }
+ return steps;
+}
+function assertBootTdpSettling(steps,watts){
+ const write={kind:'tdp',side:'ac',watts};
+ assert.deepEqual(steps.map(s=>s.writes),[[write],[write],[]]);
+ assert.deepEqual(steps.map(s=>s.tasks),[['game-policy-runtime-retry'],[],[]]);
+}
 function bootModel(){
  const snapshot=evaluate(read('src/bridge/settingsSnapshot.ts'),{'vue':require('vue')});
  const shortcuts=evaluate(read('src/bridge/bootModeSharedShortcuts.ts'),{'./settingsSnapshot':snapshot});
@@ -64,24 +79,29 @@ function extractedNode(file,ast,node,extractions,label,offset=0){
 function actualPowerReconcile(f,ports,extractions){
  const file='src/bridge/yeman.ts',ast=ts.createSourceFile(file,read(file),ts.ScriptTarget.Latest,true);
  const variables=['PW','SCHEMES','powerSchemeEnsureQueue','schemeProtectionSuspendUntil','schemeProtectionSuspendMode'];
- const names=['isGuid','readRememberedPowerScheme','rememberYemanScheme','rememberManualScheme','assertPowerSchemeSelectionCurrent','ensureRememberedYemanSchemeActive','reconcileRememberedPowerScheme','queueRememberedPowerScheme','captureStaticWakeAdmission'];
+ const names=['isGuid','readRememberedPowerScheme','rememberYemanScheme','rememberManualScheme','assertPowerSchemeSelectionCurrent','ensureRememberedYemanSchemeActive','reconcileRememberedPowerScheme','runScopedRememberedPowerScheme','queueRememberedPowerScheme','captureStaticWakeAdmission','captureSchemeSelectionPower','wakeSchemePublicationBinding','activatePublishedScheme'];
  const selected=[...variables,...names].map(name=>{const node=ast.statements.find(node=>ts.isFunctionDeclaration(node)?node.name?.text===name:ts.isVariableStatement(node)&&node.declarationList.declarations.some(d=>d.name.getText(ast)===name));assert(node,'actual power declaration '+name);return extractedNode(file,ast,node,extractions,name)});
+ const pcieFile='src/bridge/pcieLinkSavings.ts',pcieAst=ts.createSourceFile(pcieFile,read(pcieFile),ts.ScriptTarget.Latest,true);
+ const pcie=pcieAst.statements.find(node=>ts.isFunctionDeclaration(node)&&node.name?.text==='pcieWriteAdmission');
+ assert(pcie,'actual PCIe admission declaration');
+ selected.push(extractedNode(pcieFile,pcieAst,pcie,extractions,'pcieWriteAdmission'));
  const terminal=f.powerTerminals;let actual;
  const realActive=()=>f.activeScheme==='test-yeman'?actual.PW.YEMAN:['test-bal','test-besteff','test-bestperf'].includes(f.activeScheme)?actual.PW.WIN_BAL:f.activeScheme;
  actual=evaluate(selected.join('\n')+'\nexport {readRememberedPowerScheme,rememberManualScheme};',{}, {
   readSettingsSection:f.settingsRepository.readSettingsSection,saveSettingsSection:f.settingsRepository.saveSettingsSection,
   ensureYemanScheme:async()=>{f.effects.push('ensure-yeman-base')},getActiveScheme:async()=>{await ports.beforeSchemeActiveRead?.();return realActive();},
   setActiveScheme:async guid=>terminal.setActiveScheme(guid===actual.PW.YEMAN?'test-yeman':guid===actual.PW.WIN_BAL?'test-bal':guid),
-  setActiveSchemeForPowerScope:async(guid,scope)=>terminal.setActiveSchemeForPowerScope(guid===actual.PW.YEMAN?'test-yeman':guid===actual.PW.WIN_BAL?'test-bal':guid,scope),
+  setActiveSchemeForPowerScope:async(guid,scope,revision)=>terminal.setActiveSchemeForPowerScope(guid===actual.PW.YEMAN?'test-yeman':guid===actual.PW.WIN_BAL?'test-bal':guid,scope,revision),
   captureSleepPowerWrite:options=>options,
   getSharedPowerLifecycle:f.readRuntimePower,isSharedPowerLifecycleAdmitted:f.isPowerAdmitted,
+  sharedPowerWriteScope:f.powerWriteScope,sharedPowerOperationKey:f.sharedPowerOperationKey,onSharedPowerLifecycle:f.observePower,AbortController,
   setOverlay:async key=>{f.effects.push('overlay-'+key)},
  });
  terminal.ensureRememberedYemanSchemeActive=actual.ensureRememberedYemanSchemeActive;
  ports.onSelectedScheme=async key=>key==='yeman'?actual.rememberYemanScheme('yeman'):actual.rememberManualScheme(key,actual.PW.WIN_BAL);
  return actual;
 }
-function appStartupConsumer(f,{restoreBoot,onStage,beginReadback=f.beginPowerReadback,readNativePower=async()=>f.readRuntimePower(),refreshCore=async()=>{throw Error('timer NOT_RUN')}},extractions){
+function appStartupConsumer(f,{restoreBoot,onStage,reconcileScheme=(current,scope)=>f.actualReconcile.reconcileRememberedPowerScheme(current,scope),restoreSchedule=f.schedule.restorePerformanceScheduleIfConfigured,beginReadback=f.beginPowerReadback,readNativePower=async()=>f.readRuntimePower(),refreshCore=async()=>{throw Error('timer NOT_RUN')}},extractions){
  const file='src/App.vue',raw=read(file),match=/<script setup[^>]*>([\s\S]*?)<\/script>/.exec(raw);assert(match,'actual App setup script');
  const offset=raw.indexOf(match[1]),ast=ts.createSourceFile(file,match[1],ts.ScriptTarget.Latest,true);
  const hasCall=(node,name)=>{let found=false;const visit=n=>{if(ts.isCallExpression(n)&&n.expression.getText(ast)===name)found=true;ts.forEachChild(n,visit)};visit(node);return found};
@@ -111,8 +131,8 @@ function appStartupConsumer(f,{restoreBoot,onStage,beginReadback=f.beginPowerRea
   aiFanMockActive:false,aiCpuIsolated:false,AbortController,powerLifecycle:{get:readNativePower},
   beginSharedPowerLifecycleReadback:beginReadback,onSharedPowerLifecycle:f.observePower,
   on:(name,callback)=>{events.set(name,callback);return()=>events.delete(name)},scheduleSleepPowerPlanOptimization(){},globalRefreshKey:{value:0},
-  reconcileRememberedPowerScheme:async (current,scope)=>{const owner=await f.actualReconcile.reconcileRememberedPowerScheme(current,scope);reconciles.push(owner);return owner},
-  restorePerformanceScheduleIfConfigured:async(...args)=>{const entry={options:Object.fromEntries(Object.entries(args[1]??{}).map(([key,value])=>[key,typeof value==='function'?'[live callback]':clone(value)])),intentAtCall:args[1]?.completedStartupIntent?.()??null};restores.push(entry);try{const result=await f.schedule.restorePerformanceScheduleIfConfigured(...args);entry.result=result;return result}catch(error){entry.error=String(error);throw error}},
+  reconcileRememberedPowerScheme:async (current,scope)=>{const owner=await reconcileScheme(current,scope);reconciles.push(owner);return owner},
+  restorePerformanceScheduleIfConfigured:async(...args)=>{const entry={options:Object.fromEntries(Object.entries(args[1]??{}).map(([key,value])=>[key,typeof value==='function'?'[live callback]':clone(value)])),intentAtCall:args[1]?.completedStartupIntent?.()??null};restores.push(entry);try{const result=await restoreSchedule(...args);entry.result=result;return result}catch(error){entry.error=String(error);throw error}},
   window:{setTimeout:(run,ms)=>{timers.push({run,ms});return timers.length}},refreshPerformanceScheduleCoreMode:refreshCore,
   getSharedPowerLifecycle:f.readRuntimePower,sharedPowerWriteScope:f.powerWriteScope,resumeLifecycleActive:true,
   sharedPowerOperationKey:f.sharedPowerOperationKey,
@@ -121,8 +141,16 @@ function appStartupConsumer(f,{restoreBoot,onStage,beginReadback=f.beginPowerRea
  return {...module,events,timers,warnings,restores,fallbacks,reconciles,watch};
 }
 
-async function applyBoot(f,apply,value){const receipt={pending:[],skipped:[],applied:[]};await apply('performance',value,{},receipt);assert.deepEqual(receipt.applied,['performance']);return receipt}
+async function applyBoot(f,apply,value,expected='applied'){
+ const receipt={pending:[],skipped:[],applied:[]};await apply('performance',value,{},receipt);
+ assert.deepEqual(receipt.pending,[]);assert.deepEqual(receipt.skipped,[]);
+ if(expected==='saved'){
+  assert.deepEqual(receipt.applied,[]);assert.equal(receipt.modules.performance.state,'saved');
+ }else assert.deepEqual(receipt.applied,['performance']);
+ return receipt;
+}
 export async function verifyPowerSchemes({output}={}){
+ const writeEvidence=preparePerformanceEvidence(output,'performance-power-schemes.json');
  const started=performance.now(),sourceBefore=identity(),cases=[],extractions=[],observations=[];
  const check=async(id,run)=>{assert(!cases.some(c=>c.id===id),'duplicate selected case ID: '+id);const start=performance.now();try{await run();cases.push({id,pass:true,executedThisRun:true,elapsedMs:performance.now()-start})}catch(error){cases.push({id,pass:false,executedThisRun:true,elapsedMs:performance.now()-start,error:String(error.stack||error)})}};
  for(const side of sides)await check('defaults/'+side,async()=>{
@@ -158,19 +186,61 @@ export async function verifyPowerSchemes({output}={}){
   f.sourceMode.value=side;await f.schedule.restorePerformanceScheduleIfConfigured(side,{automaticOnly:true});noCpuTdp(f);assert.deepEqual(f.schemeAttempts.map(x=>x.key),['bal']);
  });
  for(const dedicated of [false,true])await check('passive-runtime/ac-dc/'+dedicated,async()=>{
-  const f=fixture({dedicated});seedPair(f,{ac:'besteff',dc:'bestperf'});f.runtime.startGamePolicyRuntime();try{
-   await settle(f,true);noCpuTdp(f);assert.equal(f.activeScheme,'test-besteff');clear(f);
-   f.sourceMode.value='dc';for(const notify of [...f.powerListeners])notify('dc','ac');await settle(f,true);
-   noCpuTdp(f);assert.equal(f.activeScheme,'test-bestperf');assert.deepEqual(f.schemeAttempts.map(x=>x.key),['bestperf']);
-   clear(f);await settle(f,true);assert.equal(f.schemeAttempts.length,0);assert.equal(f.tasks.size,0);
+  const ports={now:1_000_000},f=fixture({dedicated,ports}),phases=[];
+  const ac=dedicated?43:41,dc=dedicated?27:25;
+  f.settings.performanceSchedule.controls.ac.tdp=41;f.settings.performanceSchedule.controls.dc.tdp=25;
+  if(dedicated){
+   const entry=clone((await f.schedule.loadGameCustomConfig()).entries['game.exe']);
+   entry.controls.ac.tdp=ac;entry.controls.dc.tdp=dc;await f.setEntry(entry);
+  }
+  const record=phase=>{phases.push({phase,writes:clone(f.hardwareWrites),...counts(f)});clear(f)};
+  seedPair(f,{ac:'besteff',dc:'bestperf'});clear(f);f.runtime.startGamePolicyRuntime();try{
+   await settle(f,true);record('ac-start');
+   ports.now+=1000;f.sourceMode.value='dc';for(const notify of [...f.powerListeners])notify('dc','ac');
+   await settle(f,true);record('dc-switch');
+   for(const [phase,ms] of [['old-ac-deadline',2000],['dc-first-settle',1000],['dc-second-settle',7000],['steady',30000]]){
+    ports.now+=ms;await settle(f,true);record(phase);
+   }
+   observations.push({id:'passive-runtime/ac-dc/'+dedicated,phases});
+   const tdp=(side,watts)=>({kind:'tdp',side,watts}),scheme=key=>({kind:'selected-scheme',key});
+   assert.deepEqual(phases.map(p=>p.writes),[[scheme('besteff'),tdp('ac',ac)],[scheme('bestperf'),tdp('dc',dc)],[],[tdp('dc',dc)],[tdp('dc',dc)],[]]);
+   assert.deepEqual(phases.map(p=>p.schemeAttempts),[[{key:'besteff',accepted:true}],[{key:'bestperf',accepted:true}],[],[],[],[]]);
+   assert.deepEqual(phases.map(p=>p.activeScheme),['test-besteff',...Array(5).fill('test-bestperf')]);
+   assert(phases.every(p=>!p.floating&&!p.effects.includes('start-float')));
+   assert.deepEqual(phases.map(p=>p.tasks),[...Array(4).fill(['game-policy-runtime-retry']),[],[]]);
   }finally{f.runtime.stopGamePolicyRuntime()}assert.equal(f.tasks.size,0);assert.equal(f.powerListeners.size,0);
  });
 
  await check('observer/inactive-choice-no-consumption',async()=>{
-  const f=fixture();seedPair(f,{ac:'bal',dc:'yeman'});f.runtime.startGamePolicyRuntime();try{
-   await settle(f,true);clear(f);await edit(f,{powerScheme:'besteff'},'global','dc');await settle(f,true);
-   assert.deepEqual(plain(f.settings.performanceSchedule.powerSchemes),{ac:'bal',dc:'besteff'});assert.equal(f.schemeAttempts.length,0);assert.equal(f.hardwareWrites.length,0);assert.equal(f.tasks.size,0);
-  }finally{f.runtime.stopGamePolicyRuntime()}
+  const run=async(change)=>{
+   const ports={now:1_000_000},f=fixture({ports}),phases=[];
+   const record=(phase)=>{phases.push({phase,writes:clone(f.hardwareWrites),schemes:clone(f.schemeAttempts),tasks:[...f.tasks.keys()],effects:clone(f.effects)});clear(f)};
+   seedPair(f,{ac:'bal',dc:'yeman'});f.runtime.startGamePolicyRuntime();try{
+    await settle(f,true);record('startup');
+    if(change){await edit(f,{powerScheme:'besteff'},'global','dc');assert.equal(f.settings.performanceSchedule.powerSchemes.dc,'besteff')}
+    await settle(f,true);record('early');
+    for(const ms of [3000,7000]){ports.now+=ms;await settle(f,true);record('settle-'+ms)}
+    if(change)await edit(f,{powerScheme:'bestperf'},'global','dc');
+    await settle(f,true);record('late');
+    const pair=plain(f.settings.performanceSchedule.powerSchemes);
+    f.sourceMode.value='dc';for(const notify of [...f.powerListeners])notify('dc','ac');
+    await settle(f,true);
+    return {phases,pair,afterSwitch:{active:f.activeScheme,schemes:clone(f.schemeAttempts),writes:clone(f.hardwareWrites)}};
+   }finally{f.runtime.stopGamePolicyRuntime()}
+  };
+  const control=await run(false),edited=await run(true);
+  observations.push({id:'observer-inactive-choice-paired',control,edited});
+  assert.deepEqual(control.pair,{ac:'bal',dc:'yeman'});
+  assert.deepEqual(edited.pair,{ac:'bal',dc:'bestperf'});
+  const activity=({phases})=>phases.map(({phase,writes,schemes,tasks})=>({phase,writes,schemes,tasks}));
+  assert.deepEqual(activity(edited),activity(control),'inactive edits must not add hardware writes, scheme activations, or retries');
+  const late=edited.phases.at(-1);
+  assert.deepEqual(late.writes,[],'stable inactive edit must not write hardware');
+  assert.deepEqual(late.schemes,[],'stable inactive edit must not activate any scheme');
+  assert.deepEqual(late.tasks,[],'stable inactive edit must not leave a retry');
+  assert.equal(edited.afterSwitch.active,'test-bestperf');
+  assert.deepEqual(edited.afterSwitch.schemes,[{key:'bestperf',accepted:true}]);
+  assert(!edited.afterSwitch.writes.some(write=>write.side==='ac'),'switch must not replay AC writes');
  });
  for(const patch of [{powerScheme:'bal',tdp:20},{powerScheme:'bal',manual:{turbo:false}},{powerScheme:'invalid'}])await check('validation/standalone/'+JSON.stringify(patch),async()=>{
   const f=fixture(),saved=JSON.stringify(f.settings);await assert.rejects(edit(f,patch));assert.equal(JSON.stringify(f.settings),saved);assert.equal(f.hardwareWrites.length,0);
@@ -195,10 +265,40 @@ export async function verifyPowerSchemes({output}={}){
   f.setSwitchFailure(false);clear(f);await f.schedule.restorePerformanceScheduleIfConfigured(undefined,{automaticOnly:true});noCpuTdp(f);assert.equal(f.activeScheme,'test-bestperf');
  });
  const forbidden=[{manual:{frequencyMHz:2000}},{manual:{aggressiveness:40}},{manual:{unlimited:true}},{manual:{turbo:false}},{manual:{coreMode:'littleOnly'}},
-  {auto:{bias:60}},{auto:{saving:'none'}},{auto:{coreSplit:12}},{auto:{coreLow:'bigOnly'}},{auto:{coreHigh:'littleOnly'}},{hyperThreadMode:'off'},{hyperThreadMode:'on'},{hyperThreadMode:'default'}];
+  {auto:{bias:60}},{auto:{saving:'none'}},{auto:{coreSplit:12}},{auto:{coreLow:'bigOnly'}},{auto:{coreHigh:'littleOnly'}}];
  for(const dedicated of [false,true])for(const scheme of schemes.slice(1))for(const patch of forbidden)await check('windows-cpu-reject/'+(dedicated?'dedicated':'global')+'/'+scheme+'/'+JSON.stringify(patch),async()=>{
   const f=fixture({gameActive:true,dedicated});seedPair(f,{ac:scheme,dc:'yeman'});const saved=JSON.stringify(f.settings),custom=plain(await f.schedule.loadGameCustomConfig());
   await assert.rejects(edit(f,patch),/Windows/);assert.equal(JSON.stringify(f.settings),saved);assert.deepEqual(plain(await f.schedule.loadGameCustomConfig()),custom);assert.equal(f.hardwareWrites.length,0);
+ });
+ // The desktop SMT control is a process policy, not a Windows scheme CPU parameter.
+ for(const scope of ['global','dedicated'])for(const scheme of schemes.slice(1))for(const mode of ['off','on','default'])await check(`windows-process-smt/${scope}/${scheme}/${mode}`,async()=>{
+  const lifecycle={known:true,phase:'ready',hardwareWritesAllowed:true,generation:4,suspendSerial:2,observedNotificationSequence:9,publicationRevision:3};
+  const f=fixture({gameActive:true,dedicated:scope==='dedicated',ports:{smtAvailable:true,lifecycle}});
+  const release=f.observePower();
+  try {
+  await new Promise(resolve=>setImmediate(resolve));
+  const admission=plain(f.powerWriteScope(f.readRuntimePower()));
+  assert.deepEqual(admission,[4,2,9]);
+  seedPair(f,{ac:scheme,dc:'yeman'});
+  if(mode!=='off')await edit(f,{hyperThreadMode:'off'},scope);
+  const before=await f.schedule.getContinuousPerformanceSnapshot(scope);
+  assert.equal(before.powerScheme,scheme);
+  assert.equal(before.hyperThreadMode,mode==='off'?'default':'off');
+  clear(f);
+  const after=await edit(f,{hyperThreadMode:mode},scope);
+  assert.equal(after.hyperThreadMode,mode==='off'?'off':'default');
+  assert.equal(after.powerScheme,scheme);
+  assert.deepEqual(plain(after.controls),plain(before.controls));
+  assert.deepEqual(plain((await f.schedule.loadPerformanceSchedule()).powerSchemes),{ac:scheme,dc:'yeman'});
+  const [call]=f.corePolicyCalls;
+  assert.equal(f.corePolicyCalls.length,1);
+  assert.equal(call.kind,mode==='off'?'apply':'clear');
+  assert.equal((mode==='off'?call.args[0]:call.target).pid,f.game.pid);
+  assert.deepEqual(mode==='off'?call.args[3]:call.powerScope,admission);
+  if(mode==='off')assert.deepEqual(call.args.slice(1,3),['default','off']);
+  assert.equal(f.schemeAttempts.length,0);
+  noCpuTdp(f);
+  } finally {release();}
  });
  for(const scheme of schemes.slice(1))await check('windows-allowed/tdp-ceiling-fps/'+scheme,async()=>{
   const f=fixture();seedPair(f,{ac:scheme,dc:'yeman'});const tdp=await edit(f,{tdp:35});assert.equal(tdp.bank.tdp,35);assert.equal(tdp.tdpWriteReceipt.ok,true);
@@ -228,17 +328,32 @@ export async function verifyPowerSchemes({output}={}){
   const f=fixture();seedPair(f,{ac:'besteff',dc:'bestperf'});await edit(f,{mode:'auto'});assert.equal(f.floating,true);assert(f.effects.includes('ensure-scheme'));assert.equal(f.schemeAttempts.length,0);assert.equal(f.hardwareWrites.filter(w=>w.kind==='cpu').length,1);
   assert.deepEqual(plain(f.settings.performanceSchedule.powerSchemes),{ac:'besteff',dc:'bestperf'});clear(f);await edit(f,{mode:'manual'});assert.equal(f.floating,false);assert.equal(f.activeScheme,'test-besteff');assert.equal(f.hardwareWrites.filter(w=>['cpu','core','active-scheme'].includes(w.kind)).length,0);
  });
- await check('observer/current-scheme-event-releases-old-independent-smt',async()=>{
-  const ports={smtAvailable:true},f=fixture({gameActive:true,ports});await f.setEntry({displayName:'old SMT only',enabled:false,smtIndependent:true,hyperThreadPolicyEnabled:true,hyperThreadPolicy:'off'});
-  f.runtime.startGamePolicyRuntime();try{await settle(f,true);assert.equal(f.corePolicyCalls.filter(c=>c.kind==='apply').length,1);clear(f);
-   await edit(f,{powerScheme:'bal'});await settle(f,true);observations.push({id:'observer-old-smt',...counts(f)});
-   assert.equal(f.corePolicyCalls.filter(c=>c.kind==='apply').length,0);assert.equal(f.corePolicyCalls.filter(c=>c.kind==='clear').length,1);noCpuTdp(f);assert.equal(f.tasks.size,0);
+ await check('observer/current-scheme-event-preserves-process-smt-ownership',async()=>{
+  const ports={smtAvailable:true,now:1_000_000},f=fixture({gameActive:true,ports});
+  await f.setEntry({displayName:'old SMT only',enabled:false,smtIndependent:true,hyperThreadPolicyEnabled:true,hyperThreadPolicy:'off'});
+  const drain=async()=>{await settle(f,true);for(const ms of [3000,7000]){ports.now+=ms;await settle(f,true)}};
+  f.runtime.startGamePolicyRuntime();try{
+   await drain();const startup=counts(f);clear(f);
+   const defaultMode=(await f.schedule.getContinuousPerformanceSnapshot()).hyperThreadMode;
+   await edit(f,{powerScheme:'bal'});await drain();const legacy=counts(f);clear(f);
+   await edit(f,{hyperThreadMode:'off'},'global');await drain();const applied=counts(f);clear(f);
+   await edit(f,{powerScheme:'bestperf'});await drain();const retained=counts(f);
+   const entry=(await f.schedule.loadGameCustomConfig()).entries['game.exe'];
+   observations.push({id:'observer-process-smt-ownership',defaultMode,startup,legacy,applied,retained});
+   assert.equal(defaultMode,'default');assert.deepEqual(startup.corePolicy.map(x=>x.kind),['clear']);
+   assert.deepEqual(legacy.corePolicy,[]);assert.equal(legacy.activeScheme,'test-bal');
+   assert.equal(applied.corePolicy.length,1);const call=applied.corePolicy[0];
+   assert.equal(call.kind,'apply');assert.equal(call.args[0].pid,f.game.pid);assert.equal(call.args[0].processCreated,f.game.processCreated);assert.equal(call.args[2],'off');
+   assert.equal(f.settings.performanceSchedule.hyperThreadPolicy,'off');assert.equal(entry.enabled,false);assert.equal(entry.smtIndependent,true);
+   assert.deepEqual(retained.corePolicy,[]);assert.equal(retained.activeScheme,'test-bestperf');
+   for(const phase of [legacy,retained]){assert.equal(phase.cpu,0);assert.equal(phase.core,0);assert(!phase.floating);assert.deepEqual(phase.tasks,[])}
   }finally{f.runtime.stopGamePolicyRuntime()}
  });
 
  for(const side of sides)await check('fresh-legacy-global/manual-default/'+side,async()=>{
-  const f=fixture({side,legacy:true}),legacy=await f.schedule.loadPerformanceSchedule();
+  const f=fixture({side,legacy:true}),legacy=f.schedule.defaultPerformanceScheduleConfig();
   f.settings.performanceSchedule.profiles=clone(legacy.profiles);f.settings.performanceSchedule.active=clone(legacy.active);seedPair(f,{ac:'besteff',dc:'bestperf'});
+  const loaded=await f.schedule.loadPerformanceSchedule();assert.equal(loaded.controls,undefined,'legacy profiles must be present before the first settings read');assert.equal(loaded.enabled,false);
   const first=await f.schedule.getContinuousPerformanceSnapshot();assert.equal(first.bank.mode,'manual');assert.equal(first.powerScheme,side==='ac'?'besteff':'bestperf');
   await f.schedule.restorePerformanceScheduleIfConfigured(undefined,{automaticOnly:true});noCpuTdp(f);assert.equal(f.schemeAttempts.at(-1).key,side==='ac'?'besteff':'bestperf');
  });
@@ -271,19 +386,20 @@ export async function verifyPowerSchemes({output}={}){
    fresh.sourceMode.value=side;clear(fresh);await fresh.schedule.restorePerformanceScheduleIfConfigured(side,{automaticOnly:true});assert.deepEqual(fresh.schemeAttempts.map(x=>x.key),[expected[side]]);noCpuTdp(fresh);}
  });
  for(const mode of ['auto','manual'])await check('actual-boot/live-observer/single-owner/'+mode,async()=>{
-  const f=fixture({mode}),apply=bootConsumer(f,extractions),completed=[];let unsubscribe=()=>{};f.runtime.startGamePolicyRuntime();try{
-   await settle(f,true);clear(f);unsubscribe=f.schedule.onContinuousPerformanceApplied(key=>completed.push(key));const controls=clone((await f.schedule.getContinuousPerformanceSnapshot()).controls);controls.ac.tdp=42;controls.ac.manual.frequencyMHz=2300;
+  const ports={now:1_000_000},f=fixture({mode,ports}),apply=bootConsumer(f,extractions),completed=[];let unsubscribe=()=>{};f.runtime.startGamePolicyRuntime();try{
+   await settle(f,true);await settleResidentTdp(f,ports);assert.equal(f.tasks.size,0);clear(f);unsubscribe=f.schedule.onContinuousPerformanceApplied(key=>completed.push(key));const controls=clone((await f.schedule.getContinuousPerformanceSnapshot()).controls);controls.ac.tdp=42;controls.ac.manual.frequencyMHz=2300;
    const value={powerSchemes:{ac:mode==='manual'?'bal':'besteff',dc:'bestperf'},controls,frames:{ac:{fps:100,lastFps:100,ceiling:120},dc:{fps:60,lastFps:60,ceiling:60}}};
    let bootError;try{await applyBoot(f,apply,value)}catch(error){bootError=error}
    await settle(f,true);const observation={id:'boot-live-'+mode,completed:clone(completed),...counts(f),owner:await f.schedule.getPerformanceScheduleOwnership(),bootError:bootError?String(bootError.stack||bootError):null};observations.push(observation);
    assert.ifError(bootError);assert.equal(completed.length,1,'one successful transaction must publish exactly one completion');assert.equal(f.effects.filter(effect=>effect==='settings-save').length,1,'performance and frames commit together');
-   assert.equal(observation.owner,mode);assert.equal(observation.tdp,1,'one Boot transaction must have one TDP writer');assert.equal(observation.cpu,mode==='auto'?1:0,'one actual CPU owner');assert.equal(f.floating,mode==='auto');assert.equal(f.tasks.size,0);
+   assert.equal(observation.owner,mode);assert.equal(observation.tdp,1,'one Boot transaction must have one TDP writer');assert.equal(observation.cpu,mode==='auto'?1:0,'one actual CPU owner');assert.equal(f.floating,mode==='auto');
+   observation.settling=await settleResidentTdp(f,ports);assertBootTdpSettling(observation.settling,42);assert.equal(completed.length,1);
   }finally{unsubscribe();f.runtime.stopGamePolicyRuntime()}
  });
 
  await check('actual-boot/live-observer/failure-no-completion-receipt',async()=>{
-  const f=fixture(),apply=bootConsumer(f,extractions),completed=[];
-  f.runtime.startGamePolicyRuntime();await settle(f,true);clear(f);
+  const ports={now:1_000_000},f=fixture({ports}),apply=bootConsumer(f,extractions),completed=[];
+  f.runtime.startGamePolicyRuntime();await settle(f,true);await settleResidentTdp(f,ports);assert.equal(f.tasks.size,0);clear(f);
   const unsubscribe=f.schedule.onContinuousPerformanceApplied(key=>completed.push(key));
   try{
    const controls=clone((await f.schedule.getContinuousPerformanceSnapshot()).controls);controls.ac.tdp=39;
@@ -294,13 +410,15 @@ export async function verifyPowerSchemes({output}={}){
    assert.equal(f.schemeAttempts.length>0,true);assert.equal(f.schemeAttempts.some(attempt=>attempt.accepted),false);noCpuTdp(f);
    f.setSwitchFailure(false);clear(f);await applyBoot(f,apply,value);await settle(f,true);
    assert.equal(completed.length,1,'recovery must consume once instead of acknowledging the failed attempt');
-   assert.equal(f.hardwareWrites.filter(write=>write.kind==='tdp').length,1);assert.equal(f.schemeAttempts.length,1);assert.equal(f.tasks.size,0);
+   assert.equal(f.hardwareWrites.filter(write=>write.kind==='tdp').length,1);assert.equal(f.schemeAttempts.length,1);
+   const settling=await settleResidentTdp(f,ports);observations.push({id:'boot-failure-recovery-settling',settling});
+   assertBootTdpSettling(settling,39);assert.equal(completed.length,1);
   }finally{unsubscribe();f.runtime.stopGamePolicyRuntime()}
  });
 
  await check('actual-boot/live-observer/atomic-write-failure-no-events',async()=>{
-  const ports={},f=fixture({ports}),apply=bootConsumer(f,extractions),configured=[],completed=[],drafts=[];
-  f.runtime.startGamePolicyRuntime();await settle(f,true);clear(f);
+  const ports={now:1_000_000},f=fixture({ports}),apply=bootConsumer(f,extractions),configured=[],completed=[],drafts=[];
+  f.runtime.startGamePolicyRuntime();await settle(f,true);await settleResidentTdp(f,ports);assert.equal(f.tasks.size,0);clear(f);
   const stopConfig=f.schedule.onPerformanceScheduleChanged(config=>configured.push(clone(config))),stopApplied=f.schedule.onContinuousPerformanceApplied(key=>completed.push(key));configured.length=0;
   try{
    const controls=clone((await f.schedule.getContinuousPerformanceSnapshot()).controls);controls.ac.tdp=37;
@@ -332,25 +450,41 @@ export async function verifyPowerSchemes({output}={}){
  for(const scenario of appScenarios)await check('actual-app/startup/'+scenario.id,async()=>{
   const ports={},f=fixture({mode:scenario.mode,dedicated:!!scenario.dedicated,configured:scenario.configured!==false,ports}),apply=bootConsumer(f,extractions);
   f.actualReconcile=actualPowerReconcile(f,ports,extractions);
-  const completed=[],phases=[],stopApplied=f.schedule.onContinuousPerformanceApplied(key=>completed.push(key));let app;
-  const stage=name=>phases.push({name,completed:clone(completed),...counts(f)});
+  const completed=[],phases=[],stopApplied=f.schedule.onContinuousPerformanceApplied(key=>completed.push(key));let app,bootReceipt;
+  const stage=name=>phases.push({name,completed:clone(completed),writes:clone(f.hardwareWrites),...counts(f)});
   const value={powerSchemes:{ac:scenario.mode==='manual'?'bal':'besteff',dc:'bestperf'},controls:clone((await f.schedule.getContinuousPerformanceSnapshot('global')).controls),frames:clone(f.settings.rtss.frameRates)};
   if(scenario.sameIntent)value.powerSchemes={ac:'yeman',dc:'yeman'};else value.controls.ac.tdp=42;
   app=appStartupConsumer(f,{restoreBoot:async()=>{
    if(scenario.boot==='noop')return;
    if(scenario.boot==='atomic-fail')ports.beforeSettingsCommit=async()=>{throw Error('injected App Boot atomic failure')};
    if(scenario.boot==='driver-fail')ports.beforeCpuWrite=async()=>{throw Error('injected App Boot strict CPU failure')};
-   try{await applyBoot(f,apply,value)}finally{delete ports.beforeSettingsCommit;delete ports.beforeCpuWrite}
+   try{bootReceipt=await applyBoot(f,apply,value,scenario.dedicated?'saved':'applied')}finally{delete ports.beforeSettingsCommit;delete ports.beforeCpuWrite}
   },onStage:async name=>{if(name==='runtime-started')await settle(f,true);if(name==='before-app-fallback'&&scenario.advanceGeneration)app.advanceResumeGeneration();if(name==='app-fallback-returned')await settle(f,true);stage(name)}},extractions);
   try{
-   await app.run();const before=phases.find(phase=>phase.name==='boot-returned'),after=phases.at(-1);
+   await app.run();const startup=phases[0],before=phases.find(phase=>phase.name==='boot-returned'),after=phases.at(-1);
    const observation={id:'app-startup/'+scenario.id,scenario,phases,reconciles:clone(app.reconciles),directRestores:clone(app.restores),caughtBootWarnings:clone(app.warnings),registeredEvents:[...app.events.keys()],deferredCoreTimerMs:app.timers.map(timer=>timer.ms),legacyFallbacks:clone(app.fallbacks),delta:{tdp:after.tdp-before.tdp,cpu:after.cpu-before.cpu,completed:after.completed.length-before.completed.length},finalOwner:await f.schedule.getPerformanceScheduleOwnership(),startupWatch:clone(app.watch)};observations.push(observation);
+   observation.bootReceipt=bootReceipt?clone(bootReceipt):null;
    assert.equal(app.watch.subscribed,1);assert.equal(app.watch.active,0);assert.equal(app.watch.disposed,1);if(scenario.mode==='auto'&&scenario.configured!==false)assert(app.watch.notifications>0,'watch precedes the original automatic observer consumption');
    if(scenario.advanceGeneration)assert.equal(app.restores.at(-1).intentAtCall,'','old resume generation must pass an empty token');
    assert.equal(app.warnings.length,scenario.boot.endsWith('fail')?1:0,'App must expose only the injected Boot failure warning');
    assert.equal(observation.delta.tdp,scenario.expected,'App final restore must not replay an already completed automatic intent; failed unconsumed intent still restores');
    assert.equal(observation.delta.cpu,scenario.expected,'App final CPU consumption count');
-   if(scenario.mode==='manual')assert.equal(after.cpu,0);if(scenario.mode==='auto'&&scenario.configured!==false)assert.equal(after.floating,true,'automatic owner must remain active or recover after a failed rewrite');
+   if(scenario.dedicated&&scenario.boot==='apply'){
+    const policyWrites=writes=>writes.filter(write=>write.kind==='cpu'||write.kind==='tdp');
+    const original=policyWrites(startup.writes);
+    assert.deepEqual(original.map(write=>write.kind),['tdp','cpu']);
+    assert.deepEqual(original[0],{kind:'tdp',side:'ac',watts:55});
+    assert.deepEqual(policyWrites(before.writes.slice(startup.writes.length)),original,'Boot restores the same dedicated bank, not the saved global bank');
+    assert.equal(before.completed.length-startup.completed.length,1);
+    assert.equal(JSON.parse(before.completed.at(-1))[0][0],'dedicated');
+    assert.equal(f.settings.performanceSchedule.controls.ac.tdp,42);
+   }
+   if(scenario.mode==='manual'){
+    assert.equal(startup.cpu,1);assert.equal(startup.activeScheme,'test-yeman');
+    assert.equal(after.cpu,startup.cpu);assert.equal(after.core,startup.core);
+    assert.equal(after.activeScheme,scenario.boot==='apply'?'test-bal':'test-yeman');
+   }
+   if(scenario.mode==='auto'&&scenario.configured!==false)assert.equal(after.floating,true,'automatic owner must remain active or recover after a failed rewrite');
    if(scenario.boot==='driver-fail')assert.equal(observation.delta.completed,1,'failed Boot must leave fallback recovery admissible');
   }finally{stopApplied();app.stop();f.runtime.stopGamePolicyRuntime()}
  });
@@ -378,10 +512,9 @@ export async function verifyPowerSchemes({output}={}){
  for(const boundary of ['new-scope','same-scope-readmission','metadata-only'])await check('app-startup/delayed-core/'+boundary,async()=>{
   const initial={known:true,phase:'ready',hardwareWritesAllowed:true,generation:2,suspendSerial:2,observedNotificationSequence:2,publicationRevision:2};
   const ports={lifecycle:initial},f=fixture({mode:'auto',ports}),called=[];
-  f.actualReconcile=actualPowerReconcile(f,ports,extractions);
-  await f.actualReconcile.rememberYemanScheme('auto');
-  const app=appStartupConsumer(f,{restoreBoot:async()=>{},onStage:async()=>settle(f,true),refreshCore:async scope=>{
-   called.push({scope:clone(scope),result:await f.schedule.refreshPerformanceScheduleCoreMode(scope)});
+  const off=f.observePower();
+  const app=appStartupConsumer(f,{restoreBoot:async()=>{},onStage:async()=>settle(f,true),reconcileScheme:async()=> 'auto',restoreSchedule:async()=> 'auto',refreshCore:async (scope,revision)=>{
+   called.push({scope:clone(scope),revision,result:await f.schedule.refreshPerformanceScheduleCoreMode(scope,revision)});
   }},extractions);
   try{
    await app.run();assert.equal(app.timers.length,1);assert.equal(app.timers[0].ms,3000);
@@ -391,9 +524,10 @@ export async function verifyPowerSchemes({output}={}){
     f.publishRuntimePower({notificationPending:false,publicationRevision:4});
    }else f.publishRuntimePower({publicationRevision:3});
    await settle(f,true);clear(f);app.timers[0].run();await settle(f,true);
-   if(boundary==='metadata-only')assert.equal(called.length,1);
-   else {assert.deepEqual(called,[]);assert.deepEqual(f.hardwareWrites,[]);}
-  }finally{app.stop();f.runtime.stopGamePolicyRuntime()}
+   if(boundary==='metadata-only')assert.deepEqual(called,[{scope:[2,2,2],revision:2,result:false}]);
+   else assert.deepEqual(called,[]);
+   assert.deepEqual(f.hardwareWrites,[]);
+  }finally{off();app.stop();f.runtime.stopGamePolicyRuntime()}
  });
 
  for(const boundary of ['native-read','scheme-read','same-scope-native-read','same-scope-scheme-read'])await check('actual-app/scheme-change/reject-superseded-'+boundary,async()=>{
@@ -524,8 +658,6 @@ export async function verifyPowerSchemes({output}={}){
   scope:'Actual performanceSchedule, gamePolicyRuntime observers, Decky adapter/model, Boot normalize/resolve and AST-extracted complete applyRuntimeModule performance branch; actual App startup performance AST nodes and real yeman reconcile/remember helper AST with memory terminals. Terminal filesystem/settings/IPC/power/TDP/CPU/RTSS are memory only.',
   notRun:['Real hardware and installed app','Actual yeman helper implementation/hardware semantics (peer owned)','Decky TSX renderer and Vue UI','Other Boot module branches and native launch pipeline; Boot once-per-Windows-boot claim uses a controlled test adapter','Whole App mount, live power.schemeChanged delivery and real-time timer duration are NOT_RUN','Default suite, parent/release gates, whole-system lifecycle'],realHardwareCalls:0,
   cases,observations,sourceBefore,sourceAfter,drift,dependencies,extractions:[...new Map(extractions.map(e=>[e.sha256,e])).values()],command:{executable:process.execPath,argv:process.argv,cwd:process.cwd()}};
- if(output){fs.mkdirSync(output,{recursive:true});fs.writeFileSync(path.join(output,'performance-power-schemes.json'),JSON.stringify(report,null,2)+'\n');
-  fs.writeFileSync(path.join(output,'REPORT.md'),`# Selected backend power schemes regression\n\n${report.pass?'PASS':'FAIL'}: ${report.count-report.failed}/${report.count} actual selected cases; ${report.elapsedMs.toFixed(2)} ms.\n\n${report.scope}\n\nReal hardware calls: 0. Final source pins are supplied by the coordinating user; this report binds its own sourceBefore/sourceAfter hashes.\n\nNot run: ${report.notRun.join('; ')}.\n\nFailures:\n\n${cases.filter(c=>!c.pass).map(c=>'- '+c.id+'\n\n```\n'+c.error+'\n```').join('\n')}\n\nObservations:\n\n\`\`\`json\n${JSON.stringify(observations,null,2)}\n\`\`\`\n`);
- }
+ writeEvidence?.(report);
  return report;
 }

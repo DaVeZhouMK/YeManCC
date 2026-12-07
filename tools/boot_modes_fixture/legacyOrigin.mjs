@@ -67,10 +67,12 @@ export async function runLegacyOriginCases({test,out,runtimeBundle}){
   assert.equal(raw.global.performance.controls,undefined);assert.equal(raw.global.input.persona,undefined);
   assert.deepEqual(raw.unresolvedGlobal,a.model.BOOT_MODE_MODULES);assert.deepEqual(saved.unresolvedGlobal,raw.unresolvedGlobal);
   const before=structuredClone(q.settings);
-  for(const invalid of [['bogus'],['sleep','sleep'],'performance']){
+  for(const invalid of [['bogus'],['performance','performance'],'performance']){
    const broken={...saved,unresolvedGlobal:invalid};q.settings.extensions.bootModes=broken;
    await assert.rejects(a.boot.loadBootModes({overviewOnly:true}),/来源标记/);
   }
+  q.settings.extensions.bootModes={...saved,unresolvedGlobal:[...saved.unresolvedGlobal,'sleep','sleep']};
+  assert.deepEqual((await a.boot.loadBootModes({overviewOnly:true})).document.unresolvedGlobal,saved.unresolvedGlobal);
   Object.assign(q.settings,before);
   return {modules:a.model.BOOT_MODE_MODULES.length,referenceNeverSaved:true,malformedOriginsRejected:3};
  });
@@ -196,10 +198,12 @@ export async function verifyBootEditorDocumentUpdates({model:m,boot:b,ports:p}){
  const compiled=await compileSettingsConsumer(process.cwd()),f=createSettingsFixture(compiled,{}),equal=f.baseline.equalSettingsDocuments,rows=[];
  function editor(document){let callback;const emitted=[];
   const context={props:{document:structuredClone(document),saveReceipt:0},draft:{value:structuredClone(document)},blocked:{value:false},notice:{value:''},cloneBootValue:m.cloneBootValue,equalSettingsDocuments:equal,sameBootModeEditableContent:m.sameBootModeEditableContent,
-   computed:read=>Object.defineProperty({},'value',{get:read}),watch:(_source,handler)=>{assert(!callback);callback=handler;},emit:(event,value)=>emitted.push({event,value})};
+   captureKeyFeedbackPopupActivation:()=>null,root:{value:null},
+   computed:read=>Object.defineProperty({},'value',{get:read}),watch:(_source,handler)=>{assert(!callback);callback=handler;},emit:(event,value,source)=>emitted.push({event,value,source})};
   vm.runInNewContext(code,context);
   return {context,emitted,change(next){const before=context.props.document;context.props.document=next;callback(next,before);},save(){context.editorSave();},dirty(){return context.editorDirty();}};
  }
+ const submit=({value,source})=>b.saveBootModes(value,value.revision,undefined,source);
  const reorder=value=>Array.isArray(value)?value.map(reorder):value&&typeof value==='object'?Object.fromEntries(Object.keys(value).reverse().map(key=>[key,reorder(value[key])])):value;
  const mutate={
   performance:v=>{v.controls.ac.tdpCeiling=71;},fan:v=>{v.preset=v.preset==='soft'?'aggressive':'soft';},charge:v=>{v.limit=79;},
@@ -209,7 +213,9 @@ export async function verifyBootEditorDocumentUpdates({model:m,boot:b,ports:p}){
   monitor:v=>{v.preferences.ymccEnabled=!v.preferences.ymccEnabled;},display:v=>{v.brightness=47;},background:v=>{v.ui.backgroundOpacity=83;},sleep:v=>{v.config.wakePasswordEnabled=!v.config.wakePasswordEnabled;}
  };
  for(const mode of m.BOOT_MODE_IDS){
-  p.reset();const base=await b.captureBootModeSnapshot(),document=m.createBootModeDocument(base);document.current=mode;document.boot=mode;
+  p.reset();const base=await b.captureBootModeSnapshot(),seed=m.createBootModeDocument(base);seed.current=mode;seed.boot=mode;
+  p.settings.extensions.bootModes=structuredClone(seed);
+  const {document}=await b.loadBootModes({editorOnly:true});
   const clean=editor(document);clean.context.props.document=reorder(document);
   assert.equal(clean.dirty(),false,'Object order alone marked a clean draft dirty');rows.push({mode,kind:'clean-object-order',dirty:false});
   const edited=editor(document);edited.context.draft.value.global.background.ui.backgroundOpacity=41;
@@ -217,13 +223,14 @@ export async function verifyBootEditorDocumentUpdates({model:m,boot:b,ports:p}){
   edited.change(latest);assert.equal(edited.context.draft.value.revision,latest.revision,'Serialization-only update left a stale draft revision');
   assert.equal(edited.context.draft.value.global.background.ui.backgroundOpacity,41);
   assert.equal(edited.context.notice.value,'');edited.save();assert.equal(edited.emitted.length,1);
-  const saved=await b.saveBootModes(edited.emitted[0].value);assert.equal(saved.global.background.ui.backgroundOpacity,41);
+  const saved=await submit(edited.emitted[0]);assert.equal(saved.global.background.ui.backgroundOpacity,41);
   edited.context.props.saveReceipt++;edited.change(saved);assert.equal(edited.dirty(),false,'Own acknowledged save did not settle dirty state');
   rows.push({mode,kind:'dirty-draft-reordered-receipt',savedRevision:saved.revision,ownSaveAcknowledged:true});
   for(const module of m.BOOT_MODE_MODULES)for(const partial of [false,true]){
    p.reset();const missing=m.createBootModeDocument(base),other=m.BOOT_MODE_MODULES.find(name=>name!==module);
    delete missing.global[module];if(partial)delete missing.global[other];
-   const previous=m.normalizeBootModeDocument(missing,base);previous.current=mode;previous.boot=mode;
+   missing.current=mode;missing.boot=mode;p.settings.extensions.bootModes=structuredClone(missing);
+   const {document:previous}=await b.loadBootModes({editorOnly:true});
    const state=editor(previous);m.adoptBootGlobalModule(state.context.draft.value,module,base[module]);
    const adopted=structuredClone(state.context.draft.value.global[module]),remaining=structuredClone(state.context.draft.value.unresolvedGlobal);
    const next=structuredClone(previous);next.revision++;p.settings.extensions.bootModes=structuredClone(next);
@@ -231,7 +238,7 @@ export async function verifyBootEditorDocumentUpdates({model:m,boot:b,ports:p}){
    const input=structuredClone(p.settings.input),scenes=structuredClone(next.scenes);state.change(next);
    assert(!m.bootGlobalModuleUnresolved(state.context.draft.value,module),'Local global confirmation marker was restored by a metadata update');
    assert.deepEqual(state.context.draft.value.unresolvedGlobal,remaining,'Other unresolved global modules were changed');
-   state.save();assert.equal(state.emitted.length,1);const result=await b.saveBootModes(state.emitted[0].value);
+   state.save();assert.equal(state.emitted.length,1);const result=await submit(state.emitted[0]);
    assert(!m.bootGlobalModuleUnresolved(result,module));assert.deepEqual(result.global[module],adopted);assert.deepEqual(result.scenes,scenes);assert.deepEqual(p.settings.input,input);
    rows.push({mode,module,kind:'global-adoption-metadata',partial,confirmationPreserved:true,dedicatedInputUnchanged:true});
   }
@@ -240,14 +247,14 @@ export async function verifyBootEditorDocumentUpdates({model:m,boot:b,ports:p}){
    const foreign=structuredClone(original);foreign.revision++;mutate[module](foreign.global[module]);p.settings.extensions.bootModes=structuredClone(foreign);
    state.change(foreign);assert.equal(state.context.draft.value.revision,original.revision,'Real concurrent configuration was incorrectly rebased');
    assert.match(state.context.notice.value,/外部更新/);state.save();assert.equal(state.emitted.length,1);
-   await assert.rejects(b.saveBootModes(state.emitted[0].value),/修改|变化|revision/i);assert.deepEqual(p.settings.extensions.bootModes,foreign);
+   await assert.rejects(submit(state.emitted[0]),/修改|变化|revision/i);assert.deepEqual(p.settings.extensions.bootModes,foreign);
    rows.push({mode,module,kind:'foreign-configuration',rejected:true});
   }
   p.reset();const arrays=m.createBootModeDocument(base);arrays.global.softwareLaunch.paths=['C:/games/one.exe','C:/games/two.exe'];
   const state=editor(arrays);state.context.draft.value.global.background.ui.backgroundOpacity=41;
   const next=structuredClone(arrays);next.revision++;next.global.softwareLaunch.paths.reverse();p.settings.extensions.bootModes=structuredClone(next);
   state.change(next);assert.equal(state.context.draft.value.revision,arrays.revision,'Array order was wrongly treated as object serialization order');
-  state.save();await assert.rejects(b.saveBootModes(state.emitted[0].value),/修改|变化|revision/i);
+  state.save();await assert.rejects(submit(state.emitted[0]),/修改|变化|revision/i);
   rows.push({mode,kind:'ordered-array-conflict',rejected:true});
  }
  return {rows,workbenchSource:file,configurationBoundaryCount:rows.length,browserNavigationClaimed:false};
@@ -283,7 +290,10 @@ export async function verifyBootGlobalReset({model:m,boot:b,ports:p,base,reposit
    const overlay={sessionId:'reset-config-game',outputTarget:{persona:'steamdeck'},preserve:true};p.settings.input.gameOverride=structuredClone(overlay);
    const input=structuredClone(p.settings.input),games=structuredClone(p.settings.gameProfiles),common=structuredClone(p.settings.startupDesired);
    p.settings.extensions.bootModes=structuredClone(document);const saved=await b.saveBootModes(state.draft.value);
-   assert(m.bootGlobalModuleUnresolved(saved,module));assert.deepEqual(saved.global,document.global);
+   const expectedGlobal=structuredClone(document.global);
+   // The save overlays durable ordinary mouse preferences, not live editor references.
+   Object.assign(expectedGlobal.input,{mouse:'joyxoff',mouseBackend:'joyxoff',mousePolicy:'on'});
+   assert(m.bootGlobalModuleUnresolved(saved,module));assert.deepEqual(saved.global,expectedGlobal);
    assert.deepEqual(p.settings.input,input);assert.deepEqual(p.settings.gameProfiles,games);
    assert.equal(p.settings.startupDesired.steamOverlayOnBoot,common.steamOverlayOnBoot);
    const fixture=createSettingsFixture(repositoryCode,{startupDesired:common,input,gameProfiles:games,extensions:{bootModes:saved}});
@@ -293,8 +303,8 @@ export async function verifyBootGlobalReset({model:m,boot:b,ports:p,base,reposit
    await fixture.repo.loadSettings();await fixture.repo.updateSettings(settings=>{settings.extensions.bootModes=structuredClone(saved);});
    const reopened=createSettingsFixture(repositoryCode,fixture.text()),settings=await reopened.repo.loadSettings();
    const after=m.normalizeBootModeDocument(settings.extensions.bootModes,base);
-   assert.deepEqual(after.global,document.global);assert.deepEqual(after.unresolvedGlobal,document.unresolvedGlobal);
-   if(previewOnly)assert.equal(Object.hasOwn(after.global[module],previewOnly),false,'Reset persisted a reference-only module field');
+   assert.deepEqual(after.global,expectedGlobal);assert.deepEqual(after.unresolvedGlobal,document.unresolvedGlobal);
+   if(previewOnly&&(module!=='input'||!['mouse','mouseBackend','mousePolicy'].includes(previewOnly)))assert.equal(Object.hasOwn(after.global[module],previewOnly),false,'Reset persisted a reference-only module field');
    assert.equal(settings.input.gameOverride,null);assert.deepEqual(settings.input,expectedInput);
    assert.deepEqual(settings.gameProfiles,games);assert.deepEqual(document,original,'Reset mutated its opening document');
    state.draft.value.global.background.ui={...(state.draft.value.global.background.ui||{}),backgroundOpacity:14};state.resetGlobal();
@@ -324,7 +334,7 @@ export async function verifyAllBootModuleStorage({model:m,boot:b,ports:p,native,
   performance:[{controls:{ac:{tdpCeiling:31}}},{controls:{ac:{tdpCeiling:47}}}],
   fan:[{preset:'balanced'},{preset:'aggressive'}],charge:[{enabled:false,limit:80},{enabled:true,limit:90}],
   input:[{persona:'elite',outputTarget:{persona:'elite',buttonMappingEnabled:true}},{persona:'dualsense-edge',outputTarget:{persona:'dualsense-edge',buttonMappingEnabled:true}}],
-  gyro:[{motion:{preset:'custom',motionSensitivityX:1.2}},{motion:{preset:'racing',motionSensitivityX:2.7}}],
+  gyro:[{motion:{preset:'custom',activePreset:'custom',motionSensitivityX:1.2}},{motion:{preset:'racing',activePreset:'racing',motionSensitivityX:2.7}}],
   touch:[{profiles:{disabled:{transparency:62}}},{profiles:{disabled:{transparency:37}}}],
   audioOptimization:[{enabled:false},{enabled:true}],frameGeneration:[{enabled:false},{enabled:true}],
   softwareLaunch:[{paths:['C:/games/global.exe'],timing:'manual',delay:0},{paths:['C:/games/mode.exe'],timing:'manual',delay:3}],
@@ -345,6 +355,7 @@ export async function verifyAllBootModuleStorage({model:m,boot:b,ports:p,native,
   const canonical=createSettingsFixture(code,{}).repo.normalizeSettings({input:p.settings.input,gameProfiles:p.settings.gameProfiles});
   p.settings.input=m.cloneBootValue(canonical.input);p.settings.gameProfiles=m.cloneBootValue(canonical.gameProfiles);
   const runtimeInput=m.cloneBootValue(p.settings.input),games=m.cloneBootValue(p.settings.gameProfiles),common={...p.settings.startupDesired,steamOverlayOnBoot:mode==='global'||mode==='steam',keepCommon:mode};
+  const gamepad=m.cloneBootValue(p.settings.gamepad);
   p.settings.startupDesired=structuredClone(common);p.settings.extensions.bootModes=m.cloneBootValue(document);
   const completed=[],storage=native?nativeStorage(native,path.join(storageRoot,'stores',mode,module)):undefined;
   let firstNativeCommit=true;
@@ -360,7 +371,7 @@ export async function verifyAllBootModuleStorage({model:m,boot:b,ports:p,native,
    assert.equal(saved.current,mode);assert.equal(saved.boot,mode);assert.deepEqual(saved.global,expectedGlobal);assert.deepEqual(saved.scenes,expectedScenes);
    assert.deepEqual(p.settings.input,runtimeInput);assert.deepEqual(p.settings.gameProfiles,games);
    assert.equal(p.settings.startupDesired.steamOverlayOnBoot,common.steamOverlayOnBoot);assert.equal(p.settings.startupDesired.keepCommon,mode);
-   const initial={startupDesired:common,input:runtimeInput,gameProfiles:games,extensions:{bootModes:native?storedBefore:saved,unrelated:{keep:true}}};
+   const initial={startupDesired:common,input:runtimeInput,gamepad,gameProfiles:games,extensions:{bootModes:native?storedBefore:saved,unrelated:{keep:true}}};
    const f=makeFixture(native&&!firstNativeCommit?undefined:initial);await f.repo.loadSettings();const initialWrites=f.state.writes.length;
    const rawBefore=native?fs.readFileSync(native.safe(f.state.file),'utf8'):undefined;
    await f.repo.updateSettings(settings=>{settings.extensions.bootModes=m.cloneBootValue(saved);});assert.equal(f.state.writes.length,initialWrites+1);
@@ -379,6 +390,7 @@ export async function verifyAllBootModuleStorage({model:m,boot:b,ports:p,native,
    const reopened=makeFixture(native?undefined:f.text()),settings=await reopened.repo.loadSettings();document=b.readStoredBootMode(settings,base);
    assert.equal(document.revision,saved.revision);assert.deepEqual(document.global,expectedGlobal);assert.deepEqual(document.scenes,expectedScenes);assert.deepEqual(m.resolveBootMode(document,mode),expectedResolved);
    assert.deepEqual(settings.input,runtimeInput);assert.deepEqual(settings.gameProfiles,games);assert.deepEqual(settings.extensions.unrelated,{keep:true});assert.equal(settings.startupDesired.keepCommon,mode);assert.equal(settings.startupDesired.steamOverlayOnBoot,common.steamOverlayOnBoot);
+   assert.equal(settings.gamepad.mouseMode,gamepad.mouseMode);assert.equal(settings.gamepad.mouseBackend,gamepad.mouseBackend);
    const before=m.cloneBootValue(document),resolved=m.resolveBootMode(document,mode);resolved[module].storageAliasProbe={changed:true};assert.deepEqual(document,before,'Resolved configuration aliased saved documents');
    p.settings.extensions.bootModes=m.cloneBootValue(document);completed.push({stage,revision:document.revision,atomicRepositoryWrites:1,dedicatedUnchanged:true,...(fileEvidence?{fileEvidence}:{})});
   }

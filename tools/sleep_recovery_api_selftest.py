@@ -173,6 +173,12 @@ void steamOriginalRecoveryPowerReady(ULONGLONG){}
 bool sharedSleepWakeClassified(ULONGLONG gen) noexcept{return gen==currentPowerGeneration();}
 void steamOriginalRecoveryBusinessCommit(bool,const std::function<void()>& publication){publication();}
 void postSleepRecoveryAutoStatus(){}
+bool sgWriteFileAtomicFlags(const std::wstring& path,const std::string& text,bool,
+    const std::function<void()>& prepare,const std::function<bool()>& current){
+    if(current&&!current())return false;
+    if(prepare)prepare();
+    return (!current||current())&&sgWriteFileAtomic(path,text);
+}
 #include "sleep_recovery_auto.h"
 std::atomic<bool> g_xinputDiscoveryDirty{false};int sensorRefreshCalls=0;
 void inputCaptureResumeSensorsForPower(bool,const std::shared_ptr<ymcc::inputHost::sharedPower::Scope>& admission){

@@ -9,6 +9,11 @@ export function createSteamReadBudget(gapMs = STEAM_AUTOMATIC_READ_GAP_MS, failu
     started(now: number) { lastStarted = now; },
     finished(ok: boolean) { failures = ok ? 0 : failures + 1; },
     renew() { failures = 0; },
+    allowOneRetry(): boolean {
+      if (failures < failureLimit) return false;
+      failures = failureLimit - 1;
+      return true;
+    },
     get failures() { return failures; },
   };
 }

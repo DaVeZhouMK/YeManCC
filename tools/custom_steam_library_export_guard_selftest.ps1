@@ -49,6 +49,81 @@ function Fixture($Case){
 Run 'valid-package-validation-is-read-only' {param($p)$f=Fixture $p;$path=Join-Path $f.package 'package-manifest.json';$before=(Get-FileHash $path).Hash;Assert-CustomSteamLibraryPackage $f.package|Out-Null;Assert ((Get-FileHash $path).Hash -eq $before) 'Validator rewrote manifest'}
 Run 'tampered-binary-is-rejected-not-rehashed' {param($p)$f=Fixture $p;$mp=Join-Path $f.package 'package-manifest.json';$before=(Get-FileHash $mp).Hash;Write-Text (Join-Path $f.package 'SteamArtworkLab.exe') 'stale binary';Must-Reject {Assert-CustomSteamLibraryPackage $f.package};Assert ((Get-FileHash $mp).Hash -eq $before) 'Validator blessed tampered file'}
 Run 'same-size-binary-change-is-rejected' {param($p)$f=Fixture $p;Write-Text (Join-Path $f.package 'SteamArtworkLab.exe') 'fixture wrong!';Must-Reject {Assert-CustomSteamLibraryPackage $f.package}}
+function Add-ShortcutLauncher($Fixture) {
+  $name='YeManSteamShortcut.exe';$path=Join-Path $Fixture.package $name
+  foreach($relative in @(Get-CslShortcutLauncherSourcePaths)) {
+    $inputPath=Join-Path $Fixture.source $relative
+    if (!(Test-Path -LiteralPath $inputPath -PathType Leaf)) { Write-Text $inputPath ('fixture '+$relative) }
+  }
+  Write-Text $path 'fixture launcher'
+  $m=$Fixture.manifest
+  $hash=(Get-FileHash -LiteralPath $path).Hash.ToLowerInvariant()
+  $m.shortcutLifetimeLauncher=$name
+  $m.files+=@($name);$m.managedPaths+=@($name)
+  $m.fileIndex+=@(@{path=$name;bytes=(Get-Item -LiteralPath $path).Length;sha256=$hash})
+  $m.sourceBuild.launcher=$hash
+  $m.sourceBuild.launcherSources=@(Get-CustomSteamLibrarySourceIndex -ProjectRoot $Fixture.source -Kind launcher)
+  $m.updater.requiredStoppedProcesses=@($name)
+}
+function Write-ShortcutManifest($Fixture) {
+  Write-Text (Join-Path $Fixture.package 'package-manifest.json') ($Fixture.manifest | ConvertTo-Json -Depth 20)
+}
+Run 'managed-shortcut-launcher-is-exact-and-indexed' {param($p)
+  $f=Fixture $p;Add-ShortcutLauncher $f;Write-ShortcutManifest $f
+  Assert ((Get-CslShortcutLauncherFromManifest (Assert-CustomSteamLibraryPackage $f.package)) -ceq 'YeManSteamShortcut.exe') 'Wrong optional managed path'
+  Assert-CustomSteamLibrarySourceFreshness $f.source $f.package | Out-Null
+}
+Run 'launcher-binary-drift-is-rejected-before-ordinary-publish' {param($p)
+  $f=Fixture $p;Add-ShortcutLauncher $f;Write-ShortcutManifest $f
+  Write-Text (Join-Path $f.package 'YeManSteamShortcut.exe') 'changed launcher'
+  Must-Reject { Assert-CslShortcutLauncherBuild $f.source $f.package $f.manifest }
+  Must-Reject { Assert-CustomSteamLibrarySourceFreshness $f.source $f.package }
+}
+Run 'rehashed-index-cannot-replace-launcher-build-fingerprint' {param($p)
+  $f=Fixture $p;Add-ShortcutLauncher $f
+  $path=Join-Path $f.package 'YeManSteamShortcut.exe';Write-Text $path 'replacement'
+  $row=$f.manifest.fileIndex | Where-Object path -CEQ 'YeManSteamShortcut.exe'
+  $row.bytes=(Get-Item -LiteralPath $path).Length
+  $row.sha256=(Get-FileHash -LiteralPath $path).Hash.ToLowerInvariant()
+  Write-ShortcutManifest $f
+  Must-Reject { Assert-CustomSteamLibraryPackage $f.package }
+  Must-Reject { Assert-CslShortcutLauncherBuild $f.source $f.package $f.manifest }
+}
+Run 'missing-or-duplicate-launcher-source-is-rejected' {param($p)
+  $f=Fixture $p;Add-ShortcutLauncher $f
+  $sources=@($f.manifest.sourceBuild.launcherSources)
+  foreach($index in @(@{rows=@($sources[0],$sources[1])},@{rows=@($sources[0],$sources[1],$sources[1])})) {
+    $f.manifest.sourceBuild.launcherSources=$index.rows;Write-ShortcutManifest $f
+    Must-Reject { Assert-CustomSteamLibraryPackage $f.package }
+  }
+}
+foreach($relative in @(Get-CslShortcutLauncherSourcePaths)) {
+  Run ('launcher-source-drift-'+[IO.Path]::GetFileName($relative)) {param($p)
+    $f=Fixture $p;Add-ShortcutLauncher $f;Write-ShortcutManifest $f
+    Write-Text (Join-Path $f.source $relative) 'edited after the launcher was compiled'
+    Must-Reject { Assert-CslShortcutLauncherBuild $f.source $f.package $f.manifest }
+    Must-Reject { Assert-CustomSteamLibrarySourceFreshness $f.source $f.package }
+  }
+}
+Run 'private-shortcut-package-is-not-an-export' {param($p)
+  $f=Fixture $p;Add-ShortcutLauncher $f;$f.manifest.privateAcceptanceOnly=$true;Write-ShortcutManifest $f
+  Must-Reject { Assert-CustomSteamLibraryPackage $f.package }
+  Must-Reject { Assert-CustomSteamLibrarySourceFreshness $f.source $f.package }
+  Assert-CustomSteamLibrarySourceFreshness $f.source $f.package -AllowPrivateAcceptance | Out-Null
+}
+Run 'undeclared-shortcut-launcher-is-rejected' {param($p)
+  $f=Fixture $p;Add-ShortcutLauncher $f;$f.manifest.Remove('shortcutLifetimeLauncher');Write-ShortcutManifest $f
+  Must-Reject { Assert-CustomSteamLibraryPackage $f.package }
+}
+Run 'shortcut-launcher-without-upgrade-stop-requirement-is-rejected' {param($p)
+  $f=Fixture $p;Add-ShortcutLauncher $f;$f.manifest.updater.Remove('requiredStoppedProcesses');Write-ShortcutManifest $f
+  Must-Reject { Assert-CustomSteamLibraryPackage $f.package }
+}
+Run 'alternate-shortcut-launcher-path-is-rejected' {param($p)
+  $f=Fixture $p;Add-ShortcutLauncher $f
+  $f.manifest.managedPaths+=@('sub/YeManSteamShortcut.exe');Write-ShortcutManifest $f
+  Must-Reject { Assert-CustomSteamLibraryPackage $f.package }
+}
 Run 'valid-current-source-fingerprints-pass' {param($p)$f=Fixture $p;Assert-CustomSteamLibrarySourceFreshness -ProjectRoot $f.source -PackageRoot $f.package|Out-Null}
 Run 'old-1080-default-policy-is-rejected-by-exporter' {param($p)$f=Fixture $p;$f.manifest.backgroundVideoQualityPolicy=2;Write-Text (Join-Path $f.package 'package-manifest.json') ($f.manifest|ConvertTo-Json -Depth 20);Must-Reject {Assert-CustomSteamLibrarySourceFreshness -ProjectRoot $f.source -PackageRoot $f.package}}
 foreach($capability in @('backgroundSteamSourceProtocol','backgroundMediaProtocol','backgroundCatalogProtocol','backgroundIdentityProtocol','backgroundVideoQualityPolicy','backgroundManualProtocol','backgroundVideoSelectionProtocol','backgroundSharedSleepProtocol','backgroundPlayback30Protocol')){

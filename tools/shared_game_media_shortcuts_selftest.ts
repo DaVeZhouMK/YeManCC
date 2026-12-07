@@ -39,6 +39,22 @@ for(const reverse of [false,true])for(const native of [false,true]){
  await owner.supplement(false);check(reads===1,'inventory event does not rescan native manifests');owner.stop();
 }
 const ordered=[{sourceTier:0},{sourceTier:1},shortcut,generic,{sourceTier:3}].map(wallpaperSourcePriority);check(ordered.join(',')==='0,1,2,3,4','old persisted tiers support new shortcut priority');
+{
+ const local={appId:0,name:'GT7',executable:'G:/Games/Gran Turismo 7/gt7.exe',gameDirectory:'G:/Games/Gran Turismo 7',catalogSource:'local-console',verified:false};
+ const same={...shortcut,appId:0,executable:local.executable,verified:false};
+ let library=[local];const sent:any[]=[];
+ const owner=new SharedGameMedia({workAllowed:()=>true,backgroundEnabled:()=>true,installed:async()=>[],invoke:(async(command:string,args:any)=>{
+  if(command==='gameMedia.inventory')return library;
+  if(command==='gameMedia.background'){sent.push(args.targets);return {};}
+  throw Error(command);
+ }) as any});
+ try{
+  await owner.supplement(false,true);
+  check(sent[0]?.length===1&&sent[0][0].catalogSource==='local-console'&&sent[0][0].gameDirectory===local.gameDirectory&&sent[0][0].appId===0,'local provenance and path survive actual background IPC');
+  library=[local,same];await owner.supplement(false,true);
+  check(sent[1]?.length===1&&sent[1][0].catalogSource==='steam-shortcut'&&sent[1][0].steamAccount==='17','same path reaches native queue once with shortcut precedence');
+ }finally{owner.stop();}
+}
 check(downloadDescription({phase:'identifying',current:{name:'candidate'},total:5}).includes('正在识别'),'status distinguishes identification from completed downloads');
 check(downloadInterruptionReason('media-identity-timeout').includes('超时'),'identity timeout has visible retry reason');
 check(downloadInterruptionReason('media-identity-network-unavailable').includes('身份查询网络'),'transient identity network failure is not labeled as a rejected identity');

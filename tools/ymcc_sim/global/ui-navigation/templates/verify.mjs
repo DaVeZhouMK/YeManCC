@@ -155,9 +155,12 @@ async function checkShortcutRetirement(height){
   assert.equal(await f.locator('.rule-row').count(),custom?9:8);assert.equal(await f.locator('.rule-row').filter({hasText:'键盘 · F7'}).count(),custom?1:0);
   assert.deepEqual(await memoryShortcutRules(f),afterCard,'reenter remains stable without resurrecting retired defaults');
   await state(f,'controller/start-f7/'+seed+'/reentered',height,'.editor-overlay');
-  const calls=await f.evaluate(()=>window.__previewCalls.filter(c=>['settings.write','summon.set'].includes(c.cmd)));
+  const calls=await f.evaluate(()=>window.__previewCalls.filter(c=>['settings.write','summon.set','summon.syncShortcutRules'].includes(c.cmd)));
   assert.ok(calls.some(c=>c.cmd==='settings.write'),'real UI persisted through memory settings boundary');
-  assert.ok(calls.filter(c=>c.cmd==='summon.set').every(c=>!Object.hasOwn(c.args,'startDoubleF7')),'retired switch is not re-enabled on save');
+  assert.equal(calls.filter(c=>c.cmd==='summon.set').length,0,'neither shortcut writer can send legacy native flags');
+  const sync=calls.filter(c=>c.cmd==='summon.syncShortcutRules');
+  assert.equal(sync.length,2,'editor and card both reconcile from a committed table');
+  assert.ok(sync.every(c=>Object.keys(c.args).length===1&&Array.isArray(c.args.expectedRules)));
   shortcutRetirement.push({height,seed,card,editor,before,afterEditor,afterCard,reenteredCard,calls});
   await command(f,'back');
  });

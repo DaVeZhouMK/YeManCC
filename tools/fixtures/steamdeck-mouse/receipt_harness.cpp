@@ -68,7 +68,20 @@ static std::string sgReadFile(const std::wstring& path){reconcilePostGetCheckpoi
  return disk[path];}
 static bool CopyFileW(const wchar_t* from,const wchar_t* to,int){++applyBackups;disk[to]=disk[from];if(applyBackupHook){auto action=std::move(applyBackupHook);applyBackupHook={};action();}return true;}
 static bool sgWriteFileAtomic(const std::wstring& path,const std::string& value){++writes;disk[path]=value;return true;}
-static json ymSettingsSection(const char*){return receipts;}static bool ymSettingsWriteSection(const char*,const json& value){++reconcileSettingsWrites;if(mouseEnqueueSaveRejected)return false;if(applyRejectPhaseWrite&&value.value("phase",std::string())=="live-inflight")return false;receipts=value;return true;}
+static unsigned powerEpoch=1;
+static bool powerReady=true;
+static std::function<void()> beforePowerCommit;
+static std::function<bool()> sdmCaptureRequestPower(const json& args){
+ if(!powerReady||args.value("fixturePowerEpoch",powerEpoch)!=powerEpoch)return {};
+ return [epoch=powerEpoch]{return powerReady&&epoch==powerEpoch;};
+}
+static bool sdmWriteLayout(const std::wstring& path,const std::string& value,const std::function<bool()>& current){return current()&&sgWriteFileAtomic(path,value);}
+static json ymSettingsSection(const char*){return receipts;}
+static bool ymSettingsWriteSection(const char*,const json& value,const std::function<bool(json&,json&)>& ={},const std::function<bool()>& current={}){
+ if(beforePowerCommit){auto action=std::move(beforePowerCommit);beforePowerCommit={};action();}
+ if(current&&!current())return false;
+ ++reconcileSettingsWrites;if(mouseEnqueueSaveRejected)return false;if(applyRejectPhaseWrite&&value.value("phase",std::string())=="live-inflight")return false;receipts=value;return true;
+}
 static json effectiveRuntimeInputSettings(){return inputConfig;}
 static void ipc_emit(const char*,const json&){}static void appendNativeLifecycleLog(const char*,const json&){}
 static bool steamLiveCanDefer(const json&){return false;}
@@ -92,7 +105,7 @@ static json steamLiveRequest(DWORD account,json request,const std::function<bool
 static const std::wstring path=L"S:\\Steam\\steamapps\\common\\Steam Controller Configs\\42\\config\\413080\\controller_neptune.vdf";
 static const std::wstring selection=L"S:\\Steam\\steamapps\\common\\Steam Controller Configs\\42\\config\\configset_controller_neptune.vdf";
 static const std::string fixture=R"VDF("controller_mappings" { "controller_type" "controller_neptune" "group" { "id" "77" "mode" "joystick_mouse" "settings" { "sensitivity" "145" } } "preset" { "id" "0" "name" "Default" "group_source_bindings" { "77" "right_joystick active" } } })VDF";
-static void reset(){sharedSnapshotReads=sharedRefreshRequests=0;probeBeforeOwner={};probeDiscoveryReads=0;probeOwnerSupplied=false;reconcileGetCalls=0;fixtureIdentityRead=[] {
+static void reset(){++powerEpoch;powerReady=true;g_sdmPowerCurrent={};g_sdmPowerDocument=nullptr;beforePowerCommit={};sharedSnapshotReads=sharedRefreshRequests=0;probeBeforeOwner={};probeDiscoveryReads=0;probeOwnerSupplied=false;reconcileGetCalls=0;fixtureIdentityRead=[] {
  auto receipt=std::make_shared<ymcc::steamsession::IdentitySnapshot>();receipt->registryRoot=L"S:\\Steam";receipt->rootReadError=receipt->accountReadError=receipt->registeredPidReadError=ERROR_SUCCESS;
  receipt->presence=1;receipt->session={L"S:\\Steam",1234,42,100};receipt->registeredPid=1234;receipt->processEpoch=receipt->accountEpoch=1;return receipt;};disk.clear();disk[path]=fixture;disk[selection]="\"controller_config\" { \"413080\" { \"autosave\" \"1\" } }";receipts=json::object();inputConfig={{"outputTarget",{{"buttonMappingEnabled",true},{"persona","steamdeck"}}}};writes=liveMutations=0;g_sdmEventPending=false;g_sdmReceiptError.clear();}
 static void expect(bool ok,const char* label){if(!ok)throw std::runtime_error(label);std::cout<<"PASS "<<label<<'\n';}

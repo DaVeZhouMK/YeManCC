@@ -21,6 +21,7 @@ export function installUpdaterFixtureEnvironment(win: any, receive: (event: {dat
     queueMicrotask(() => receive({data: {id: request.id, result: {
       phase: 'ready', generation: 1, inputReady: true, hardwareWritesAllowed: true,
       known: true, publicationRevision: 1, notificationPending: false,
+      suspendSerial: 0, observedNotificationSequence: 0,
     }}}));
   };
 }

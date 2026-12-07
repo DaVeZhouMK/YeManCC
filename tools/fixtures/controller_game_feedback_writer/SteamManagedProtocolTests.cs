@@ -21,6 +21,13 @@ internal static class SteamProtocolTests
  Case("independent-u16-motors-use-frozen-high-byte",()=>{var m=DecodeFull(Packet(0x1234,0xA5FE));Need(m.Left==0x12&&m.Right==0xA5&&m.Compatibility==3&&!m.IsStop,"independent high bytes");});
  Case("explicit-zero-and-low-only-stop-match-frozen-normalization",()=>{Need(DecodeFull(Packet(0,0)).IsStop,"zero stop");Need(DecodeFull(Packet(0xFF,0xFF)).IsStop,"frozen floor normalization");Need(DecodeFull(Packet(0xFFFF,0xFFFF)).Left==255,"full scale");});
  Case("sdl-zero-length-and-declared-packed-length-both-admitted",()=>{Need(DecodeFull(Packet(0x1200,0xA500,0)).Left==0x12,"SDL length0");Need(DecodeFull(Packet(0x1200,0xA500,9)).Right==0xA5,"payload length9");});
+ Case("hhd-documented-mode-one-preserves-rumble-and-stop",()=>{
+  // hhd-dev/hhd 144dd638, virtual/sd: USB reports with the UHID prefix removed.
+  static byte[] Full(string hex){var p=new byte[65];Convert.FromHexString(hex).CopyTo(p,1);return p;}
+  var active=DecodeFull(Full("EB0901401FFF7FFF7FFBFB"));Need(active.Left==127&&active.Right==127&&active.Compatibility==3,"mode-1 amplitudes");
+  Need(DecodeFull(Full("EB0901401F00000000FBFB")).IsStop,"mode-1 zero");
+  Need(Decode(Profile.SteamDeckClassicRumble,1,0xEB,Packet(0xFFFF,0xFFFF,9,2).AsSpan(2),out _)==Result.UnsupportedHapticMode,"mode 2 must remain unsupported");
+ });
  Case("wrong-api-or-command-not-a-motor-update",()=>{var p=Packet(0x1200,0xA500);foreach(byte src in new byte[]{0,2,3,255})Need(Decode(Profile.SteamDeckClassicRumble,src,0xEB,p.AsSpan(2),out _)==Result.NotApplicable,"source refused");foreach(byte id in new byte[]{0,2,0xEA,0x8F,0x87})Need(Decode(Profile.SteamDeckClassicRumble,1,id,p.AsSpan(2),out _)==Result.NotApplicable,"haptic/pulse/config separate");});
  Case("truncated-and-oversized-packets-cannot-decode",()=>{foreach(int n in new[]{0,1,8,9,10,62,64,65,256})Need(Decode(Profile.SteamDeckClassicRumble,1,0xEB,new byte[n],out _)==Result.Malformed,"exact63:"+n);});
  Case("unknown-length-or-rumble-type-cannot-write",()=>{foreach(byte length in new byte[]{1,8,10,255})Need(Decode(Profile.SteamDeckClassicRumble,1,0xEB,Packet(0,0,length).AsSpan(2),out _)==Result.Malformed,"length");foreach(byte type in new byte[]{1,2,255})Need(Decode(Profile.SteamDeckClassicRumble,1,0xEB,Packet(0,0,0,type).AsSpan(2),out _)==Result.UnsupportedHapticMode,"type");});

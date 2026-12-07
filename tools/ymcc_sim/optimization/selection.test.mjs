@@ -3,7 +3,24 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import {createHash} from 'node:crypto';
+import {spawnSync} from 'node:child_process';
 import {selectCases,parseOptions,writeFreshJson} from './cli.mjs';
+
+test('in-flight exit selects only the scoped projection of the existing Host exit ID',async()=>{
+ const args=['--test','controller.host-exit-owned','--host-exit-inflight'];
+ const selected=await selectCases(parseOptions(['--mode','plan',...args]));
+ assert.deepEqual(selected.selectedIds,['controller.host-exit-owned']);
+ assert.equal(selected.deferred.length,0);
+ const [adapter]=selected.adapters;
+ assert.deepEqual(adapter.args,['--inflight-only','{outDir}/host-exit-inflight']);
+ assert.equal(adapter.cacheAcceptance,false);
+ assert.equal(adapter.inheritExecutionDeadline,true);
+ const ordinary=await selectCases(parseOptions(['--mode','plan','--test','controller.host-exit-owned']));
+ assert.equal(ordinary.adapters.length,0);
+ assert.deepEqual(ordinary.deferred.map(row=>row.id),['controller.host-exit-owned']);
+ for(const options of [['--mode','full','--full-acceptance'],['--mode','run'],['--mode','run','--reference-only'],['--mode','plan','--test','fan.curve']])
+  assert.throws(()=>parseOptions([...args,...options]),/HOST_EXIT_INFLIGHT_REQUIRES_EXPLICIT_SINGLE_TEST/);
+});
 import {missingCatalogTools} from '../global/cli.mjs';
 import {commonHidProducerBudget} from '../../lib/common_hid_runtime_fixture.mjs';
 import {bindWin5BusDiscovery} from '../../fixtures/input_coordinator_lifecycle/win5_quarantine_projection.mjs';
@@ -83,7 +100,7 @@ test('input resume rejects invalid mixed broad duplicate and unpinned choices be
  ];
  for(const args of invalid)assert.throws(()=>parseOptions(args));
 });
-test('input resume candidate identity includes all three original headers and rejects a missing wake header',async t=>{
+test('input resume candidate identity includes observation and rejects missing observation or wake headers',async t=>{
  const main=path.resolve(import.meta.filename),sha=createHash('sha256').update(fs.readFileSync(main)).digest('hex');
  const headerRoot=path.resolve(import.meta.dirname,'../../../native');
  const args=[...resumeChoice,'--MainFile',main,'--expected-main-sha256',sha,'--HeaderRoot',headerRoot];
@@ -91,17 +108,20 @@ test('input resume candidate identity includes all three original headers and re
  const adapter=selected.adapters[0];assert.equal(adapter.args[adapter.args.indexOf('--main')+1],main);assert.equal(adapter.args[adapter.args.indexOf('--expected-main-sha256')+1],sha);
  assert.equal(adapter.args[adapter.args.indexOf('--header-root')+1],headerRoot);assert(!adapter.evidenceInputs.includes('native/main.cpp'));
  assert.deepEqual(adapter.evidenceInputs.filter(file=>file.startsWith('native/')).sort(),[
-  'native/sleep_power_dispatch.h','native/sleep_power_state.h','native/sleep_wake_admission.h',
+  'native/sleep_power_dispatch.h','native/sleep_power_observation.h','native/sleep_power_state.h','native/sleep_wake_admission.h',
  ]);
  await assert.rejects(()=>selectCases(parseOptions([...resumeChoice,'--MainFile',main,'--expected-main-sha256','0'.repeat(64)])),/INPUT_RESUME_MAIN_IDENTITY_MISMATCH/);
- const admissionHeader=path.join(headerRoot,'sleep_wake_admission.h'),stat=fs.statSync;
- const missing=t.mock.method(fs,'statSync',(file,...options)=>{
-  if(file===admissionHeader)throw Object.assign(new Error('Missing fixture header'),{code:'ENOENT',path:file});
-  return stat(file,...options);
- });
- try{
-  await assert.rejects(()=>selectCases(parseOptions(args)),{code:'ENOENT',path:admissionHeader});
- }finally{missing.mock.restore();}
+ const stat=fs.statSync;
+ for(const name of ['sleep_power_observation.h','sleep_wake_admission.h']){
+  const header=path.join(headerRoot,name);
+  const missing=t.mock.method(fs,'statSync',(file,...options)=>{
+   if(file===header)throw Object.assign(new Error('Missing fixture header'),{code:'ENOENT',path:file});
+   return stat(file,...options);
+  });
+  try{
+   await assert.rejects(()=>selectCases(parseOptions(args)),{code:'ENOENT',path:header});
+  }finally{missing.mock.restore();}
+ }
 });
 test('Host lifecycle references materialize only their selected original descriptors',async()=>{
  const ids=['controller.host-lifecycle-protocol','controller.host-parent-lifetime'];
@@ -122,6 +142,30 @@ test('Host lifecycle cache admission preserves lazy planning and separate origin
  }
 });
 const repo=path.resolve(import.meta.dirname,'../../..');
+test('deferred reference-only selection reports that no cache was evaluated',{timeout:20000},()=>{
+ const id='controller.host-exit-owned';
+ const entry=path.join(import.meta.dirname,'cli.mjs');
+ const run=spawnSync(process.execPath,[entry,'--mode','run','--reference-only','--test',id,'--budget-ms','12000'],{cwd:repo,encoding:'utf8',windowsHide:true,timeout:17000});
+ assert.equal(run.status,10,run.error?.message??run.stderr);
+ const summary=run.stdout.trim().split(/\r?\n/).filter(line=>line.startsWith('{')).map(line=>JSON.parse(line)).find(row=>row.selected===1);
+ assert.ok(summary?.runDir,run.stdout);
+ const result=JSON.parse(fs.readFileSync(path.join(summary.runDir,'result.json'),'utf8'));
+ assert.deepEqual(result.rows,[{id,status:'NOT_RUN_UNPROVEN_CLOSURE',registrationOnly:true,reason:'ADAPTER_MATERIALIZATION_DEFERRED',cacheEvaluated:false,executedThisRun:false,actualPassedThisRun:false}]);
+ for(const key of ['executionAttemptsThisRun','executedThisRun','actualPassedThisRun','cachedReferences'])assert.equal(summary[key],0,key);
+});
+test('library reference-only checks the original descriptor without dispatch',{timeout:20000},()=>{
+ const id='game-library.workspace-datachain-consumer';
+ const run=spawnSync(process.execPath,[path.join(import.meta.dirname,'cli.mjs'),'--mode','run','--reference-only','--test',id,'--budget-ms','12000'],{cwd:repo,encoding:'utf8',windowsHide:true,timeout:17000});
+ assert.equal(run.status,10,run.error?.message??run.stderr);
+ const summary=run.stdout.trim().split(/\r?\n/).filter(line=>line.startsWith('{')).map(line=>JSON.parse(line)).find(row=>row.selected===1);
+ assert.ok(summary?.runDir,run.stdout);
+ const {rows:[row]}=JSON.parse(fs.readFileSync(path.join(summary.runDir,'result.json'),'utf8'));
+ assert.equal(row.id,id);
+ assert.equal(row.status,'NOT_RUN_UNPROVEN_CLOSURE');
+ assert.equal(row.cacheEvaluated,true);
+ assert.ok(row.reason.length>0);
+ for(const key of ['executionAttemptsThisRun','executedThisRun','actualPassedThisRun','cachedReferences'])assert.equal(summary[key],0,key);
+});
 function noExternalReads(action,allowed=[]){
  const original=fs.readFileSync,external=[];
  fs.readFileSync=function(file,...args){const full=path.resolve(String(file)),rel=path.relative(repo,full);if((path.isAbsolute(rel)||rel==='..'||rel.startsWith('..'+path.sep))&&!allowed.includes(full)){external.push(full);throw Error('UNRELATED_EXTERNAL_READ:'+full);}return original.call(this,file,...args);};
@@ -146,6 +190,15 @@ test('Decky minimum is the original owned lifecycle and cannot silently choose w
 test('shared lifecycle requests deduplicate original IDs and keep partial coverage',async()=>noExternalReads(async()=>{
  const selected=await selectCases(parseOptions(['--module','sleep,lifecycle','--mode','plan']));
  assert.equal(selected.selectedIds.length,2);assert.equal(selected.duplicateReferences.length,2);
+}));
+test('combined daily plan keeps the exact narrow minima and deduplicates shared selections',async()=>noExternalReads(async()=>{
+ const selected=await selectCases(parseOptions(['--module','gamepad,fan,sleep,lifecycle,monitor,sensor,decky','--mode','plan']));
+ const expected=['controller.persona','controller.virtual-output-status','fan.curve','lifecycle.ui-power-transport',
+  'lifecycle.ui-power-recovery','sensor.extended-metrics','sensor.input-contracts','plugins.decky-owned-runtime-lifecycle'];
+ assert.deepEqual([...selected.selectedIds].sort(),expected.sort());
+ assert.deepEqual(selected.duplicateReferences.map(row=>row.id).sort(),
+  ['lifecycle.ui-power-recovery','lifecycle.ui-power-transport','sensor.extended-metrics']);
+ assert.deepEqual(selected.deferred.map(row=>row.id),['plugins.decky-owned-runtime-lifecycle']);
 }));
 test('unknown IDs and excessive/reset budgets reject rather than silently passing',async()=>{
  await assert.rejects(()=>selectCases(parseOptions(['--test','missing.actual-test'])),/UNKNOWN_TEST/);
@@ -298,6 +351,45 @@ test('coordinator explicit plans select each original optional case with no exte
  }
 }));
 
+test('PS exit pair plans exactly the original two arms without dispatching the default suite',async()=>noExternalReads(async()=>{
+ const id='controller.coordinator-lifecycle',caseName='ps-exit-held-ownership-receipt:pair';
+ const args=['--test',id,'--coordinator-case',caseName,'--mode','plan'];
+ const selected=await selectCases(parseOptions(args));
+ assert.deepEqual(selected.selectedIds,[id]);
+ assert.equal(selected.adapters.length,1);
+ assert.equal(selected.deferred.length,0);
+ const [adapter]=selected.adapters;
+ assert.equal(adapter.timeoutMs,480000);
+ assert.equal(adapter.cacheAcceptance,false);
+ assert.deepEqual(adapter.selectionDetails,{
+  suite:'lifecycle-directed',requiresSdkFreeManagedFixture:true,
+  expectedCases:['ROG/ps-wake/exit-held-ownership-receipt','ROG/ps-wake/exit-held-ownership-receipt/skip-post-probe-admission'],
+ });
+ assert.deepEqual(selected.coordinatorSelection,{canonicalTestId:id,caseName,defaultCoordinatorDispatched:false,...adapter.selectionDetails});
+ await assert.rejects(()=>selectCases(parseOptions(['--test',id,'--coordinator-case',caseName,'--mode','run','--rerun'])),/PS_EXIT_EXPLICIT_MANAGED_DLL_AND_DOTNET_REQUIRED/);
+ assert.throws(()=>parseOptions([...args,'--test','controller.persona']),/COORDINATOR_CASE_REQUIRES_ONE_EXPLICIT_ORIGINAL_TEST/);
+}));
+
+test('private Managed EOF selectors plan one uncached case under its parent deadline',async()=>noExternalReads(async()=>{
+ const id='controller.coordinator-lifecycle';
+ for(const caseName of ['managed-hello-eof','managed-hello-eof-ready']){
+  const args=['--test',id,'--coordinator-case',caseName];
+  const selected=await selectCases(parseOptions([...args,'--mode','plan']));
+  assert.deepEqual(selected.selectedIds,[id]);
+  assert.equal(selected.adapters.length,1);
+  assert.equal(selected.deferred.length,0);
+  const [adapter]=selected.adapters;
+  assert.deepEqual(adapter.args,['--out','{outDir}/p','--suite','lifecycle-directed','--case',caseName]);
+  assert.deepEqual(adapter.selectionDetails.expectedCases,[caseName]);
+  assert.equal(selected.coordinatorSelection.defaultCoordinatorDispatched,false);
+  assert.equal(adapter.inheritExecutionDeadline,true);
+  assert.equal(adapter.cacheAcceptance,false);
+  assert(adapter.resultFiles.includes(`p/${caseName}-observed.json`));
+  assert.equal(adapter.evidenceInputs.includes('native/input_capture_completion.h'),caseName==='managed-hello-eof-ready');
+  await assert.rejects(()=>selectCases(parseOptions([...args,'--mode','run','--rerun'])),/EXPLICIT_MANAGED_DLL_AND_DOTNET_REQUIRED/);
+ }
+}));
+
 test('coordinator explicit run inherits the existing absolute owner cutoff',async()=>noExternalReads(async()=>{
  const deadline=Date.now()+20000,o=parseOptions(['--test','controller.coordinator-lifecycle','--coordinator-case','late-terminal','--mode','run','--rerun']);
  const selected=await selectCases({...o,coordinatorDeadlineEpochMs:deadline});
@@ -382,6 +474,11 @@ test('coordinator direct source collection has no unselected legacy loader and s
  const {runtimeSources}=await import('../global/controller-coordinator-lifecycle/supplemental.mjs');
  const rows=runtimeSources(Date.now()+20000),relative=rows.map(r=>path.relative(repo,r.path).replaceAll('\\','/')).sort();
  assert.deepEqual(relative,[
+  'tools/fixtures/input_coordinator_lifecycle/compiler_inputs.mjs',
+  'tools/fixtures/input_coordinator_lifecycle/gpd_pre_hide_selection.mjs',
+  'tools/fixtures/input_coordinator_lifecycle/pc_dead_host_direct_loader.mjs',
+  'tools/fixtures/input_coordinator_lifecycle/pc_return_receipt.mjs',
+  'tools/fixtures/input_coordinator_lifecycle/win5_quarantine_projection.mjs',
   'tools/ymcc_sim/global/controller-coordinator-lifecycle/prehost-writer-fixtures.json',
   'tools/ymcc_sim/global/controller-coordinator-lifecycle/supplemental.mjs',
   'tools/ymcc_sim/global/decky-persistent-lifecycle/raw-owned-producer.mjs',
@@ -555,9 +652,55 @@ test('coordinator PC dead-Host control selects only the original direct route',a
  await assert.rejects(()=>selected([...run,...inputs.slice(0,2)]),/PC_DIRECT_EXPLICIT_MANAGED_DLL_AND_DOTNET_REQUIRED/);
  const ready=await selected([...run,...inputs]);
  assert.deepEqual(ready.adapters[0].args,[...adapter.args,'--managed-dll',dll,'--dotnet',dotnet]);
- await assert.rejects(()=>selectCases(parseOptions([...choice.slice(0,-1),'wake-dead-host:PC:public-ready','--mode','plan'])),/UNKNOWN_COORDINATOR_CASE/);
  assert.throws(()=>parseOptions([...choice,'--mode','full','--full-acceptance']),/COORDINATOR_CASE_REQUIRES_ONE_EXPLICIT_ORIGINAL_TEST/);
 }));
+test('coordinator PC public Ready selects only the explicit owned route',async t=>noExternalReads(async()=>{
+ const choice=['--test','controller.coordinator-lifecycle','--coordinator-case','wake-dead-host:PC:public-ready'];
+ const plan=await selectCases(parseOptions([...choice,'--mode','plan']));
+ assert.deepEqual(plan.selectedIds,['controller.coordinator-lifecycle']);
+ assert.equal(plan.adapters.length,1);
+ const [adapter]=plan.adapters;
+ assert.match(adapter.path,/\/pc-public-wake\.mjs$/);
+ assert(adapter.evidenceInputs.includes(adapter.path));
+ assert(adapter.evidenceInputs.includes('tools/ymcc_sim/global/decky-persistent-lifecycle/raw-owned-producer.mjs'));
+ assert.equal(adapter.inheritExecutionDeadline,true);
+ assert.equal(adapter.cacheAcceptance,false);
+ assert.deepEqual(adapter.artifactInputs,[]);
+ assert.deepEqual(plan.coordinatorSelection.expectedCases,['WAKE/PC/wake-dead-host-public-ready-real-managed-pipe']);
+ assert.equal(plan.coordinatorSelection.publicReady,true);
+ assert.equal(plan.coordinatorSelection.defaultCoordinatorDispatched,false);
+ assert.deepEqual([adapter.selectionDetails.runtimeBudgetMs,adapter.selectionDetails.cleanupReserveMs],[68000,6800]);
+ const run=[...choice,'--mode','run','--rerun'];
+ const dir=ownedControl(t),dll=path.join(dir,'Fixture.dll'),dotnet=path.join(dir,'dotnet.exe');
+ const selected=opts=>selectCases({...parseOptions(opts),coordinatorDeadlineEpochMs:Date.now()+20000});
+ await assert.rejects(()=>selected([...run,'--coordinator-managed-dll',dll]),/EXPLICIT_MANAGED_DLL_AND_DOTNET_REQUIRED/);
+ const bound=[...run,'--coordinator-managed-dll',dll,'--coordinator-dotnet',dotnet];
+ if(fs.existsSync(path.resolve(import.meta.dirname,'../../..',adapter.path))){
+  const ready=await selected(bound);
+  assert.deepEqual(ready.adapters[0].args,[...adapter.args,'--managed-dll',dll,'--dotnet',dotnet]);
+ }else await assert.rejects(()=>selected(bound),/PC_PUBLIC_OWNED_EXECUTOR_NOT_AVAILABLE/);
+ assert.throws(()=>parseOptions([...choice,'--mode','full','--full-acceptance']),/COORDINATOR_CASE_REQUIRES_ONE_EXPLICIT_ORIGINAL_TEST/);
+}));
+test('coordinator PC public preflight is bounded and cannot execute without runtime binding',t=>{
+ const out=path.join(ownedControl(t),'public-preflight');
+ const producer=path.resolve(import.meta.dirname,'../../input_coordinator_lifecycle_selftest.mjs');
+ const args=[producer,'--out',out,'--suite','lifecycle-directed','--case','wake-dead-host:PC:public-ready'];
+ const invoke=extra=>spawnSync(process.execPath,[...args,...extra],{encoding:'utf8',windowsHide:true,timeout:5000});
+ const plan=invoke(['--plan']);
+ assert.ifError(plan.error);
+ assert.equal(plan.status,0,plan.stderr);
+ const receipt=JSON.parse(plan.stdout);
+ assert.equal(receipt.status,'PLANNED_ONLY_NOT_EXECUTED');
+ assert.deepEqual(receipt.requestedModes,['full-pipe-core']);
+ assert.deepEqual([receipt.runtimeBudgetMs,receipt.cleanupReserveMs],[68000,6800]);
+ assert.deepEqual([receipt.compilerInvocations,receipt.businessExecutions,receipt.evidenceWrites],[0,0,0]);
+ assert.equal(fs.existsSync(out),false);
+ const run=invoke([]);
+ assert.ifError(run.error);
+ assert.equal(run.status,1);
+ assert.match(run.stderr,/PC_PUBLIC_READY_OWNED_RUNTIME_NOT_BOUND/);
+ assert.equal(fs.existsSync(out),false);
+});
 test('coordinator GPD absent source routes only the original native rejection case',async()=>noExternalReads(async()=>{
  const choice=['--test','controller.coordinator-lifecycle','--coordinator-case','gpd-pending-before-hide:absent'];
  const {adapters:[adapter],selectedIds,deferred,coordinatorSelection}=await selectCases(parseOptions([...choice,'--mode','plan']));

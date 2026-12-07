@@ -1,10 +1,24 @@
 import assert from 'node:assert/strict';
+import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import test from 'node:test';
-import { auditFanTestResult, FAN_GLOBAL_TESTS } from './run.mjs';
+import { auditFanTestResult, FAN_GLOBAL_TESTS, main, runFanGlobalRegressions } from './run.mjs';
+
+test('fan CLI rejects repeated selectors and evidence arguments before execution', async () => {
+  await assert.rejects(main(['--test', 'startup-self-heal', '--test', 'wake-progress']), /DUPLICATE_FAN_ARGUMENT:--test/);
+  await assert.rejects(main(['--output', 'first.json', '--output', 'other.json']), /DUPLICATE_FAN_ARGUMENT:--output/);
+});
+
+test('fan transient CLI requires an explicit selection and forbids evidence paths', async t => {
+  t.mock.method(fs, 'mkdtempSync', () => assert.fail('invalid CLI must not allocate scratch'));
+  await assert.rejects(main(['--transient']), /FAN_TRANSIENT_REQUIRES_TEST_AND_NO_OUTPUT_PATHS/);
+  await assert.rejects(main(['--transient', '--test', 'display-evidence', '--output', 'report.json']), /FAN_TRANSIENT_REQUIRES_TEST_AND_NO_OUTPUT_PATHS/);
+  await assert.rejects(main(['--transient', '--test', 'display-evidence', '--evidence-root', 'run']), /FAN_TRANSIENT_REQUIRES_TEST_AND_NO_OUTPUT_PATHS/);
+  await assert.rejects(main(['--transient', '--transient']), /DUPLICATE_FAN_ARGUMENT:--transient/);
+});
 const receiptFile = process.env.YMCC_FAN_GLOBAL_RESULT;
 const unitRoot = process.env.YMCC_FAN_GLOBAL_UNIT_ROOT;
 let loadedReceipt;
@@ -18,6 +32,77 @@ function clone() {
   return structuredClone(original);
 }
 const directory = path.dirname(fileURLToPath(import.meta.url));
+
+test('fan parent deadline refusal reports every unstarted case without tool setup', async t => {
+  const root = path.resolve(directory, '../../../../../../../../Testing/YMCC/Workspace');
+  const evidenceRoot = path.join(root, `fan-budget-${randomUUID()}`);
+  const tests = ['lifecycle', 'wake-progress'];
+  const key = 'YMCC_SIM_CASE_DEADLINE_EPOCH_MS';
+  const prior = process.env[key];
+  t.mock.method(fs, 'mkdirSync', () => {});
+  const write = t.mock.method(fs, 'writeFileSync', () => {});
+  try {
+    for (const [value, reason] of [['1', 'FAN_PARENT_DEADLINE_EXHAUSTED'], ['bad', 'FAN_INVALID_INHERITED_DEADLINE']]) {
+      process.env[key] = value;
+      const result = await runFanGlobalRegressions({ evidenceRoot, tests });
+      assert.deepEqual([result.status, result.failure, result.summary.executed], ['FAIL', reason, 0]);
+      assert.deepEqual(result.notRunTests, tests);
+      assert.deepEqual(result.cases, []);
+      assert.equal(result.toolGraph, undefined);
+      const [file, raw, options] = write.mock.calls.at(-1).arguments;
+      assert.equal(file, path.join(evidenceRoot, 'fan-global-result.json'));
+      assert.deepEqual(JSON.parse(raw), result);
+      assert.deepEqual(options, { flag: 'wx' });
+    }
+    assert.equal(write.mock.callCount(), 2);
+  } finally {
+    if (prior === undefined) delete process.env[key]; else process.env[key] = prior;
+  }
+});
+
+test('an existing fan result is refused before creating a run directory', async t => {
+  const output = fileURLToPath(import.meta.url);
+  const bytes = fs.readFileSync(output);
+  const evidenceRoot = path.join(directory, `unused-${randomUUID()}`);
+  t.mock.method(fs, 'mkdirSync', () => assert.fail('Must not create directories after an output collision'));
+  await assert.rejects(runFanGlobalRegressions({ evidenceRoot, output, tests: ['lifecycle'] }), /FRESH_FAN_RESULT_REQUIRED/);
+  assert.equal(fs.existsSync(evidenceRoot), false);
+  assert.deepEqual(fs.readFileSync(output), bytes);
+});
+
+test('fan evidence root refuses a rival creation before any fixture write', async t => {
+  const evidenceRoot = path.join(directory, `unused-${randomUUID()}`);
+  t.mock.method(fs, 'mkdirSync', (file, options) => {
+    if (file === path.dirname(evidenceRoot)) return;
+    assert.equal(file, evidenceRoot);
+    assert.equal(options, undefined, 'leaf creation must be exclusive');
+    throw Object.assign(new Error('competing owner'), { code: 'EEXIST' });
+  });
+  const write = t.mock.method(fs, 'writeFileSync', () => assert.fail('must not write to rival evidence'));
+  await assert.rejects(runFanGlobalRegressions({ evidenceRoot, tests: ['lifecycle'] }), /FRESH_EVIDENCE_ROOT_REQUIRED/);
+  assert.equal(write.mock.callCount(), 0);
+});
+
+test('fan outputs reject out-of-workspace paths and non-directory ancestors before any writes', async t => {
+  const evidenceRoot = path.join(directory, `unused-${randomUUID()}`);
+  const outside = path.resolve(directory, '../../../../../../../../..', `fan-outside-${randomUUID()}`);
+  const tests = ['display-evidence'];
+  t.mock.method(fs, 'mkdirSync', () => assert.fail('invalid paths must not create directories'));
+  t.mock.method(fs, 'writeFileSync', () => assert.fail('invalid paths must not write files'));
+  await assert.rejects(runFanGlobalRegressions({ evidenceRoot: outside, tests }), /FAN_OUTPUT_OUTSIDE_WORKSPACE/);
+  await assert.rejects(runFanGlobalRegressions({ evidenceRoot, output: outside, tests }), /FAN_OUTPUT_OUTSIDE_WORKSPACE/);
+  const fileAsParent = path.join(fileURLToPath(import.meta.url), 'unused', 'result.json');
+  await assert.rejects(runFanGlobalRegressions({ evidenceRoot, output: fileAsParent, tests }), /FAN_OUTPUT_PARENT_REDIRECTED_OR_NOT_DIRECTORY/);
+});
+
+test('fan case timeout cannot disable or exceed the execution cap', async () => {
+  for (const timeoutMs of [0, -1, 0.5, NaN, Infinity, 1_800_001]) {
+    await assert.rejects(runFanGlobalRegressions({ timeoutMs }), /FAN_CASE_TIMEOUT_OUT_OF_RANGE/);
+  }
+  for (const timeoutMs of [1, 60_000, 1_800_000]) {
+    await assert.rejects(runFanGlobalRegressions({ timeoutMs }), /EXPLICIT_ABSOLUTE_FRESH_EVIDENCE_ROOT_REQUIRED/);
+  }
+});
 
 test('registration ownership audit finds no direct duplicate of the original fan suites', {
   skip: process.env.YMCC_FAN_GLOBAL_AUDIT_OWNERS !== '1',
@@ -47,9 +132,27 @@ test('all registered original tests executed actual bundled product logic', () =
     assert.equal(row.originalReport.hardwareCalls, 0);
   }
 });
+test('fan output manifest binds every original case artifact exactly once', () => {
+  const { evidenceRoot } = originalReceipt();
+  assert.equal(path.resolve(evidenceRoot), path.resolve(path.dirname(receiptFile), 'fan-global'));
+  const { sourceHashes } = JSON.parse(fs.readFileSync(path.join(evidenceRoot, 'output-manifest.json'), 'utf8'));
+  const names = ['boundary-configuration.json', 'bundle-inputs.json', 'bundle-metafile.json', 'case-result.json',
+    'runtime-boundary.json', 'stderr.log', 'stdout.log', 'test.mjs'];
+  const expected = FAN_GLOBAL_TESTS.flatMap(({ id }) => names.map(name => path.join(evidenceRoot, id, name)));
+  assert.deepEqual(sourceHashes.map(row => row.path).sort(), expected.sort());
+  for (const { path: file, sha256 } of sourceHashes) {
+    assert.equal(createHash('sha256').update(fs.readFileSync(file)).digest('hex'), sha256, file);
+  }
+});
 test('a nonzero child exit cannot borrow its PASS JSON', () => {
   const row = clone(); row.process.exitCode = 17;
   assert(auditFanTestResult(row).some(item => item.code === 'TEST_PROCESS_DID_NOT_EXIT_ZERO' && item.stage === 'feedback'));
+});
+test('a zero exit without natural child exit proof cannot borrow its PASS JSON', () => {
+  for (const terminal of [{ naturalExit: false }, { signal: 'SIGTERM' }]) {
+    const row = clone(); Object.assign(row.process, terminal);
+    assert(auditFanTestResult(row).some(item => item.code === 'TEST_PROCESS_DID_NOT_EXIT_ZERO'));
+  }
 });
 test('an empty or missing original structured report is not a completed test', () => {
   const row = clone(); row.originalReport = null;

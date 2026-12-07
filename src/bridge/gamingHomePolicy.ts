@@ -15,6 +15,7 @@ export interface GamingHomeState {
   homeApp: string | null;
 }
 export interface GamingHomeRegistryPort {
+  checkCurrent?(): void;
   read(root: GamingRegistryRoot, key: string, name: string): Promise<unknown>;
   write(root: GamingRegistryRoot, key: string, name: string, value: number | string): Promise<boolean>;
   remove(root: GamingRegistryRoot, key: string, name: string): Promise<boolean>;
@@ -95,6 +96,8 @@ export async function setGamingHomeStartup(
     }
     return result;
   } catch (error) {
+    // A retired transaction cannot submit compensating writes under a newer permit.
+    port.checkCurrent?.();
     const rollbackFailures: string[] = [];
     for (const change of attempted.reverse()) {
       try {

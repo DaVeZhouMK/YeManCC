@@ -9,12 +9,15 @@ import re
 import subprocess
 import hashlib
 import json
+import sys
 
 parser = argparse.ArgumentParser()
 parser.add_argument('--source', type=Path, default=Path('native/main.cpp'))
 parser.add_argument('--output', type=Path, default=Path('../../Build/Validation/SleepNonUserWake'))
 selection = parser.add_mutually_exclusive_group()
 selection.add_argument('--interrupted-entry-only', action='store_true', help='Execute only the current interrupted entry, display and human-veto controls')
+selection.add_argument('--device-wake-evidence-only', action='store_true', help='Test device notifications with and without existing resume evidence')
+selection.add_argument('--classic-capability-only', action='store_true', help='Run only known classic and unknown capability recovery controls')
 selection.add_argument('--suspend-admission-only', action='store_true', help='Compile once and execute only the extracted suspend-admission scenarios')
 selection.add_argument('--resume-classification-public-facts-only', action='store_true', help='Only actual held PBT ingress and public wake evidence lifecycle')
 parser.add_argument('--prepare-only', action='store_true', help='Generate exact selected C++ without compiling or running')
@@ -27,16 +30,71 @@ parser.add_argument('--sleep-request-case', default=None, help='Exact sender cas
 selection.add_argument('--resume-classification-sender-only', action='store_true', help='Original field classification and actual sender joined with public Reader only')
 parser.add_argument('--resume-sender-case', default=None, help='Exact original joined field selection')
 selection.add_argument('--broadcast-consumer-only', action='store_true', help='Execute complete original broadcast with independent observer fault ports')
+selection.add_argument('--broadcast-consumer-all', action='store_true', help='Run every broadcast scenario with its required fault bindings')
 parser.add_argument('--broadcast-consumer-case', choices=["gate-query-reopen-refused","gate-query-normal","gate-query-event-refused","gate-query-handle-refused","gate-query-both-refused","gate-query-contended","gate-query-repeat-refused","sensor-query-normal","sensor-query-capture-allocation","sensor-query-refused-allocation","sensor-query-diagnostic-double","sensor-query-already-paused","sensor-query-inactive","journal-query-normal","journal-bare-normal","journal-query-armed-record","journal-bare-armed-record","journal-query-origin-record","journal-bare-origin-record","journal-query-classification-record","journal-bare-classification-record","journal-bare-monitor-record","journal-query-marker-allocation","journal-bare-marker-allocation","suspend-query-normal","suspend-bare-normal","suspend-query-notification-allocation","suspend-bare-notification-allocation","suspend-query-notification-allocation-double","normal","journal","capture","device-log","focus","radial","steam-close","steam-interactive","focus-observation","msi-observation","msi-completion","failure-log","suspend-prepare","suspend-public-consumer-handoff","suspend-foreground-queue-failure","argument-allocation","common-normal","common-entry-allocation","common-entry-log","common-keep-journal-allocation","common-input-release","common-input-reset","common-input-rescan","common-handheld","common-resuming","common-notification-allocation","common-msi-observation","common-diagnostic-double","common-retry-automatic","common-duplicate-automatic","common-duplicate-interactive","common-native-queue-normal","common-native-queue-entry-allocation","common-native-queue-keep-allocation","common-native-queue-allocation-fails"], default=None, help='Exact complete-broadcast scenario; requires --broadcast-consumer-only')
 parser._option_string_actions['--broadcast-consumer-case'].choices.extend([
-    'common-s4-entry-boundary', 'common-s4-queue-revocation', 'common-s4-own-gate-close'])
+    'common-s4-entry-boundary', 'common-s4-queue-revocation', 'common-s4-own-gate-close', 'ordered-delayed-automatic-after-critical', 'ordered-delayed-interactive-after-critical', 'ordered-delayed-wake-new-suspend'])
+parser._option_string_actions['--broadcast-consumer-case'].choices.append('ordered-distinct-wakes-with-window-backlog')
+parser._option_string_actions['--broadcast-consumer-case'].choices.append('classic-fallback-stale-interactive')
+parser._option_string_actions['--broadcast-consumer-case'].choices.append('display-only-no-power-transition')
+broadcast_cases = tuple(parser._option_string_actions['--broadcast-consumer-case'].choices)
+broadcast_families = {
+    'gate': [case for case in broadcast_cases if case.startswith('gate-query-')],
+    'marker': [case for case in broadcast_cases if case.endswith('-marker-allocation')],
+    's4': [case for case in broadcast_cases if case.startswith('common-s4-')],
+}
+broadcast_families['standard'] = [case for case in broadcast_cases if not any(case in cases for cases in broadcast_families.values())]
+parser.add_argument('--broadcast-consumer-family', choices=broadcast_families, help=argparse.SUPPRESS)
 args = parser.parse_args()
 if args.broadcast_consumer_case is not None and not args.broadcast_consumer_only:
     parser.error('--broadcast-consumer-case requires --broadcast-consumer-only')
 if args.broadcast_consumer_only:
-    import sys
     if sys.argv.count('--broadcast-consumer-only') != 1 or sys.argv.count('--broadcast-consumer-case') > 1:
         parser.error('duplicate broadcast selection')
+if args.broadcast_consumer_family:
+    if not args.broadcast_consumer_only or args.broadcast_consumer_case:
+        parser.error('broadcast family requires --broadcast-consumer-only without an exact case')
+    family = args.broadcast_consumer_family
+    # Nonstandard generations bind the fault ports based on the exact selection.
+    if family != 'standard':
+        args.broadcast_consumer_case = broadcast_families[family][0]
+if args.broadcast_consumer_all:
+    if args.prepare_only:
+        parser.error('--broadcast-consumer-all requires execution')
+    output = args.output.resolve()
+    output.mkdir(parents=True, exist_ok=True)
+    receipt = output / 'broadcast-suite-result.json'
+    with receipt.open('x', encoding='utf-8') as summary:
+        groups = []
+        accepted = []
+        bindings = []
+        for name, expected in broadcast_families.items():
+            group = output / name
+            group.mkdir()
+            result = subprocess.run([sys.executable, str(Path(__file__).resolve()), '--source', str(args.source.resolve()),
+                                     '--output', str(group), '--broadcast-consumer-only', '--broadcast-consumer-family', name],
+                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            (group / 'suite-child.log').write_bytes(result.stdout)
+            rows = [json.loads(line) for line in result.stdout.decode('utf-8', errors='replace').splitlines()
+                    if line.startswith('{"assertions":')]
+            observed = [row['scenario'] for row in rows if not row.get('failed') and row['assertions'] > 0]
+            binding_path = group / 'actual-production-source-bindings.json'
+            if binding_path.is_file():
+                binding = json.loads(binding_path.read_text(encoding='utf-8'))
+                bindings.append({key: binding[key] for key in ('sourceSha256', 'sharedPowerDispatchHeaderSha256', 'sharedPowerReadyHeaderSha256')})
+            groups.append({'family': name, 'exitCode': result.returncode, 'expected': expected, 'observed': observed,
+                           'passed': result.returncode == 0 and observed == expected, 'assertions': sum(row['assertions'] for row in rows),
+                           'log': str(group / 'suite-child.log')})
+            accepted.extend(observed)
+        sources_match = len(bindings) == len(groups) and all(binding == bindings[0] for binding in bindings)
+        complete = len(accepted) == len(broadcast_cases) and set(accepted) == set(broadcast_cases)
+        ok = sources_match and complete and all(group['passed'] for group in groups)
+        data = {'ok': ok, 'cases': len(accepted), 'assertions': sum(group['assertions'] for group in groups),
+                'matchingNativeBindings': sources_match, 'nativeBindings': bindings[0] if sources_match else None, 'groups': groups}
+        json.dump(data, summary, indent=2)
+        summary.write('\n')
+    print(json.dumps({'ok': ok, 'cases': data['cases'], 'assertions': data['assertions'], 'receipt': str(receipt)}))
+    raise SystemExit(0 if ok else 1)
 if args.resume_classification_sender_only:
     import sys
     if sys.argv.count('--resume-classification-sender-only') != 1 or sys.argv.count('--resume-sender-case') > 1:
@@ -51,7 +109,13 @@ dispatch_header_bytes = dispatch_header_path.read_bytes()
 isolation_header_path = args.source.parent / 'msi_native_foreground_isolation_runtime.h'
 isolation_header_bytes = isolation_header_path.read_bytes()
 out = args.output.resolve()
-out.mkdir(parents=True, exist_ok=True)
+if args.classic_capability_only:
+    try:
+        out.mkdir(parents=True, exist_ok=False)
+    except FileExistsError:
+        parser.error('--classic-capability-only requires a new output directory')
+else:
+    out.mkdir(parents=True, exist_ok=True)
 def mask_cpp(text):
     tokens = re.compile(r'//[^\n]*|/\*.*?\*/|(?:u8|u|U|L)?R"(?P<rawtag>[^ ()\\\t\r\n]{0,16})\(.*?\)(?P=rawtag)"|"(?:\\.|[^"\\])*"|\x27(?:\\.|[^\x27\\])*\x27', re.S)
     return tokens.sub(lambda match: ''.join('\n' if c == '\n' else ' ' for c in match.group()), text)
@@ -145,8 +209,8 @@ for broadcast in ['PBT_APMRESUMEAUTOMATIC', 'PBT_APMRESUMESUSPEND']:
     body = body_after('else if (w == ' + broadcast + ')')
     assert 'sgObserveNonUserWake(' in body
     if broadcast == 'PBT_APMRESUMESUSPEND':
-        assert body.index('!sgModernStandbyRepairSupported()') < body.index('sgObserveNonUserWake(')
-        assert body.index('confirmedUserWake()') < body.index('sgObserveNonUserWake(')
+        assert body.index('!modernCapability.value_or(false) || classicRequest') < body.index('sgObserveNonUserWake(')
+        assert 'g_sgAutomaticSleepBudget.confirmed' not in body
 assert 'sgArmNonUserWakeGuard("sleep-trigger")' in function('sgMarkSleepTrigger')
 assert 'request(caps,' in function('sgRequestSystemSleep')
 request_terminal = function('sgRequestSystemSleep')
@@ -156,14 +220,14 @@ assert 'SetSuspendState(TRUE' not in request_terminal
 assert 'g_sgPauseResume' not in function('sgEvaluateExternalDeviceWake')
 assert 'sgCancelEntryFailureRetry("entry-failure-setting-disabled")' in function('sgSaveConfig')
 
-assert 'if (entering) sgRememberKernelSleepEntry(reason, eventFileTime);' in function('sgKernelPowerEventCallback')
+assert 'if (originalEntry) sgRememberKernelSleepEntry(reason, eventFileTime);' in function('sgKernelPowerEventCallback')
 assert 'sgPublishSleepEventTime(g_sgOriginalPowerButtonWakeFileTime,eventFileTime);' in function('sgKernelPowerEventCallback')
 names = [
     'sgRenewCancellationReady',
     'sgUserWakeCancelsSleepIntent', 'sgPublishSleepEventTime', 'sgRememberKernelSleepEntry',
     'sgSleepRetryActive', 'sgMarkInternalSleepRequest', 'sgClearInternalSleepRequest',
-    'sgInternalSleepRequestMatches506', 'sgModernStandbyRepairSupported', 'sgNonUserWakeGuardEnabled',
-    'sgSleepTriggerOrigin', 'sgRefreshSleepTriggerOrigin', 'sgExternalDeviceWakeIntentAge', 'sgClearUnexpectedWake', 'sgArmNonUserWakeGuard',
+    'sgInternalSleepRequestMatches506', 'sgModernStandbyRepairCapability', 'sgModernStandbyRepairSupported', 'sgNonUserWakeGuardEnabled',
+    'sgSleepTriggerOrigin', 'sgRefreshSleepTriggerOrigin', 'sgExternalDeviceWakeIntentAgeAt', 'sgExternalDeviceWakeIntentAge', 'sgClearUnexpectedWake', 'sgArmNonUserWakeGuard',
     'sgEvaluateExternalDeviceWake', 'sgObserveNonUserWake',
     'sgNoteExternalDeviceNodeChange', 'sgNoteExternalDeviceAcDcChange',
     'sgNoteExternalDeviceKernel507Reason5', 'sgNoteExternalDeviceKernel507Reason7',
@@ -178,17 +242,26 @@ names = [
 has_retry_timer_scope = 'struct SgSleepRetryFailureScope {' in source
 if has_retry_timer_scope:names.insert(names.index('sgScheduleNextSleepRetry'),'sgArmSleepRetryTimer')
 functions = '\n\n'.join(function(name) for name in names)
-if 'static void sgArmS4WakeRedelivery(' in source:
+if re.search(r'static (?:void|bool) sgArmS4WakeRedelivery\(',source):
     s4_begin=unique_anchor('static std::mutex g_sgFailedS4Mutex;')
     post_name='sgPostKernelWake' if 'static void sgPostKernelWake(' in source else 'sgPostS4Wake'
     s4_end=unique_anchor(f'static void {post_name}(')
     assert s4_begin<s4_end
-    functions += '\n'+source[s4_begin:s4_end]+function('sgArmS4WakeRedelivery')+'\n'
+    arm=function('sgArmS4WakeRedelivery')
+    # This fixture starts with a delivered receipt. The committed-delivery
+    # fixture exercises the window's mailbox drain using the production body.
+    if 'sgRedeliverS4Wake(g_hwnd);' in source:
+        arm+='\nstatic void sgRedeliverS4Wake(HWND) { throw std::logic_error("mailbox drain in classification fixture"); }'
+    functions += '\n'+source[s4_begin:s4_end]+arm+'\n'
 # The Native callback now consumes this actual source-order predicate.
 timeout_native=(args.source.parent/'sleep_timeout_native.inc').read_text('utf-8-sig')
+kernel_cycle_native=(args.source.parent/'sleep_kernel_cycle_native.inc').read_text('utf-8-sig')
 uses_timeout_owner=any([args.resume_classification_public_facts_only,args.resume_classification_only,
     args.resume_classification_edge_only,args.resume_classification_lifetime_only,
     args.resume_classification_publication_only,args.resume_classification_sender_only])
+latest_control_entry = ('static ULONGLONG sgLatestKernelControlSuspendEntryFileTime() noexcept;'
+    if uses_timeout_owner else function('sgLatestKernelControlSuspendEntryFileTime', kernel_cycle_native, noexcept=True))
+functions = latest_control_entry+'\n'+functions
 functions += '\n'+('static bool sgKernelPowerWakePredatesLatestEntry(int,ULONGLONG,ULONGLONG*);' if uses_timeout_owner
     else function('sgKernelPowerWakePredatesLatestEntry',timeout_native))+'\n'
 
@@ -307,6 +380,8 @@ if private_hook_start < 0:
     private_suspend_hook = ''
 else:
     private_hook_end = power_prefix.index('});', private_hook_start) + len('});')
+    if power_prefix[private_hook_start:private_hook_end].splitlines()[0].rstrip().endswith('{'):
+        private_hook_end = braced(power_prefix.index('{', private_hook_start), mask_cpp(power_prefix))
     private_suspend_hook = power_prefix[private_hook_start:private_hook_end] + '\n'
     assert 'powerConsumer("msi-foreground-suspend",' in private_suspend_hook
     assert 'msiNativeForegroundPowerEvent(' not in suspend_admission_helper
@@ -365,7 +440,11 @@ static constexpr unsigned SG_MAX_ENTRY_RETRIES=3;
 ymcc::sleeprepair::Budget g_sgAutomaticSleepBudget{3};
 ymcc::fan_wake::Observation g_fanPhysicalWake;
 static std::atomic<uint64_t> g_gamepadUiWakeGeneration{0},g_gamepadUiWakeSuspendSerial{0};
-struct ClassificationMirrorPort {unsigned revocations=0;void revoke() noexcept {++revocations;}};
+struct ClassificationMirrorPort {
+    unsigned revocations=0;
+    void revoke() noexcept {++revocations;}
+    void advancePublication(std::atomic<std::uint64_t>& revision) noexcept {revision.fetch_add(1,std::memory_order_acq_rel);}
+};
 static ClassificationMirrorPort g_recoveryPowerBoundary; // External watchdog projection.
 static void fanHostObserveKernelEntry(unsigned long long generation,ULONGLONG at){
  (void)g_fanPhysicalWake.recordSleep(generation,at);
@@ -431,6 +510,8 @@ ULONGLONG g_sgAcceptedS4WakeFileTime=0;
 std::atomic<ULONGLONG> g_sgLastKernel506EventFileTime{0},g_sgLastKernel507EventFileTime{0};
 std::atomic<bool> g_sensorSuspendCallbackActive{false};
 static std::atomic<bool> g_exitRequested{false};
+static std::atomic<unsigned long long> g_keyFeedbackReturnGeneration{0};
+static void desktopMouseBoundary() noexcept {}
 std::atomic<PowerLifecycle> g_powerLifecycle{PowerLifecycle::Ready};
 std::atomic<bool> g_sgSleepCycleActive{false},g_sgGameActuallySuspended{false},g_sgInSuspend{false},g_inputReady{true},g_inputHostPowerAdmissionRevoked{false};
 bool g_sgRetrySleepTimeout=false;
@@ -441,7 +522,7 @@ unsigned long long g_sgConfirmedSuspendGeneration=0;
 int g_sgLastS0WakeReason=-1;
 bool requestAccepted=true,keepInput=true,frozen=false,platformAoAc=true,platformCapsKnown=true;
 int platformQueries=0;
-bool sgPlatformIsAlwaysOnAlwaysConnected(){++platformQueries;return platformCapsKnown&&platformAoAc;}
+bool sgPlatformIsAlwaysOnAlwaysConnected(bool* known=nullptr){++platformQueries;if(known)*known=platformCapsKnown;return platformCapsKnown&&platformAoAc;}
 ULONGLONG monitorTimerDue=0,g_entryFailureInterruptedAt=0,g_entryFailureQuickDeadline=0;
 bool g_entryFailureExpanded=false;
 int g_entryFailureDisplayState=-1;
@@ -452,6 +533,7 @@ ULONGLONG fakeGetTickCount64(){return nowTick;}
 ymcc::sleepnotifications::Evidence g_sleepNotificationEvidence;
 ymcc::sleeppower::Dispatch g_sleepPowerDispatch;
 ymcc::sleeppower::CancellationReady g_sgCancellationReady;
+std::mutex g_powerResumeReadyMx;
 struct {bool isolated=false;} g_aiFanMockSession;
 std::atomic<bool> g_hardwareWriteGate{true};
 std::mutex g_msiNativeForegroundPowerMx;
@@ -476,7 +558,7 @@ void msiNativeForegroundUiEvent(bool force=false,bool sourceReturn=false,const y
 static bool notificationPostSucceeds=true;
 static unsigned notificationPostCalls=0;
 static unsigned notificationRedeliveryArms=0;
-void sleepPowerArmRedelivery(HWND){++notificationRedeliveryArms;}
+static void sleepPowerArmRedelivery(HWND){++notificationRedeliveryArms;}
 static unsigned fixtureWakeReadbackHints=0;
 [[maybe_unused]] static void sgProbeMissingKernelWake() noexcept {++fixtureWakeReadbackHints;} // Separate source-readback boundary.
 void inputCaptureSignalSensorPowerPause(){g_sensorSuspendCallbackActive.store(true);}
@@ -565,7 +647,7 @@ static void sgAbnormalOwnedRetryResult(ULONGLONG human,ULONGLONG request,bool){a
 
 static void sleepRecoveryAutoArm(unsigned long long){} // automatic owner separately tested; this fixture keeps opt-in off
 bool sgBeginWakeGameRecovery(ULONGLONG g,const SgWorkItem* =nullptr){(void)sgResumeSleepTarget(g,true);return true;}
-SgSystemSleepRequestResult sgRequestSystemSleep(ymcc::sleeprequest::Mode=ymcc::sleeprequest::Mode::ModernStandby,ymcc::sleeprequest::Mode=ymcc::sleeprequest::Mode::Sleep,bool=false,const ymcc::sleeppower::SharedPowerV1* =nullptr){
+SgSystemSleepRequestResult sgRequestSystemSleep(ymcc::sleeprequest::Mode=ymcc::sleeprequest::Mode::ModernStandby,ymcc::sleeprequest::Mode=ymcc::sleeprequest::Mode::Sleep,bool=false,const ymcc::sleeppower::SharedPowerV1* =nullptr,std::uint64_t=0,std::uint64_t=0){
  ++requestCount;if(requestAccepted)timerDue=0;
  SgSystemSleepRequestResult result{requestAccepted,true,0,requestAccepted?0UL:5UL};
  result.apiCalls[static_cast<unsigned>(result.target)]={true,requestAccepted,static_cast<std::uint64_t>(requestCount),generation,g_sleepPowerDispatch.observedSequence()};
@@ -607,10 +689,15 @@ void inputHostRequestWakeRescan(ULONGLONG){}
 
 '''
 preamble = preamble.replace('/* actual-shared-power-dispatch-constants */', dispatch_constants)
+if not uses_timeout_owner:
+    preamble += '\nstatic ULONGLONG sgSleepTimeoutOwnedOriginalIntent(){return 0;}\n'
 if 'static bool sgContinuedWakeAge(' in timeout_native:
     anchor='SgSystemSleepRequestResult sgRequestSystemSleep('
     ports=('static bool sgContinuedWakeAge(ULONGLONG&);\nstatic void sgBindContinuedWake(int,ULONGLONG);\n'
         if uses_timeout_owner else 'static bool sgContinuedWakeAge(ULONGLONG& age){age=0;return true;}\nstatic void sgBindContinuedWake(int,ULONGLONG){}\n')
+    if 'sgUnclassifiedKernelExitSupersedes(' in source:
+        ports += ('static bool sgUnclassifiedKernelExitSupersedes(ULONGLONG,ULONGLONG) noexcept;\n'
+            if uses_timeout_owner else function('sgUnclassifiedKernelExitSupersedes',kernel_cycle_native,noexcept=True)+'\n')
     assert preamble.count(anchor)==1
     preamble=preamble.replace(anchor,ports+anchor)
 preamble = preamble.replace('/* actual-isolation-ready-deferred-binding */', ready_work_ports)
@@ -639,7 +726,8 @@ void reset(bool pause=false){
  g_monitorEntryFailureIntent=g_monitorEntryFailureDeadline=0;g_entryFailureDisplayOn=false;
  g_entryFailureDisplayOnFileTime=g_entryFailureDisplayOffFileTime=g_entryFailureNewOffFileTime=0;successfulExit=0;
  g_sgLastKernel506Reason=-1;suspendConfiguredMode=SgSleepMode::S3;
- g_sgAutomaticSleepBudget.confirmedUserWake();g_sgAutomaticSleepTarget=ymcc::sleeprequest::Mode::None;
+ g_sgAutomaticSleepBudget.~Budget();new (&g_sgAutomaticSleepBudget) ymcc::sleeprepair::Budget{3};
+ g_sgAutomaticSleepTarget=ymcc::sleeprequest::Mode::None;
  g_fanPhysicalWake.~Observation();new (&g_fanPhysicalWake) ymcc::fan_wake::Observation();g_fanPhysicalWake.generation(generation);
  g_sgLastPowerButtonSleepIntentFileTime=0;g_sgLastPowerButtonWakeEventFileTime=0;g_sgPauseWorkCompletedGeneration=2;
  g_sgLatestUserSleepEntryFileTime=0;g_sgLatestSleepEntryFileTime=0;g_sgClosedSleepIntentFileTime=0;g_sgOriginalPowerButtonWakeFileTime=0;g_sgAcceptedS4WakeFileTime=0;
@@ -657,7 +745,7 @@ void sleepIntent(){
  g_sgInSuspend=frozen;g_sgGameActuallySuspended=frozen;g_sgPauseWorkCompletedGeneration=generation;
 }
 void dispatch(){assert(timerDue);at((std::max)(nowTick,timerDue));sgDispatchSameModeRetry();}
-void powerButton(){g_sgLastPowerButtonWakeEventFileTime=nowFile;handle507(1,1);}
+void powerButton(){g_sgOriginalPowerButtonWakeFileTime=nowFile;g_sgLastPowerButtonWakeEventFileTime=nowFile;handle507(1,1);}
 int passed=0;
 void pass(const char* label){++passed;std::cout<<"PASS "<<label<<"\n";}
 void advance(ULONGLONG tick){
@@ -769,6 +857,16 @@ void verifyPowerNotificationEvidence(){
  require(row["mandatoryEvidence"]==true&&row["detailLogsRequired"]==false&&row["snapshotAtomic"]==false&&row["callbackDiskWrites"]==false);
  require(row["powerActionAuthorized"]==false&&row["sleepSuccessProven"]==false&&row["userWakeProven"]==false);
  require(g_powerLifecycle.load()==phase&&generation==gen&&requestCount==requests&&resumeCount==resumes);
+ // This observer-only test does not run the window consumer. Retire its
+ // synthetic receipts so they cannot block the following independent cycles.
+ require(g_sleepPowerDispatch.pendingSuspend());
+ unsigned retired=0;
+ while(const auto pending=g_sleepPowerDispatch.pendingReplay()){
+  const auto claimed=g_sleepPowerDispatch.forwarded(pending.sequence,pending.type);
+  require(claimed&&++retired<=notificationPostCalls+1);
+  g_sleepPowerDispatch.complete(claimed,nowTick);
+ }
+ require(retired>0&&!g_sleepPowerDispatch.pendingSuspend()&&!g_sleepPowerDispatch.hasPending());
  std::cout<<"POWER_NOTIFICATION_EVIDENCE "<<json({{"checks",checks},{"actualCallbackBound",true},{"realWindowPosts",0},{"newPowerActions",0}}).dump()<<"\n";
 }
 
@@ -1256,23 +1354,55 @@ void verifyInterruptedEntry(){
 
 }
 
+void verifyDeviceWakeEvidence(){
+ for(auto phase:{PowerLifecycle::Ready,PowerLifecycle::Resuming}){
+  reset();sleepIntent();at(140000);g_powerLifecycle=phase;
+  assert(g_sgLastPowerButtonSleepIntentFileTime.load()!=0&&!g_sgNonUserWakeObserved);
+  sgNoteExternalDeviceNodeChange();
+  assert(!g_sgNonUserWakeObserved&&!sgSleepRetryActive()&&!timerDue&&!requestCount);
+  handle507(2,5);sgNoteExternalDeviceNodeChange();
+  assert(g_sgNonUserWakeObserved&&sgSleepRetryActive());dispatch();assert(requestCount==1);
+ }
+ pass("device-only Ready or Resuming cannot arm retry; later 507 still can");
+ reset(true);sleepIntent();at(140000);resumeAutomatic();sgNoteExternalDeviceNodeChange();
+ assert(!g_sgNonUserWakeObserved&&!sgSleepRetryActive()&&!timerDue&&!requestCount);
+ handle507(2,5);sgNoteExternalDeviceNodeChange();
+ assert(sgSleepRetryActive()&&!requestCount);dispatch();assert(requestCount==1);
+ pass("automatic resume and device enumeration require a later original 507 to arm retry");
+ reset(true);sleepIntent();at(140000);handle507(2,5);at(141000);powerButton();
+ sgNoteExternalDeviceNodeChange();advance(150000);
+ assert(!sgSleepRetryActive()&&!requestCount&&resumeCount==1);
+ pass("physical button retires the active retry even with device enumeration");
+}
+
 int main(int argc,char** argv){
  std::cout<<std::unitbuf;
+ if(argc==2&&strcmp(argv[1],"--device-wake-evidence-only")==0){verifyDeviceWakeEvidence();return 0;}
  if(argc==2&&strcmp(argv[1],"--interrupted-entry-only")==0){verifyInterruptedEntry();std::cout<<"INTERRUPTED_ENTRY_COMPLETE "<<passed<<"\n";return 0;}
  if(argc==2&&strcmp(argv[1],"--suspend-admission-only")==0){verifySuspendAdmission();verifySharedPowerDispatch();verifySharedPowerReady();return 0;}
  verifyPowerNotificationEvidence();
  if(argc>1&&(strcmp(argv[1],"--s3")==0||strcmp(argv[1],"--caps-unknown")==0)){
   platformAoAc=false;platformCapsKnown=strcmp(argv[1],"--caps-unknown")!=0;
+  if(!platformCapsKnown){
+   reset(true);sleepIntent();assert(g_sgAutomaticSleepBudget.consume());
+   at(13000);resumeInteractive();
+   assert(!frozen&&resumeCount==1&&!requestCount&&!timerDue);
+   assert(g_sgAutomaticSleepBudget.requests()==1&&platformQueries==1);
+   pass("unknown capability preserves recovery but cannot replenish retry budget");
+   return 0;
+  }
   for(bool pause:{false,true})for(bool keep:{false,true})for(ULONGLONG age:{0ULL,119999ULL,120000ULL,600000ULL}){
-   reset(pause);keepInput=keep;sleepIntent();at(10000+age);
+   reset(pause);keepInput=keep;sleepIntent();assert(g_sgAutomaticSleepBudget.consume());at(10000+age);
    resumeAutomatic();assert(!requestCount&&!timerDue);resumeInteractive();
    assert(!requestCount&&!timerDue&&!sgSleepRetryActive()&&!frozen);
    assert(resumeCount==(pause?1:0));
+   assert(g_sgAutomaticSleepBudget.requests()==1);
    for(int i=0;i<100;++i){sgNoteExternalDeviceNodeChange();sgNoteExternalDeviceAcDcChange();
     handle506(1,nowFile);handle507(2,7);resumeAutomatic();resumeInteractive();}
    assert(!requestCount&&!timerDue&&!sgSleepRetryActive()&&!g_sgModernStandbyActive);
+   assert(g_sgAutomaticSleepBudget.requests()==1);
   }
-  pass("S3 user wake wins before S0 classification, every age/game/input combination and event storm");
+  pass("S3 interactive resume restores the game and preserves the retry budget across event storms");
   reset(true);sleepIntent();g_sgSleepTriggerTick=nowTick;sgStartSleepRetry(SgRetryKind::EntryFailure,"s3-entry-failure");
   assert(timerDue);resumeInteractive();assert(!timerDue&&!sgSleepRetryActive()&&!requestCount&&!frozen);
   pass("S3 interactive wake cancels pending failure retry and recovers the owned game");
@@ -1282,9 +1412,10 @@ int main(int argc,char** argv){
    if(timerDue)dispatch();}
   assert(requestCount==3&&!timerDue);
   pass("S3 request rejection storm is bounded across generation and task resets");
-  resumeInteractive();sleepIntent();requestAccepted=true;sgStartSleepRetry(SgRetryKind::EntryFailure,"new-user-sleep");
-  dispatch();assert(requestCount==4);assert(platformQueries==1);
-  pass("confirmed S3 user wake allows a fresh bounded repair; capabilities queried only once");
+  resumeInteractive();sleepIntent();requestAccepted=true;sgStartSleepRetry(SgRetryKind::EntryFailure,"s3-unverified-next-sleep");
+  assert(requestCount==3&&!timerDue&&!sgSleepRetryActive()&&!frozen&&platformQueries==1);
+  assert(g_sgAutomaticSleepBudget.requests()==3);
+  pass("S3 interactive resume cannot reopen an exhausted budget; capabilities queried only once");
   std::cout<<"S3/capability fail-closed native selftest: "<<passed<<" groups PASS (actual production handlers; OS/PID boundaries mocked)\n";
   verifyActualFanRetryBoundary();
   return 0;
@@ -1292,6 +1423,31 @@ int main(int argc,char** argv){
  verifySuspendAdmission();
  verifySharedPowerDispatch();
  verifySharedPowerReady();
+ // Start the independent wake replay with a fresh notification timeline.
+ // The admission tests deliberately leave historical, untimed boundaries.
+ assert(!g_sleepPowerDispatch.hasPending()&&!g_sleepPowerDispatch.pendingSuspend());
+ g_sleepPowerDispatch.~Dispatch();new (&g_sleepPowerDispatch) ymcc::sleeppower::Dispatch();
+ for(int order:{0,1,2,3}){
+  reset(true);sleepIntent();assert(g_sgAutomaticSleepBudget.consume());
+  sgStartSleepRetry(SgRetryKind::EntryFailure,"untimed-button-budget");assert(timerDue);
+  at(nowTick+1);
+  const ULONGLONG stamp=order==0?0:order==1?nowFile+1:order==2?nowFile-1:nowFile;
+  g_sgLastPowerButtonWakeEventFileTime=nowFile;
+  if(order==3)g_sgOriginalPowerButtonWakeFileTime=stamp;
+  handle507Native(1,stamp);
+  assert(!timerDue&&!requestCount&&!sgSleepRetryActive()&&!frozen&&resumeCount==1);
+  if(g_sgAutomaticSleepBudget.requests()!=(order==3?0:1))
+   std::cerr<<"manual veto incorrectly changed shared budget, timestamp case="<<order<<"\n";
+  assert(g_sgAutomaticSleepBudget.requests()==(order==3?0:1));
+ }
+ pass("manual 507 remains a recovery veto; only its admitted original timestamp refills the budget");
+ reset();assert(g_sgAutomaticSleepBudget.consume());at(nowTick+1);powerButton();const auto original=nowFile;
+ assert(!g_sgAutomaticSleepBudget.requests()&&g_sgAutomaticSleepBudget.consume());
+ at(nowTick+1);handle507Native(1,original);
+ if(g_sgAutomaticSleepBudget.requests()!=1)std::cerr<<"duplicate original 507 refilled budget again\n";
+ assert(g_sgAutomaticSleepBudget.requests()==1);
+ powerButton();assert(!g_sgAutomaticSleepBudget.requests()&&!timerDue&&!requestCount);
+ pass("duplicate original 507 cannot refill budget, but a newer physical wake can");
  // Accepted requests used to reset the counter at each confirmed suspend.
  reset(true);sleepIntent();at(140000);
  for(int i=0;i<200;++i){resumeAutomatic();resumeInteractive();handle507(2,5);
@@ -1303,7 +1459,13 @@ int main(int argc,char** argv){
   if(timerDue)dispatch();handle506(3,nowFile);handle507(2,7);sgObserveUnattributedSleepRetryFailure("duplicate-failure");
   assert(requestCount==3&&!timerDue);}
  pass("generation resets, late 506, entry failures and duplicate notifications cannot refill exhausted budget");
- powerButton();at(nowTick+10);sleepIntent();at(nowTick+130000);resumeAutomatic();dispatch();assert(requestCount==4);
+ powerButton();
+ if(g_sgAutomaticSleepBudget.requests()!=0){
+  const auto first=facts.size()>(size_t)6?facts.end()-6:facts.begin();
+  std::cerr<<"fresh-button budget not reset: "<<json(std::vector<std::pair<std::string,json>>(first,facts.end())).dump()<<"\n";
+ }
+ assert(g_sgAutomaticSleepBudget.requests()==0);
+ at(nowTick+10);sleepIntent();at(nowTick+130000);resumeAutomatic();dispatch();assert(requestCount==4);
  pass("confirmed S0 power-button wake permits a new bounded chain");
  reset();sleepIntent();
  for(int i=0;i<3;++i){sgStartSleepRetry(SgRetryKind::EntryFailure,"entry-failure-cycle");dispatch();assert(confirmRetrySuspend());}
@@ -1336,6 +1498,7 @@ int main(int argc,char** argv){
  assert(!timerDue&&!requestCount);pass("awake USB/charger insertion cannot trigger sleep");
  reset();sleepIntent();at(140000);sgNoteExternalDeviceAcDcChange();sgNoteExternalDeviceNodeChange();assert(!timerDue);
  pass("sleep-entry enumeration and charger changes alone are not a wake");
+ verifyDeviceWakeEvidence();
  for(int reason:{5,7,8,25,28,55,16777220,-1}){
   reset();sleepIntent();at(140000);handle507(2,reason);assert(sgSleepRetryActive());dispatch();assert(requestCount==1);
  }
@@ -1380,17 +1543,21 @@ int main(int argc,char** argv){
  reset();handle506(1,epoch+10000*10000ULL);g_sgLastKernel506Reason=1;at(11000);handle507(2,7);
  assert(g_sgTask.retryKind==SgRetryKind::EntryFailure);pass("separate rapid S0 entry-failure feature remains unchanged");
  for(auto target:{ymcc::sleeprequest::Mode::Sleep,ymcc::sleeprequest::Mode::Hibernate}){
-  reset(true);sleepIntent();g_sgAutomaticSleepTarget=target;at(140000);resumeAutomatic();
+  reset(true);sleepIntent();assert(g_sgAutomaticSleepBudget.consume());g_sgAutomaticSleepTarget=target;at(140000);resumeAutomatic();
   assert(!timerDue&&!requestCount&&resumeCount==0&&frozen);handle507(2,5);assert(!timerDue&&!requestCount);
   resumeInteractive();assert(resumeCount==1&&!frozen&&!sgSleepRetryActive()&&g_sgAutomaticSleepTarget==ymcc::sleeprequest::Mode::None);
+  if(g_sgAutomaticSleepBudget.requests()!=1)
+   std::cerr<<"classic fallback interactive resume refilled budget, target="<<static_cast<int>(target)<<"\n";
+  assert(g_sgAutomaticSleepBudget.requests()==1);
+  at(nowTick+1);powerButton();assert(g_sgAutomaticSleepBudget.requests()==0&&resumeCount==1);
  }
- pass("ordinary/hibernate fallback automatic wake stays held; final interactive wake cancels and recovers exact lease");
- reset(true);sleepIntent();g_sgAutomaticSleepTarget=ymcc::sleeprequest::Mode::Hibernate;
+ pass("S3/S4 fallback interactive wake recovers exact lease without refilling budget; a fresh button wake can refill it");
+ reset(true);sleepIntent();assert(g_sgAutomaticSleepBudget.consume());g_sgAutomaticSleepTarget=ymcc::sleeprequest::Mode::Hibernate;
  const auto s4Ingress=g_sleepPowerDispatch.window(PBT_APMSUSPEND,nowTick,nowFile);g_sleepPowerDispatch.complete(s4Ingress);handleS4();
- assert(resumeCount==1&&!frozen&&g_sgAutomaticSleepTarget==ymcc::sleeprequest::Mode::None&&!g_sgModernStandbyActive);
+ assert(resumeCount==1&&!frozen&&g_sgAutomaticSleepTarget==ymcc::sleeprequest::Mode::None&&!g_sgModernStandbyActive&&g_sgAutomaticSleepBudget.requests()==1);
  pass("actual S4 kernel wake finalizes fallback and recovers exact original lease");
- reset(true);sleepIntent();g_sgAutomaticSleepTarget=ymcc::sleeprequest::Mode::Hibernate;resumeCritical();
- assert(resumeCount==1&&!frozen&&g_sgAutomaticSleepTarget==ymcc::sleeprequest::Mode::None&&!g_sgModernStandbyActive);
+ reset(true);sleepIntent();assert(g_sgAutomaticSleepBudget.consume());g_sgAutomaticSleepTarget=ymcc::sleeprequest::Mode::Hibernate;resumeCritical();
+ assert(resumeCount==1&&!frozen&&g_sgAutomaticSleepTarget==ymcc::sleeprequest::Mode::None&&!g_sgModernStandbyActive&&g_sgAutomaticSleepBudget.requests()==1);
  pass("critical-only S4 fallback resume cannot strand the lease");
  reset();handle506(4,nowFile);assert(!g_sgRepairEligible&&!g_sgModernStandbyActive&&!beginCount);
  pass("ordinary non-user506does not manufacture a new user sleep intent");
@@ -1656,18 +1823,28 @@ repo = Path.cwd()
 vs = Path(r'C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat')
 assert vs.is_file(), 'MSVC environment not found'
 exe = out / 'sleep_non_user_wake_native_selftest.exe'
+obj = out / 'sleep_non_user_wake_native_selftest.obj'
 fixtures = [repo / 'tools/fixtures/sleep_non_user_wake' / name for name in
             ['amd_usb4_failure.json', 'intel_usb4_failure.json', 'amd_power_button_wake.json', 'g3e_usb4_delayed_entry.json','win5_mouse_entry_failure.json']]
 cmd = out / 'run-native-selftest.cmd'
 toolchain_js='import {calibrationToolchainPreamble} from "./tools/fixtures/hc_reviewed_calibration/toolchain.mjs";process.stdout.write(calibrationToolchainPreamble(process.argv[1]));'
 toolchain=subprocess.run(['node','--input-type=module','-e',toolchain_js,str(vs)],cwd=repo,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,encoding='utf-8',check=True).stdout
 cmd_text = (toolchain + f'cl /nologo /std:c++20 /utf-8 /EHsc /MT /W3 /D_CRT_SECURE_NO_WARNINGS "{cpp}" /I"{repo / "deps/json"}" /I"{repo / "native"}" '
-               f'/Fo"{out / "sleep_non_user_wake_native_selftest.obj"}" /Fe"{exe}" /sourceDependencies "{out / "dependencies.json"}" /link /VERBOSE:LIB\r\n'
+               f'/Fo"{obj}" /Fe"{exe}" /sourceDependencies "{out / "dependencies.json"}" /link /VERBOSE:LIB\r\n'
                f'if not "%errorlevel%"=="0" exit /b %errorlevel%\r\n"{exe}" --s3\r\nif not "%errorlevel%"=="0" exit /b %errorlevel%\r\n'
                f'"{exe}" --caps-unknown\r\nif not "%errorlevel%"=="0" exit /b %errorlevel%\r\n'
                f'"{exe}" ' + ' '.join(f'"{p}"' for p in fixtures) + '\r\n')
-if args.broadcast_consumer_only:
-    cases = [args.broadcast_consumer_case] if args.broadcast_consumer_case else ["normal","journal","capture","device-log","focus","radial","steam-close","steam-interactive","focus-observation","msi-observation","msi-completion","failure-log","suspend-prepare","argument-allocation","common-normal","common-entry-allocation","common-entry-log","common-keep-journal-allocation","common-input-release","common-input-reset","common-input-rescan","common-handheld","common-resuming","common-notification-allocation","common-msi-observation","common-diagnostic-double","common-retry-automatic","common-duplicate-automatic","common-duplicate-interactive","common-native-queue-normal","common-native-queue-entry-allocation","common-native-queue-keep-allocation","common-native-queue-allocation-fails"]
+if args.classic_capability_only:
+    cmd_text = cmd_text[:cmd_text.index(f'"{exe}" --s3')] + f'"{exe}" --s3\r\nif not "%errorlevel%"=="0" exit /b %errorlevel%\r\n"{exe}" --caps-unknown\r\n'
+elif args.device_wake_evidence_only:
+    cmd_text = cmd_text[:cmd_text.index(f'"{exe}" --s3')] + f'"{exe}" --device-wake-evidence-only\r\n'
+elif args.broadcast_consumer_only:
+    cases = [args.broadcast_consumer_case] if args.broadcast_consumer_case else ["normal","journal","capture","device-log","focus","radial","steam-close","steam-interactive","focus-observation","msi-observation","msi-completion","failure-log","suspend-prepare","argument-allocation","common-normal","common-entry-allocation","common-entry-log","common-keep-journal-allocation","common-input-release","common-input-reset","common-input-rescan","common-handheld","common-resuming","common-notification-allocation","common-msi-observation","common-diagnostic-double","common-retry-automatic","common-duplicate-automatic","common-duplicate-interactive","common-native-queue-normal","common-native-queue-entry-allocation","common-native-queue-keep-allocation","common-native-queue-allocation-fails", "ordered-delayed-automatic-after-critical", "ordered-delayed-interactive-after-critical", "ordered-delayed-wake-new-suspend"]
+    if not args.broadcast_consumer_case:
+        cases.append('ordered-distinct-wakes-with-window-backlog')
+        cases.append('classic-fallback-stale-interactive')
+    if args.broadcast_consumer_family:
+        cases = broadcast_families[args.broadcast_consumer_family]
     cmd_text = cmd_text[:cmd_text.index(f'"{exe}" --s3')] + ''.join(f'"{exe}" {case}\r\nif not "%errorlevel%"=="0" exit /b %errorlevel%\r\n' for case in cases)
 elif args.resume_classification_public_facts_only:
     cmd_text = cmd_text[:cmd_text.index(f'"{exe}" --s3')] + f'"{exe}" --classification-public-facts-only\r\n'
@@ -1687,4 +1864,11 @@ cmd.write_text(cmd_text, encoding='ascii')
 result = subprocess.run(['cmd.exe', '/d', '/c', str(cmd)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
 (out / 'native-selftest.log').write_bytes(result.stdout)
 print(result.stdout.decode('utf-8', errors='replace'))
+if args.classic_capability_only and result.returncode == 0:
+    removed = []
+    for binary in (exe, obj):
+        size = binary.stat().st_size
+        binary.unlink()
+        removed.append({'name': binary.name, 'bytes': size})
+    print(json.dumps({'removedBuildFiles': removed}))
 raise SystemExit(result.returncode)

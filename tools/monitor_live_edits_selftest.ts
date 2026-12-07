@@ -38,6 +38,18 @@ async function finalizationBoundary(mode:'success'|'failed-first'|'dispose') {
 }
 for(const mode of ['success','failed-first','dispose'] as const){const result=await finalizationBoundary(mode);boundaryCases.push(result);if(result.ok)cases++;}
 {
+ const saved={source:'receipt'}, snapshot={source:'draft'}, calls:string[]=[];
+ const q=createMonitorLiveEdits<typeof saved,number>({snapshot:()=>snapshot,
+  async save(_,changes){assert.deepEqual([...changes],[['radius',11],['gap',5],['noop',0]]);return {saved,changed:new Set(['radius','gap'])};},
+  apply:async p=>{assert.strictEqual(p,saved);calls.push('apply');}, steam:async()=>{},
+  rtss:async p=>{assert.strictEqual(p,saved);calls.push('rtss');}, busy:()=>{},failure:e=>{throw e},timer:()=>0,clearTimer:()=>{},
+ });
+ const change=(key:string,value:number,afterOutput=false)=>q.request({preferences:true,change:{key,value},
+  confirmation:{key,afterOutput,accepted:()=>calls.push(key+value)},output:true,rtss:true});
+ change('radius',8);change('gap',5,true);change('radius',11);change('noop',0);
+ await q.flush();assert.deepEqual(calls,['radius11','apply','gap5','rtss']);cases++;
+}
+{
  let release:()=>void=()=>{};const wait=new Promise<void>(r=>release=r);let prefs='first',firstFinished=false;
  const q=createMonitorLiveEdits({snapshot:()=>prefs,save:async value=>{if(value==='future')await wait},apply:async()=>{},steam:async()=>{},rtss:async()=>{},busy:()=>{},failure:e=>{throw e},timer:()=>0,clearTimer:()=>{}});
  q.request({preferences:true,output:true,immediate:true});await q.flush().then(()=>firstFinished=true);prefs='future';q.request({preferences:true,output:true,immediate:true});for(let n=0;n<20;n++)await Promise.resolve();

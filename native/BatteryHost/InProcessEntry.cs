@@ -316,6 +316,8 @@ internal sealed class InProcessRuntime
         }
         if(!current.Ready)return;
         bool resume=suspended&&pauseCompleted;
+        if(!resume&&previous is not null&&previous.NotificationSequence!=current.ObservedNotificationSequence)
+            domains?.InvalidateDisplayFence();
         powerAdmission=new(current.Generation,current.PublicationRevision,current.SuspendSerial,current.ObservedNotificationSequence);
         suspended=false;
         // Cleanup may have blocked. Never resume from its earlier snapshot.

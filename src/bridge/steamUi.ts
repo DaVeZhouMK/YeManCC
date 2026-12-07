@@ -4,6 +4,7 @@ export type SteamUiMode = 'desktop' | 'bigpicture' | 'unknown' | 'stopped';
 export interface SteamUiState { known: boolean; running: boolean; mode: SteamUiMode; pid: number; birth: string; reason: string; observedAccount?: number; modeEpoch?: string; }
 interface Dependencies { invoke<T>(cmd: string, args: object, options: { timeoutMs: number; signal?: AbortSignal }): Promise<T>; running(): Promise<boolean>; }
 type SteamUiReadOptions = ({ automatic?: true; shareNotification?: true } | { publishedOnly: true }) & { signal?: AbortSignal };
+type SteamModeIntent = { userInitiated: true; onSubmitted?: () => void };
 export function validSteamUiState(value: any): value is SteamUiState {
   return !!value && typeof value.known === 'boolean' && typeof value.running === 'boolean'
     && ['desktop','bigpicture','unknown','stopped'].includes(value.mode)
@@ -16,12 +17,13 @@ export function validSteamUiState(value: any): value is SteamUiState {
 }
 export function createSteamUi(deps: Dependencies) {
   return {
-    async showBigPicture(state: SteamUiState, intent: { userInitiated: true }): Promise<void> {
+    async showBigPicture(state: SteamUiState, intent: SteamModeIntent): Promise<void> {
       if (intent?.userInitiated !== true) throw new Error('显示 Steam 大屏只允许本次手动点击');
       if (!validSteamUiState(state) || !state.known || !state.running || state.mode !== 'bigpicture')
         throw new Error('当前 Steam 大屏状态未确认，请重新检测');
-      const result = await deps.invoke<{ok:boolean;reason?:string}>('steam.ui.showBigPicture', {pid:state.pid,birth:state.birth,userInitiated:true}, {timeoutMs:10000});
+      const result = await deps.invoke<{ok:boolean;reason?:string;requestedMode?:SteamUiMode}>('steam.ui.showBigPicture', {pid:state.pid,birth:state.birth,userInitiated:true}, {timeoutMs:10000});
       if (result?.ok !== true) throw new Error(result?.reason === 'steam-session-changed' ? 'Steam 会话已改变，请重新检测后重试' : result?.reason === 'steam-bigpicture-required' ? 'Steam 已不在大屏模式，请按当前状态重试' : 'Steam 大屏显示请求未成功：' + (result?.reason ?? '返回无效'));
+      if (result.requestedMode === 'bigpicture') intent.onSubmitted?.();
     },
     async shutdown(state:SteamUiState,intent:{userInitiated:true}):Promise<void>{
       if(intent?.userInitiated!==true)throw Error('Steam 退出只允许本次手动确认');
@@ -64,14 +66,15 @@ export function createSteamUi(deps: Dependencies) {
         return { known: true, running, mode: running ? 'unknown' : 'stopped', pid: 0, birth: '0', reason: 'native-ui-mode-unavailable' };
       }
     },
-    async switchMode(state: SteamUiState, mode: 'desktop' | 'bigpicture', intent: { userInitiated: true }): Promise<void> {
+    async switchMode(state: SteamUiState, mode: 'desktop' | 'bigpicture', intent: SteamModeIntent): Promise<void> {
       if (intent?.userInitiated !== true) throw new Error('Steam 模式只允许本次手动点击切换，不自动恢复或纠正模式');
       if (!validSteamUiState(state) || !state.known || !state.running || !state.pid || state.birth === '0' || !['desktop','bigpicture'].includes(state.mode))
         throw new Error('Steam 界面模式未确认，请重新检测；旧版原生程序需要更新');
       if (mode !== 'desktop' && mode !== 'bigpicture') throw new Error('无效的 Steam 界面模式');
       if (state.mode === mode) return;
-      const result = await deps.invoke<{ ok: boolean; reason?: string }>('steam.uiMode.set', { mode, pid: state.pid, birth: state.birth, userInitiated: true }, { timeoutMs: 10000 });
+      const result = await deps.invoke<{ ok: boolean; reason?: string; requestedMode?: SteamUiMode }>('steam.uiMode.set', { mode, pid: state.pid, birth: state.birth, userInitiated: true }, { timeoutMs: 10000 });
       if (!result || result.ok !== true) throw new Error(result?.reason === 'steam-session-changed' ? 'Steam 会话已改变，请重新检测后重试' : 'Steam 模式切换请求未成功：' + (result?.reason ?? '返回无效'));
+      if (result.requestedMode === mode) intent.onSubmitted?.();
     },
   };
 }

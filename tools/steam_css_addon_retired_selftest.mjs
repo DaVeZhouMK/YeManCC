@@ -1,10 +1,19 @@
-import assert from 'node:assert/strict';import fs from 'node:fs';import vm from 'node:vm';import {transformSync} from 'esbuild';
-const source=fs.readFileSync('src/bridge/yeman.ts','utf8'),a=source.indexOf('function steamAddonDirectory()'),b=source.indexOf('export async function steamMasterOn()',a),mod={exports:{}};let writes=0;
-assert(a>=0&&b>a,'review actual addon consumer extraction boundaries');
-const files=[{name:'custom-css.txt',isFile:true},{name:'custom-user.txt',isFile:true}];
-vm.runInNewContext(transformSync(source.slice(a,b),{loader:'ts',format:'cjs'}).code,{module:mod,exports:mod.exports,Error,Math,PC_DIR:'C:\\Owned Test\\PowerControl',join:(...parts)=>parts.join('\\'),fs:{readDir:async()=>files,readTextFile:async p=>p.includes('custom-css')?'D:\\CSS\\CssLoader-Standalone-Headless.exe':'C:\\Other\\custom.exe',mkdir:async()=>writes++,writeTextFileAtomic:async()=>writes++,exists:async()=>false,rename:async()=>writes++,remove:async()=>writes++},shell:{run:async()=>writes++}});
-const api=mod.exports;assert.equal(api.STEAM_ADDONS.length,2);assert(!api.STEAM_ADDONS.some(a=>/CSS|steamcss/i.test(a.name+a.key)));assert.equal((await api.steamCustomAddons()).length,1);
-for(const exe of ['C:\\CSS\\CssLoader-Standalone-Headless.exe','D:/Portable/CSSLOADER-STANDALONE-HEADLESS.EXE']){await assert.rejects(api.steamCustomAddonAdd(exe),/统一管理/);await assert.rejects(api.steamCustomAddonSet({id:'css',exe},true),/统一管理/);}
-assert.equal(writes,0);const native=fs.readFileSync('native/main.cpp','utf8');assert(native.includes('cssGuard.linkFile = POWER_CONTROL_DIR + L"\\\\steam-appearance\\\\backend.path";'));assert(!native.includes('L"\\\\YeManSteam\\\\CssLoader-Standalone-Headless.txt"'));
-const appearance=fs.readFileSync('PowerControl/steam-appearance.ps1','utf8');assert(appearance.includes("$script:LinkFile=Join-Path $PSScriptRoot 'steam-appearance\\backend.path'"));assert(!appearance.includes('YeManSteam\\CssLoader-Standalone-Headless.txt'));
-console.log(JSON.stringify({ok:true,passed:10,realProcessActions:0,scope:'actual addon definitions/custom-addon consumers plus native/PowerShell dedicated-path source contracts; runtime backend configuration presence is not tested'}));
+import assert from 'node:assert/strict';import fs from 'node:fs';
+const source=fs.readFileSync('src/bridge/yeman.ts','utf8');
+const definitions=source.slice(source.indexOf('export const STEAM_ADDONS ='),source.indexOf('export type SteamAddonKey'));
+const native=fs.readFileSync('native/main.cpp','utf8');
+const appearance=fs.readFileSync('PowerControl/steam-appearance.ps1','utf8');
+const store=fs.readFileSync('native/steam_linked_config.h','utf8');
+const cases=[
+ [/key: 'steamscale'/.test(definitions),'fixed scale'], [/key: 'steamcheat'/.test(definitions),'fixed cheat'],
+ [!(/CSS|steamcss/i.test(definitions)),'CSS is not a fixed linked program'],
+ [store.includes('L"CssLoader-Standalone-Headless.exe"'),'native CSS identity'],
+ [store.includes('!cssBackend(exe)'),'native validation excludes CSS'],
+ [store.includes('!validExe(record.exe)')&&store.includes('record.state = Presence::Present'),'read validates before publishing row'],
+ [native.includes('cssGuard.linkFile = POWER_CONTROL_DIR + L"\\\\steam-appearance\\\\backend.path";'),'native dedicated state'],
+ [!native.includes('L"\\\\YeManSteam\\\\CssLoader-Standalone-Headless.txt"'),'no native legacy CSS launch path'],
+ [appearance.includes("$script:LinkFile=Join-Path $PSScriptRoot 'steam-appearance\\backend.path'"),'script dedicated state'],
+ [!appearance.includes('YeManSteam\\CssLoader-Standalone-Headless.txt'),'no script legacy CSS launch path'],
+];
+for(const [pass,label] of cases)assert(pass,label);
+console.log(JSON.stringify({ok:true,passed:cases.length,realProcessActions:0,scope:'native store, fixed definitions and appearance path source contracts; actual file behavior is covered by steam_linked_config_selftest.cpp'}));

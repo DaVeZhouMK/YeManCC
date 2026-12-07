@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -310,7 +311,7 @@ internal static class MsiNativePortCycle
                     uint node=0;var result=Locate(ref node,id,0);return new CycleNodeLocation(result,node);
                 },node=>{
                     var result=DevNodeStatus(out var status,out var problem,node,0);return new CycleNodeStatus(result,status,problem);
-                },PrepareDeviceCycle,cycleFacts);
+                },PrepareGpdXusbCycle,cycleFacts);
             return cycleResult==3?GameXusbCyclePreMutationRejected:cycleResult;
         }
         using var lifetime=ParentProcessLifetime.TryOpen(parent);
@@ -341,7 +342,7 @@ internal static class MsiNativePortCycle
                         uint node=0;var result=Locate(ref node,id,0);return new CycleNodeLocation(result,node);
                     },node=>{
                         var result=DevNodeStatus(out var status,out var problem,node,0);return new CycleNodeStatus(result,status,problem);
-                    },PrepareDeviceCycle,facts,rootFacts);
+                    },PrepareGpdXusbCycle,facts,rootFacts);
             }
             var refreshFacts=GameRefreshFacts.TryCreate(xusb);
             // Only the product with current failure evidence gains a new
@@ -406,7 +407,7 @@ internal static class MsiNativePortCycle
             if(gameAuthority is not null && !gameAuthority()){gameFacts?.WriteFailure("after-prepare");return 8;}
             if(!alive())return 3;
             if(refreshFacts?.RootPortCycle==true)refreshFacts.Stage="root-cycle";
-            cycle(); // existing CyclePort; no retry, target, mode write or service
+            cycle(); // one refresh; no retry, target, mode write or service
             return 0;
         }
         catch(HidAuthorityChangedException){gameFacts?.WriteFailure("after-prepare");return 8;}
@@ -414,9 +415,8 @@ internal static class MsiNativePortCycle
     }
     private readonly record struct CycleNodeLocation(uint Result,uint Node);
     private readonly record struct CycleNodeStatus(uint Result,uint Status,uint Problem);
-    // Isolated investigation: HC's default USB mechanism uses the SDK's USB hub
-    // port IOCTL, not CM Disable/Enable. Void completion is not re-enumeration,
-    // input-delivery or single-controller proof. No node-enable debt is created.
+    // Use the USB hub port IOCTL, not CM Disable/Enable. Acceptance is not
+    // re-enumeration or input-delivery proof. No node-enable debt is created.
     private static int ExecuteGameXusbCycle(string root,string target,string location,Func<bool> alive,Func<bool> knownBoard,
         Func<string,string[]> locations,Func<bool> authority,Func<string,CycleNodeLocation> locate,
         Func<uint,CycleNodeStatus> status,Func<string,Action?> prepare,GameAuthorityFacts? facts=null,GameRefreshFacts? refreshFacts=null)
@@ -440,9 +440,46 @@ internal static class MsiNativePortCycle
             var observed=status(initial.Node);
             if(observed.Result!=0 || (observed.Status&DnStarted)==0 || (observed.Status&DnHasProblem)!=0 || observed.Problem!=0)return null;
             selectedNode=initial.Node;
-            return prepare(id); // Production passes the unchanged PrepareDeviceCycle(root).
+            return prepare(id);
         },CurrentAuthority,facts,refreshFacts);
     }
+    private static Action? PrepareGpdXusbCycle(string root)
+    {
+        // The exact admitted XUSB root is the physical USB device, not a child
+        // interface. Do not walk up to a port shared with other devices.
+        var device=PnPDevice.GetDeviceByInstanceId(root,DeviceLocationFlags.Normal)?.ToUsbPnPDevice();
+        if(device is null || device.Port==0)return null;
+        var hubId=device.GetProperty<string>(DevicePropertyKey.Device_Parent);
+        if(string.IsNullOrEmpty(hubId))return null;
+        var hub=PnPDevice.GetDeviceByInstanceId(hubId,DeviceLocationFlags.Normal);
+        if(hub?.GetProperty<string>(DevicePropertyKey.Device_Service)?.StartsWith("USBHUB",StringComparison.OrdinalIgnoreCase)!=true)return null;
+        var hubInterface=new Guid("F18A0E88-C30C-11D0-8815-00A0C906BED8");
+        if(InterfaceSize(out var characters,ref hubInterface,hubId,0)!=0 || characters is < 3 or > 65536)return null;
+        var buffer=new char[characters];
+        if(Interfaces(ref hubInterface,hubId,buffer,characters,0)!=0)return null;
+        var end=Array.IndexOf(buffer,'\0');
+        if(end<=0 || end+1>=buffer.Length || buffer[end+1]!='\0')return null;
+        var path=new string(buffer,0,end);
+        var port=device.Port;
+        return ()=>{
+            using var handle=OpenDevice(path,0xC0000000,3,IntPtr.Zero,3,0x80,IntPtr.Zero);
+            if(handle.IsInvalid)throw new Win32Exception(Marshal.GetLastPInvokeError());
+            // Same buffered IOCTL as the pinned SDK. Its void wrapper can
+            // swallow a false return, and passes NULL for synchronous bytesReturned.
+            const uint ioctlUsbHubCyclePort=0x00220444;
+            var request=new UsbCyclePortParams{ConnectionIndex=port};
+            var bytes=(uint)Marshal.SizeOf<UsbCyclePortParams>();
+            var success=CycleUsbHubPort(handle,ioctlUsbHubCyclePort,ref request,bytes,ref request,bytes,out _,IntPtr.Zero);
+            RequireGpdCycleAccepted(success,request.StatusReturned,success?0:Marshal.GetLastPInvokeError());
+        };
+    }
+    private static void RequireGpdCycleAccepted(bool success,uint status,int error)
+    {
+        if(!success || status!=0)
+            throw new Win32Exception(error,$"USB hub cycle failed (Win32 {error}, USB status 0x{status:X8}).");
+    }
+    [StructLayout(LayoutKind.Sequential)]
+    private struct UsbCyclePortParams { public uint ConnectionIndex; public uint StatusReturned; }
     // Keep SDK activation in a separate method. Tests never call this factory.
     private static Action? PrepareDeviceCycle(string root)
     {
@@ -597,7 +634,7 @@ internal static class MsiNativePortCycle
             }
             if(facts is not null)facts.HidCapabilityState="interface-binding-unverified";
             if(!HidInterfaceMatches(path,instance))continue;
-            using var handle=OpenHid(path,0,3,IntPtr.Zero,3,0x80,IntPtr.Zero);
+            using var handle=OpenDevice(path,0,3,IntPtr.Zero,3,0x80,IntPtr.Zero);
             if(handle.IsInvalid){
                 if(facts is not null){
                     facts.LastHidOpenWin32Error=unchecked((uint)Marshal.GetLastWin32Error());
@@ -917,6 +954,17 @@ internal static class MsiNativePortCycle
             Check(result==(fault=="match"?0:3) && cycleCalls==(fault=="match"?1:0) && factoryCalls==(reachesFactory?1:0) &&
                 birthReads==(reachesFactory || fault=="birth-mismatch"?1:0));
         }
+        // Inject only the IOCTL result. A rejected refresh must reach the
+        // existing helper exit contract, even when USB status stays zero.
+        foreach(var (ok,status,error,expected) in new (bool,uint,int,int)[]{
+            (true,0,0,0),(false,0,5,6),(false,0,87,6),(false,0,0,6),
+            (false,0,31,6),(false,0,433,6),(true,0xC0000001,0,6)}){
+            var calls=0;
+            var result=ExecuteGameXusbCycle(cycleRoot,cycleRoot,position,()=>true,()=>true,_=>[position],()=>true,
+                _=>new(0,71),_=>new(0,DnStarted,0),_=>()=>{calls++;RequireGpdCycleAccepted(ok,status,error);});
+            Check(result==expected && calls==1);
+        }
+        Check(Marshal.SizeOf<UsbCyclePortParams>()==8 && Marshal.OffsetOf<UsbCyclePortParams>(nameof(UsbCyclePortParams.StatusReturned)).ToInt32()==4);
         // ROG native root cycling is a separate exact-target contract. All
         // checks below are parser/fake execution only; no CM or SDK IO.
         var rogRoot=@"USB\VID_0B05&PID_1B4C\ROG-SELFTEST";
@@ -985,7 +1033,11 @@ internal static class MsiNativePortCycle
     [DllImport("cfgmgr32.dll",EntryPoint="CM_Get_Device_Interface_List_SizeW",CharSet=CharSet.Unicode)] private static extern uint InterfaceSize(out uint characters,ref Guid type,string instance,uint flags);
     [DllImport("cfgmgr32.dll",EntryPoint="CM_Get_Device_Interface_ListW",CharSet=CharSet.Unicode)] private static extern uint Interfaces(ref Guid type,string instance,[Out] char[] buffer,uint characters,uint flags);
     [DllImport("cfgmgr32.dll",EntryPoint="CM_Get_Device_Interface_PropertyW",CharSet=CharSet.Unicode)] private static extern uint InterfaceProperty(string path,ref PropertyKey key,out uint type,[Out] byte[] buffer,ref uint bytes,uint flags);
-    [DllImport("kernel32.dll",EntryPoint="CreateFileW",CharSet=CharSet.Unicode,SetLastError=true)] private static extern SafeFileHandle OpenHid(string path,uint access,uint share,IntPtr security,uint creation,uint flags,IntPtr template);
+    [DllImport("kernel32.dll",EntryPoint="CreateFileW",CharSet=CharSet.Unicode,SetLastError=true)] private static extern SafeFileHandle OpenDevice(string path,uint access,uint share,IntPtr security,uint creation,uint flags,IntPtr template);
+    [DllImport("kernel32.dll",EntryPoint="DeviceIoControl",SetLastError=true)]
+    [return:MarshalAs(UnmanagedType.Bool)]
+    private static extern bool CycleUsbHubPort(SafeFileHandle handle,uint code,ref UsbCyclePortParams input,uint inputBytes,
+        ref UsbCyclePortParams output,uint outputBytes,out uint returned,IntPtr overlapped);
     [DllImport("hid.dll",EntryPoint="HidD_GetAttributes")] [return:MarshalAs(UnmanagedType.U1)] private static extern bool HidAttributesRead(SafeFileHandle handle,ref HidAttributes attributes);
     [DllImport("hid.dll",EntryPoint="HidD_GetPreparsedData")] [return:MarshalAs(UnmanagedType.U1)] private static extern bool HidPreparsedRead(SafeFileHandle handle,out IntPtr preparsed);
     [DllImport("hid.dll",EntryPoint="HidP_GetCaps")] private static extern int HidCapabilitiesRead(IntPtr preparsed,out HidCaps caps);

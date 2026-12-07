@@ -937,5 +937,157 @@
       "minorMin": 0
     },
     "min": 75
+  },
+  {
+    "route": "gpd-tool-charge-ec",
+    "family": "GPD WIN 5",
+    "kind": "firmware-percent",
+    "identity": {
+      "manufacturers": [
+        "GPD"
+      ],
+      "field": "boardProduct",
+      "values": [
+        "G1618-05"
+      ],
+      "deviceClass": "GPDWin5"
+    },
+    "firmwareGate": {
+      "kind": "provider-probe-required"
+    },
+    "min": 70,
+    "choices": [
+      70,
+      80,
+      90,
+      100
+    ]
+  },
+  {
+    "route": "gpd-tool-charge-ec",
+    "family": "GPD WIN Max 3",
+    "kind": "firmware-percent",
+    "identity": {
+      "manufacturers": [
+        "GPD"
+      ],
+      "field": "boardProduct",
+      "values": [
+        "G1638-01"
+      ],
+      "deviceClass": "GPDWinMax3"
+    },
+    "firmwareGate": {
+      "kind": "provider-probe-required"
+    },
+    "min": 70,
+    "choices": [
+      70,
+      80,
+      90,
+      100
+    ]
+  },
+  {
+    "route": "gpd-tool-charge-ec",
+    "family": "GPD WIN Mini Ultra",
+    "kind": "firmware-percent",
+    "identity": {
+      "manufacturers": [
+        "GPD"
+      ],
+      "field": "boardProduct",
+      "values": [
+        "G1688-09"
+      ],
+      "deviceClass": "GPDWinMiniUltra"
+    },
+    "firmwareGate": {
+      "kind": "provider-probe-required"
+    },
+    "min": 70,
+    "choices": [
+      70,
+      80,
+      90,
+      100
+    ]
+  },
+  {
+    "route": "gpd-tool-charge-ec",
+    "family": "GPD Pocket 4",
+    "kind": "firmware-percent",
+    "identity": {
+      "manufacturers": [
+        "GPD"
+      ],
+      "field": "boardProduct",
+      "values": [
+        "G1628-04",
+        "G1628-04-L"
+      ],
+      "deviceClass": "GPDPocket4"
+    },
+    "firmwareGate": {
+      "kind": "provider-probe-required"
+    },
+    "min": 70,
+    "choices": [
+      70,
+      80,
+      90,
+      100
+    ]
+  },
+  {
+    "route": "gpd-tool-charge-ec",
+    "family": "GPD WIN Mini 2025",
+    "kind": "firmware-percent",
+    "identity": {
+      "manufacturers": [
+        "GPD"
+      ],
+      "field": "boardProduct",
+      "values": [
+        "G1617-02-L"
+      ],
+      "deviceClass": "GPDWinMini_HX370"
+    },
+    "firmwareGate": {
+      "kind": "provider-probe-required"
+    },
+    "min": 70,
+    "choices": [
+      70,
+      80,
+      90,
+      100
+    ]
+  },
+  {
+    "route": "gpd-tool-charge-ec",
+    "family": "GPD Duo",
+    "kind": "firmware-percent",
+    "identity": {
+      "manufacturers": [
+        "GPD"
+      ],
+      "field": "boardProduct",
+      "values": [
+        "G1622-01",
+        "G1622-01-L"
+      ],
+      "deviceClass": "GPDDuo"
+    },
+    "firmwareGate": {
+      "kind": "provider-probe-required"
+    },
+    "min": 70,
+    "choices": [
+      70,
+      80,
+      90,
+      100
+    ]
   }
 ]

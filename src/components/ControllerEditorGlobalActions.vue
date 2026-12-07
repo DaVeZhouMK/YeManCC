@@ -1,22 +1,22 @@
 <script setup lang="ts">
-withDefaults(defineProps<{ mode?: 'all' | 'draft' | 'commit'; dirty: boolean; pending?: boolean; busy: boolean; recording: boolean }>(), { mode: 'all', pending: false });
+withDefaults(defineProps<{ mode?: 'all' | 'draft' | 'commit'; dirty: boolean; pending?: boolean; busy: boolean; recording: boolean; ownFeedback?:boolean }>(), { mode: 'all', pending: false });
 const emit = defineEmits<{
-  (event: 'restore'): void;
-  (event: 'discard'): void;
-  (event: 'apply'): void;
-  (event: 'close'): void;
+  (event: 'restore', activation: MouseEvent): void;
+  (event: 'discard', activation: MouseEvent): void;
+  (event: 'apply', activation: MouseEvent): void;
+  (event: 'close', activation: MouseEvent): void;
 }>();
 </script>
 
 <template>
   <div class="editor-global-actions" role="group" :aria-label="mode === 'all' ? '全局操作' : mode === 'draft' ? '全局操作：草稿管理' : '全局操作：应用与关闭'">
     <template v-if="mode !== 'commit'">
-      <button class="global-action reset-all-action" data-editor-action="restore" type="button" :disabled="busy || recording" @click="emit('restore')">恢复默认</button>
-      <button class="global-action discard-all-action" data-editor-action="discard" type="button" :disabled="busy || recording || (!dirty && !pending)" @click="emit('discard')">取消修改</button>
+      <button class="global-action reset-all-action" data-editor-action="restore" :data-key-feedback-own-cue="ownFeedback ? '' : undefined" type="button" :disabled="busy || recording" @click="emit('restore', $event)">恢复默认</button>
+      <button class="global-action discard-all-action" data-editor-action="discard" :data-key-feedback-own-cue="ownFeedback ? '' : undefined" type="button" :disabled="busy || recording || (!dirty && !pending)" @click="emit('discard', $event)">取消修改</button>
     </template>
     <template v-if="mode !== 'draft'">
-      <button class="global-action apply-action" :class="{ 'has-changes': dirty || pending }" data-editor-action="apply" type="button" :disabled="busy || recording || !dirty || pending" @click="emit('apply')">{{ busy ? '保存中…' : '应用保存' }}</button>
-      <button class="global-action close-editor-action cancel" data-editor-action="close" type="button" aria-label="关闭页面" :disabled="busy" @click="emit('close')"><span class="controller-key quick-key-b" aria-hidden="true" data-controller-key="B">B</span>关闭页面</button>
+      <button class="global-action apply-action" :class="{ 'has-changes': dirty || pending }" data-editor-action="apply" :data-key-feedback-own-cue="ownFeedback ? '' : undefined" type="button" :disabled="busy || recording || !dirty || pending" @click="emit('apply', $event)">{{ busy ? '保存中…' : '应用保存' }}</button>
+      <button class="global-action close-editor-action cancel" data-editor-action="close" :data-key-feedback-own-cue="ownFeedback ? '' : undefined" type="button" aria-label="关闭页面" :disabled="busy" @click="emit('close', $event)"><span class="controller-key quick-key-b" aria-hidden="true" data-controller-key="B">B</span>关闭页面</button>
     </template>
   </div>
 </template>

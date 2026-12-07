@@ -9,8 +9,9 @@ for(bool touch:{false,true}){
  auto move=g.move(1,125,130,0,0,500,300);check("drag retains offset",move.started&&move.moved&&std::abs(g.position.x-.224)<.0001&&std::abs(g.position.y-112./300)<.0001);
  check("another contact cannot end a drag",!g.end(2,125,130,200,false).ended&&g.dragging());
  check("outside clamps to viewport",g.move(1,9999,-9999,-1000,-500,500,300).moved&&g.position.x==1&&g.position.y==0);
- const auto end=g.end(1,9999,-9999,300,false);check("commit on release",end.ended&&!g.contact()&&g.position.revision==300);
- check("old settings cannot override latest drag",!g.adopt(Position{}));
+ const auto end=g.end(1,9999,-9999,300,false);check("release proposes the preview from the original revision",end.ended&&end.commit&&!g.contact()&&g.position.revision==0&&!g.source().placed);
+ check("preview cannot become the source of another drag",!g.begin(2,touch,1,1,0,0,400));
+ check("next authoritative frame can discard an uncommitted preview",g.adopt(Position{})&&!g.position.placed);
  g.begin(1,touch,20,20,12,12,1000);g.end(1,20,20,1050,false);g.begin(1,touch,21,21,12,12,1200);auto twice=g.end(1,21,21,1250,false);
  check("double click/tap switches template without locking",twice.switchTemplate&&!g.position.locked);
  for(const auto duration:{350ULL,649ULL,650ULL,800ULL,5000ULL}){
@@ -22,7 +23,13 @@ for(bool touch:{false,true}){
  check("explicitly locked input cannot begin",!g.begin(1,touch,20,20,12,12,3000));
  p.locked=false;++p.revision;check("settings explicitly unlocks",g.adopt(p)&&g.begin(1,touch,20,20,12,12,4000));
  g.end(1,20,20,4800,false);check("delayed physical release cannot lock",!g.position.locked);g.cancel();
- g.begin(1,touch,20,20,12,12,5000);g.move(1,99,99,0,0,500,300);const auto longDrag=g.end(1,99,99,6100,false);check("long drag commits without locking",longDrag.ended&&!g.position.locked);
+ g.begin(1,touch,20,20,12,12,5000);g.move(1,99,99,0,0,500,300);const auto longDrag=g.end(1,99,99,6100,false);check("long drag commits without locking",longDrag.commit&&!g.position.locked);
+ auto saved=g.position;++saved.revision;
+ check("accepted placement converges to the saved position",g.adopt(saved)&&samePlacement(saved,g.position)&&g.position.revision==saved.revision);
+ g.begin(1,touch,20,20,12,12,6200);g.move(1,99,99,0,0,500,300);
+ check("interrupted drag neither advances revision nor holds preview",!g.end(1,99,99,6300,true).commit&&samePlacement(g.position,saved)&&g.position.revision==saved.revision);
+ g.begin(1,touch,20,20,12,12,6400);g.move(1,0,0,0,0,500,300);g.cancel();
+ check("capture withdrawal restores the originating position",samePlacement(g.position,saved)&&!g.unsettled());
  g.cancel();g.begin(1,touch,20,20,12,12,7000);g.end(1,20,20,7800,false);g.begin(1,touch,20,20,12,12,7900);check("hold release cannot arm a double tap",!g.end(1,20,20,7950,false).switchTemplate);
  g.cancel();g.begin(1,touch,20,20,12,12,7000);g.end(1,20,20,7050,true);g.begin(1,touch,20,20,12,12,7200);check("cancel cannot arm double tap",!g.end(1,20,20,7250,false).switchTemplate);
  g.cancel();g.begin(1,touch,20,20,12,12,8000);g.move(1,100,100,0,0,0,0);check("full viewport remains finite",g.position.x==0&&g.position.y==0);g.cancel();

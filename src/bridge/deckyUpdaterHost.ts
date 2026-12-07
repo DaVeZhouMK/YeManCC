@@ -44,7 +44,9 @@ export function startDeckyUpdaterHost(allowed:()=>boolean){
           // A newer Native fact can retire this confirmation before its event arrives.
           acceptPower(power);assertPower();
           if(game||getPolicyGame())throw Error('游戏运行中，请退出游戏后安装。');
-          if(!sameNativeScope(power))throw changedBeforeInstall();
+          const shared=getSharedPowerLifecycle();
+          if(!sameNativeScope(power)||power.known!==true||shared?.known!==true||
+            power.publicationRevision===undefined||power.publicationRevision!==shared.publicationRevision)throw changedBeforeInstall();
           if(!allowed()||!isPolicyGameInitialized())throw Error('YMCC 状态已改变，请重新确认安装。');
           // The service rechecks this captured scope after its final await.
           return assertPower;
@@ -59,7 +61,7 @@ export function startDeckyUpdaterHost(allowed:()=>boolean){
     observe:changed=>{
       const stops:Array<()=>void>=[];
       let observing=false;
-      let attempt:{scope:ReturnType<typeof getSharedPowerLifecycle>}|null=null;
+      let attempt:{scope:ReturnType<typeof getSharedPowerLifecycle>;firstPending:boolean;retry?:()=>void;retryStarted?:boolean;rechecked?:boolean}|null=null;
       let cancelConfirmation:(()=>void)|undefined;
       const retire=()=>{attempt=null;cancelConfirmation?.();cancelConfirmation=undefined;};
       const sameScope=(a:ReturnType<typeof getSharedPowerLifecycle>,b:ReturnType<typeof getSharedPowerLifecycle>)=>
@@ -71,30 +73,58 @@ export function startDeckyUpdaterHost(allowed:()=>boolean){
         if(!isSharedPowerLifecycleAdmitted(scope)&&!(initial&&scope===null)){retire();return;}
         if(attempt&&sameScope(attempt.scope,scope))return;
         retire();
-        const owner=attempt={scope};
+        const owner:NonNullable<typeof attempt>={scope,firstPending:true};
+        attempt=owner;
         const current=()=>observing&&!disposed&&attempt===owner;
         const read=()=>current()?ensureUpdateManager():undefined;
         const publish=()=>{if(current())changed();};
+        const retry=()=>{
+          owner.retry=undefined;
+          owner.rechecked=false;
+          void Promise.resolve().then(()=>{
+            if(!current()||!sameScope(scope,getSharedPowerLifecycle()))return;
+            owner.retryStarted=true;
+            return read();
+          }).then(loaded=>{
+            owner.retryStarted=false;
+            if(current()&&loaded===false&&sameScope(scope,getSharedPowerLifecycle())){
+              if(owner.rechecked)retry();
+              else owner.retry=retry;
+            }
+            publish();
+          },()=>{owner.retryStarted=false;publish();});
+        };
         // Let the manager retire its old read before trying its shared slot again.
         // Keep the original synchronous setup failure and rollback contract.
         const pending=initial?read():Promise.resolve().then(read);
         void pending?.then(loaded=>{
+          owner.firstPending=false;
           if(!current())return;
           if(loaded===false&&scope&&sameScope(scope,getSharedPowerLifecycle())){
-            cancelConfirmation=requestSharedPowerLifecycleReadyConfirmation(confirmed=>{
+            if(owner.rechecked)retry();
+            else cancelConfirmation=requestSharedPowerLifecycleReadyConfirmation(confirmed=>{
               cancelConfirmation=undefined;
               if(!current()||!sameScope(scope,confirmed))return;
-              void Promise.resolve().then(()=>sameScope(scope,getSharedPowerLifecycle())?read():undefined).then(publish,publish);
+              retry();
             });
           }
           publish();
-        },publish);
+        },()=>{owner.firstPending=false;publish();});
       };
       const stop=()=>{observing=false;retire();for(const release of stops){try{release();}catch{/* Release every independently registered observation. */}}};
       try{
         stops.push(watch(()=>[JSON.stringify(updateSnapshot),updateInfo.value?.version,updateInfo.value?.sha256],changed));
         stops.push(subscribePolicyGameStatus(changed));
-        stops.push(onSharedPowerLifecycle(()=>{if(disposed||!observing)return;readStatus();changed();},{observeNotificationSequence:true,observeSuspendSerial:true}));
+        stops.push(onSharedPowerLifecycle(()=>{if(disposed||!observing)return;readStatus();changed();},{
+          observeNotificationSequence:true,observeSuspendSerial:true,
+          onReadyRecheck:confirmed=>{
+            const owner=attempt;
+            if(observing&&!disposed&&owner&&sameScope(owner.scope,confirmed)&&sameScope(confirmed,getSharedPowerLifecycle())){
+              if(owner.firstPending||owner.retryStarted)owner.rechecked=true;
+              else owner.retry?.();
+            }
+          },
+        }));
         observing=true;
         readStatus(true);requestSharedPowerLifecycleReconcile('decky-updater-observe');return stop;
       }catch(error){stop();throw error;}

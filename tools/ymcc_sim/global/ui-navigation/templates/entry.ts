@@ -1,6 +1,6 @@
 import {getUiVisibilityState,startUiPowerReconciliation} from '@/bridge/uiLifecycle';
 import {powerLifecycle} from '@/bridge/api';
-import {isNativeRuntime} from '@/bridge/ipc';
+import {invoke,isNativeRuntime} from '@/bridge/ipc';
 (window as any).__uiPowerState=getUiVisibilityState;
 import {setRadialTestingPreference} from '@/radial/testing';
 import {radialTestingEnabled} from '@/radial/testingState';
@@ -12,13 +12,51 @@ import * as logMaintenance from '@/bridge/diagnosticLogMaintenance';
 import * as updater from '@/bridge/updateManager';
 (window as any).__updater=updater;
 import * as predownload from '@/bridge/updatePredownload';
+import {createUpdatePredownloadScheduler,type PredownloadPolicy} from '@/bridge/updatePredownloadScheduler';
 (window as any).__predownload=predownload;
-import {emitNativeEvent} from '@/bridge/ipc';
+import {emitNativeEvent,on} from '@/bridge/ipc';
+import { bindKeyFeedbackDocument, publishKeyFeedbackSettings, readKeyFeedback } from '@/bridge/keyFeedback';
+import { getSharedPowerLifecycle, sharedPowerWriteScope } from '@/bridge/powerLifecycleState';
+import { gamepadSerialPending } from '@/gamepad/serial';
+import { loadRadialSettings, saveRadialSettings } from '@/radial/settings';
+import { gameMediaDownloads } from '@/bridge/gameMediaDownloads';
+import { getFanFeatureSettings } from '@/bridge/fanFeature';
+if (new URLSearchParams(location.search).get('sectionFeedback') === '1') {
+ const preview=window as any;
+ preview.__fanCurveFixture={snapshot:getFanFeatureSettings};
+ const sounds:unknown[]=[];
+ const policies:unknown[]=[];
+ const confirms:unknown[]=[];
+ const offSound=on('keyFeedback.sound',value=>sounds.push(value));
+ const offPolicy=on('keyFeedback.settings',value=>policies.push(value));
+ const offConfirm=on('keyFeedback.confirm',value=>confirms.push(value));
+ window.addEventListener('pagehide',()=>{offSound();offPolicy();offConfirm();},{once:true});
+ preview.__sectionFeedback={sounds,policies,confirms,pending:gamepadSerialPending,
+  setSound:(sound:boolean)=>publishKeyFeedbackSettings(readKeyFeedback({sound})),
+  startWallpaperDownloads:()=>window.addEventListener('pagehide',gameMediaDownloads.start(),{once:true}),
+  radialSettings:loadRadialSettings,
+  concurrentRadialEdit:async()=>{const saved=await loadRadialSettings();return saveRadialSettings(saved.revision,{...saved,feedback:!saved.feedback});},
+  scope:()=>sharedPowerWriteScope(getSharedPowerLifecycle()),
+  start:(vibration=false)=>{bindKeyFeedbackDocument('section-feedback',readKeyFeedback({sound:true,vibration}));preview.__gamepadAudit.startNative();}};
+ if(new URLSearchParams(location.search).get('settingsSwitchReceipts')==='1') {
+  const unexpected=()=>{throw new Error('Unexpected background update work in the switch receipt fixture');};
+  // Use the actual policy consumer, without starting the background scheduler.
+  const scheduler=createUpdatePredownloadScheduler({now:Date.now,timer:unexpected,clearTimer:unexpected,online:()=>false,
+   readPolicy:()=>invoke('app.updatePredownloadRead') as Promise<PredownloadPolicy>,
+   setEnabled:enabled=>invoke('app.updatePredownloadSet',{enabled}) as Promise<PredownloadPolicy>,
+   saveSchedule:unexpected,initialize:async()=>{},refresh:unexpected,current:unexpected,check:unexpected,prepare:unexpected,
+   cancel:async()=>{preview.__fixture.settingsSwitchReceipts.cancels++;},notify:unexpected,notified:unexpected});
+  preview.__openPredownloadFeedbackProvider=()=>{
+   window.addEventListener('pagehide',predownload.registerUpdatePredownloadProvider(scheduler),{once:true});
+  };
+ }
+}
 import {loadSettings,compareAndSwapInputSettings,saveSettingsSection} from '@/bridge/settingsRepository';
 (window as any).__virtualStartConsumer={loadSettings,compareAndSwapInputSettings,saveSettingsSection};
 (window as any).__emitNativeEvent=emitNativeEvent;
 import {createApp,h,ref} from 'vue';import {createPinia} from 'pinia';import Shell from './Shell.vue';import {defaultContinuousBank,normalizeContinuousControls} from '@/bridge/performanceControls';import {frameRatePair} from '@/bridge/frameRateModel';import {focusGamepadElement} from '@/gamepad/focus';import {nearestSpatialTarget,spatialNavigationTarget} from '@/gamepad/spatial';import {previewRoute,navigate} from './previewState';import {loadUiSettings,setUiSettings} from '@/bridge/uiSettings';import {applyTheme} from '@/bridge/theme';
 const params=new URLSearchParams(location.search),ac=defaultContinuousBank('ac','portable'),dc=defaultContinuousBank('dc');
+if(params.has('appearanceTuning'))(window as any).__setAppearanceUiPreference=setUiSettings;
 (window as any).__fixture={navigationShortcuts:params.get('shortcuts')==='paged'?Array.from({length:9},(_,i)=>({...newControllerShortcutRule('navigation-'+i,'keyboard.numeric'),params:{key:'Digit'+(i+1)}})):[],game:{name:'Cyberpunk2077.exe',title:'Cyberpunk 2077',path:'C:/Games/Cyberpunk2077.exe',pid:77,processCreated:'100077'},dedicatedControls:normalizeContinuousControls({ac:structuredClone(ac),dc:structuredClone(dc)}),dedicatedFrames:frameRatePair({ac:120,dc:60}),profileInput:{padPersona:'follow',gyroOverride:'follow',enabled:true},side:'ac',hybrid:params.get('device')!=='uniform',controls:normalizeContinuousControls({ac,dc}),frames:frameRatePair({ac:120,dc:60}),smt:'on',writes:[],listeners:new Set()};
 if(params.get('controllerScope')==='global')(window as any).__fixture.profileDeleted=true;
 if(params.get('controllerScope')==='dedicated')(window as any).__fixture.profileInput.displayName='崩坏：星穹铁道 · 超长中文游戏专属名称与控制器设置预览';
@@ -35,7 +73,7 @@ if(params.has('virtualStartSeed')){(window as any).__fixture.game=null;(window a
  original?.focus({preventScroll:true});return nodes;
 };
 (window as any).__command=command;
-document.addEventListener('keydown',e=>{if(e.key==='Tab')return;if((window as any).__gyroGameAudit?.playing&&!['Escape','F8'].includes(e.key))return;if(e.key.toLowerCase()==='y'){e.preventDefault();command('dedicated');return;}if((document.activeElement as HTMLElement)?.matches('input[type=text],textarea')&&!['Escape','Enter'].includes(e.key))return;const a=({ArrowLeft:'left',ArrowRight:'right',ArrowUp:'up',ArrowDown:'down',Enter:'confirm',' ':'confirm',Escape:'back',F8:'debug',PageUp:'previous',PageDown:'next'} as any)[e.key];if(!a)return;e.preventDefault();e.stopPropagation();command(a);},true);
+if(params.get('sectionFeedback')!=='1')document.addEventListener('keydown',e=>{if(e.key==='Tab')return;if((window as any).__gyroGameAudit?.playing&&!['Escape','F8'].includes(e.key))return;if(e.key.toLowerCase()==='y'){e.preventDefault();command('dedicated');return;}if((document.activeElement as HTMLElement)?.matches('input[type=text],textarea')&&!['Escape','Enter'].includes(e.key))return;const a=({ArrowLeft:'left',ArrowRight:'right',ArrowUp:'up',ArrowDown:'down',Enter:'confirm',' ':'confirm',Escape:'back',F8:'debug',PageUp:'previous',PageDown:'next'} as any)[e.key];if(!a)return;e.preventDefault();e.stopPropagation();command(a);},true);
 let last:boolean[]=[],repeat=0,live=true;function poll(now:number){if(!live)return;const pad=navigator.getGamepads?.()[0];if(pad){const b=pad.buttons.map(v=>v.pressed);if(!b[9]&&last[9])command('debug');if(b[4]&&b[5]){last=b;requestAnimationFrame(poll);return;}for(const [key,action] of Object.entries({0:'confirm',1:'back',4:'previous',5:'next',12:'up',13:'down',14:'left',15:'right',3:'dedicated',6:'slider-decrease',7:'slider-increase'})){if(b[Number(key)]&&!last[Number(key)])command(action);}if(now-repeat>190){if(b[6]||b[7]){command(b[7]?'slider-increase':'slider-decrease');repeat=now;}const dx=pad.axes[0]||0,dy=pad.axes[1]||0;if(Math.max(Math.abs(dx),Math.abs(dy))>.55){command(Math.abs(dx)>Math.abs(dy)?dx>0?'right':'left':dy>0?'down':'up');repeat=now;}}last=b;}requestAnimationFrame(poll);}requestAnimationFrame(poll);addEventListener('pagehide',()=>live=false);
 
 let editorWide=false;const workbenchObserver=new MutationObserver(()=>{const next=!!document.querySelector('.editor-overlay,.gyro-simulation-window,.performance-simulation-window,.monitor-editor-window,.radial-editor-window');if(next!==editorWide){editorWide=next;parent.postMessage({type:'preview-workbench',wide:next},location.origin);}});workbenchObserver.observe(document.body,{childList:true,subtree:true});addEventListener('pagehide',()=>workbenchObserver.disconnect());
@@ -55,13 +93,13 @@ import RadialWheel from '@/components/RadialWheel.vue';
 import {defaultRadialSettings} from '@/radial/model';
 (window as any).__mountRadialWheel=()=>{
  const node=document.createElement('div');node.style.cssText='position:fixed;inset:0;background:#0b111a;z-index:2000';document.body.append(node);
- const events:any[]=[];const items=defaultRadialSettings().pages[0].items;
+ const events:any[]=[],cues:string[]=[];const items=defaultRadialSettings().pages[0].items;
  // Explicit legacy menu fixture, independent of current runtime utility groups.
  items[2]={id:'monitor',label:'监控',action:'page.monitor',enabled:true};items[7]={id:'taskViewDirect',label:'切换程序',action:'windows.taskView',enabled:true};
  items[3]={id:'fan',label:'风扇',action:'page.fan',enabled:true};items[4]={id:'settings',label:'设置',action:'page.settings',enabled:true};
  items[6]={id:'tdp',label:'TDP',action:'tdp',enabled:true};
- const app=createApp(RadialWheel,{items,tdp:{available:true,min:5,max:30,value:15,label:'模拟 · 接电'},onExecute:(id:string,value?:number)=>events.push({id,value}),onClose:()=>events.push({close:true})});
- const api=app.mount(node);(window as any).__radialUsage={api,events,items,unmount:()=>{app.unmount();node.remove();}};
+ const app=createApp(RadialWheel,{items,tdp:{available:true,min:5,max:30,value:15,label:'模拟 · 接电'},onExecute:(id:string,value?:number)=>events.push({id,value}),onClose:()=>events.push({close:true}),onKeyFeedback:(cue:string)=>cues.push(cue)});
+ const api=app.mount(node);(window as any).__radialUsage={api,events,cues,items,unmount:()=>{app.unmount();node.remove();}};
 };
 
 

@@ -162,6 +162,17 @@ static void shortcutSummonFrontendCases() {
         check(nativeYmccShortcutEmit("window.summon",0) && fixtureOwnActions==std::vector<std::string>{"window.summon"},
             "normal/hidden/iconic YMCC restores instead of hiding remembered maximization");
     }
+    resetRoute(json::array());
+    fixtureWindowForeground=true;
+    fixtureShortcutNotices.clear();
+    check(nativeYmccShortcutEmit("window.summon",0) && fixtureOwnActions==std::vector<std::string>{"window.hideToTray"},
+        "one summon press hides an ordinary foreground main window without touching mouse mode");
+    check(fixtureShortcutNotices.empty(), "hiding YMCC does not emit generic shortcut feedback");
+    resetRoute(json::array());
+    fixtureWindowForeground=false;fixtureShortcutNotices.clear();
+    check(nativeYmccShortcutEmit("window.summon",0) && fixtureOwnActions==std::vector<std::string>{"window.summon"},
+        "ordinary background YMCC is still brought forward");
+    check(fixtureShortcutNotices.empty(), "recalling YMCC does not emit generic shortcut feedback");
     const HWND savedMainWindow=g_hwnd;
     g_hwnd=nullptr;
     check(!nativeYmccShortcutEmit("window.summon",0),"invalid HWND cannot enter hide or show branch");
@@ -176,6 +187,17 @@ static void shortcutSummonFrontendCases() {
     fixtureLegacyEval(XINPUT_GAMEPAD_LEFT_SHOULDER|XINPUT_GAMEPAD_RIGHT_SHOULDER,11400);
     fixtureLegacyEval(XINPUT_GAMEPAD_LEFT_SHOULDER|XINPUT_GAMEPAD_RIGHT_SHOULDER,11901);
     check(fixtureOwnActions.size()==2 && fixtureOwnActions.back()=="window.summon","release/repress LB+RB restores hidden maximized window");
+    for (const auto& [button,action] : std::array<std::pair<WORD,const char*>,3>{{
+        {XINPUT_GAMEPAD_B,"game.killCurrent"},{XINPUT_GAMEPAD_X,"os.openTouchKeyboard"},{XINPUT_GAMEPAD_Y,"mouse.toggle"}}}) {
+        resetRoute(json::array());tick(0,10000);fixtureLegacyReset();
+        fixtureShortcutNotices.clear();fixtureJobAccept=false;
+        const WORD chord=static_cast<WORD>(XINPUT_GAMEPAD_BACK|button);
+        fixtureLegacyEval(chord,10100);fixtureLegacyEval(chord,10700);fixtureLegacyEval(chord,11300);
+        check(fixtureJobs.empty()&&fixtureShortcutNotices.size()==1&&
+              fixtureShortcutNotices.front().value("actionId","")==action&&
+              fixtureShortcutNotices.front().value("state","")=="failed",
+            std::string("legacy queue refusal emits one failure while held: ")+action);
+    }
 #endif
 #if defined(YMCC_ROG_CLICK_SOURCE)
     auto oem=rule("window.summon","","press","oem","lib");resetRoute(json::array({oem}));tick(0,10000);

@@ -26,21 +26,23 @@ const compiled=await build({stdin:{contents:entry,resolveDir:root,loader:'ts'},b
 const inputIdentity=Object.keys(compiled.metafile.inputs).filter(p=>p!=='<stdin>').map(p=>({path:path.resolve(root,p),sha256:sha256(fs.readFileSync(path.resolve(root,p)))}));
 inputIdentity.push({path:fileURLToPath(import.meta.url),sha256:sha256(fs.readFileSync(fileURLToPath(import.meta.url)))});
 const toolIdentity=[process.execPath,require.resolve('esbuild')].map(p=>({path:p,sha256:sha256(fs.readFileSync(p))}));
-const bootstrap=`window.chrome??={};let receiver;window.chrome.webview={addEventListener(t,f){if(t!=='message')throw Error('Unexpected event');receiver=f},postMessage(m){window.__nativeFixtureRequest(m).then(result=>receiver({data:{id:m.id,result}}),error=>receiver({data:{id:m.id,error:error.message}}))}};`;
+const bootstrap=`window.chrome??={};let receiver;window.__powerEvent=data=>receiver({data:{event:'power.lifecycleChanged',data}});window.chrome.webview={addEventListener(t,f){if(t!=='message')throw Error('Unexpected event');receiver=f},postMessage(m){window.__nativeFixtureRequest(m).then(result=>receiver({data:{id:m.id,result}}),error=>receiver({data:{id:m.id,error:error.message}}))}};`;
 const html='<!doctype html><meta charset="utf-8"><title>YMCC startup recovery test</title><div id="app"><button id="underlying">underlying</button><main id="page">loading</main></div><script>'+bootstrap+'</script><script src="/fixture.js"></script>';
 const server=createServer((q,r)=>{r.setHeader('Content-Type',q.url==='/fixture.js'?'text/javascript; charset=utf-8':'text/html; charset=utf-8');r.end(q.url==='/fixture.js'?compiled.outputFiles[0].text:html)});
 await new Promise(r=>server.listen(0,'127.0.0.1',r));
 const url='http://127.0.0.1:'+server.address().port;
 const key=p=>String(p).replaceAll('/','\\').toLowerCase();
 const owned=['ui','background','music','performanceSchedule','gameCustom','tdp','rtss','cpu','sleep','quickApps','power','tray','autoclose'];
+const power=(generation,phase='ready')=>({generation,phase,known:true,hardwareWritesAllowed:phase==='ready',suspendSerial:generation,observedNotificationSequence:generation,publicationRevision:generation*2+(phase==='ready'?1:0)});
 const cases=[],pages=[],pageErrors=[];let browser;
 const check=async(name,run)=>{await run();cases.push({name,ok:true});console.log('PASS '+name)};
-function boundedDocument(value){const pending=[{value,depth:0}];while(pending.length){const current=pending.pop();if(current.depth>64)return false;if(current.value&&typeof current.value==='object')for(const child of Object.values(current.value))if(child&&typeof child==='object')pending.push({value:child,depth:current.depth+1});}return true;}
+function boundedDocument(value){const pending=[{value,depth:0}];while(pending.length){const current=pending.pop();if(current.depth>64)return false;if(current.value&&typeof current.value==='object')for(const child of Object.values(current.value))pending.push({value:child,depth:current.depth+1});}return true;}
 async function fixture(seed={schemaVersion:99,ui:{theme:'kept'},input:{revision:48,marker:'protected'},fan:{marker:'protected'},future:{marker:'protected'}},options={}){
  const fx={dir:'G:\\fixture-override\\PowerControl',files:new Map(),calls:[],confirm:false,confirmHook:null,archiveFailure:false,writes:[],archives:[],resets:0,...options};fx.file=fx.dir+'\\yeman-settings.json';if(seed!==null)fx.files.set(key(fx.file),typeof seed==='string'?seed:JSON.stringify(seed));
  if(options.backup!==undefined)fx.files.set(key(fx.file+'.bak'),typeof options.backup==='string'?options.backup:JSON.stringify(options.backup));
  const page=await browser.newPage();page.setDefaultTimeout(5000);pages.push(page);page.on('pageerror',e=>pageErrors.push(e.message));
  await page.exposeFunction('__nativeFixtureRequest',async m=>{fx.calls.push(m);const {cmd,args}=m;if(cmd==='settings.location'){if(fx.locationHook)return await fx.locationHook();return {directory:fx.dir,file:fx.file,backup:fx.file+'.bak'}};
+ if(cmd==='power.lifecycle')return fx.power??power(1);
  if(cmd==='dialog.confirm')return fx.confirmHook?await fx.confirmHook():fx.confirm;
  if(cmd==='fs.exists'){if(fx.existsHook)await fx.existsHook(args);return fx.files.has(key(args.path))}
  if(cmd==='fs.readTextFile'){if(fx.textReadHook)await fx.textReadHook(args);if(!fx.files.has(key(args.path)))throw Error('missing fixture');return fx.files.get(key(args.path))}
@@ -51,6 +53,8 @@ async function fixture(seed={schemaVersion:99,ui:{theme:'kept'},input:{revision:
  if(cmd==='settings.write'){
   if(fx.writeHook)return await fx.writeHook(args);
   if(fx.writeFailure)return false;
+  if(Buffer.byteLength(args.content)>4*1024*1024)return false;
+  if(!boundedDocument(JSON.parse(args.content)))throw Error('native write document exceeds depth limit');
   const raw=fx.files.get(key(fx.file));let current;
   try{current=JSON.parse(raw?.replace(/^\uFEFF/,''));if(!boundedDocument(current))current=undefined;}catch{}
   if(current?.schemaVersion>1||current?.configurationBaseline?.revision>1)throw Error('native protects future document');
@@ -73,7 +77,7 @@ async function fixture(seed={schemaVersion:99,ui:{theme:'kept'},input:{revision:
   if(fx.invalidReceipt)return {ok:true,content:'[]'};
   fx.files.set(key(fx.file),args.content);fx.writes.push(args);fx.readFault=null;return fx.booleanReceipt?true:{ok:true,content:args.content};
  }
- fx.resets++;assert.equal(args.confirm,'reset-application-settings');assert.equal(args.defaults.schemaVersion,1);if(fx.archiveFailure)throw Error('Cannot back up settings; reset cancelled');
+ fx.resets++;assert.equal(args.confirm,'reset-application-settings');assert.equal(args.defaults.schemaVersion,1);const currentPower=fx.power??power(1);assert.deepEqual(args.powerScope,[currentPower.generation,currentPower.suspendSerial,currentPower.observedNotificationSequence]);if(fx.archiveFailure)throw Error('Cannot back up settings; reset cancelled');
  // Storage mock only; native reset implementation is independently tested by
  // global_cache_config_native_selftest extracting the real C++ helper/IPC.
  let current={};for(const p of [fx.file,fx.file+'.bak']){try{const d=JSON.parse(fx.files.get(key(p)));if(d&&typeof d==='object'&&!Array.isArray(d)){current=d;break}}catch{}}
@@ -84,27 +88,88 @@ async function fixture(seed={schemaVersion:99,ui:{theme:'kept'},input:{revision:
  await page.goto(url);await page.evaluate(()=>window.__boot);return {page,fx};
 }
 const recover=p=>p.getByRole('button',{name:'备份并重置应用配置',exact:true});
+const accept=p=>p.getByRole('button',{name:'确认重置',exact:true});
+const cancel=p=>p.getByRole('button',{name:'取消重置',exact:true});
 try{
  browser=await chromium.launch({headless:true,channel:'msedge',args:['--explicitly-allowed-ports='+server.address().port]});
+ for(const suspend of [true,false])await check(`power scope retires pending recovery confirmation (${suspend?'suspend then ready':'ready only'})`,async()=>{
+  const g=await fixture();
+  await g.page.evaluate(()=>window.__show('Recovery','schedule',true));
+  await recover(g.page).click();const old=await accept(g.page).elementHandle();
+  if(suspend){g.fx.power=power(2,'suspended');await g.page.evaluate(p=>window.__powerEvent(p),g.fx.power);}
+  g.fx.power=power(2);await g.page.evaluate(p=>window.__powerEvent(p),g.fx.power);
+  await accept(g.page).waitFor({state:'detached'});
+  await recover(g.page).click();
+  await accept(g.page).waitFor();await old.evaluate(e=>e.click());
+  await g.page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
+  assert.equal(g.fx.resets,0);assert.equal(await recover(g.page).isEnabled(),false);
+  await cancel(g.page).click();await g.page.getByRole('status').filter({hasText:'已取消'}).waitFor();
+  assert.equal(g.fx.resets,0);assert.equal(g.fx.calls.filter(c=>c.cmd==='dialog.confirm').length,0);await g.page.close();
+ });
  await check('healthy override startup reaches schedule without wrong-root I/O or reset',async()=>{const f=await fixture(null);const normalized=await f.page.evaluate(()=>window.__repo.normalizeSettings({tdp:{tdpMax:37},input:{revision:48}}));f.fx.files.set(key(f.fx.file),JSON.stringify(normalized));f.fx.calls=[];f.fx.writes=[];await f.page.reload();assert.equal((await f.page.evaluate(()=>window.__boot)).ready,true);assert.equal(await f.page.locator('#page').textContent(),'schedule ready');assert.equal(f.fx.writes.length,0);assert.equal(f.fx.resets,0);assert.equal(f.fx.calls[0].cmd,'settings.location')});
  const f=await fixture(),original=f.fx.files.get(key(f.fx.file));
  // The old mandatory-startup-block assertion failed after runtime recovery was
  // implemented. Its original source/log are retained in this run's evidence.
  // Optional confirmed-reset UI still exercises all original ownership checks.
  await check('future config keeps app available; optional explicit recovery retains modal ownership',async()=>{assert.equal((await f.page.evaluate(()=>window.__boot)).ready,true);assert.equal(await f.page.locator('#yemancc-route-fallback').count(),0);assert.equal(await f.page.locator('#app').evaluate(e=>e.inert),false);const state=await f.page.evaluate(()=>window.__repo.getSettingsRecoveryState());assert.equal(state.reason,'unsupported');assert.equal(state.persisted,false);await f.page.evaluate(()=>window.__show('配置恢复','schedule',true,window.__repo.getSettingsRecoveryState().message));assert.match(await f.page.locator('#yemancc-route-fallback').textContent(),/配置版本 99/);assert.equal(await f.page.locator('#app').evaluate(e=>e.inert),true);assert.equal(await f.page.locator('#yemancc-route-fallback').evaluate(e=>e.parentElement===document.body),true);assert.equal(await f.page.locator('#yemancc-route-fallback button').first().evaluate(e=>e===document.activeElement),true);await f.page.keyboard.press('Tab');assert.equal(await recover(f.page).evaluate(e=>e===document.activeElement),true);assert.equal(f.fx.writes.length,0);assert.equal(f.fx.files.get(key(f.fx.file)),original)});
- await check('cancelled user confirmation writes no files and buttons remain usable',async()=>{await recover(f.page).click();await f.page.getByRole('status').filter({hasText:'已取消'}).waitFor();assert.equal(f.fx.resets,0);assert.equal(f.fx.files.get(key(f.fx.file)),original);assert.equal(await recover(f.page).isEnabled(),true)});
- await check('native semantic confirm activates focused recovery control without hidden page input',async()=>{await recover(f.page).focus();await f.page.evaluate(()=>window.dispatchEvent(new CustomEvent('ipc:gamepad.ui-input',{detail:{action:'confirm'}})));await f.page.waitForFunction(()=>document.querySelector('#yemancc-route-fallback').dataset.recoveryBusy==='false');assert.equal(f.fx.calls.filter(c=>c.cmd==='dialog.confirm').length,2);assert.equal(f.fx.resets,0)});
- await check('pending confirmation prevents duplicate actions or fallback replacement',async()=>{let release;f.fx.confirmHook=()=>new Promise(r=>{release=r});await recover(f.page).click();await f.page.waitForFunction(()=>document.querySelector('#yemancc-route-fallback').dataset.recoveryBusy==='true');assert.equal(await recover(f.page).isEnabled(),false);await f.page.evaluate(()=>{window.__show('late route','other',true);document.querySelector('[data-gp="startup-reset-settings"]').click()});assert.match(await f.page.locator('#yemancc-route-fallback').textContent(),/配置版本 99/);release(false);await f.page.waitForFunction(()=>document.querySelector('#yemancc-route-fallback').dataset.recoveryBusy==='false');f.fx.confirmHook=null;assert.equal(f.fx.resets,0)});
- await check('backup failure is visible, originals remain, recovery can be retried',async()=>{f.fx.confirm=true;f.fx.archiveFailure=true;await recover(f.page).click();await f.page.getByRole('status').filter({hasText:'恢复失败'}).waitFor();assert.equal(f.fx.files.get(key(f.fx.file)),original);assert.equal(f.fx.archives.length,0);assert.equal(await recover(f.page).isEnabled(),true);assert.equal(await f.page.getByRole('button',{name:'重新加载',exact:true}).isEnabled(),true)});
- await check('confirmed successful retry reloads to ready schedule after exact-byte archives',async()=>{f.fx.archiveFailure=false;const reload=f.page.waitForEvent('load');await recover(f.page).click();await reload;assert.equal((await f.page.evaluate(()=>window.__boot)).ready,true);assert.equal(await f.page.locator('#yemancc-route-fallback').count(),0);assert.equal(f.fx.files.get(key(f.fx.archives[0])),original);const saved=JSON.parse(f.fx.files.get(key(f.fx.file)));assert.equal(saved.input.revision,48);assert.equal(saved.fan.marker,'protected');assert.equal(saved.future.marker,'protected');assert.deepEqual(saved.tdp.autoApply,{boot:false,wake:false});assert.equal(saved.performanceSchedule.enabled,false);assert.equal(f.fx.resets,2)});
+ await check('cancelled user confirmation writes no files and buttons remain usable',async()=>{await recover(f.page).click();await cancel(f.page).click();await f.page.getByRole('status').filter({hasText:'已取消'}).waitFor();assert.equal(f.fx.resets,0);assert.equal(f.fx.files.get(key(f.fx.file)),original);assert.equal(await recover(f.page).isEnabled(),true)});
+ await check('native semantic confirm activates focused recovery control without hidden page input',async()=>{const action=()=>f.page.evaluate(()=>window.dispatchEvent(new CustomEvent('ipc:gamepad.ui-input',{detail:{action:'confirm'}})));await recover(f.page).focus();await action();assert.equal(await cancel(f.page).evaluate(e=>e===document.activeElement),true);await action();await f.page.getByRole('status').filter({hasText:'已取消'}).waitFor();assert.equal(f.fx.calls.filter(c=>c.cmd==='dialog.confirm').length,0);assert.equal(f.fx.resets,0)});
+ await check('pending confirmation prevents duplicate actions or fallback replacement',async()=>{await recover(f.page).click();await accept(f.page).waitFor();assert.equal(await recover(f.page).isEnabled(),false);await f.page.evaluate(()=>{window.__show('late route','other',true);document.querySelector('[data-gp="startup-reset-settings"]').click()});assert.match(await f.page.locator('#yemancc-route-fallback').textContent(),/配置版本 99/);assert.equal(await accept(f.page).count(),1);await cancel(f.page).click();await f.page.waitForFunction(()=>document.querySelector('#yemancc-route-fallback').dataset.recoveryBusy==='false');assert.equal(f.fx.resets,0)});
+ await check('backup failure is visible, originals remain, recovery can be retried',async()=>{f.fx.archiveFailure=true;await recover(f.page).click();await accept(f.page).click();await f.page.getByRole('status').filter({hasText:'恢复失败'}).waitFor();assert.equal(f.fx.files.get(key(f.fx.file)),original);assert.equal(f.fx.archives.length,0);assert.equal(await recover(f.page).isEnabled(),true);assert.equal(await f.page.getByRole('button',{name:'重新加载',exact:true}).isEnabled(),true)});
+ await check('confirmed successful retry reloads to ready schedule after exact-byte archives',async()=>{f.fx.archiveFailure=false;const reload=f.page.waitForEvent('load');await recover(f.page).click();await accept(f.page).click();await reload;assert.equal((await f.page.evaluate(()=>window.__boot)).ready,true);assert.equal(await f.page.locator('#yemancc-route-fallback').count(),0);assert.equal(f.fx.files.get(key(f.fx.archives[0])),original);const saved=JSON.parse(f.fx.files.get(key(f.fx.file)));assert.equal(saved.input.revision,48);assert.equal(saved.fan.marker,'protected');assert.equal(saved.future.marker,'protected');assert.deepEqual(saved.tdp.autoApply,{boot:false,wake:false});assert.equal(saved.performanceSchedule.enabled,false);assert.equal(f.fx.resets,2)});
  await check('corrupt main without backup initializes safe defaults after exact original archive',async()=>{const g=await fixture('{broken-main');assert.equal((await g.page.evaluate(()=>window.__boot)).ready,true);assert.equal(await g.page.locator('#yemancc-route-fallback').count(),0);const state=await g.page.evaluate(()=>window.__repo.getSettingsRecoveryState());assert.equal(state.status,'ready');assert.equal(state.persisted,true);assert.equal(g.fx.archives.length,1);assert.equal(g.fx.files.get(key(g.fx.archives[0])),'{broken-main');assert.equal(g.fx.writes.length,1);assert.equal(g.fx.writes[0].initialize,true);assert.equal(JSON.parse(g.fx.files.get(key(g.fx.file))).input.applyStatus,'safe-stop');await g.page.evaluate(()=>window.__show('配置恢复','schedule',true));assert.equal(await recover(g.page).isEnabled(),true)});
  await check('reload button really navigates during failed auto-preservation and does not reset',async()=>{const g=await fixture('{broken-main',{archiveFailure:true});await g.page.evaluate(()=>window.__show('配置恢复','schedule',true,window.__repo.getSettingsRecoveryState().message));const reload=g.page.waitForEvent('load');await g.page.getByRole('button',{name:'重新加载',exact:true}).click();await reload;assert.equal((await g.page.evaluate(()=>window.__boot)).ready,true);assert.equal(g.fx.resets,0);assert.equal(g.fx.files.get(key(g.fx.file)),'{broken-main')});
  await check('legacy schema remains compatible and preserves unrelated/protected branches',async()=>{const g=await fixture({schemaVersion:0,tdp:{tdpMax:37},input:{revision:48},future:{kept:true}});assert.equal((await g.page.evaluate(()=>window.__boot)).ready,true);const saved=JSON.parse(g.fx.files.get(key(g.fx.file)));assert.equal(saved.schemaVersion,1);assert.equal(saved.tdp.tdpMax,37);assert.equal(saved.input.revision,48);assert.equal(saved.future.kept,true);assert.equal(g.fx.resets,0)});
+ await check('oversized legacy mirrors are skipped but ambiguous read failures prevent migration',async()=>{
+  const prefix='G:\\fixture-override\\PowerControl\\', names=['music_player.json','launch_apps.json','tdp.txt'];
+  const oversized=[' '.repeat(4*1024*1024+1),' '.repeat(4*1024*1024+1),'9'.repeat(129)];
+  const seed={schemaVersion:0,ui:{theme:'preserved'},tdp:{tdpMax:37},input:{revision:48},extensions:{bootModes:{schema:1,boot:'steam',bootEnabled:true}}};
+  for(const nativeLimit of [true,false]){
+   const files=new Map(names.map((name,i)=>[key(prefix+name),oversized[i]]));
+   const g=await fixture(seed,{files,textReadHook:args=>{if(nativeLimit&&names.some(name=>key(args.path)===key(prefix+name)))throw Error('FILE_READ_LIMIT_EXCEEDED')}});
+   assert.equal((await g.page.evaluate(()=>window.__repo.getSettingsRecoveryState())).status,'ready');
+   const saved=JSON.parse(g.fx.files.get(key(g.fx.file)));
+   assert.equal(saved.configurationBaseline.legacyImported,true);assert.equal(saved.ui.theme,'preserved');assert.equal(saved.tdp.tdpMax,37);
+   assert.deepEqual(saved.extensions.bootModes,seed.extensions.bootModes);assert.equal(saved.input.revision,48);
+   assert(names.every((name,i)=>files.get(key(prefix+name))===oversized[i]));assert.equal(g.fx.writes.length,1);
+   g.fx.calls=[];await g.page.reload();await g.page.evaluate(()=>window.__boot);
+   assert.equal(g.fx.writes.length,1);assert(!g.fx.calls.some(c=>c.cmd==='fs.readTextFile'));await g.page.close();
+  }
+  for(const error of ['access denied','FILE_READ_INCOMPLETE']){
+   const file=key(prefix+'music_player.json'), raw=JSON.stringify({volume:0.42});
+   const g=await fixture(seed,{files:new Map([[file,raw]]),textReadHook:args=>{if(key(args.path)===file)throw Error(error)}});
+   assert.equal((await g.page.evaluate(()=>window.__repo.getSettingsRecoveryState())).status,'runtime-fallback');
+   assert.equal(g.fx.files.get(key(g.fx.file)),JSON.stringify(seed));assert.equal(g.fx.writes.length,0);
+   g.fx.textReadHook=null;
+   const recovered=await g.page.evaluate(async()=>({document:await window.__repo.loadSettings(),state:window.__repo.getSettingsRecoveryState()}));
+   assert.equal(recovered.state.status,'ready');assert.equal(recovered.document.music.volume,0.42);assert.equal(g.fx.writes.length,1);await g.page.close();
+  }
+ });
+ await check('legacy import respects the combined persisted size without evicting main or small mirrors',async()=>{
+  const prefix='G:\\fixture-override\\PowerControl\\';
+  const small=JSON.stringify({volume:0.42});
+  const rawUi=JSON.stringify({theme:'legacy-ui',legacyPad:'旧'.repeat(650000)});
+  const rawPower=JSON.stringify({legacyPad:'电'.repeat(900000)});
+  const seed={schemaVersion:0,extensions:{bootModes:{schema:1,boot:'xbox-steam',bootEnabled:true}},future:{marker:'kept',pad:'主'.repeat(350000)}};
+  for(const main of [seed,null]){
+   const files=new Map([[key(prefix+'ui-settings.json'),rawUi],[key(prefix+'yeman-power-scheme.json'),rawPower],[key(prefix+'music_player.json'),small],[key(prefix+'FPS-ac.txt'),'47']]);
+   const g=await fixture(main,{files});
+   assert.equal((await g.page.evaluate(()=>window.__repo.getSettingsRecoveryState())).status,'ready');
+   const raw=files.get(key(g.fx.file)),saved=JSON.parse(raw);assert(Buffer.byteLength(raw)<=4*1024*1024);
+   assert.equal(saved.ui.theme,'legacy-ui');assert.equal(saved.ui.legacyPad.length,650000);assert.equal(saved.power.scheme?.legacyPad,undefined);
+   assert.equal(saved.music.volume,0.42);assert.equal(saved.tdp.fpsLimit,47);assert.equal(saved.rtss.frameRates,undefined);
+   if(main){assert.deepEqual(saved.extensions.bootModes,seed.extensions.bootModes);assert.deepEqual(saved.future,seed.future);}
+   assert.equal(files.get(key(prefix+'yeman-power-scheme.json')),rawPower);assert.equal(files.get(key(prefix+'ui-settings.json')),rawUi);
+   assert.equal(saved.configurationBaseline.legacyImported,true);assert.equal(g.fx.writes.length,1);
+   g.fx.calls=[];await g.page.reload();await g.page.evaluate(()=>window.__boot);
+   assert.equal(g.fx.writes.length,1);assert(!g.fx.calls.some(c=>c.cmd==='fs.readTextFile'));await g.page.close();
+  }
+ });
  await check('deep legacy launch list cannot veto migration of the main configuration',async()=>{
   const file=key('G:\\fixture-override\\PowerControl\\launch_apps.json');
   const defaults=await f.page.evaluate(()=>window.__repo.normalizeSettings({}).quickApps.apps);
   const nested=levels=>'['.repeat(levels)+'0'+']'.repeat(levels);
-  for(const deep of [nested(64),nested(10000)])for(const raw of [deep,'{"apps":'+deep+'}']){
+  for(const deep of [nested(63),nested(64),nested(10000)])for(const raw of [deep,'{"apps":'+deep+'}']){
    const g=await fixture({schemaVersion:0,ui:{theme:'preserved'},tdp:{tdpMax:37},input:{revision:48}},{files:new Map([[file,raw]])});
    assert.equal((await g.page.evaluate(()=>window.__boot)).ready,true);
    assert.equal((await g.page.evaluate(()=>window.__repo.getSettingsRecoveryState())).status,'ready');
@@ -122,10 +187,29 @@ try{
    await g.page.close();
   }
  });
+ await check('legacy mirrors respect depth at both direct and nested destinations',async()=>{
+  const prefix='G:\\fixture-override\\PowerControl\\';
+  const nested=(levels,payload)=>'{"legacy":'.repeat(levels)+JSON.stringify(payload)+'}'.repeat(levels);
+  const seed={schemaVersion:0,ui:{theme:'preserved'},extensions:{bootModes:{schema:1,boot:'steam',bootEnabled:true}}};
+  for(const overflow of [true,false]){
+   const rawMusic=nested(overflow?64:63,'music');
+   const rawPower=nested(overflow?63:62,'power');
+   const files=new Map([[key(prefix+'music_player.json'),rawMusic],[key(prefix+'yeman-power-scheme.json'),rawPower],[key(prefix+'tdp.txt'),'37']]);
+   const g=await fixture(seed,{files});
+   assert.equal((await g.page.evaluate(()=>window.__repo.getSettingsRecoveryState())).status,'ready');
+   const saved=JSON.parse(files.get(key(g.fx.file)));
+   assert(boundedDocument(saved));assert.equal(saved.configurationBaseline.legacyImported,true);assert.equal(saved.tdp.tdpMax,37);
+   assert.equal(saved.ui.theme,'preserved');assert.deepEqual(saved.extensions.bootModes,seed.extensions.bootModes);
+   assert.equal(saved.music.legacy===undefined,overflow);assert.equal(saved.power.scheme?.legacy===undefined,overflow);
+   assert.equal(files.get(key(prefix+'music_player.json')),rawMusic);assert.equal(files.get(key(prefix+'yeman-power-scheme.json')),rawPower);
+   await g.page.reload();await g.page.evaluate(()=>window.__boot);
+   assert.equal(g.fx.writes.length,1);await g.page.close();
+  }
+ });
  await check('future baseline is inspectable and explicit archived reset establishes the current receipt',async()=>{
   const g=await fixture({schemaVersion:1,configurationBaseline:{id:'ymcc-settings',revision:2,legacyImported:true},input:{revision:48,marker:'protected'},fan:{marker:'protected'},future:{marker:'protected'}});
   assert.equal((await g.page.evaluate(()=>window.__boot)).ready,true);assert.match((await g.page.evaluate(()=>window.__repo.getSettingsRecoveryState())).message,/配置基准/);await g.page.evaluate(()=>window.__show('配置恢复','schedule',true,window.__repo.getSettingsRecoveryState().message));
-  const original=g.fx.files.get(key(g.fx.file));g.fx.confirm=true;const loaded=g.page.waitForEvent('load');await recover(g.page).click();await loaded;
+  const original=g.fx.files.get(key(g.fx.file));const loaded=g.page.waitForEvent('load');await recover(g.page).click();await accept(g.page).click();await loaded;
   assert.equal((await g.page.evaluate(()=>window.__boot)).ready,true);const saved=JSON.parse(g.fx.files.get(key(g.fx.file)));
   assert.equal(saved.configurationBaseline.revision,1);assert.equal(saved.input.revision,48);assert.equal(saved.fan.marker,'protected');assert.equal(saved.future.marker,'protected');
   assert(g.fx.archives.some(file=>g.fx.files.get(key(file))===original));assert.equal(g.fx.resets,1);
@@ -175,6 +259,18 @@ try{
    assert.deepEqual([g.fx.files.get(key(g.fx.file)),g.fx.files.get(key(g.fx.file+'.bak'))],originals);
    assert.equal(g.fx.writes.length,0);assert.equal(g.fx.calls.filter(c=>c.cmd==='settings.write').length,0);await g.page.close();
   }
+ });
+ await check('malformed schema objects cannot reuse a previously trusted startup cache',async()=>{
+  const armed=await normalize({...legal,startupDesired:{virtualGamepadPersona:'steamdeck'},tdp:{...legal.tdp,autoApply:{boot:true,wake:true}}});
+  const g=await fixture(armed);assert.equal((await runtime(g.page)).document.tdp.autoApply.boot,true);g.fx.writes=[];g.fx.calls=[];
+  for(const schemaVersion of [{toString:null,valueOf:null},[{toString:null,valueOf:null}]]){
+   const unsupported=JSON.stringify({...armed,schemaVersion});g.fx.files.set(key(g.fx.file),unsupported);
+   const r=await runtime(g.page);assert.equal(r.state.reason,'unsupported');assert.equal(r.state.persisted,false);assertSafe(r.document);
+   assert.match(r.state.message,/配置版本/);assert.equal((await save(g.page,{theme:'blocked'})).ok,false);
+   assert.equal(g.fx.files.get(key(g.fx.file)),unsupported);assert.equal(g.fx.writes.length,0);
+   g.fx.files.set(key(g.fx.file),JSON.stringify(armed));assert.equal((await runtime(g.page)).state.status,'ready');
+  }
+  assert(!g.fx.calls.some(c=>c.cmd==='settings.write'));await g.page.close();
  });
  await check('untyped oversized read receipt fails closed to runtime defaults and cannot save over unknown bytes',async()=>{
   const raw=' '.repeat(4*1024*1024+1);const g=await fixture(raw,{readHook:async()=>({stamp:'untyped-too-large',unchanged:false,content:raw})});const r=await runtime(g.page);

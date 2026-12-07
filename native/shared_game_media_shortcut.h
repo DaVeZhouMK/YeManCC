@@ -3,6 +3,7 @@
 #include "shared_game_media.h"
 #include "steam_account_facts.h"
 #include "custom-steam-library/custom_steam_library_launch_binding.h"
+#include "custom-steam-library/steam_shortcut_process_tree.h"
 #include <map>
 namespace ymcc::media {
 // Consume the one Steam publisher and its same-process UI facts. This is only
@@ -42,10 +43,25 @@ inline Json describeShortcut(const Json& item,const fs::path& file={},const fs::
     if(exe.size()>1&&exe.front()=='"'&&exe.back()=='"')exe=exe.substr(1,exe.size()-2);
     const auto path=fs::path(wide(exe));if(!path.is_absolute()||normalized(utf8(path.extension().wstring()))!=".exe")throw std::runtime_error("media-shortcut-executable-unconfirmed");
     namespace launch=custom_steam_library::launch_file;
+    namespace lifetime=custom_steam_library::process_tree;
     const auto host=path.filename().native();
     if(launch::equal(host,L"wscript.exe")||launch::equal(host,L"cscript.exe")){
         const auto primary=launch::readPrimaryBinding(dataRoot,file,account,id,path.native(),wide(stringField(item,"startdir")),wide(stringField(item,"launchoptions")),wide);
         if(primary.empty())throw std::runtime_error("media-shortcut-script-binding-unconfirmed");
+        exe=utf8(primary.native());
+    } else if (lifetime::launcherNamed(path.native())) {
+        const auto directory = lifetime::shortcutModuleDirectory();
+        const auto config = file.parent_path();
+        if (!directory.is_absolute() || !file.is_absolute() || account.empty() ||
+            !launch::equal(file.filename().native(),L"shortcuts.vdf") || !launch::equal(config.filename().native(),L"config") ||
+            config.parent_path().filename().native()!=wide(account) ||
+            !launch::equal(config.parent_path().parent_path().filename().native(),L"userdata"))
+            throw std::runtime_error("media-shortcut-lifetime-binding-unconfirmed");
+        const auto start = wide(stringField(item,"startdir"));
+        const auto options = wide(stringField(item,"launchoptions"));
+        auto primary = lifetime::shortcutPrimary(directory/lifetime::launcherFileName,path.native(),start,options);
+        if (primary.empty()) primary = lifetime::shortcutPrimary(directory/L"CustomSteamLibrary"/lifetime::launcherFileName,path.native(),start,options);
+        if (primary.empty()) throw std::runtime_error("media-shortcut-lifetime-binding-unconfirmed");
         exe=utf8(primary.native());
     }
     return {{"executable",exe},{"name",stringField(item,"appname")},{"shortcutAppId",std::to_string(id)},{"lastPlayed",(std::min)(uint64_t(now()/1000),item.value("lastplaytime",uint64_t{0}))*1000}};

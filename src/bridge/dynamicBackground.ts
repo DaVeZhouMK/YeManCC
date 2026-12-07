@@ -4,9 +4,9 @@ import { hasWallpaperBinding, sharedGameMedia, type GameMediaEntry } from './sha
 import {gameMediaRevisions} from './gameMediaRevisionFence';
 import { getDynamicBackgroundConfig, resolveSteamWallpaperIdentity, type DynamicBackgroundResult } from './steamMediaSource';
 import { detectGame, validateGameTarget, type DetectedGame } from './gamedetect';
-import { getSharedPowerLifecycle, isSharedPowerLifecycleAdmitted, onSharedPowerLifecycle, type SharedPowerLifecycleSnapshot } from './powerLifecycleState';
+import { getSharedPowerLifecycle, isSharedPowerLifecycleAdmitted, onSharedPowerLifecycle, sharedPowerWriteScope, type SharedPowerLifecycleSnapshot } from './powerLifecycleState';
 import type { DynamicBackgroundState } from './background';
-export { cleanGameTitle, normalizeGameTitle, scoreSteamTitle, stripLaunchModeSuffix, getDynamicBackgroundConfig, setDynamicBackgroundEnabled } from './steamMediaSource';
+export { cleanGameTitle, normalizeGameTitle, scoreSteamTitle, stripLaunchModeSuffix, getDynamicBackgroundConfig } from './steamMediaSource';
 export type {DynamicBackgroundConfig,DynamicBackgroundResult} from './steamMediaSource';
 export interface DynamicBackgroundFallback {key:string;assetId:string;bindingRevision:number;pid:number;processCreated:string;}
 function fallbackWire(fallback?:DynamicBackgroundFallback){
@@ -38,35 +38,38 @@ function sameBackgroundSleep(captured:SharedPowerLifecycleSnapshot,state:SharedP
     (captured.admissionRevision??0)===(state.admissionRevision??0);
 }
 async function withBackgroundPower<T>(sleep:SharedPowerLifecycleSnapshot,acdc:number,fallback:T,
-    run:(current:()=>boolean,signal:AbortSignal)=>Promise<T>,cancellation=new AbortController()):Promise<T>{
+    run:(current:()=>boolean,signal:AbortSignal)=>Promise<T>,cancellation=new AbortController(),intentCurrent?:()=>boolean):Promise<T>{
   const current=()=>!cancellation.signal.aborted&&sameBackgroundSleep(sleep,getSharedPowerLifecycle())&&
-    wallpaperPowerCurrent(acdc)&&getDynamicBackgroundConfig().enabled;
+    wallpaperPowerCurrent(acdc)&&getDynamicBackgroundConfig().enabled&&(!intentCurrent||intentCurrent());
   const stop=onSharedPowerLifecycle(state=>{
-    if(!sameBackgroundSleep(sleep,state))cancellation.abort();
+    if(!sameBackgroundSleep(sleep,state)||(intentCurrent&&!intentCurrent()))cancellation.abort();
   },{observeSuspendSerial:true,observeNotificationSequence:true});
   try{
     if(!current())return fallback;
     const retired=new Promise<T>(resolve=>cancellation.signal.addEventListener('abort',()=>resolve(fallback),{once:true}));
     // The caller can start new work even while an old media read is still pending.
-    return await Promise.race([retired,run(current,cancellation.signal)]);
+    const result=await Promise.race([retired,run(current,cancellation.signal)]);
+    // A public notification can overtake delivery after the race has settled.
+    return current()?result:fallback;
   }finally{stop();}
 }
-export async function refreshDynamicBackground(game:DetectedGame|null,fallback?:DynamicBackgroundFallback):Promise<DynamicBackgroundResult|null>{
-  if(!game||(!getDynamicBackgroundConfig().enabled||wallpaperPowerBlocked()))return null;
+export async function refreshDynamicBackground(game:DetectedGame|null,fallback?:DynamicBackgroundFallback,intentCurrent?:()=>boolean):Promise<DynamicBackgroundResult|null>{
+  if(!game||!getDynamicBackgroundConfig().enabled||wallpaperPowerBlocked()||(intentCurrent&&!intentCurrent()))return null;
   const sleep=getSharedPowerLifecycle();
   if(!sleep||!isSharedPowerLifecycleAdmitted(sleep))return null;
   const acdc=captureWallpaperPower();
   if(fallback&&(fallback.pid!==game.pid||fallback.processCreated!==game.processCreated))fallback=undefined;
   const key=JSON.stringify([acdc,sleep.generation,sleep.suspendSerial,sleep.observedNotificationSequence,game.pid,game.processCreated,game.path.split('/').join(String.fromCharCode(92)).toLowerCase(),fallback?.assetId,fallback?.bindingRevision,sleep.admissionRevision??0]);
-  const previous=backgroundInFlight.get(key);if(previous&&!previous.signal.aborted)return previous.pending;
+  const previous=backgroundInFlight.get(key);if(!intentCurrent&&previous&&!previous.signal.aborted)return previous.pending;
   const cancellation=new AbortController();
   const pending=withBackgroundPower<DynamicBackgroundResult|null>(sleep,acdc,null,
-    (current,signal)=>refreshDynamicBackgroundImpl(game,sleep,acdc,current,signal,fallback),cancellation);
+    (current,signal)=>refreshDynamicBackgroundImpl(game,sleep,acdc,current,signal,fallback,intentCurrent),cancellation,intentCurrent);
+  if(intentCurrent)return pending;
   const work={pending,signal:cancellation.signal};backgroundInFlight.set(key,work);
   try{return await pending;}finally{if(backgroundInFlight.get(key)===work)backgroundInFlight.delete(key);}
 }
 async function refreshDynamicBackgroundImpl(game:DetectedGame,sleep:SharedPowerLifecycleSnapshot,acdc:number,
-    admitted:()=>boolean,signal:AbortSignal,fallback?:DynamicBackgroundFallback):Promise<DynamicBackgroundResult|null>{
+    admitted:()=>boolean,signal:AbortSignal,fallback?:DynamicBackgroundFallback,intentCurrent?:()=>boolean):Promise<DynamicBackgroundResult|null>{
   if(!game.processCreated)throw Error('游戏识别阀门未提供进程身份');
   const mediaReadEpoch=gameMediaRevisions.capture();
   const exact={executable:game.path,currentGameWallpaper:true,localWallpaperDelivery:true,wallpaperPlayback:true,...fallbackWire(fallback)} as const;
@@ -74,8 +77,11 @@ async function refreshDynamicBackgroundImpl(game:DetectedGame,sleep:SharedPowerL
   if(!admitted())return null;
   const target={...(cached&&hasWallpaperBinding(cached)?{appId:cached.appId||0,name:cached.name||game.title,executable:game.path,verified:cached.identityVerified===true}:await resolveSteamWallpaperIdentity(game,signal)),legacyTarget:{pid:game.pid,processCreated:game.processCreated}};
   if(!admitted())return null;
-  const legacyArgs={...target,...target.legacyTarget,localWallpaperDelivery:true,wallpaperPlayback:true,...fallbackWire(fallback)};
-  const migrated=!hasWallpaperBinding(cached)&&target.verified?await invoke<GameMediaEntry>('gameMedia.legacy',legacyArgs,{signal}).catch(()=>null):null;
+  const powerScope=sharedPowerWriteScope(sleep),publication=sleep.publicationRevision;
+  const legacyArgs=powerScope&&(!intentCurrent||(typeof publication==='number'&&Number.isSafeInteger(publication)&&publication>=0))
+    ?{...target,...target.legacyTarget,localWallpaperDelivery:true,wallpaperPlayback:true,...fallbackWire(fallback),powerScope,
+      ...(intentCurrent?{powerPublicationRevision:publication}:{})}:null;
+  const migrated=legacyArgs&&!hasWallpaperBinding(cached)&&target.verified?await invoke<GameMediaEntry>('gameMedia.legacy',legacyArgs,{signal}).catch(()=>null):null;
   if(!admitted())return null;
   let entry=cached&&hasWallpaperBinding(cached)?cached:migrated&&hasWallpaperBinding(migrated)?migrated:null;
   const foundBinding=!!entry;
@@ -92,10 +98,10 @@ async function refreshDynamicBackgroundImpl(game:DetectedGame,sleep:SharedPowerL
   const completeCache=cached===entry&&entry?.staticReady===true&&entry.dynamicReady===true&&!entry.refreshRequested&&usableBackgroundEntry(entry);
   if(admitted()&&foundBinding&&entry&&!entry.currentGameWallpaperFallback&&!completeCache)
     void withBackgroundPower(sleep,acdc,undefined,async (current,signal)=>{
-      if(cached?.ready&&!cached.dynamicReady&&cached.asset?.kind!=='video'&&target.verified)
+      if(legacyArgs&&cached?.ready&&!cached.dynamicReady&&cached.asset?.kind!=='video'&&target.verified)
         await invoke('gameMedia.legacy',legacyArgs,{signal}).catch(()=>null);
       if(current())await sharedGameMedia.ensure(target,'ymcc',true,true);
-    }).catch(()=>{});
+    },undefined,intentCurrent).catch(()=>{});
   if(!admitted())return null;
   if(!usableBackgroundEntry(entry)){
     if(entry?.wallpaper30Limited&&hasWallpaperBinding(entry))window.dispatchEvent(new CustomEvent('dynamic-background:waiting-for-playback',{

@@ -1,0 +1,672 @@
+// Real MonitorOutputSettings + Native UI input receiver, with memory-only IPC.
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { createServer } from 'node:http';
+import { createRequire } from 'node:module';
+import { tmpdir } from 'node:os';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fingerprints, listenBootFixture, repo } from './boot_modes_fixture/harness.mjs';
+import { buildProductPreview } from './ymcc_sim/global/ui-navigation/templates/build.mjs';
+
+const [target, ...extraArgs] = process.argv.slice(2);
+assert(target && extraArgs.length === 0 && (target === '--stdout' || !target.startsWith('--')),
+  'Specify a fresh evidence directory or --stdout for a summary without a receipt file');
+const intendedCore = path.resolve(repo, '../../../Testing/YMCC');
+const core = fs.realpathSync(intendedCore);
+assert.equal(path.relative(intendedCore, core), '', 'The YMCC core directory must not be redirected');
+const assertInsideCore = (location, label) => {
+  assert(location, `${label} must be set to an existing directory under ${core}`);
+  const resolved = fs.realpathSync(location);
+  const relative = path.relative(core, resolved);
+  assert(relative && !path.isAbsolute(relative) && relative !== '..' && !relative.startsWith(`..${path.sep}`),
+    `${label} escapes ${core}: ${resolved}`);
+  assert(fs.statSync(resolved).isDirectory(), `${label} must be a directory`);
+};
+const out = target === '--stdout' ? null : path.resolve(target);
+if (out) assertInsideCore(path.dirname(out), 'Evidence parent');
+assertInsideCore(tmpdir(), 'Effective temp');
+for (const name of ['TMP', 'TEMP', 'TMPDIR', 'LOCALAPPDATA', 'APPDATA', 'USERPROFILE', 'HOME', 'CHROME_CRASHPAD_DATABASE_PATH']) {
+  assertInsideCore(process.env[name], name);
+}
+if (process.env.NODE_COMPILE_CACHE && process.env.NODE_DISABLE_COMPILE_CACHE !== '1') {
+  assertInsideCore(process.env.NODE_COMPILE_CACHE, 'NODE_COMPILE_CACHE');
+}
+const template = 'tools/ymcc_sim/global/ui-navigation/templates';
+const modules = process.env.YMCC_UI_BROWSER_MODULE_DIR || 'C:/Users/DaVe/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules';
+const { chromium } = createRequire(path.join(modules, '_direction-scope.cjs'))('playwright');
+const types = { '/product.html': 'text/html', '/product.js': 'text/javascript', '/product.css': 'text/css' };
+let preview;
+const server = createServer((req, res) => {
+  const name = new URL(req.url, 'http://127.0.0.1').pathname;
+  if (!Object.hasOwn(types, name)) { res.writeHead(404).end(); return; }
+  res.setHeader('Content-Type', types[name] + '; charset=utf-8');
+  res.end(preview.assets[name]);
+});
+const cases = [], errors = [];
+const sourceHashes = fingerprints(['src/gamepad/engine.ts', 'src/gamepad/controlScope.ts', 'src/bridge/keyFeedback.ts',
+  'src/components/SettingsSections.vue', 'src/components/MonitorOutputSettings.vue', 'src/components/MonitorEditorWindow.vue', 'src/views/MonitorOutputView.vue',
+  'src/components/Dropdown.vue', 'src/components/Slider.vue', `${template}/build.mjs`, `${template}/entry.ts`, 'tools/key_feedback_direction_scope_browser_selftest.mjs']);
+let browser;
+if (out) fs.mkdirSync(out);
+try {
+  preview = await buildProductPreview({ sourceRoot: repo, memoryOnly: true, includeLibraryEntry: false,
+    log: out ? console.log : console.error });
+  await listenBootFixture(server);
+  const origin = `http://127.0.0.1:${server.address().port}`;
+  browser = await chromium.launch({ channel: 'msedge', headless: true, args: ['--disable-gpu'] });
+  for (const height of [720, 800]) {
+    const page = await browser.newPage({ viewport: { width: 1280, height }, hasTouch: true });
+    page.setDefaultTimeout(8000);
+    page.on('pageerror', err => errors.push(err.message));
+    await page.route('**/*', route => route.request().url().startsWith(origin + '/') || route.request().url().startsWith('data:') ? route.continue() : route.abort());
+    await page.goto(origin + '/product.html?route=%2Frtss&nativeWidth=1&sectionFeedback=1&controllerScope=global');
+    await page.waitForFunction(() => window.__previewReady);
+    await page.evaluate(() => {
+      const state = { phase: 'ready', known: true, generation: 3, suspendSerial: 2, observedNotificationSequence: 10,
+        publicationRevision: 10, notificationPending: false, hardwareWritesAllowed: true, inputReady: true, hibernateAvailable: true };
+      window.__uiPowerFixture.state = state;
+      window.__emitNativeEvent('power.lifecycleChanged', state);
+      window.__sectionFeedback.start(true);
+    });
+    const power = [3,2,10];
+    await page.waitForFunction(stamp => JSON.stringify(window.__sectionFeedback.scope()) === JSON.stringify(stamp), power);
+    let seq = 0;
+    const input = (action, stamp = power, keyFeedbackConfirm = false) => page.evaluate(async ({ action, stamp, uiSeq, keyFeedbackConfirm }) => {
+      const f = window.__sectionFeedback;
+      f.sounds.length = 0;
+      f.confirms.length = 0;
+      window.dispatchEvent(new CustomEvent('ipc:gamepad.ui-input', { detail: { action, uiSeq, repeat: false,
+        provenance: { session: 'direction-scope', keyFeedbackPower: stamp, keyFeedbackConfirm } } }));
+      while (f.pending()) await new Promise(requestAnimationFrame);
+      return f.sounds.slice();
+    }, { action, stamp, uiSeq: ++seq, keyFeedbackConfirm });
+    const cue = name => [{ cue: name, document: 'section-feedback', power }];
+    const active = control => control.evaluate(el => el === document.activeElement);
+    await page.locator('[data-monitor-edit]').focus();
+    assert.deepEqual(await input('confirm'), cue('ShowModal'));
+    const modal = page.getByRole('dialog', { name: '编辑自定义监控' });
+    const selected = modal.locator('[data-monitor-template][aria-pressed="true"]');
+    const picture = modal.locator('.monitor-image-underlay--top .dd-trigger');
+    await selected.focus();
+    await picture.waitFor();
+    const writes = () => page.evaluate(() => window.__monitorWriteFixture.writes.length);
+    const priorWrites = await writes();
+    assert.deepEqual(await input('nav-down'), cue('BasicNav'));
+    assert.equal(await active(picture), true);
+    assert.deepEqual(await input('nav-up'), cue('BasicNav'));
+    assert.equal(await active(selected), true);
+    assert.deepEqual(await input('nav-down', [2,2,10]), [], 'Stale power must not sound a real focus move');
+    assert.equal(await active(picture), true);
+    assert.deepEqual(await input('confirm'), cue('DefaultOk'));
+    const list = page.locator('[role="listbox"][data-gp-dropdown-menu]:not([inert])');
+    await list.waitFor();
+    assert.deepEqual(await input('nav-down'), cue('BasicNav'));
+    assert.equal(await list.evaluate(el => el.contains(document.activeElement)), true);
+    assert.deepEqual(await input('back'), cue('DefaultOk'));
+    assert.equal(await active(picture), true);
+    cases.push({ height, path: 'monitor template and picture navigation; stale stamp and owned dropdown' });
+
+    await picture.focus();
+    assert.deepEqual(await input('confirm'), cue('DefaultOk'));
+    const currentPicture = list.locator('[role="option"][aria-selected="true"]');
+    const nextPicture = list.getByRole('option', { name: '当前游戏 LOGO', exact: true });
+    const otherPicture = list.getByRole('option', { name: 'Tifa Lockhart', exact: true });
+    assert.equal(await active(currentPicture), true);
+    assert.equal(await currentPicture.innerText(), 'Tasha Seversky');
+    await otherPicture.hover();
+    assert.equal(await active(currentPicture), true, 'Hover only changes the visual highlight');
+    assert.deepEqual(await input('nav-down'), cue('BasicNav'));
+    assert.equal(await active(nextPicture), true, 'Direction follows focused option, not pointer hover');
+    assert.deepEqual(await input('nav-up'), cue('BasicNav'));
+    assert.equal(await active(currentPicture), true);
+    await otherPicture.hover();
+    await list.press('Enter');
+    assert.equal(await list.count(), 1, 'Enter with no focused option cannot act on pointer hover');
+    await currentPicture.press('Enter');
+    await list.waitFor({ state: 'hidden' });
+    assert.equal(await active(picture), true);
+    assert.deepEqual(await page.evaluate(() => window.__sectionFeedback.sounds.slice()), cue('BasicNav'), 'Enter on the current choice adds no success cue');
+    assert.equal(await writes(), priorWrites, 'Enter must not submit the hovered choice');
+    await page.mouse.move(2, 2);
+    cases.push({ height, path: 'mixed pointer, controller and keyboard input uses actual dropdown focus' });
+
+    const originalSize = modal.locator('[data-preview-fit="original"]');
+    assert.equal(await originalSize.getAttribute('aria-pressed'), 'false');
+    await picture.focus();
+    assert.deepEqual(await input('confirm'), cue('DefaultOk'));
+    await list.waitFor();
+    await originalSize.evaluate(el => el.focus({ preventScroll: true }));
+    assert.equal(await active(originalSize), true);
+    const highlight = list.locator('[role="option"][data-hl="true"][aria-selected="true"]');
+    assert.deepEqual(await input('confirm'), [], 'A outside an open dropdown repairs focus without activating either control');
+    assert.equal(await originalSize.getAttribute('aria-pressed'), 'false');
+    assert.equal(await active(highlight), true);
+    assert.deepEqual(await input('confirm'), [], 'Confirming the unchanged highlighted option does not write or sound');
+    await list.waitFor({ state: 'hidden' });
+    assert.equal(await active(picture), true);
+    assert.equal(await writes(), priorWrites);
+    cases.push({ height, path: 'A outside a real open dropdown only restores focus to its highlighted option' });
+
+    const retainedRange = modal.locator('[data-dropdown-scope-range]');
+    await picture.evaluate(el => {
+      const range = document.createElement('input');
+      range.type = 'range'; range.value = '50'; range.dataset.dropdownScopeRange = '';
+      el.after(range);
+      for (const name of ['input', 'change']) range.addEventListener(name, () => { range.dataset[name] = 'true'; });
+    });
+    for (const action of ['nav-right', 'slider-increase', 'back']) {
+      await retainedRange.focus();
+      assert.deepEqual(await input('confirm'), cue('DefaultOk'));
+      await picture.tap();
+      await list.waitFor();
+      await retainedRange.evaluate(el => el.focus({ preventScroll: true }));
+      assert.deepEqual(await input(action), action === 'back' ? cue('DefaultOk') : [], `${action} belongs to the dropdown`);
+      assert.equal(await retainedRange.inputValue(), '50');
+      assert.equal(await retainedRange.getAttribute('data-input'), null);
+      assert.equal(await retainedRange.getAttribute('data-change'), null);
+      if (action !== 'back') assert.deepEqual(await input('back'), cue('DefaultOk'));
+      await list.waitFor({ state: 'hidden' });
+      assert.equal(await active(picture), true);
+    }
+    await retainedRange.evaluate(el => el.remove());
+    cases.push({ height, path: 'an armed range cannot bypass an open dropdown or consume its first B' });
+
+    const cover = page.locator('#direction-cover button');
+    async function addCover(selector, event = 'focus') {
+      await page.evaluate(({ selector, event }) => {
+        const add = () => {
+          const layer = document.createElement('div');
+          layer.id = 'direction-cover';
+          layer.dataset.gpModal = 'direction-cover';
+          layer.style.cssText = 'position:fixed;inset:0;z-index:99999';
+          const button = document.createElement('button');
+          button.textContent = 'Cover'; layer.append(button); document.body.append(layer);
+        };
+        if (selector) document.querySelector(selector).addEventListener(event, add, { once: true, capture: true });
+        else add();
+      }, { selector, event });
+    }
+    const uncover = () => page.locator('#direction-cover').evaluate(el => el.remove());
+
+    const fitSize = modal.locator('[data-preview-fit="fit"]');
+    await fitSize.focus();
+    assert.deepEqual(await input('nav-right'), cue('BasicNav'));
+    assert.equal(await active(originalSize), true);
+    await addCover(null);
+    assert.deepEqual(await input('confirm'), []);
+    await originalSize.press('Space');
+    assert.equal(await originalSize.getAttribute('aria-pressed'), 'false', 'A covered title cannot change through stale keyboard focus');
+    assert.deepEqual(await page.evaluate(() => window.__sectionFeedback.sounds.slice()), []);
+    await uncover();
+
+    await picture.focus();
+    assert.deepEqual(await input('confirm'), cue('DefaultOk'));
+    await list.waitFor();
+    await originalSize.evaluate(el => el.focus({ preventScroll: true }));
+    await originalSize.press('Space');
+    assert.equal(await originalSize.getAttribute('aria-pressed'), 'false', 'An open dropdown owns input ahead of a stale title');
+    assert.equal(await list.count(), 1);
+    assert.deepEqual(await input('back'), cue('DefaultOk'));
+    await list.waitFor({ state: 'hidden' });
+
+    await fitSize.focus();
+    assert.deepEqual(await input('nav-right'), cue('BasicNav'));
+    assert.equal(await active(originalSize), true);
+    assert.deepEqual(await input('confirm'), cue('InnerTabs'));
+    assert.equal(await originalSize.getAttribute('aria-pressed'), 'true');
+    assert.deepEqual(await input('confirm'), []);
+    await fitSize.tap();
+    assert.equal(await originalSize.getAttribute('aria-pressed'), 'false');
+    assert.deepEqual(await page.evaluate(() => window.__sectionFeedback.sounds.slice()), cue('InnerTabs'));
+    assert.equal(await writes(), priorWrites);
+    cases.push({ height, path: 'local title switches only on the active layer and sounds once after actual change' });
+
+    await selected.focus();
+    await addCover(null);
+    const coveredInput = await input('nav-down');
+    assert.equal(await active(cover), true, 'A page command stole focus from the top modal');
+    assert.deepEqual(coveredInput, cue('BasicNav'), 'Only reaching the top modal control may make a cue');
+    await uncover();
+    cases.push({ height, path: 'page command cannot claim a covered source' });
+
+    await selected.focus();
+    await addCover('.monitor-image-underlay--top .dd-trigger');
+    assert.deepEqual(await input('nav-down'), [], 'A target covered synchronously during focus cannot make a cue');
+    await cover.waitFor();
+    await uncover();
+    cases.push({ height, path: 'new cover during page-command focus rejects the underlying navigation cue' });
+
+    await picture.focus();
+    assert.deepEqual(await input('confirm'), cue('DefaultOk'));
+    await list.waitFor();
+    await addCover('[role="listbox"][data-gp-dropdown-menu]:not([inert])');
+    assert.deepEqual(await input('nav-down'), [], 'A teleported option cannot sound once the trigger loses the top modal');
+    await cover.waitFor();
+    assert.deepEqual(await input('nav-down'), cue('BasicNav'));
+    assert.equal(await active(cover), true, 'The next direction stays in the new modal');
+    await uncover();
+    assert.deepEqual(await input('back'), cue('DefaultOk'));
+    await list.waitFor({ state: 'hidden' });
+    assert.equal(await writes(), priorWrites, 'Navigation and dropdown back must not write preferences');
+    assert.deepEqual(await page.evaluate(() => window.__previewErrors), []);
+    cases.push({ height, path: 'new cover during dropdown focus rejects the underlying navigation cue' });
+
+    await picture.focus();assert.deepEqual(await input('confirm'), cue('DefaultOk'));
+    await list.waitFor();
+    await addCover(null);await cover.focus();
+    await page.evaluate(() => { window.__sectionFeedback.sounds.length = 0; });
+    // Native focused input already routes to the cover. A keyboard return
+    // can still be delivered to a trigger that temporarily retains DOM focus.
+    await picture.press('Escape');
+    assert.deepEqual(await page.evaluate(() => window.__sectionFeedback.sounds.slice()), [], 'Covered trigger cannot send a menu close cue');
+    assert.equal(await list.count(), 1, 'Escape does not act on the covered dropdown');
+    await cover.focus();await uncover();
+    assert.deepEqual(await input('back'), cue('DefaultOk'));
+    await list.waitFor({ state: 'hidden' });assert.equal(await active(picture), true);
+    assert.equal(await writes(), priorWrites);
+    cases.push({ height, path: 'a covered dropdown trigger cannot close or sound through a newer modal' });
+
+    const fields = modal.locator('[data-settings-section="fields"]');
+    const preset = modal.getByRole('slider', { name: '数据预设', exact: true });
+    await fields.focus();
+    assert.deepEqual(await input('confirm'), cue('InnerTabs'));
+    for (let i = 0; i < 4 && !await active(preset); ++i) assert.deepEqual(await input('nav-down'), cue('BasicNav'));
+    assert.equal(await active(preset), true, 'The data preset is reachable by direction');
+    const original = await preset.inputValue();
+    const arm = async () => {
+      await preset.focus();
+      assert.deepEqual(await input('confirm'), cue('DefaultOk'));
+      assert.deepEqual(await input('nav-right'), cue('SliderUp'));
+      assert.notEqual(await preset.inputValue(), original);
+    };
+    await arm();
+    await addCover(null);
+    assert.deepEqual(await input('nav-left'), cue('BasicNav'), 'Only the move to the new modal may sound');
+    assert.equal(await active(cover), true);
+    assert.equal(await preset.inputValue(), original);
+    await uncover();
+
+    await arm();
+    await addCover(null);
+    assert.deepEqual(await input('slider-decrease'), [], 'A dedicated edit step cannot reach the covered range');
+    assert.equal(await preset.inputValue(), original);
+    await uncover();
+
+    await arm();
+    await addCover(null);
+    await page.evaluate(() => window.addEventListener('ipc:gamepad-back', event => {
+      const cover = document.getElementById('direction-cover');
+      if (cover) { cover.remove(); event.preventDefault(); }
+    }, { capture: true, once: true }));
+    assert.deepEqual(await input('back'), [], 'B retires the covered draft and reaches the top modal');
+    assert.equal(await cover.count(), 0);
+    assert.equal(await preset.inputValue(), original);
+
+    await arm();
+    await addCover(null);
+    assert.deepEqual(await input('confirm'), [], 'A cannot commit a covered draft or activate the recovered focus');
+    assert.equal(await active(cover), true);
+    assert.equal(await preset.inputValue(), original);
+    await uncover();
+
+    await arm();
+    assert.deepEqual(await input('back'), [], 'B in the admitted editor cancels without committing');
+    assert.equal(await active(preset), true);
+    assert.equal(await preset.inputValue(), original);
+    assert.equal(await writes(), priorWrites, 'An interrupted edit cannot save a preset');
+    cases.push({ height, path: 'an armed range cannot step, sound, consume A or B, or save from under a new modal' });
+
+    const confirms = () => page.evaluate(() => window.__sectionFeedback.confirms.slice());
+    await arm();
+    await addCover(null);
+    await cover.evaluate(button => {
+      button.dataset.clickCount = '0';
+      button.addEventListener('click', () => { button.dataset.clickCount = String(Number(button.dataset.clickCount) + 1); });
+      const range = document.querySelector('input[aria-label="数据预设"]');
+      range.addEventListener('gp:slider-edit-cancel', () => button.focus(), { once: true });
+    });
+    assert.deepEqual(await input('confirm', power, true), [], 'A cannot activate a button focused by cancellation of an old draft');
+    assert.equal(await active(cover), true);
+    assert.equal(await cover.getAttribute('data-click-count'), '0');
+    assert.deepEqual(await confirms(), []);
+    assert.deepEqual(await input('confirm', power, true), cue('DefaultOk'), 'A new press can still activate that button');
+    assert.equal(await cover.getAttribute('data-click-count'), '1');
+    assert.equal((await confirms()).length, 1);
+    await uncover();
+    assert.equal(await writes(), priorWrites);
+    assert.equal(await preset.inputValue(), original);
+    cases.push({ height, path: 'cancel callbacks cannot retarget A, while fresh A emits one sound and one physical confirmation' });
+
+    // Put the layer handoff inside the real range's synchronous input dispatch,
+    // after initial admission but before the engine can send a slider cue.
+    for (const action of ['nav-right', 'slider-increase']) {
+      await preset.focus();
+      assert.deepEqual(await input('confirm'), cue('DefaultOk'));
+      await addCover('input[aria-label="数据预设"]', 'input');
+      assert.deepEqual(await input(action), [], 'A step covered during input cannot send a slider cue');
+      await cover.waitFor();
+      assert.equal(await preset.inputValue(), original, 'The retired step must restore the draft');
+      await uncover();
+    }
+    await preset.focus();
+    assert.deepEqual(await input('confirm'), cue('DefaultOk'));
+    await preset.evaluate(el => el.addEventListener('input', () => {
+      const panel = el.closest('[data-gp-slider-draft]');
+      // A context owner drops its draft before sending this notification.
+      el.dispatchEvent(new CustomEvent('gp:slider-edit-cancel', { bubbles: true }));
+      panel.dispatchEvent(new CustomEvent('gp:slider-edit-invalidated', { bubbles: true }));
+    }, { once: true }));
+    assert.deepEqual(await input('nav-right'), [], 'A draft invalidated during input cannot make a step cue');
+    assert.equal(await preset.inputValue(), original);
+    assert.deepEqual(await input('slider-increase'), [], 'The next trigger does not rearm the invalidated draft');
+    assert.deepEqual(await input('confirm'), cue('DefaultOk'));
+    await preset.evaluate(el => {
+      const old = el.value;
+      el.addEventListener('input', () => { el.value = old; }, { once: true, capture: true });
+    });
+    assert.deepEqual(await input('nav-right'), [], 'A reverted step is neither a slider cue nor a boundary cue');
+    assert.equal(await preset.inputValue(), original);
+    assert.deepEqual(await input('nav-left'), cue('FailedNav'), 'A genuine boundary keeps its existing cue');
+    assert.deepEqual(await input('nav-right'), cue('SliderUp'), 'A fresh accepted step still sounds');
+    assert.deepEqual(await input('nav-left'), cue('SliderDown'), 'The new live draft uses the actual downward step');
+    assert.deepEqual(await input('back'), []);
+    assert.equal(await preset.inputValue(), original);
+    assert.equal(await writes(), priorWrites, 'Rejection and cancellation do not save a preset');
+    cases.push({ height, path: 'horizontal and trigger feedback recheck the step after synchronous input callbacks' });
+
+    // Insert a competing owned dropdown without moving DOM focus. This is the
+    // same aria-controls contract as Dropdown, with no distractor focus event.
+    const coverWithMenu = (onConfirm = false) => preset.evaluate((el, onConfirm) => {
+      const add = () => {
+        const trigger = document.createElement('button');
+        trigger.id = 'slider-menu-fixture-trigger';
+        trigger.dataset.gpDropdown = '';
+        trigger.setAttribute('aria-expanded', 'true');
+        trigger.setAttribute('aria-haspopup', 'listbox');
+        trigger.setAttribute('aria-controls', 'slider-menu-fixture-list');
+        trigger.textContent = 'Fixture menu';
+        el.closest('[data-gp-modal]').append(trigger);
+        const menu = document.createElement('div');
+        menu.id = 'slider-menu-fixture-list';
+        menu.setAttribute('role', 'listbox');
+        menu.dataset.gpDropdownMenu = '';
+        menu.style.cssText = 'position:fixed;top:0;right:0;width:120px;height:40px;z-index:99999';
+        document.body.append(menu);
+      };
+      if (onConfirm) window.addEventListener('gp:page-command', event => { if (event.detail.action === 'confirm') add(); }, { once: true });
+      else add();
+    }, onConfirm);
+    const closeMenuCover = () => page.evaluate(() => {
+      document.getElementById('slider-menu-fixture-trigger').remove();
+      document.getElementById('slider-menu-fixture-list').remove();
+    });
+    const settlePreset = () => page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    await preset.focus();
+    await coverWithMenu(true);
+    assert.deepEqual(await input('confirm', power, true), [], 'An unconsumed page command cannot arm or sound beneath the dropdown it opened');
+    assert.equal(await active(preset), true);
+    assert.deepEqual(await confirms(), []);
+    assert.equal(await page.locator('#slider-menu-fixture-list').count(), 1);
+    await closeMenuCover();
+    assert.deepEqual(await input('slider-increase'), [], 'The covered A did not leave an edit armed');
+    assert.equal(await preset.inputValue(), original);
+    assert.equal(await writes(), priorWrites);
+    cases.push({ height, path: 'non-consuming page command which opens a dropdown cannot let the same A touch an underlying range' });
+    const presetEvent = type => preset.evaluate((el, type) => {
+      window.__sectionFeedback.sounds.length = 0;
+      el.dispatchEvent(new Event(type, { bubbles: true }));
+    }, type);
+    await arm();
+    await coverWithMenu();
+    await presetEvent('change');
+    await settlePreset();
+    assert.equal(await writes(), priorWrites, 'A captured slider change must not save under an owned dropdown');
+    assert.equal(await preset.inputValue(), original, 'The covered preset draft is canceled');
+    assert.deepEqual(await page.evaluate(() => window.__sectionFeedback.sounds.slice()), []);
+    await closeMenuCover();
+    await presetEvent('change');
+    await settlePreset();
+    assert.equal(await writes(), priorWrites, 'Closing the cover cannot admit the canceled edit');
+    await arm();
+    assert.deepEqual(await input('back'), [], 'After closing the menu, a fresh edit can be canceled normally');
+    assert.equal(await preset.inputValue(), original);
+    assert.equal(await writes(), priorWrites);
+    cases.push({ height, path: 'a captured range change cannot commit or sound while another dropdown owns the same dialog' });
+
+    await arm();
+    await coverWithMenu();
+    await presetEvent('input');
+    await settlePreset();
+    assert.equal(await preset.inputValue(), original, 'Covered input must retire the old draft before a release');
+    await closeMenuCover();
+    await presetEvent('change');
+    await settlePreset();
+    assert.equal(await writes(), priorWrites);
+    assert.deepEqual(await page.evaluate(() => window.__sectionFeedback.sounds.slice()), []);
+    cases.push({ height, path: 'covered input cancels the draft before a late release and cannot restart it' });
+
+    await arm();
+    await addCover('input[aria-label="数据预设"]', 'gp:slider-edit-end');
+    await presetEvent('change');
+    await cover.waitFor();
+    await settlePreset();
+    assert.equal(await writes(), priorWrites, 'An edit-end callback can hand off ownership before commit');
+    assert.equal(await preset.inputValue(), original);
+    assert.deepEqual(await page.evaluate(() => window.__sectionFeedback.sounds.slice()), []);
+    await uncover();
+    cases.push({ height, path: 'synchronous handoff during edit-end cancels before commit' });
+
+    // Chromium's native range drag can still deliver trusted events to the
+    // original input even though it is no longer the active input layer.
+    await preset.scrollIntoViewIfNeeded();
+    const drag = await preset.boundingBox();
+    assert(drag);
+    await preset.evaluate(el => {
+      window.__presetNativeEvents = [];
+      for (const type of ['input', 'pointerup']) el.addEventListener(type, event => {
+        if (event.isTrusted) window.__presetNativeEvents.push(type);
+      });
+      window.__sectionFeedback.sounds.length = 0;
+    });
+    await page.mouse.move(drag.x + drag.width * .6, drag.y + drag.height / 2);
+    await page.mouse.down();
+    assert.notEqual(await preset.inputValue(), original, 'The pointer must first produce a real draft');
+    await coverWithMenu();
+    await page.mouse.move(drag.x + drag.width * .95, drag.y + drag.height / 2);
+    await page.mouse.up();
+    await settlePreset();
+    assert((await page.evaluate(() => window.__presetNativeEvents)).includes('pointerup'), 'The original range receives a trusted release');
+    assert.equal(await preset.inputValue(), original);
+    assert.equal(await writes(), priorWrites);
+    assert.deepEqual(await page.evaluate(() => window.__sectionFeedback.sounds.slice()), []);
+    await closeMenuCover();
+    cases.push({ height, path: 'trusted pointer release cannot save or sound after a dropdown takes over the range' });
+
+    const appearance = modal.locator('[data-settings-section="appearance"]');
+    const contrast = modal.getByRole('slider', { name: '文字对比度/饱和度', exact: true });
+    const opacity = modal.getByRole('slider', { name: '背景不透明度', exact: true });
+    await appearance.focus();
+    await addCover(null);
+    assert.deepEqual(await input('confirm'), []);
+    await appearance.press('Space');
+    assert.equal(await appearance.getAttribute('aria-pressed'), 'false', 'Covered section title cannot switch panels from stale keyboard focus');
+    assert.deepEqual(await page.evaluate(() => window.__sectionFeedback.sounds.slice()), []);
+    await uncover();
+    await appearance.focus();
+    assert.deepEqual(await input('confirm'), cue('InnerTabs'));
+    assert.deepEqual(await input('confirm'), []);
+    assert.equal(await writes(), priorWrites);
+    cases.push({ height, path: 'shared section titles block stale keyboard activation and only sound on real changes' });
+    await contrast.focus();
+    assert.deepEqual(await input('nav-down'), cue('BasicNav'));
+    assert.equal(await active(opacity), true, 'The second slider is reachable in the same panel');
+    const opacityBefore = await opacity.inputValue();
+    await opacity.evaluate(el => {
+      window.__opacityChanges = [];
+      for (const type of ['input', 'change']) el.addEventListener(type, () => window.__opacityChanges.push(type));
+    });
+    const switchFocusWhileEditing = async () => {
+      await contrast.focus();
+      assert.deepEqual(await input('confirm'), cue('DefaultOk'));
+      await opacity.focus();
+    };
+    await switchFocusWhileEditing();
+    assert.deepEqual(await input('slider-decrease'), [], 'The second range must not inherit dedicated edit steps');
+    assert.equal(await opacity.inputValue(), opacityBefore);
+    assert.deepEqual(await input('nav-up'), cue('BasicNav'), 'A moved focus uses navigation, not the previous slider mode');
+    assert.equal(await active(opacity), false);
+    assert.equal(await modal.evaluate(el => el.contains(document.activeElement)), true);
+
+    await switchFocusWhileEditing();
+    assert.deepEqual(await input('confirm'), cue('DefaultOk'));
+    assert.deepEqual(await page.evaluate(() => window.__opacityChanges), [], 'The first A on the second range must enter editing, not commit');
+    await contrast.evaluate(el => {
+      el.dispatchEvent(new CustomEvent('gp:slider-edit-end', { bubbles: true }));
+      el.closest('.slider').dispatchEvent(new CustomEvent('gp:slider-edit-invalidated', { bubbles: true, detail: { input: el } }));
+    });
+    assert.deepEqual(await input('back'), []);
+    assert.equal(await active(opacity), true, 'Late cancellation of the old range must not retire the new range');
+    assert.equal(await opacity.inputValue(), opacityBefore);
+    assert.equal(await writes(), priorWrites, 'Changing slider focus does not save either field');
+    cases.push({ height, path: 'edit ownership cannot transfer to a different range in the same panel' });
+
+    await picture.focus();
+    assert.deepEqual(await input('back'), cue('BasicNav'));
+    assert.equal(await active(appearance), true, 'An ordinary B returns to the current section title');
+
+    await picture.focus();
+    await addCover('[data-settings-section="appearance"]');
+    const coveredBack = await input('back');
+    await cover.waitFor();
+    await uncover();
+
+    await picture.focus();
+    await addCover(null);
+    await cover.evaluate(el => { el.parentElement.hidden = true; });
+    const hiddenSounds = await input('back');
+    const editorOpen = (await modal.count()) === 1;
+    const hiddenBack = { sounds: hiddenSounds, returned: editorOpen && await active(appearance), editorOpen };
+    await uncover();
+    assert.deepEqual({ coveredBack, hiddenBack }, {
+      coveredBack: [], hiddenBack: { sounds: cue('BasicNav'), returned: true, editorOpen: true },
+    }, 'B sounds only if the section title still owns focus, and a hidden modal never claims B');
+    await picture.focus();
+    assert.deepEqual(await input('back', [2,2,10]), [], 'An old playback stamp does not stop the return');
+    assert.equal(await active(appearance), true);
+    await page.evaluate(() => window.__sectionFeedback.setSound(false));
+    await picture.focus();
+    assert.deepEqual(await input('back'), [], 'Muted B still returns to the selected section');
+    assert.equal(await active(appearance), true);
+    assert.equal(await writes(), priorWrites, 'Returning to a section never writes preferences');
+    cases.push({ height, path: 'B returns to the section once, ignoring hidden modals but never sounding under a new cover' });
+
+    const monitorEntry = page.locator('[data-monitor-edit]');
+    const returnButton = modal.getByRole('button', { name: '返回', exact: true });
+    const sounds = () => page.evaluate(() => window.__sectionFeedback.sounds.slice());
+    async function coverAt(selector) {
+      await page.evaluate(selector => {
+        const observer = new MutationObserver(() => {
+          if (!document.querySelector(selector)) return;
+          observer.disconnect();
+          const layer = document.createElement('div');
+          layer.id = 'direction-cover';
+          layer.dataset.gpModal = 'direction-cover';
+          layer.style.cssText = 'position:fixed;inset:0;z-index:99999';
+          const button = document.createElement('button');
+          button.textContent = 'Cover'; layer.append(button); document.body.append(layer);
+          button.focus();
+        });
+        observer.observe(document.body, { subtree: true, childList: true, attributes: true, attributeFilter: ['aria-busy'] });
+      }, selector);
+    }
+    await page.evaluate(() => window.__sectionFeedback.setSound(true));
+    await returnButton.focus();
+    await input('back');await modal.waitFor({ state: 'hidden' });
+    await monitorEntry.waitFor();
+    await monitorEntry.focus();
+    await coverAt('[data-gp-modal="monitor-editor"]');
+    await input('confirm');await cover.waitFor();await modal.waitFor();
+    assert.deepEqual(await sounds(), [], 'A modal covered before presentation cannot play its opening cue');
+    assert.equal(await active(cover), true, 'A covered editor cannot steal the cover\'s initial focus');
+    await input('back');assert.equal(await modal.count(), 1, 'B must not dismiss through the cover');
+    assert.deepEqual(await sounds(), []);
+    await uncover();
+    assert.deepEqual(await input('nav-down'), cue('BasicNav'), 'After uncovering, a real direction can enter the editor');
+    await returnButton.focus();
+    await input('back');await modal.waitFor({ state: 'hidden' });
+    assert.deepEqual(await sounds(), cue('HideModal'), 'A real close after regaining ownership still sounds once');
+    cases.push({ height, path: 'cover at actual monitor editor mount suppresses opening cue and focus, not later explicit close' });
+
+    await monitorEntry.focus();assert.deepEqual(await input('confirm'), cue('ShowModal'));
+    await returnButton.focus();
+    await coverAt('[data-monitor-editor-viewport][aria-busy="true"]');
+    await input('back');await modal.waitFor({ state: 'hidden' });await cover.waitFor();
+    await monitorEntry.waitFor();
+    assert.deepEqual(await sounds(), [], 'A cover arriving during close cannot play the old layer\'s closing cue');
+    assert.equal(await active(cover), true, 'The original editor entry cannot reclaim focus from a newer layer');
+    await uncover();
+    assert.equal(await writes(), priorWrites, 'Popup focus and dismissal do not write a new setting');
+    cases.push({ height, path: 'cover during actual monitor editor close prevents feedback and underlay refocus' });
+
+    await monitorEntry.focus();assert.deepEqual(await input('confirm'), cue('ShowModal'));
+    await fields.focus();assert.deepEqual(await input('confirm'), cue('InnerTabs'));
+    const hideUnavailable = modal.getByRole('button', { name: '无数据自动隐藏', exact: true });
+    const resetFields = modal.locator('.monitor-fields-reset');
+    const initial = await hideUnavailable.getAttribute('aria-pressed');
+    const opposite = initial === 'true' ? 'false' : 'true';
+    const switchCue = opposite === 'true' ? 'ToggleOn' : 'ToggleOff';
+    await resetFields.focus();assert.deepEqual(await input('nav-right'), cue('BasicNav'));
+    assert.equal(await active(hideUnavailable), true);
+    await addCover(null);
+    assert.deepEqual(await input('confirm'), [], 'A cannot activate the covered switch');
+    await hideUnavailable.press('Space');
+    assert.deepEqual(await sounds(), []);
+    assert.equal(await writes(), priorWrites, 'Stale keyboard focus under a cover cannot write a switch');
+    assert.equal(await hideUnavailable.getAttribute('aria-pressed'), initial);
+    await uncover();
+
+    await page.evaluate(() => {
+      const f = window.__monitorWriteFixture;
+      f.nextSave = () => new Promise(resolve => window.__releaseSwitchSave = resolve);
+      f.mismatch = true;
+    });
+    await resetFields.focus();assert.deepEqual(await input('nav-right'), cue('BasicNav'));
+    assert.equal(await active(hideUnavailable), true);
+    assert.deepEqual(await input('confirm'), [], 'A must not sound before the save is acknowledged');
+    await page.waitForFunction(() => typeof window.__releaseSwitchSave === 'function');
+    assert.equal(await writes(), priorWrites + 1);
+    await page.evaluate(() => window.__releaseSwitchSave());
+    await page.waitForFunction(() => !document.querySelector('.monitor-fields-hide').disabled);
+    assert.equal(await hideUnavailable.getAttribute('aria-pressed'), initial);
+    assert.deepEqual(await sounds(), [], 'Inconsistent settings receipt cannot confirm the switch');
+
+    await hideUnavailable.tap();
+    await page.waitForFunction(value => document.querySelector('.monitor-fields-hide').getAttribute('aria-pressed') === value, opposite);
+    assert.deepEqual(await sounds(), cue(switchCue));
+    assert.equal(await writes(), priorWrites + 2);
+    await page.evaluate(() => window.__sectionFeedback.setSound(false));
+    await hideUnavailable.focus();assert.deepEqual(await input('confirm'), []);
+    await page.waitForFunction(value => document.querySelector('.monitor-fields-hide').getAttribute('aria-pressed') === value, initial);
+    assert.deepEqual(await sounds(), []);
+    assert.equal(await writes(), priorWrites + 3, 'Mute suppresses feedback, not the legitimate setting change');
+    cases.push({ height, path: 'switch actual direction, covered keyboard, inconsistent save, touch confirmation and muted A' });
+    await page.close();
+  }
+  assert.deepEqual(errors, []);
+  if (out) console.log(JSON.stringify({ passed: cases.length }));
+} catch (error) {
+  errors.push(String(error));
+  throw error;
+} finally {
+  await browser?.close();
+  if (server.listening) await new Promise(resolve => server.close(resolve));
+  const assetHashes = preview ? Object.fromEntries(Object.entries(preview.assets).map(([url, value]) =>
+    [url, createHash('sha256').update(value).digest('hex')])) : null;
+  if (out) {
+    const previewBuild = preview ? { ...preview.receipt, assetHashes } : null;
+    fs.writeFileSync(path.join(out, 'result.json'), JSON.stringify({ cases, errors, sourceHashes, previewBuild }, null, 2), { flag: 'wx' });
+  } else {
+    console.log(JSON.stringify({ passed: cases.length, errors: errors.length, assetHashes }));
+  }
+}

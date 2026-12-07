@@ -15,8 +15,11 @@ const self=fileURLToPath(import.meta.url),here=path.dirname(self),repo=path.reso
 const producer=path.join(repo,'tools/input_coordinator_lifecycle_selftest.mjs');
 const pipe=path.join(here,'pipe_cases.inc'), fixture=path.join(here,'fixture.cpp');
 const returnVerifier=fileURLToPath(new URL('./pc_return_receipt.mjs',import.meta.url));
+const runtimeRootAnchor="(pcPublicSelected||managedHelloEofSelected||initialHelloExpirySelected||psExitReceiptSelected||wakeKeptSourceSelected||gpdExpiredFirstOnFullCycleSelected)?{runtimeRoot:path.join(out,'full-pipe-core')";
+const runtimeRootEdit=[runtimeRootAnchor,`(pcDirectSelected||${runtimeRootAnchor.slice(1)}`];
 
 export function pcDirectScope(){
+ assert.equal(fs.readFileSync(producer,'utf8').split(runtimeRootEdit[0]).length,2,'PC_DIRECT_RUNTIME_ROOT_ANCHOR_REQUIRED');
  const source=fs.readFileSync(pipe,'utf8');
  assert.equal([...source.matchAll(/\{"MSI","ROG","GPD","PC"\}\)fullPipePsProtectedCycleCase\("wake-dead-host",family\);/g)].length,1,'PC_DIRECT_ORIGINAL_CASE_REQUIRED');
  return {suite:'lifecycle-directed',selectedCase:pcDirectSelector,expectedCases:[pcDirectOriginalCase],requestedModes:['full-pipe-core'],publicReady:false,defaultSelectionChanged:false,requiresLateWakeAfterReturn:true};
@@ -98,7 +101,7 @@ if(process.argv[1]&&path.resolve(process.argv[1])===self){
    const edits=[
     ["const wakeKeptSelected=selectedCase==='wake-kept-visibility';",'const pcDirectSelected=selectedCase==='+JSON.stringify(data.scope.selectedCase)+';\nconst wakeKeptSelected=pcDirectSelected||selectedCase===\'wake-kept-visibility\';'],
     ['function wakeKeptScope(source){','function wakeKeptScope(source){\n if(pcDirectSelected)return '+JSON.stringify(data.scope)+';'],
-    ["(psExitReceiptSelected||wakeKeptSourceSelected||gpdExpiredFirstOnFullCycleSelected)?{runtimeRoot:path.join(out,'full-pipe-core')", "(pcDirectSelected||psExitReceiptSelected||wakeKeptSourceSelected||gpdExpiredFirstOnFullCycleSelected)?{runtimeRoot:path.join(out,'full-pipe-core')"],
+    data.runtimeRootEdit,
     ['let fixture=settingsMutexIsolation.text;',[ 'let fixture=settingsMutexIsolation.text;',
      'if(pcDirectSelected){',
      ' const before=fixture, explicit=\'selectedCase==L"case:'+data.scope.selectedCase+'"\';',
@@ -121,7 +124,7 @@ if(process.argv[1]&&path.resolve(process.argv[1])===self){
    const text=edits.reduce((s,[a,b])=>apply(s,a,b),original);
    if(edits.reverse().reduce((s,[a,b])=>apply(s,b,a),text)!==original)throw Error('PC_DIRECT_PRODUCER_INVERSE');
    return {...loaded,source:text};
-  }`),import.meta.url,{data:{url,before,scope}});
+  }`),import.meta.url,{data:{url,before,scope,runtimeRootEdit}});
  process.argv[1]=producer;
  let error=null;
  try{await import(url);}catch(cause){error=cause;}

@@ -105,6 +105,7 @@ static void consumeForeground(){
     std::string reason;
     std::shared_ptr<ymcc::inputHost::sharedPower::Scope> sleepRepairPower;
     std::optional<MsiNativeForegroundReadyWork> foregroundReady;
+    [[maybe_unused]] std::uint64_t desktopMouseOwner=0;
     {
         std::lock_guard<std::mutex> lock(g_inputHostLifecycleWorkMx);
         if(g_inputHostLifecycleWorkQueue.empty())return;
@@ -370,6 +371,7 @@ int main(int argc,char** argv){
 }
 #else
 using DWORD=unsigned long;
+using ULONGLONG=unsigned long long;
 using HANDLE=void*;
 using BOOL=int;
 namespace fspath=std::filesystem;
@@ -454,6 +456,7 @@ struct OneShotHelperDiagnostic {
 }
 struct NativeForegroundRefreshTarget {HidHidePhysicalIdentity source;bool xusb=false;};
 struct MsiColdReturnReceipt {};
+struct NativeDesktopMouseRequest;
 @@LEASE@@
 static MsiNativeForegroundLease g_msiNativeForegroundLease;
 static std::atomic<bool> g_msiNativeForegroundCyclePending{false};
@@ -491,6 +494,7 @@ static bool createProcess(const wchar_t*,wchar_t*,void*,void*,BOOL,DWORD flags,v
 static void msiNativeForegroundSettleHelperDiagnosticLocked(DWORD){++settles;}
 static void msiNativeForegroundReceipt(const char*,const char*){++receipts;}
 static bool msiNativeForegroundLeaseCurrent(){return true;}
+static bool nativeDesktopMouseLateRefreshCurrent(const MsiNativeForegroundLease&){return unexercisedDependency<bool>("late desktop refresh admission");}
 static bool msiPostHideContextCurrentLocked(){return unexercisedDependency<bool>("post-hide admission");}
 static bool msiPostHideExecutionCurrentLocked(){return unexercisedDependency<bool>("post-hide execution");}
 static bool msiColdReturnContextCurrentLocked(){return unexercisedDependency<bool>("cold return admission");}

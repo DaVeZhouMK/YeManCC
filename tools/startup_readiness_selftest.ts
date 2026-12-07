@@ -27,7 +27,8 @@ function fixture(options: { timeout?: number; content?: boolean; child?: boolean
   const page = deferred<void>();
   const barrier = new StartupWorkBarrier();
   void barrier.track(() => page.promise).catch(() => {});
-  const state = { fallback: false, preloadCalls: 0, receipts: [] as any[], errors: [] as string[], bugs: [] as Rule[] };
+  const state = { fallback: false, preloadCalls: 0, receipts: [] as any[], errors: [] as string[], bugs: [] as Rule[],
+    feedbackBindings: [] as Array<{ document: string; sound: boolean }>, bindingCountAtRenderReady: 0 };
   const win: any = { setTimeout };
   const doc = {
     querySelector: () => options.content === false ? null : { firstElementChild: {} },
@@ -47,12 +48,21 @@ function fixture(options: { timeout?: number; content?: boolean; child?: boolean
     reportError: (where: string) => state.errors.push(where),
     captureBug: (rule: Rule | undefined) => { if (rule) state.bugs.push(rule); },
     webViewRecoveryRule,
+    BUG_REPORTING_AVAILABLE: true,
+    readKeyFeedbackConfig: async () => ({ policy: { sound: true }, baseVibration: 43 }),
+    readKeyFeedback: (value: { sound: boolean }) => value,
+    keyFeedbackOutputSettings: (value: { sound: boolean }) => value,
+    bindKeyFeedbackDocument: (document: string, settings: { sound: boolean }) => {
+      state.feedbackBindings.push({ document, sound: settings.sound });
+    },
     invoke: async (cmd: string, receipt: any) => {
       if (cmd === 'window.renderContext') return {
-        generation: options.child ? 'child-1' : '7', navigationId: options.child ? '1' : '9007199254740999', documentNavigationId: '9007199254741001',
+        generation: options.child ? 'child-1' : '7', navigationId: options.child ? '1' : '9007199254740999',
+        ...(options.child ? {} : { documentNavigationId: '9007199254741001' }),
         ...(options.recovery ? { bugReportWebViewFailure: true } : {}),
       };
       state.receipts.push(receipt);
+      state.bindingCountAtRenderReady = state.feedbackBindings.length;
       if (options.ipcFail) throw new Error('simulated lost acknowledgement');
       return { ok: true };
     },
@@ -100,10 +110,18 @@ async function main() {
   const f = fixture({ ipcFail: true }); const fr = f.run(); f.finish(); await fr;
   check(f.win.__YMCC_STARTUP_READY__?.routeReady && f.state.errors.includes('startup.handshake'),
         'IPC delivery failure retains a probeable identity-bound receipt');
+  check(f.state.bindingCountAtRenderReady === 1 && f.state.feedbackBindings.length === 1 &&
+    f.state.feedbackBindings[0].document === '9007199254741001' && f.state.feedbackBindings[0].sound,
+    'lost render-ready response does not strand operation feedback for the current document');
+  check(a.state.feedbackBindings.length === 1 && a.state.feedbackBindings[0].sound,
+    'successful startup binds feedback exactly once');
+  check(c.state.feedbackBindings.length === 1 && !c.state.feedbackBindings[0].sound,
+    'degraded route is bound with sound disabled');
 
   const g = fixture({ child: true, recovery: true }); const gr = g.run(); g.route.resolve(true); g.app.resolve(true); g.page.resolve(); await gr;
   check(g.state.preloadCalls === 0 && g.state.receipts[0]?.routeReady, 'editor popup does not bootstrap main routes');
   check(g.state.bugs.length === 0, 'child render identity cannot supply WebView recovery evidence');
+  check(g.state.feedbackBindings.length === 0, 'child without a main document identity does not bind feedback');
   const h = fixture({ native: false }); await h.run();
   check(h.state.receipts.length === 0 && h.state.preloadCalls === 0, 'browser preview sends no native readiness');
 

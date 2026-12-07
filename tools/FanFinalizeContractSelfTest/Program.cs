@@ -12,7 +12,8 @@ if (args.Length == 3 && args[0] == "--write-negative-fixture")
     MutationFixture.WriteWrongTerminalState(args[1], args[2]);
     return 0;
 }
-if (args.Length != 3) throw new ArgumentException("host-payload-root evidence-root report-json");
+var terminalOnly = args.Length == 4 && args[3] == "--negative-terminal-only";
+if (args.Length != 3 && !terminalOnly) throw new ArgumentException("host-payload-root evidence-root report-json [--negative-terminal-only]");
 var hostRoot = Path.GetFullPath(args[0]);
 var evidenceRoot = Path.GetFullPath(args[1]);
 Directory.CreateDirectory(evidenceRoot);
@@ -66,6 +67,8 @@ try
     program.GetProperty("IsSelfTestProcess", All)!.SetValue(null, true);
     var logType = host.GetType("YeManFanHost.HostDiagnosticLog", true)!;
     Invoke(logType, "EnterSelfTestLogIsolation", null, "finalize-contract");
+    if (!terminalOnly)
+    {
     var hostTests = host.GetType("YeManFanHost.FanHostSelfTest", true)!;
     var retryTests = host.GetType("YeManFanHost.BoundedRecoveryRetrySelfTest", true)!;
     var retryChecks = ((IEnumerable)Invoke(retryTests, "RunSelfTest")!).Cast<object>().Select(x => x.ToString()).ToArray();
@@ -77,6 +80,7 @@ try
         var rows = ((IEnumerable)task.GetType().GetProperty("Result")!.GetValue(task)!).Cast<object>().Select(x => x.ToString()).ToArray();
         Check("actual Host " + name, rows.Length > 0, rows);
     }
+    }
     var optionsType = host.GetType("YeManFanHost.HostOptions", true)!;
     var options = Invoke(optionsType, "Parse", null, new object?[] { new[] { "--port", "8797", "--mock-handshake", "--mock-zero-hardware-evidence" } })!;
     var isolatedLogs = Path.Combine(evidenceRoot, "synthetic-engine-logs");
@@ -87,7 +91,7 @@ try
     {
         var gate = engineType.GetField("gate", All)!.GetValue(engine)!;
         var waitBudget = (int)engineType.GetField("AbnormalFinalizeGateWaitMs", All)!.GetRawConstantValue()!;
-        foreach (var method in new[] { "EscalateAbnormalFinalize", "MarkAbnormalFinalizeTerminal" })
+        foreach (var method in terminalOnly ? Array.Empty<string>() : new[] { "EscalateAbnormalFinalize", "MarkAbnormalFinalizeTerminal" })
         {
             using var held = new ManualResetEventSlim();
             using var release = new ManualResetEventSlim();
@@ -115,7 +119,7 @@ catch (Exception ex)
     while (ex is TargetInvocationException && ex.InnerException != null) ex = ex.InnerException;
     failure = ex.ToString();
 }
-var report = new { status = failure == null ? "PASS" : "FAIL", passed = failure == null, checks, identities, nativeAttempts,
+var report = new { status = failure == null ? "PASS" : "FAIL", passed = failure == null, terminalOnly, checks, identities, nativeAttempts,
     actualHostCode = true, hostPayloadRoot = hostRoot, managerStartsCalled = false, realDeviceOpenCalled = false, hardwareAcceptance = false, failure };
 File.WriteAllText(Path.GetFullPath(args[2]), JsonSerializer.Serialize(report, new JsonSerializerOptions { WriteIndented = true }));
 Console.WriteLine($"FAN_FINALIZE_CONTRACT {report.status} checks={checks.Count}");

@@ -114,8 +114,10 @@ static void success(int family,const std::string& persona,std::uint64_t ticket){
  require(done.requestId==ticket&&done.phase=="success"&&!done.locked&&done.fallbackAttempts==0&&finalCount(ticket,"success")==1&&finalCount(ticket,"failure")==0,"actual current-source inspection emits exactly one success final for the original persona request");
  cases.back()["periods"].push_back({{"requestId",ticket},{"persona",persona},{"outcome","success"},{"finalCount",finalCount(ticket,"success")},{"elapsedMs",done.elapsedMs},{"remainingMs",done.remainingMs},{"freshReads",reads+1}});
 }
-static void startFirst(int family,const std::string& persona){
- const auto doc=targetDocument(persona,0);require(sgWriteFileAtomic(YM_SETTINGS_FILE,doc.dump()),"independent case seeds only its explicit private logical persona request");inputCaptureRefreshRealStickSettings(true);observeSource(family,persona);
+static void startFirst(int family,const std::string& persona,bool privateMouseInactive=false){
+ const auto doc=targetDocument(persona,0);require(sgWriteFileAtomic(YM_SETTINGS_FILE,doc.dump()),"independent case seeds only its explicit private logical persona request");inputCaptureRefreshRealStickSettings(true);
+ if(privateMouseInactive)fullPipeConfirmInactiveDesktopMouse();
+ observeSource(family,persona);
  const auto spawns=fullPipeSpawnCount;require(inputHostStart()&&fullPipeSpawnCount==spawns+1,"first persona Start creates exactly one actual private managed Host");
  // The actual canonical reader emits normal wake/late-hide work, unlike
  // the synthetic legacy sample. Dispatch the original worker; never clear
@@ -451,36 +453,84 @@ static void msiLateExplicitReturnCase(bool beforeReturn,bool returnBeforeQueue=f
 // one-shot transport OS error queues the real frame-fault cleanup token. The
 // runtime consumer must decline it before switch cleanup can inspect it.
 static const char* classifiedFaultCleanupPersonas[]={"dualsense-edge","elite"};
-static void classifiedFaultCleanupCases140(const std::string& onlyPersona={}){
+static void classifiedFaultCleanupCases140(const std::string& onlyPersona={},bool issuedFrame=false){
  using namespace personaLifecycle140;
- const auto faultReceipt=[&](HANDLE child,const std::wstring& file,const std::string& persona){
+ const auto faultReceipt=[&](HANDLE child,const std::wstring& file,const std::string& persona,
+  std::uint64_t issuedSequence,const std::string& oldRun,std::uint64_t oldEpoch,std::uint64_t oldPower){
   const auto result=fullPipeChildOutcome(child,file);const auto code=result.value("nativeObservedExitCode",999);
   const auto terminal=result.value("terminalSettlement",json::object());
-  const bool expectedExit=code==0||(code==5&&terminal.value("Reason",std::string{})=="read-failed"&&terminal.value("ManagedReleaseComplete",false));
+  const auto& tuple=result["stateAfterFinalCleanup"]["tuple"];
+  unsigned decoded=0,terminalWrites=0;
+  if(issuedSequence)for(const auto& row:result["observations"]){
+   if(!row.contains("command")||row["command"]!="SUBMIT_FRAME"||!row.contains("sequence")||
+      row["sequence"]!=issuedSequence||!row.contains("kind")||!row.contains("data")||!row["data"].is_object())continue;
+   const auto& kind=row["kind"];const auto& data=row["data"];
+   if(kind=="command-decoded"&&data.contains("runId")&&data["runId"]==oldRun&&data.contains("epoch")&&
+      data["epoch"]==oldEpoch&&data.contains("powerGeneration")&&data["powerGeneration"]==oldPower)++decoded;
+   if(kind=="exit-reason"&&data.contains("reason")&&data["reason"]=="write-failed")++terminalWrites;
+  }
+  // With a successful request write, closing the native pipe can race the
+  // managed reply. Accept its distinct exit only for that exact decoded frame.
+  const bool issuedReplyBreak=issuedSequence&&decoded==1&&terminalWrites==1&&code==6&&
+   terminal.value("ExitCode",-1)==6&&terminal.value("SourceExitCode",-1)==6&&
+   terminal.value("Reason",std::string{})=="write-failed"&&terminal.value("ManagedReleaseComplete",false)&&
+   tuple.value("RunId",std::string{})==oldRun&&tuple.value("Epoch",0ULL)==oldEpoch&&tuple.value("PowerGeneration",0ULL)==oldPower;
+  const bool expectedExit=code==0||issuedReplyBreak||(code==5&&terminal.value("Reason",std::string{})=="read-failed"&&terminal.value("ManagedReleaseComplete",false));
+  if(issuedSequence)require(decoded==1,"managed production pipe decodes the exact already-written native fault frame");
   require(result.value("nativeObservedProcessExit",false)&&expectedExit&&result.value("finalCleanupOk",false)&&!result.value("hasController",true)&&!result.value("hasContext",true),
-   "faulted exact managed child exits naturally and fully releases; controlled transport EOF may retain exit5");
+   "faulted exact managed child exits naturally and fully releases; only classified wire closure may retain its nonzero exit");
   require(result.value("creates",0)==1&&result.value("actualProductionHostSessionConsumer",false)&&result.value("actualProductionPipeLoop",false)&&result["stateAfterFinalCleanup"]["tuple"].value("Persona",std::string{})==persona,
    "fault receipt preserves exact persona and actual production loop with one released old target");
   cases.back()["managedReceipts"].push_back({{"path",W2U(file)},{"processId",result.value("processId",0u)},{"persona",persona},{"creates",result.value("creates",0)},
    {"controllerReleased",!result.value("hasController",true)},{"contextReleased",!result.value("hasContext",true)},{"naturalExit",result.value("nativeObservedProcessExit",false)},
-   {"nativeExitCode",code},{"terminalReason",terminal.value("Reason",std::string{})},{"tuple",result["stateAfterFinalCleanup"]["tuple"]},{"faultScope","one controlled transport OS failure; not normal OFF exit-code exemption"}});
+   {"nativeExitCode",code},{"terminalReason",terminal.value("Reason",std::string{})},{"tuple",tuple},
+   {"issuedFaultSequence",issuedSequence},{"issuedReplyBreak",issuedReplyBreak},{"faultScope","one controlled transport OS failure; not normal OFF exit-code exemption"}});
   return result;
  };
  const auto stops=[](){return std::count_if(g_startEntrySeam.trace.begin(),g_startEntrySeam.trace.end(),[](const auto& s){return s.rfind("stop:",0)==0;});};
  for(const char* rawPersona:classifiedFaultCleanupPersonas){
   const std::string persona=rawPersona;
   if(!onlyPersona.empty()&&persona!=onlyPersona)continue;
+  const int family=issuedFrame?2:1;
+  const ControlledDmi win5={"GPD","G1618-05","HandheldCompanion.Devices.GPDWin5","/physicalModels/0"};
   require(!g_inputHostReleaseQuarantined&&!g_inputHostEpoch&&!g_psEndpointOwnership.retirementRequired()&&!g_hidHideVisibilityJournal.active,
    "independent fault case begins only after the preceding actual return owner fully closed");
-  prepare(1,"classified-fault-cleanup/"+persona);
+  prepare(family,"classified-fault-cleanup/"+persona+(issuedFrame?"/win5-issued-frame":""),issuedFrame?&win5:nullptr);
   fixtureClassifiedReturnReleasedEpoch=0;fixtureRuntimeRecoveryOsEnabled=true;
+  if(issuedFrame){
+   ymccResolveFamily(g_machineIdentity);
+   require(g_machineIdentity.resolved&&g_machineIdentity.family==YmccFamily::Gpd&&
+    g_machineIdentity.deviceClass==win5.declaredDeviceClass&&nativeForegroundIsExactWin5()&&
+    nativeForegroundProfile()==ymcc::nativeForeground::Profile::Gpd,
+    "issued-frame fault uses the actual Win5 DMI resolver and native route");
+   cases.back()["controlledDmi"]["runtimeDeviceClass"]=g_machineIdentity.deviceClass;
+   cases.back()["controlledDmi"]["boundary"]="controlled DMI leaf; actual resolver/native profile; no hardware acceptance";
+   g_startupInputState=ymcc::StartupInputState::Ready;
+   g_hardwareWriteGate=true;
+   fixtureRuntimeRecoveryCensus="absent";
+  }
   const auto doc=targetDocument(persona,0);
   require(sgWriteFileAtomic(YM_SETTINGS_FILE,doc.dump()),"classified cleanup seeds only its explicit private persona");
-  inputCaptureRefreshRealStickSettings(true);observeSource(1,persona);
+  inputCaptureRefreshRealStickSettings(true);observeSource(family,persona);
   const auto creates=fullPipeSpawnCount;
-  require(inputHostStart()&&fullPipeSpawnCount==creates+1,"classified cleanup starts one actual managed Host through production Start");
+  if(issuedFrame){
+   const auto mouseOwner=g_desktopMouseTakeover.view();
+   require(mouseOwner.pending()&&!inputHostStart()&&fullPipeSpawnCount==creates,
+    "Win5 Start cannot create before its exact virtual ownership handoff");
+   fullPipeConfirmInactiveDesktopMouse();
+   const auto handedOff=g_desktopMouseTakeover.view();
+   require(handedOff.owned()&&!handedOff.pending()&&handedOff.owner()==mouseOwner.owner(),
+    "actual handoff handler confirms the same owner with no desktop backends in this private fixture");
+   cases.back()["initialMouseHandoff"]={{"owner",mouseOwner.owner()},{"privateBackendsInactive",true},
+    {"startPreventedBeforeReceipt",true},{"sameOwnerConfirmed",true}};
+  }
+  const bool started=inputHostStart();
+  if(issuedFrame)cases.back()["initialStart"]={{"started",started},{"spawns",fullPipeSpawnCount-creates},
+   {"trace",g_startEntrySeam.trace},{"state",state()},{"runtimeOs",fixtureRuntimeRecoveryOsObservations}};
+  require(started&&fullPipeSpawnCount==creates+1,"classified cleanup starts one actual managed Host through production Start");
   const auto oldChild=fullPipeChildObservers.back();const auto oldFile=fullPipeReceipts.back();
   const auto oldEpoch=g_inputHostEpoch;const auto oldRun=g_inputHostRunId;
+  const auto oldPower=currentPowerGeneration();
   const auto oldInstance=g_inputHostHostInstanceId;const auto ticket=g_virtualStartProtection.view(startProtectionClock).requestId;
   HANDLE oldObservation=nullptr;
   require(DuplicateHandle(GetCurrentProcess(),oldChild,GetCurrentProcess(),&oldObservation,0,FALSE,DUPLICATE_SAME_ACCESS)!=FALSE,
@@ -489,10 +539,13 @@ static void classifiedFaultCleanupCases140(const std::string& onlyPersona={}){
   fixtureRuntimeRecoveryOldHost=oldObservation;fixtureRuntimeRecoveryOldOwner=inputHostTargetReturnCaptureOwner(g_inputHostProcess);
   require(fixtureRuntimeRecoveryOldOwner.has_value(),"real fullPipe old Host supplies its actual PID and birth for writer proof");
   unsigned reads=0;
-  for(;reads<32;++reads){advance(8);auto sample=fresh(1);fullPipeSubmitSource(sample,true,false);const auto v=g_virtualStartProtection.view(startProtectionClock);if(v.phase=="verifying"&&v.candidateOutcome=="success")break;}
-  require(reads<32&&g_inputHostActive,"classified cleanup has an actual current-source accepted candidate");
+  if(!issuedFrame){
+   for(;reads<32;++reads){advance(8);auto sample=fresh(family);fullPipeSubmitSource(sample,true,false);const auto v=g_virtualStartProtection.view(startProtectionClock);if(v.phase=="verifying"&&v.candidateOutcome=="success")break;}
+   require(reads<32&&g_inputHostActive,"classified cleanup has an actual current-source accepted candidate");
+  }
   const auto candidate=g_virtualStartProtection.view(startProtectionClock);
-  require(candidate.requestId==ticket&&candidate.locked&&candidate.verificationRemainingMs==10000&&candidate.fallbackAttempts==0,
+  require(candidate.requestId==ticket&&candidate.locked&&candidate.fallbackAttempts==0&&
+   (issuedFrame?(candidate.phase=="pending"&&nativeForegroundIsExactWin5()&&g_psEndpointOwnership.snapshot().valid):candidate.verificationRemainingMs==10000),
    "classified cleanup retains original ten-second inspection before any fallback");
   const auto originalDeadline=startProtectionClock+candidate.remainingMs;
   std::string tupleToken;
@@ -501,16 +554,17 @@ static void classifiedFaultCleanupCases140(const std::string& onlyPersona={}){
    check(!g_inputHostSwitchRecovery.pending&&!g_inputHostSwitchRecoveryPending.load()&&!g_inputHostSwitchRecovery.requestId,
     "ordinary unclassified non-SD transport cannot acquire broader classified recovery permission");
    tupleToken=inputHostTupleRecoveryReason(inputHostTupleRecoveryTokenLocked(oldEpoch,g_inputHostSequence));}
-  advance(500);(void)fresh(1);
-  require(inputHostQueueLifecycleWork(tupleToken.c_str()),"classified cleanup queues its exact original current tuple token");
-  fullPipeDrainQueuedLifecycle();
-  require(g_inputHostSwitchRecovery.pending&&g_inputHostSwitchRecovery.tupleFault&&!g_inputHostSwitchRecovery.spent&&!g_inputHostSwitchRecovery.stopInvoked,
-   "actual tuple worker offers a current unspent classified request without early Stop");
-  advance(g_virtualStartProtection.view(startProtectionClock).verificationRemainingMs);
-  auto faultSource=fresh(1);
-  require(ymcc::inputHost::switchRecoveryRuntime::executionInspectionCompleteLocked(startProtectionClock)&&
-   g_virtualStartProtection.view(startProtectionClock).locked&&finalCount(ticket,"success")==0,
-   "fault token arrives at completed inspection while the original period remains protected");
+  if(!issuedFrame){
+   advance(500);(void)fresh(family);
+   require(inputHostQueueLifecycleWork(tupleToken.c_str()),"classified cleanup queues its exact original current tuple token");
+   fullPipeDrainQueuedLifecycle();
+   require(g_inputHostSwitchRecovery.pending&&g_inputHostSwitchRecovery.tupleFault&&!g_inputHostSwitchRecovery.spent&&!g_inputHostSwitchRecovery.stopInvoked,
+    "actual tuple worker offers a current unspent classified request without early Stop");
+   advance(g_virtualStartProtection.view(startProtectionClock).verificationRemainingMs);
+   require(ymcc::inputHost::switchRecoveryRuntime::executionInspectionCompleteLocked(startProtectionClock)&&
+    g_virtualStartProtection.view(startProtectionClock).locked&&finalCount(ticket,"success")==0,
+    "fault token arrives at completed inspection while the original period remains protected");
+  }
   const auto runtimeBefore=ymcc::inputHost::runtimeRecovery::state;
   require(runtimeBefore.hostEpoch!=oldEpoch&&!runtimeBefore.pending&&!runtimeBefore.stopInvoked,
    "runtime-consumer OR branch has no matching old epoch authority before actual dispatch");
@@ -520,11 +574,16 @@ static void classifiedFaultCleanupCases140(const std::string& onlyPersona={}){
    fixturePsReadConfig({L"HID#VID_054C&PID_0DF2#HIDMAESTRO-OWN"},ERROR_ACCESS_DENIED);
   }
   fixtureRuntimeRecoveryCensus="unknown";
-  fixtureRuntimeRecoveryFaultEnabled=true;fixtureRuntimeRecoveryFaultConsumed=false;fixtureStartupTransportError=ERROR_SEM_TIMEOUT;
-  const auto failedFrame=fullPipeSubmitSource(faultSource,true,false);
+  fixtureRuntimeRecoveryFaultEnabled=true;fixtureRuntimeRecoveryFaultConsumed=false;
+  fixtureRuntimeRecoveryReadFaultOnly=issuedFrame;fixtureStartupTransportError=issuedFrame?ERROR_BROKEN_PIPE:ERROR_SEM_TIMEOUT;
+  json failedFrame;
+  for(unsigned n=0;n<(issuedFrame?32u:1u)&&!fixtureRuntimeRecoveryFaultConsumed;++n){
+   auto faultSource=fresh(family);
+   failedFrame=fullPipeSubmitSource(faultSource,true,false);
+  }
   require(fixtureRuntimeRecoveryFaultConsumed&&fixtureRuntimeRecoveryFaultCalls==1&&g_inputHostTransportFault,
    "actual request classifier consumes exactly one transport OS failure in the real managed pipe path");
-  fixtureRuntimeRecoveryFaultEnabled=false;fixtureStartupTransportError=ERROR_SUCCESS;
+  fixtureRuntimeRecoveryFaultEnabled=false;fixtureRuntimeRecoveryReadFaultOnly=false;fixtureStartupTransportError=ERROR_SUCCESS;
   const auto faultToken="fault-stop:frame-receipt-fault:"+std::to_string(oldEpoch);
   json work;
   {std::lock_guard<std::mutex> lock(g_inputHostLifecycleWorkMx);work=g_inputHostLifecycleWorkQueue;}
@@ -536,27 +595,35 @@ static void classifiedFaultCleanupCases140(const std::string& onlyPersona={}){
   cases.back()["faultInput"]={{"tupleToken",tupleToken},{"faultToken",faultToken},{"queuedWork",work},{"frame",failedFrame},
    {"runtimeHostEpoch",runtimeBefore.hostEpoch},{"runtimePending",runtimeBefore.pending},{"runtimeStopInvoked",runtimeBefore.stopInvoked},
    {"ticket",ticket},{"oldEpoch",oldEpoch},{"oldRun",oldRun},{"oldInstance",oldInstance}};
+  std::uint64_t issuedSequence=0;
   {std::lock_guard<InputHostMutex> lock(g_inputHostMx);
    namespace recovery=ymcc::inputHost::switchRecoveryRuntime;
    const auto& request=g_inputHostSwitchRecovery;
    const bool held=recovery::stopHeldLocked(GetTickCount64()),budget=recovery::budgetBlockedLocked(GetTickCount64());
    const bool ordinary=recovery::recoverableOwnedStateLocked(request.power);
-   const bool classified=recovery::recoverableOwnedStateLocked(request.power,request.tupleFault,request.localFault!=InputHostSwitchLocalFault::None);
+   const bool classified=recovery::recoverableOwnedStateLocked(request.power,request.tupleFault,request.localFault!=InputHostSwitchLocalFault::None,request.requestId,request.psFrameDisconnectSequence!=0);
    cases.back()["cleanupGateInputs"]={{"held",held},{"budgetBlocked",budget},{"ordinaryOwnedPredicate",ordinary},{"classifiedOwnedPredicate",classified}};
    require(!held&&!budget&&!ordinary&&classified,"only lost fault classification distinguishes cleanup admission at the actual worker boundary");
+   if(issuedFrame){
+    issuedSequence=request.psFrameDisconnectSequence;
+    require(issuedSequence>0&&!request.tupleFault&&!request.spent,
+     "the broken read after actual write binds its wire sequence to the original pending Win5 PS request");
+   }
   }
   fullPipeDrainQueuedLifecycle();
   const auto repaired=g_virtualStartProtection.view(startProtectionClock);
-  const bool owned=g_inputHostSwitchRecovery.requestId==ticket&&g_inputHostSwitchRecovery.stopInvoked&&g_inputHostSwitchRecovery.spent&&
+  const auto chargedBeforeReturn=issuedFrame?0u:1u;
+  const bool owned=g_inputHostSwitchRecovery.requestId==ticket&&g_inputHostSwitchRecovery.stopInvoked&&
+   (issuedFrame?(!g_inputHostSwitchRecovery.spent&&g_inputHostSwitchRecovery.executionCleanup):g_inputHostSwitchRecovery.spent)&&
    g_inputHostSwitchRecovery.awaitingCleanup&&g_inputHostSwitchRecovery.pending&&g_inputHostSwitchRecovery.deadline==originalDeadline&&
-   repaired.requestId==ticket&&repaired.fallbackAttempts==1&&stops()==stopBefore+1&&
-   g_inputHostRecoveryEpisodeAttempts.load()==budgetBefore+1&&fullPipeSpawnCount==creates+1&&!g_inputHostProcess&&
+   repaired.requestId==ticket&&repaired.fallbackAttempts==chargedBeforeReturn&&stops()==stopBefore+1&&
+   g_inputHostRecoveryEpisodeAttempts.load()==budgetBefore+chargedBeforeReturn&&fullPipeSpawnCount==creates+1&&!g_inputHostProcess&&
    g_inputHostEpoch==oldEpoch&&g_inputHostRunId==oldRun&&g_inputHostReleaseQuarantined;
   require(owned,"classified current non-SD fault token owns one cleanup and waits for the actual old return proof");
   cases.back()["afterFault"]={{"owned",owned},{"requestId",g_inputHostSwitchRecovery.requestId},{"stopInvoked",g_inputHostSwitchRecovery.stopInvoked},
    {"spent",g_inputHostSwitchRecovery.spent},{"fallbackAttempts",repaired.fallbackAttempts},{"stopDelta",stops()-stopBefore},
    {"budgetDelta",g_inputHostRecoveryEpisodeAttempts.load()-budgetBefore},{"createDelta",fullPipeSpawnCount-creates},{"state",state()},{"events",fixtureEvents}};
-  const auto released=faultReceipt(oldChild,oldFile,persona);
+  const auto released=faultReceipt(oldChild,oldFile,persona,issuedSequence,oldRun,oldEpoch,oldPower);
   require(released.value("nativeObservedProcessExit",false)&&released["terminalSettlement"].value("ManagedReleaseComplete",false),
    "classified fallback observes exact old managed child natural exit before continuing");
   require(WaitForSingleObject(oldObservation,0)==WAIT_OBJECT_0&&fullPipeSpawnCount==creates+1,
@@ -570,7 +637,7 @@ static void classifiedFaultCleanupCases140(const std::string& onlyPersona={}){
    const auto diagnosticReadPower=currentPowerGeneration();const auto diagnosticReadTopology=g_xinputTopologyEpoch.load(std::memory_order_acquire);
    #include "xinput_discovery.inc"
   }
-  (void)fresh(1);
+  (void)fresh(family);
   if(persona=="dualsense-edge"){FixturePsReadScope scope;fullPipeQuarantineProbe();}
   else fullPipeQuarantineProbe();
   bool settled=false;
@@ -584,7 +651,12 @@ static void classifiedFaultCleanupCases140(const std::string& onlyPersona={}){
   // Production Clear retires old source admission. Re-run the original
   // discovery+admission consumer, never seed masks/guards or reuse old proof.
   cases.back()["postReturnSourceAdmission"]=fullPipeReadPhysicalSourceForElite(false);
-  (void)fresh(1);inputHostRecoveryMaintenanceTick();fullPipeDrainQueuedLifecycle();
+  if(issuedFrame){
+   (void)fresh(family);inputHostRecoveryMaintenanceTick();fullPipeDrainQueuedLifecycle();
+   require(fullPipeSpawnCount==creates+1&&!g_inputHostProcess,"returned PS target cannot Start before its original inspection window ends");
+   advance(g_virtualStartProtection.view(startProtectionClock).verificationRemainingMs);
+  }
+  (void)fresh(family);inputHostRecoveryMaintenanceTick();fullPipeDrainQueuedLifecycle();
   require(g_inputHostProcess&&g_inputHostPrepared&&g_inputHostNeutralized&&g_inputHostEpoch!=oldEpoch&&
    g_inputHostRunId!=oldRun&&g_inputHostBoundPersona==persona&&fullPipeSpawnCount==creates+2&&
    stops()==stopBefore+1&&g_inputHostRecoveryEpisodeAttempts.load()==budgetBefore+1,
@@ -596,18 +668,37 @@ static void classifiedFaultCleanupCases140(const std::string& onlyPersona={}){
    fullPipeSpawnCount==creates+2&&g_inputHostRecoveryEpisodeAttempts.load()==budgetBefore+1,
    "old fault token cannot Stop successor or reserve another fallback charge");
   reads=0;
-  for(;reads<32;++reads){advance(8);auto sample=fresh(1);const auto accepted=fullPipeSubmitSource(sample,true,false);const auto v=g_virtualStartProtection.view(startProtectionClock);if(accepted.value("hostSubmission",std::string{})=="frame-accepted"&&!accepted.value("focusIsolationSemanticNeutral",true)&&g_inputHostActive&&v.phase=="verifying"&&v.candidateOutcome=="success"){cases.back()["replacementAcceptedFrame"]=accepted;break;}}
+  for(;reads<32;++reads){
+   advance(8);auto sample=fresh(family);const auto accepted=fullPipeSubmitSource(sample,true,false);
+   const auto v=g_virtualStartProtection.view(startProtectionClock);
+   if(accepted.value("hostSubmission",std::string{})!="frame-accepted"||accepted.value("focusIsolationSemanticNeutral",true)||
+      !g_inputHostActive||v.phase!="verifying")continue;
+   bool current=v.candidateOutcome=="success";
+   if(issuedFrame){
+    // The first activation candidate was failure. The verifier, not a second
+    // candidate or time window, can prove the replacement's accepted source.
+    const char* evidence=nullptr;
+    {std::lock_guard<InputHostMutex> lock(g_inputHostMx);
+     current=ymcc::inputHost::switchVerificationRuntime::currentOutputProvenLocked(v,&evidence);}
+    cases.back()["replacementProbe"]={{"current",current},{"evidence",evidence?evidence:""},
+     {"candidate",v.candidateOutcome},{"verificationRemainingMs",v.verificationRemainingMs},{"frame",accepted}};
+   }
+   if(current){cases.back()["replacementAcceptedFrame"]=accepted;break;}
+  }
   require(reads<32,"same-persona replacement reaches actual accepted-source inspection");
   const auto inspected=g_virtualStartProtection.view(startProtectionClock);
   require(inspected.requestId==ticket&&inspected.fallbackAttempts==1&&inspected.remainingMs<=ymcc::VirtualStartProtection::maxMs&&startProtectionClock+inspected.remainingMs==originalDeadline,
    "fallback retains the original request and thirty-second hard ceiling");
-  advance(inspected.verificationRemainingMs);(void)fresh(1);fullPipeVerificationStep();fullPipeVerificationStep();
+  if(issuedFrame)require(inspected.candidateOutcome=="failure"&&!inspected.verificationRemainingMs&&
+   !finalCount(ticket,"failure")&&!finalCount(ticket,"success"),
+   "replacement evidence does not renew or replace the first classified verification period");
+  advance(inspected.verificationRemainingMs);(void)fresh(family);fullPipeVerificationStep();fullPipeVerificationStep();
   const auto done=g_virtualStartProtection.view(startProtectionClock);
   require(done.requestId==ticket&&done.phase=="success"&&!done.locked&&done.fallbackAttempts==1&&
    finalCount(ticket,"success")==1&&finalCount(ticket,"failure")==0&&done.elapsedMs==startProtectionClock-(originalDeadline-ymcc::VirtualStartProtection::maxMs),
    "classified fallback publishes exactly one success and no contradictory failure");
   cases.back()["periods"].push_back({{"requestId",ticket},{"persona",persona},{"outcome","success"},{"fallbackAttempts",done.fallbackAttempts},{"elapsedMs",done.elapsedMs}});
-  close(1,persona);
+  close(family,persona);
   require(fullPipeSpawnCount==creates+2&&fullPipeChildObservers.empty()&&!g_inputHostProcess,
    "classified fallback and actual OFF leave no owned child or target");
   require(!g_inputHostEpoch&&!g_inputHostReleaseQuarantined&&!g_psEndpointOwnership.retirementRequired()&&!g_hidHideVisibilityJournal.active,
@@ -623,7 +714,7 @@ static void classifiedFaultCleanupCases140(const std::string& onlyPersona={}){
 static const char* runtimeFamilyTokens140[]={"msi","rog","gpd","onex","aya","lenovo"};
 static const char* runtimePersonaTokens140[]={"steamdeck","dualsense-edge","elite"};
 static const char* runtimeCancellationEdges140[]={"off-before-stop","off-after-stop","power-before-stop","power-after-stop","exit-before-stop","exit-after-stop"};
-static void runtimeFamilyTransportCase140(const std::string& familyToken,const std::string& persona,const std::string& boundary={}){
+static void runtimeFamilyTransportCase140(const std::string& familyToken,const std::string& persona,const std::string& selectedBoundary={}){
  using namespace personaLifecycle140;
  const auto familyIt=std::find(std::begin(runtimeFamilyTokens140),std::end(runtimeFamilyTokens140),familyToken);
  require(familyIt!=std::end(runtimeFamilyTokens140)&&std::find(std::begin(runtimePersonaTokens140),std::end(runtimePersonaTokens140),persona)!=std::end(runtimePersonaTokens140),"post-final request matches source-declared family and persona");
@@ -633,6 +724,10 @@ static void runtimeFamilyTransportCase140(const std::string& familyToken,const s
  const ControlledDmi aya={"AYADEVICE","AYANEO 3","HandheldCompanion.Devices.AYANEO3","/physicalModels/5"};
  const ControlledDmi lenovo={"LENOVO","LNVNB161216","HandheldCompanion.Devices.LegionGoTablet",nullptr,"83E1","hc.device.LegionGoTablet"};
  const ControlledDmi* dmi=family==2?&gpd:family==3?&onex:family==4?&aya:family==5?&lenovo:nullptr;
+ const bool win5Ps=familyToken=="gpd"&&persona=="dualsense-edge";
+ const bool queryNoData=selectedBoundary=="query-no-data"||selectedBoundary=="query-no-data-off-after-stop";
+ if(queryNoData)require(win5Ps,"query no-data replay uses the exact Win5 PS route");
+ const std::string boundary=queryNoData?(selectedBoundary=="query-no-data"?"":"off-after-stop"):selectedBoundary;
  const bool terminalFallback=boundary=="terminal-exhausted-physical-return";
  const bool msiWakeReturn=familyToken=="msi"&&persona=="steamdeck"&&boundary=="power-wake-after-stop";
  const bool msiPowerReturn=msiWakeReturn||(familyToken=="msi"&&persona=="steamdeck"&&boundary=="power-after-stop");
@@ -643,14 +738,24 @@ static void runtimeFamilyTransportCase140(const std::string& familyToken,const s
  const bool persistent=boundary=="persistent-budget"||boundary=="persistent-off"||failedRestart||repeatIncident;
  const unsigned replacementCount=(failedRestart||delayedSuccessor)?2u:1u;
  if(persistent)require(familyToken=="gpd"&&persona=="elite","persistent cases use exact existing GPD Elite managed consumer");
- if(!boundary.empty()&&!persistent&&!delayedSuccessor&&!wallGapMs)require(msiWakeReturn||(((familyToken=="rog"&&persona=="steamdeck")||(familyToken=="gpd"&&persona=="elite")||msiPowerReturn)&&
+ if(!boundary.empty()&&!persistent&&!delayedSuccessor&&!wallGapMs)require(msiWakeReturn||(win5Ps&&boundary=="off-after-stop")||(((familyToken=="rog"&&persona=="steamdeck")||(familyToken=="gpd"&&persona=="elite")||msiPowerReturn)&&
   std::find(std::begin(runtimeCancellationEdges140),std::end(runtimeCancellationEdges140),boundary)!=std::end(runtimeCancellationEdges140)),"runtime cancellation uses an exact source-declared route and boundary");
- prepare(family,"runtime-after-final/"+familyToken+"/"+persona+(boundary.empty()?"":"/"+boundary),dmi);
+ prepare(family,"runtime-after-final/"+familyToken+"/"+persona+(selectedBoundary.empty()?"":"/"+selectedBoundary),dmi);
  struct RestoreControlledPhysicalIdentity {
   std::wstring original=fixturePhysicalPath;
   ~RestoreControlledPhysicalIdentity(){fixturePhysicalPath=std::move(original);}
  } restoreControlledPhysicalIdentity;
  fixtureRuntimeRecoveryOsEnabled=true;fixtureClassifiedReturnReleasedEpoch=0;
+ if(win5Ps){
+  ymccResolveFamily(g_machineIdentity);
+  require(nativeForegroundIsExactWin5()&&nativeForegroundProfile()==ymcc::nativeForeground::Profile::Gpd,
+   "post-final PS case resolves the original Win5 identity and native route");
+  cases.back()["controlledDmi"]["runtimeDeviceClass"]=g_machineIdentity.deviceClass;
+  cases.back()["controlledDmi"]["boundary"]="controlled DMI leaf; actual resolver/native profile; no hardware acceptance";
+  g_startupInputState=ymcc::StartupInputState::Ready;
+  g_hardwareWriteGate=true;
+  fixtureRuntimeRecoveryCensus="absent";
+ }
  if(family==0){
   // Supply the actual retained MODE2 owner's corresponding returned HID leaf.
   // Other families keep the original generic path; no product proof is forged.
@@ -699,7 +804,7 @@ static void runtimeFamilyTransportCase140(const std::string& familyToken,const s
   cases.back()["terminalSelectedBeforeStart"]={{"consumer","hidHideGetPhysicalIdentities"},{"directGlobalAssignment",false},
     {"key",g_hidHidePhysicalIdentity.physicalIdentity},{"root",g_hidHidePhysicalIdentity.baseContainerDeviceInstanceId}};
  }
- startFirst(family,persona);
+ startFirst(family,persona,win5Ps);
  const auto oldTicket=g_virtualStartProtection.view(startProtectionClock).requestId,oldEpoch=g_inputHostEpoch;
  const auto oldRun=g_inputHostRunId,oldInstance=g_inputHostHostInstanceId;
  const auto oldChild=fullPipeChildObservers.back();const auto oldFile=fullPipeReceipts.back();
@@ -711,11 +816,26 @@ static void runtimeFamilyTransportCase140(const std::string& familyToken,const s
  fixtureRuntimeRecoveryOldHost=observed;fixtureRuntimeRecoveryOldOwner=inputHostTargetReturnCaptureOwner(g_inputHostProcess);
  require(fixtureRuntimeRecoveryOldOwner.has_value(),"runtime captures actual old PID and creation birth");
  if(persona=="dualsense-edge"){fixturePsReturnManualTopology=true;fixturePsReadConfig({L"HID#VID_054C&PID_0DF2#HIDMAESTRO-OWN"},ERROR_ACCESS_DENIED);}
- fixtureRuntimeRecoveryCensus="unknown";fixtureRuntimeRecoveryFaultEnabled=true;fixtureRuntimeRecoveryFaultConsumed=false;fixtureStartupTransportError=ERROR_SEM_TIMEOUT;
- auto faulty=fresh(family);const auto faultReply=fullPipeSubmitSource(faulty,true,false);
+ fixtureRuntimeRecoveryCensus="unknown";fixtureRuntimeRecoveryFaultEnabled=true;fixtureRuntimeRecoveryFaultConsumed=false;
+ fixtureStartupTransportError=queryNoData?ERROR_NO_DATA:win5Ps?ERROR_BROKEN_PIPE:ERROR_SEM_TIMEOUT;
+ unsigned long long expectedQuerySequence=0;
+ json faultReply;
+ if(queryNoData){
+  std::lock_guard<InputHostMutex> lock(g_inputHostMx);HidHidePeriodicState queried;
+  expectedQuerySequence=g_inputHostSequence+1;
+  require(!hidHidePeriodicStateViaPipe(queried),"actual periodic Host query sees the observed Win5 pipe no-data error");
+  faultReply={{"command","HIDHIDE_QUERY_STATE"},{"error",ERROR_NO_DATA},{"sequence",expectedQuerySequence}};
+ }else{
+  auto faulty=fresh(family);faultReply=fullPipeSubmitSource(faulty,true,false);
+ }
  fixtureRuntimeRecoveryFaultEnabled=false;fixtureStartupTransportError=ERROR_SUCCESS;
  auto& incident=ymcc::inputHost::runtimeRecovery::state;
  require(fixtureRuntimeRecoveryFaultConsumed&&fixtureRuntimeRecoveryFaultCalls==1&&incident.pending&&incident.hostEpoch==oldEpoch&&incident.runId==oldRun&&incident.hostInstanceId==oldInstance&&incident.requestId==oldTicket&&incident.persona==persona,"real post-final transport classifier offers exactly the faulted old owner");
+ if(queryNoData)require(incident.error==ERROR_NO_DATA&&incident.command=="HIDHIDE_QUERY_STATE"&&
+  expectedQuerySequence!=0&&incident.sequence==expectedQuerySequence,
+  "query error 232 binds to the old Host and the exact query command sequence");
+ else if(win5Ps)require(incident.error==ERROR_BROKEN_PIPE&&incident.command=="SUBMIT_FRAME"&&incident.sequence>0,
+  "steady Win5 PS incident is a classified broken pipe, not a missing input sample or timeout");
  const auto serial=incident.serial;const auto beforeBudget=g_inputHostRecoveryEpisodeAttempts.load();
  if(wallGapMs)g_shortcutRecordingActive=true; // Explicit existing expected-pause leaf keeps Start unissued while exact old return completes.
 
@@ -750,6 +870,7 @@ static void runtimeFamilyTransportCase140(const std::string& familyToken,const s
    "persistent authority cancellation retires the actual queued runtime incident without a restart ticket charge or Host");
   const auto retirement=fixtureEvents.size();
   fixtureClassifiedReturnReleasedEpoch=oldEpoch;fixtureRuntimeRecoveryCensus="absent";
+  if(win5Ps)fixturePsReadConfig({},ERROR_NO_MORE_ITEMS);
   if(!msiPowerReturn)inputHostStop(isOff?"virtual-target-disabled":isPower?"suspend":"app-exit");
   const auto child=fullPipeChildOutcome(oldChild,oldFile);const auto terminal=child.value("terminalSettlement",json::object());
   require(child.value("nativeObservedProcessExit",false)&&child.value("nativeObservedExitCode",999)==5&&
@@ -871,6 +992,20 @@ static void runtimeFamilyTransportCase140(const std::string& familyToken,const s
   require(!g_inputHostProcess&&!g_inputHostEpoch&&!g_inputHostPrepared&&!g_inputHostReleaseQuarantined&&
    !g_hidHideVisibilityJournal.active&&fullPipeChildObservers.empty()&&settled,
    "cancelled post-final lifecycle releases actual old target Host visibility and return obligations");
+   if(win5Ps){
+    size_t commitIndex=fixtureEvents.size(),offFinalIndex=fixtureEvents.size();unsigned oldCommits=0;
+    for(size_t n=0;n<fixtureEvents.size();++n){
+     const auto& event=fixtureEvents[n];const auto& detail=event["detail"];
+     if(event.value("event",std::string{})=="input-host-target-return-record"&&detail.value("phase",std::string{})=="target-settled"&&
+        detail.value("runId",std::string{})==oldRun&&detail.value("epoch",0ULL)==oldEpoch){++oldCommits;commitIndex=n;}
+     if(event.value("event",std::string{})=="input-host-switch-verification"&&detail.value("stage",std::string{})=="final"&&
+        detail.value("requestId",0ULL)==offTicket&&detail.value("outcome",std::string{})=="success")offFinalIndex=n;
+    }
+    require(oldCommits==1&&commitIndex<offFinalIndex&&offFinalIndex<fixtureEvents.size()&&!g_psEndpointOwnership.retirementRequired(),
+     "OFF publishes success only after one exact old PS durable settlement and retirement");
+    cases.back()["offDurableSettlement"]={{"commits",oldCommits},{"oldRun",oldRun},{"oldEpoch",oldEpoch},
+     {"offRequest",offTicket},{"commitEventIndex",commitIndex},{"offFinalEventIndex",offFinalIndex}};
+   }
   require(oldObserver.close(),"cancelled incident closes its extra exact old-process observer");
   cases.back()["runtimeCancellation"]={{"boundary",boundary},{"phaseAtCancellation",afterStop?"old-stop-return-pending":"offered-before-stop"},
    {"oldPower",oldPower},{"newPower",currentPowerGeneration()},{"powerAdvanced",isPower},{"exitRemainsRequested",g_exitRequested.load()},

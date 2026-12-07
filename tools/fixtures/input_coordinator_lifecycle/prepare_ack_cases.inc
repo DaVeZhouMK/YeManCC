@@ -10,9 +10,11 @@ static void fullPipePrepareAckLostCase(const std::string& family,bool offWhileHe
  const auto restoreCalls=[](){return static_cast<unsigned>(std::count_if(g_startEntrySeam.trace.begin(),g_startEntrySeam.trace.end(),[](const std::string& entry){return entry.rfind("hidhide-restore:",0)==0;}));};
  const auto spawns=fullPipeSpawnCount,restores=restoreCalls();const auto on=targetDocument("dualsense-edge",0),off=targetDocument("disabled",1);
  check(sgWriteFileAtomic(YM_SETTINGS_FILE,on.dump()),"prepare ACK loss seeds a private real settings request");inputCaptureRefreshRealStickSettings(true);const auto initial=g_virtualStartProtection.view(startProtectionClock);
+ fullPipeConfirmInactiveDesktopMouse();
  fixturePrepareAckLoss=true;const bool started=inputHostStart();fixturePrepareAckLoss=false;
  check(!started&&fixturePrepareAckLossConsumed&&fullPipeSpawnCount==spawns+1,"actual owned managed PREPARE succeeds while only its native ACK read is lost");
  check(fixturePrepareAckOriginal.is_object()&&fixturePrepareAckOriginal.value("command","")=="PREPARE_TARGET"&&fixturePrepareAckOriginal.value("status","")=="target-prepared","captured actual PREPARE ACK proves the real child created its target before receipt loss");
+ if(fullPipeSpawnCount!=spawns+1||fullPipeChildObservers.empty()||fullPipeReceipts.empty())throw std::logic_error("prepare-ack-loss-no-owned-managed-child");
  const auto childHandle=fullPipeChildObservers.back();const auto holdPath=fullPipeReceipts.back()+L".hold.json";
  // Quarantine can return before the disconnected child reaches its SDK gate.
  // Wait only for the original marker while the exact child remains live.
@@ -75,8 +77,15 @@ static void fullPipePrepareAckLostCase(const std::string& family,bool offWhileHe
  if(!offWhileHeld){fullPipeWaitForPlayerLock(on,off);check(writeTarget(on,off).value("ok",false),"unproven creation closes through a new actual admitted player OFF after original lock");inputCaptureRefreshRealStickSettings(true);closingTicket=g_virtualStartProtection.view(startProtectionClock).requestId;}
  // The controlled local physical endpoint is the same leaf as the existing
  // normal-return fixture. Only the actual quarantine consumer retires ownership.
- g_xinputPhysicalSourceLocked=true;g_xinputPhysicalSourceMask=1;g_xinputConnectedMask=1;fullPipeQuarantineProbe();fullPipeDrainQueuedLifecycle();
- if(!offWhileHeld)fullPipeCheckStopCandidate(closingTicket,"success");fullPipeWaitForPlayerLock(off,targetDocument("dualsense-edge",2));
+ g_xinputPhysicalSourceLocked=true;g_xinputPhysicalSourceMask=1;g_xinputConnectedMask=1;
+ if(!offWhileHeld){
+  fullPipeDrainQueuedLifecycle();
+  if(unknownReturn)fullPipeCheckStopCandidate(closingTicket,"success");
+  else fullPipeCheckDeferredPsStopCandidate(closingTicket);
+ }
+ fullPipeQuarantineProbe();fullPipeDrainQueuedLifecycle();
+ fullPipeWaitForPlayerLock(off,targetDocument("dualsense-edge",2));
+ if(!offWhileHeld&&!unknownReturn)check(!g_psEndpointOwnership.retirementRequired()&&g_virtualStartProtection.view(startProtectionClock).phase=="success","deferred PREPARE cleanup settles the same OFF request after the original verification window");
  check(!g_inputHostProcess&&!g_inputHostPrepared&&!g_inputHostReleaseQuarantined&&!g_hidHideVisibilityJournal.active&&fullPipeSpawnCount==spawns+1,"verified deferred OFF retires the exact old child without an extra target or leaked visibility ownership");
  if(exitSweep){
   fixtureExitSweepLists=fixtureExitSweepUnhides=fixtureExitSweepCloakOffs=0;fixtureExitSweep=true;hidHideSweepAllHiddenDevices("app-exit");fixtureExitSweep=false;

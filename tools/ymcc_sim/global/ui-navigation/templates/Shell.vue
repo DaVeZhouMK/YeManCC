@@ -1,18 +1,24 @@
 <script setup lang="ts">
-import {computed,ref,nextTick,onMounted,onBeforeUnmount,watch} from 'vue';
+import {computed,defineComponent,h,ref,nextTick,onMounted,onBeforeUnmount,watch} from 'vue';
 import NavRail from '@/components/NavRail.vue';import AppIcon from '@/components/AppIcon.vue';import Performance from '@/components/ContinuousPerformancePanel.vue';import GameRecognitionControl from '@/components/GameRecognitionControl.vue';
 import TouchMouse from '@/views/TouchMouseView.vue';
+import TopMonitorBar from '@/components/TopMonitorBar.vue';
 import Fan from '@/views/FanView.vue';import Controller from '@/views/ButtonMappingView.vue';import Gyro from '@/views/GyroMotionView.vue';import Steam from '@/views/SteamView.vue';import Power from '@/views/PowerView.vue';import Sleep from '@/views/SleepGuardView.vue';import Monitor from '@/views/MonitorOutputView.vue';import Settings from '@/views/SettingsView.vue';import Quick from '@/views/QuickAppView.vue';
 import Radial from '@/views/RadialMenuView.vue';
 import {startRadialTestingHost} from '@/radial/testing';
 let radialTestingHost:ReturnType<typeof startRadialTestingHost>|undefined;
 import PerformanceSimulationWindow from '@/components/PerformanceSimulationWindow.vue';
+import type { KeyFeedbackScope } from '@/bridge/keyFeedback';
 import {previewRoute,navigate} from './previewState';
 import {resetInnerPageViewport} from '@/bridge/pageViewport';
 import {ymccDesignWidth,ymccStageWidth,YMCC_SHELL_BASE_HEIGHT,YMCC_SHELL_SCALE_BOOST,YMCC_SHELL_BASE_WIDTH} from '@/bridge/monitorLayout';
 import {proposalVariant} from './proposalState';
 const params=new URLSearchParams(location.search),variant='a';
 const performanceSimulationOpen=ref(false);
+let simulationOrigin:KeyFeedbackScope|null=null;
+function openSimulation(origin:KeyFeedbackScope|null){if(!performanceSimulationOpen.value){simulationOrigin=origin;performanceSimulationOpen.value=true;}}
+const CachedPerformance=defineComponent({setup:()=>()=>h(Performance,{scope:'effective',showSimulation:true,onSimulation:openSimulation})});
+function closeSimulation(){simulationOrigin=null;performanceSimulationOpen.value=false;}
 const width=ref(innerWidth),height=ref(innerHeight),dedicated=ref(params.get('context')==='dedicated'),notice=ref(''),sectionTabs=ref<{id:string,title:string}[]>([]),selectedSection=ref(''),root=ref<HTMLElement|null>(null),background=ref(params.get('background')||'animated'),navTarget=ref<HTMLElement|null>(null);
 const titleMap:any={'/radial':'触摸轮盘','/schedule':'性能调度','/fan':'风扇控制','/button-mapping':'控制器','/touch-mouse':'触控鼠标','/gyro-motion':'陀螺仪','/steam':'Steam 大屏','/power':'开机启动','/sleep':'睡眠优化','/rtss':'监控','/settings':'设置','/quick':'快捷应用'};
 const pages:any={'/radial':Radial,'/fan':Fan,'/button-mapping':Controller,'/touch-mouse':TouchMouse,'/gyro-motion':Gyro,'/steam':Steam,'/power':Power,'/sleep':Sleep,'/rtss':Monitor,'/settings':Settings,'/quick':Quick};
@@ -36,11 +42,12 @@ onBeforeUnmount(()=>{radialTestingHost?.stop();observer?.disconnect();menuObserv
 <div class="app-root console-preview" :data-proposal="proposalVariant" :class="['console-'+variant,{'quick-menu-open':dedicated}]">
  <div class="preview-background" :class="background" aria-hidden="true"><i v-for="n in 7" :key="n" :style="{'--i':n}"/></div><div class="app-backdrop"/>
  <div class="app-stage" :style="stage"><div class="app-body"><NavRail/><main class="app-main">
- <div class="topmon-bar"><GameRecognitionControl/><div class="tm-metrics"><div class="tm-cell"><div class="tm-label">TDP</div><div class="tm-value">24.0W</div></div><div class="tm-cell"><div class="tm-label">CPU</div><div class="tm-value">3.2G</div></div><div class="tm-cell"><div class="tm-label">温度</div><div class="tm-value">62°</div></div></div><button class="music-disc" aria-label="播放音乐" @click="tell('音乐控制已选择')"><span class="cd-shape"/></button></div>
+ <TopMonitorBar v-if="params.get('topMusicNotice')==='1'"/>
+ <div v-else class="topmon-bar"><GameRecognitionControl/><div class="tm-metrics"><div class="tm-cell"><div class="tm-label">TDP</div><div class="tm-value">24.0W</div></div><div class="tm-cell"><div class="tm-label">CPU</div><div class="tm-value">3.2G</div></div><div class="tm-cell"><div class="tm-label">温度</div><div class="tm-value">62°</div></div></div><button class="music-disc" aria-label="播放音乐" @click="tell('音乐控制已选择')"><span class="cd-shape"/></button></div>
  <div class="app-content"><Teleport :to="navTarget || '.app-content'" :disabled="!navTarget"><nav v-if="(variant==='d'||variant==='e')&&sectionTabs.length>1" class="console-section-nav" aria-label="页面分区"><button v-for="s in sectionTabs" :key="s.id" :class="{active:selectedSection===s.id}" @click="selectSection(s.id)">{{s.title}}</button></nav></Teleport>
- <div ref="root" class="route-view" :data-route="previewRoute.path"><Performance v-if="previewRoute.path==='/schedule'" scope="effective" show-simulation @simulation="performanceSimulationOpen=true"/><KeepAlive v-else-if="params.get('keepAlive')==='1'" :max="2"><component :is="pages[previewRoute.path]||Settings"/></KeepAlive><component v-else :is="pages[previewRoute.path]||Settings"/></div>
+ <div ref="root" class="route-view" :data-route="previewRoute.path"><KeepAlive v-if="params.get('keepAlive')==='1'" :max="2"><component :is="previewRoute.path==='/schedule'?CachedPerformance:pages[previewRoute.path]||Settings"/></KeepAlive><Performance v-else-if="previewRoute.path==='/schedule'" scope="effective" show-simulation @simulation="openSimulation"/><component v-else :is="pages[previewRoute.path]||Settings"/></div>
  </div>
- <PerformanceSimulationWindow v-if="performanceSimulationOpen" @close="performanceSimulationOpen=false" />
+ <PerformanceSimulationWindow v-if="performanceSimulationOpen" :feedback-origin="simulationOrigin" @close="closeSimulation" />
  </main></div>
  </div><div v-if="notice" class="preview-notice" role="status">{{notice}}</div>
 </div>

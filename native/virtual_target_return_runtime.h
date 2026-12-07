@@ -3,6 +3,8 @@
 #include "virtual_target_return_process.h"
 #include "virtual_target_return_physical_path.h"
 #include "virtual_target_return_pnp_absence.h"
+#include "win5_ps_return_pnp_timeline.h"
+#include "elite_target_return_witness.h"
 
 static ymcc::targetReturn::pnpAbsence::Result inputHostTargetReturnPsProfileAbsence(){
     return ymcc::targetReturn::pnpAbsence::verifyPsProfile();
@@ -11,7 +13,17 @@ static ymcc::targetReturn::pnpAbsence::Result inputHostTargetReturnPsProfileAbse
 // Historical target duties only, on the existing g_inputHostMx owner. This is
 // not a second execution cycle. Disk pins never enter State.accept/admission.
 namespace ymcc::inputHost::targetReturnRuntime {
-struct Target { ymcc::targetReturn::Origin origin; std::uint64_t sequence=0; bool psQuarantineProven=false; };
+struct Target {
+    ymcc::targetReturn::Origin origin;
+    std::uint64_t sequence=0;
+    bool psQuarantineProven=false;
+    std::uint64_t psDispatchUtc=0;
+    std::uint64_t psDispatchPower=0,psDispatchIntent=0;
+    bool psDispatchRecreate=false;
+    std::optional<ymcc::targetReturn::Obligation> pendingPsWitness;
+    std::uint64_t eliteDispatchUtc=0,eliteDispatchPower=0,eliteDispatchIntent=0;
+    bool eliteDispatchRecreate=false,eliteCaptureAttempted=false;
+};
 struct Physical { ymcc::targetReturn::Origin origin; std::string journalId; };
 struct State {
     std::unique_ptr<ymcc::targetReturn::Session> session;
@@ -50,6 +62,17 @@ static std::optional<ymcc::targetReturn::ProcessIdentity> inputHostTargetReturnC
 
 namespace ymcc::inputHost::targetReturnRuntime {
 namespace duty=ymcc::targetReturn;
+static bool psColdReclaimModelSupported() noexcept {
+    return nativeForegroundIsExactWin5() ||
+        (g_machineIdentity.resolved && g_machineIdentity.family==YmccFamily::Gpd &&
+         g_machineIdentity.deviceClass=="HandheldCompanion.Devices.GPDWin4" &&
+         g_machineIdentity.product=="G1618-04");
+}
+static std::uint64_t psWallTime100ns() noexcept {
+    FILETIME time{};
+    GetSystemTimePreciseAsFileTime(&time);
+    return duty::process::leafDetail::fileTimeValue(time);
+}
 static void note(const char* phase,const char* reason,const duty::Origin* origin=nullptr,const std::string& path={}) noexcept {
     try {const auto* record=state.session?state.session->record():nullptr;
         appendNativeLifecycleLog("input-host-target-return-record",{
@@ -169,8 +192,69 @@ static bool inputHostTargetReturnBeforeCreateLocked(const char* command,std::uin
         }
         if(state.session->record()->revision!=previous)note("target-reserved",command,&entry->origin);
         const auto after=currentOwner();
-        return contextCurrent()&&after&&sameFlow(*after,*current);
+        if(!contextCurrent()||!after||!sameFlow(*after,*current))return false;
+        if(after->persona=="dualsense-edge"&&psColdReclaimModelSupported()&&!entry->psDispatchUtc){
+            entry->psDispatchUtc=psWallTime100ns();
+            entry->psDispatchPower=currentPowerGeneration();
+            entry->psDispatchIntent=g_inputHostVirtualIntentRevision.load(std::memory_order_acquire);
+            entry->psDispatchRecreate=std::strcmp(command,"RECREATE_TARGET")==0;
+        }
+        if(after->persona=="elite"&&!entry->eliteDispatchUtc){
+            entry->eliteDispatchUtc=psWallTime100ns();
+            entry->eliteDispatchPower=currentPowerGeneration();
+            entry->eliteDispatchIntent=g_inputHostVirtualIntentRevision.load(std::memory_order_acquire);
+            entry->eliteDispatchRecreate=std::strcmp(command,"RECREATE_TARGET")==0;
+        }
+        return true;
     }catch(...){state.lastError="target-record-exception";note("reservation-rejected",state.lastError.c_str());return false;}
+}
+
+// Only the existing accepted create paths call this. Evidence capture cannot
+// admit a target or change a successful command if the witness is unavailable.
+static void inputHostTargetReturnAcceptEliteLocked(const json& receipt) noexcept {
+    using namespace ymcc::inputHost::targetReturnRuntime;
+    namespace elite=duty::eliteWitness;
+    try {
+        if(!g_inputHostMx.ownedByCurrentThread()||!receipt.is_object()||receipt.value("persona",std::string{})!="elite"||
+           !receipt.value("ok",false)||!receipt.value("targetPnpAdmitted",false)||
+           receipt.value("status",std::string{})!="target-prepared"||!state.session||!state.session->ready()||
+           !state.session->historyBindingMatched()||!contextCurrent()||g_inputHostTransportFault)return;
+        const auto owner=currentOwner();if(!owner||owner->persona!="elite")return;
+        if(receipt.value("hostInstanceId",std::string{})!=owner->hostInstanceId||receipt.value("runId",std::string{})!=owner->runId||
+           receipt.value("epoch",0ULL)!=owner->epoch||receipt.value("targetId",std::string{})!=owner->targetId)return;
+        const auto sequence=receipt.value("sequence",0ULL);if(!sequence)return;
+        auto entry=std::find_if(state.targets.begin(),state.targets.end(),[&](const auto& x){
+            return x.sequence==sequence&&sameFlow(x.origin,*owner);
+        });
+        if(entry==state.targets.end()||!entry->eliteDispatchUtc||entry->eliteCaptureAttempted||
+           receipt.value("command",std::string{})!=(entry->eliteDispatchRecreate?"RECREATE_TARGET":"PREPARE_TARGET"))return;
+        const auto* record=state.session->record();
+        if(!record||record->machineBinding.rfind("windows-machine-guid:",0)!=0||
+           std::none_of(record->obligations.begin(),record->obligations.end(),[&](const auto& g){
+               return elite::targetGroup(g)&&duty::sameOrigin(g.origin,entry->origin);
+           }))return;
+        const auto process=g_inputHostProcess;
+        const auto current=[&] {
+            if(!process||g_inputHostProcess!=process||g_inputHostTransportFault||!contextCurrent()||
+               currentPowerGeneration()!=entry->eliteDispatchPower||
+               g_inputHostVirtualIntentRevision.load(std::memory_order_acquire)!=entry->eliteDispatchIntent||
+               WaitForSingleObject(process,0)!=WAIT_TIMEOUT)return false;
+            const auto now=currentOwner();return now&&sameFlow(*now,*owner);
+        };
+        if(!current())return;
+        entry->eliteCaptureAttempted=true;
+        const auto birth=std::stoull(owner->host.creationTime);
+        elite::ProductionReader reader;
+        const auto candidate=elite::capture([&]{return elite::observeCreatingOwner(owner->host);},reader,current,birth,
+            entry->eliteDispatchUtc,bootModeStartupIdentity(),sequence,psWallTime100ns);
+        if(!candidate){note("elite-witness-not-recorded","live-create-evidence-incomplete",&entry->origin);return;}
+        const auto path=(fspath::path(state.path).parent_path()/L"elite-create-witness.json").wstring();
+        auto witness=duty::Session::openEliteWitness(path,record->machineBinding);
+        if(!current())return;
+        const bool saved=witness.saveEliteCreateProof(*record,entry->origin,*candidate);
+        note(saved?"elite-witness-recorded":"elite-witness-not-recorded",
+            saved?"exact-live-owner-and-endpoint":witness.error().reason.c_str(),&entry->origin);
+    }catch(...){note("elite-witness-not-recorded","live-create-evidence-exception");}
 }
 
 // Exact current proof is independent of loaded cold history.
@@ -204,7 +288,7 @@ static bool inputHostTargetReturnFlushCurrentLocked(std::uint64_t ticket,
 static void inputHostTargetReturnAcceptPsLocked(const json& receipt) {
     using namespace ymcc::inputHost::targetReturnRuntime;
     try {
-        if(state.targets.empty()||!state.session||!state.session->ready())return;
+        if(!g_inputHostMx.ownedByCurrentThread()||state.targets.empty()||!state.session||!state.session->ready())return;
         const auto pin=g_psEndpointOwnership.snapshot();if(!pin.valid)return;
         const auto owner=currentOwner();if(!owner)return;
         std::uint64_t sequence=0;
@@ -215,13 +299,89 @@ static void inputHostTargetReturnAcceptPsLocked(const json& receipt) {
             if(it->sequence==sequence){selected=it;break;}
         }
         if(selected==state.targets.rend()||!contains(selected->origin))return;
-        const auto revision=state.session->record()->revision;
-        const duty::AcceptedPsPin accepted{pin.rootInstanceId,pin.hidInstanceIds,pin.generation};
-        if(!state.session->attachAcceptedPsPin(revision,selected->origin,accepted)){
-            state.lastError=state.session->error().reason;note("pin-store-deferred",state.lastError.c_str(),&selected->origin);return;
+        const auto* prior=state.session->record();
+        const auto revision=prior->revision;
+        duty::AcceptedPsPin accepted{pin.rootInstanceId,pin.hidInstanceIds,pin.generation};
+        // A later ownership query may save the pin, but must never establish a
+        // create-time witness for an already accepted or loaded target.
+        const bool capture=selected->psDispatchUtc && selected->sequence==sequence &&
+           selected->psDispatchPower==currentPowerGeneration() &&
+           selected->psDispatchIntent==g_inputHostVirtualIntentRevision.load(std::memory_order_acquire) &&
+           receipt.value("command",std::string{})==(selected->psDispatchRecreate?"RECREATE_TARGET":"PREPARE_TARGET") &&
+           receipt.value("ok",false) && receipt.value("status",std::string{})=="target-prepared" &&
+           receipt.value("hostInstanceId",std::string{})==owner->hostInstanceId &&
+           receipt.value("runId",std::string{})==owner->runId && receipt.value("epoch",0ULL)==owner->epoch &&
+           receipt.value("targetId",std::string{})==owner->targetId && receipt.value("persona",std::string{})==owner->persona &&
+           prior->machineBinding.rfind("windows-machine-guid:",0)==0 &&
+           std::any_of(prior->obligations.begin(),prior->obligations.end(),[&](const auto& g){
+               return duty::sameOrigin(g.origin,selected->origin)&&g.targetMayExist&&!g.acceptedPsPin;
+           });
+        const bool pinSaved=state.session->attachAcceptedPsPin(revision,selected->origin,accepted);
+        if(!pinSaved){
+            const bool mayRetry=capture&&duty::psAtomicReplaceMayRetry(state.session->error());
+            state.lastError=state.session->error().reason;note("pin-store-deferred",state.lastError.c_str(),&selected->origin);
+            if(!mayRetry)return;
         }
         if(state.session->record()->revision!=revision)note("accepted-pin-recorded","existing-State-accepted",&selected->origin);
+        if(capture&&contextCurrent()&&WaitForSingleObject(g_inputHostProcess,0)==WAIT_TIMEOUT){
+            duty::psPnpTimeline::ProductionReader port;
+            const auto observed=duty::psPnpTimeline::readExactPair(port,accepted);
+            const auto sampled=psWallTime100ns();
+            const auto after=currentOwner();
+            if(observed && after && sameFlow(*after,*owner) && contextCurrent() &&
+               pin.revision==g_psEndpointOwnership.revision() &&
+               selected->psDispatchPower==currentPowerGeneration() &&
+               selected->psDispatchIntent==g_inputHostVirtualIntentRevision.load(std::memory_order_acquire) &&
+               WaitForSingleObject(g_inputHostProcess,0)==WAIT_TIMEOUT)
+                accepted.installWitness=duty::psPnpTimeline::captureWithinCreate(observed->fingerprint,
+                    std::stoull(owner->host.creationTime),selected->psDispatchUtc,sampled);
+        }
+        if(accepted.installWitness&&contextCurrent()&&g_inputHostProcess&&WaitForSingleObject(g_inputHostProcess,0)==WAIT_TIMEOUT){
+            duty::Obligation captured{selected->origin,{},std::move(accepted),true};
+            if(!pinSaved){selected->pendingPsWitness=std::move(captured);return;}
+            const auto proofPath=(fspath::path(state.path).parent_path()/L"ps-install-witness.json").wstring();
+            auto evidence=duty::Session::openPsWitness(proofPath,state.session->record()->machineBinding);
+            const auto result=duty::saveCapturedPsWitness(evidence,captured);
+            if(result==duty::PsWitnessSave::RetryableSharing)selected->pendingPsWitness=std::move(captured);
+            const bool saved=result==duty::PsWitnessSave::Saved;
+            note(saved?"ps-install-witness-recorded":"ps-install-witness-not-recorded",
+                saved?"exact-live-create-window":evidence.error().reason.c_str(),&selected->origin);
+        }
     }catch(...){note("pin-store-deferred","accepted-pin-record-exception");}
+}
+
+// One write-only retry at the existing post-create neutral checkpoint. A
+// different Host, pin, intent or power generation cannot inherit evidence.
+static void inputHostTargetReturnRetryPsWitnessLocked() {
+    using namespace ymcc::inputHost::targetReturnRuntime;
+    try {
+        if(!g_inputHostMx.ownedByCurrentThread()||state.targets.empty()||!state.session||!state.session->ready())return;
+        if(!state.targets.back().pendingPsWitness)return;
+        const auto owner=currentOwner();if(!owner || owner->persona!="dualsense-edge")return;
+        auto& entry=state.targets.back();
+        if(!sameFlow(entry.origin,*owner)){entry.pendingPsWitness.reset();return;}
+        const auto pin=g_psEndpointOwnership.snapshot();
+        if(!pin.valid||!contextCurrent()||g_inputHostTransportFault||!g_inputHostProcess||
+           WaitForSingleObject(g_inputHostProcess,0)!=WAIT_TIMEOUT||
+           entry.psDispatchPower!=currentPowerGeneration()||
+           entry.psDispatchIntent!=g_inputHostVirtualIntentRevision.load(std::memory_order_acquire)){
+            entry.pendingPsWitness.reset();return;
+        }
+        const auto& ledger=*state.session->record();
+        const auto path=(fspath::path(state.path).parent_path()/L"ps-install-witness.json").wstring();
+        auto sidecar=duty::Session::openPsWitness(path,ledger.machineBinding);
+        const duty::AcceptedPsPin currentPin{pin.rootInstanceId,pin.hidInstanceIds,pin.generation};
+        const auto revision=ledger.revision;
+        const auto saved=duty::retryCapturedPsWitness(entry.pendingPsWitness,sidecar,*state.session,entry.origin,currentPin,[&]{
+            return contextCurrent() && !g_inputHostTransportFault && g_psEndpointOwnership.revision()==pin.revision &&
+            entry.psDispatchPower==currentPowerGeneration()&&
+            entry.psDispatchIntent==g_inputHostVirtualIntentRevision.load(std::memory_order_acquire) &&
+            WaitForSingleObject(g_inputHostProcess,0)==WAIT_TIMEOUT;
+        })==duty::PsWitnessSave::Saved;
+        if(state.session->record()->revision!=revision)note("accepted-pin-recorded","exact-live-create-sharing-retry",&entry.origin);
+        note(saved?"ps-install-witness-recorded":"ps-install-witness-not-recorded",
+             saved?"exact-live-create-sharing-retry":"exact-live-create-sharing-retry-not-saved",&entry.origin);
+    }catch(...){note("pin-store-deferred","accepted-pin-retry-exception");}
 }
 
 // The accepted RECREATE reply follows the existing Host's serialized old
@@ -544,6 +704,37 @@ static bool inputHostTargetReturnBeforeHideLocked(
         // responsibilityReserved=true while withholding dispatch/adoption.
         return nativeBaselineCurrent()&&physicalContext(*owner,stamp);
     }catch(...){note("physical-reservation-rejected","physical-record-exception",nullptr,target);return false;}
+}
+
+// Preserve the confirmed hide before target creation. A later empty filter
+// list must not erase the outstanding refresh for this exact physical root.
+static bool inputHostTargetReturnRememberWin5PsRootHideLocked(
+        const HidHideVisibilitySnapshot& after,const std::string& journalId) {
+    using namespace ymcc::inputHost::targetReturnRuntime;
+    if(!nativeForegroundIsExactWin5()||inputHostBoundOrCurrentPersona()!="dualsense-edge")return true;
+    try {
+        const auto& journal=g_hidHideVisibilityJournal;
+        if(!g_inputHostMx.ownedByCurrentThread()||!contextCurrent()||!after.valid||!after.cloaking||
+            journalId.empty()||!journal.active||journal.transactionId!=journalId)return false;
+        const auto& root=journal.physical.baseContainerDeviceInstanceId;
+        if(!nativeForegroundRootCandidate(root)||!hidHideContainsPath(after.hidden,root)||
+            !hidHideContainsPath(journal.hiddenByUs,root))return true;
+        auto owner=currentOwner();if(!owner)return false;
+        owner->physicalRoot=root;
+        const auto stamp=physicalStamp();
+        if(!state.session||!state.session->ready()||!physicalContext(*owner,stamp))return false;
+        auto entry=std::find_if(state.physicals.begin(),state.physicals.end(),[&](const auto& item){
+            return item.journalId==journalId&&sameFlow(item.origin,*owner);});
+        if(entry==state.physicals.end())return true; // No promotion of a carried/foreign hide.
+        const auto revision=state.session->record()->revision;
+        if(!state.session->rememberConfirmedWin5PsRootHide(entry->origin,true,true)){
+            state.lastError=state.session->error().reason;
+            note("physical-root-hide-proof-deferred",state.lastError.c_str(),&entry->origin,root);return false;
+        }
+        if(state.session->record()->revision!=revision)
+            note("physical-root-hide-confirmed","same-live-journal-configuration-readback",&entry->origin,root);
+        return physicalContext(*owner,stamp);
+    }catch(...){return false;}
 }
 
 // Save the complete set ALREADY hidden by this native owner before the first

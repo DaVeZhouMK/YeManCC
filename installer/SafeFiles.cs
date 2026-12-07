@@ -17,15 +17,23 @@ namespace YeMan.Setup {
    using(var output=new FileStream(IoPath(to),FileMode.CreateNew,FileAccess.Write,FileShare.None)){input.CopyTo(output);output.Flush(true);}
   }
   public static string CopyDurableHash(string from,string to) {
-   using(var input=new FileStream(IoPath(from),FileMode.Open,FileAccess.Read,FileShare.Read))
-   using(var output=new FileStream(IoPath(to),FileMode.CreateNew,FileAccess.Write,FileShare.None))
-   using(var hash=SHA256.Create()) {
-    var buffer=new byte[81920];int count;while((count=input.Read(buffer,0,buffer.Length))!=0){output.Write(buffer,0,count);hash.TransformBlock(buffer,0,count,buffer,0);}
-    hash.TransformFinalBlock(buffer,0,0);output.Flush(true);return BitConverter.ToString(hash.Hash).Replace("-", "").ToLowerInvariant();
-   }
+   bool created=false,complete=false;
+   try {
+    string digest;
+    using(var input=new FileStream(IoPath(from),FileMode.Open,FileAccess.Read,FileShare.Read))
+    using(var output=new FileStream(IoPath(to),FileMode.CreateNew,FileAccess.Write,FileShare.None)) {
+     created=true;
+     using(var hash=SHA256.Create()) {
+      var buffer=new byte[81920];int count;while((count=input.Read(buffer,0,buffer.Length))!=0){output.Write(buffer,0,count);hash.TransformBlock(buffer,0,count,buffer,0);}
+      hash.TransformFinalBlock(buffer,0,0);output.Flush(true);digest=BitConverter.ToString(hash.Hash).Replace("-", "").ToLowerInvariant();
+     }
+    }
+    complete=true;return digest;
+   }finally{if(created&&!complete)File.Delete(IoPath(to));}
   }
   public static string Hash(Stream s) { using (var sha = SHA256.Create()) return BitConverter.ToString(sha.ComputeHash(s)).Replace("-", "").ToLowerInvariant(); }
-  public static string Hash(string p) {return Sharing(()=>{using(var stream=File.OpenRead(p))return Hash(stream);});}
+  public static string Hash(string p) {return Sharing(()=>HashOnce(p));}
+  internal static string HashOnce(string p) {using(var stream=File.OpenRead(p))return Hash(stream);}
   internal static void SharingIo(Action action){Sharing<object>(()=>{action();return null;});}
   static T Sharing<T>(Func<T> action) {
    // Security scanners may briefly hold a just-created executable. Retry only
@@ -106,6 +114,25 @@ namespace YeMan.Setup {
   readonly string storage; readonly string journal;readonly string operation;readonly string records;bool batching;
   readonly List<Change> changes = new List<Change>();
   readonly Dictionary<string,string> expected=new Dictionary<string,string>(StringComparer.OrdinalIgnoreCase);
+  readonly LockBudget publicationLocks=new LockBudget();
+  // One lazy retry window per forward or rollback phase, not one per file.
+  // Every later file still gets a first attempt, even after the shared wait expires.
+  sealed class LockBudget {
+   System.Diagnostics.Stopwatch clock;
+   internal void Run(Action operation) {
+    for(int attempt=0;;attempt++) {
+     try{operation();return;}
+     catch(IOException error){
+      int code=error.HResult&0xffff;
+      if(code!=32&&code!=33&&code!=1224)throw;
+      if(clock==null)clock=System.Diagnostics.Stopwatch.StartNew();
+      long left=1600-clock.ElapsedMilliseconds;
+      if(left<=0||attempt>=9)throw;
+      System.Threading.Thread.Sleep((int)Math.Min(left,Math.Min(200,40*(attempt+1))));
+     }
+    }
+   }
+  }
   public FileTransaction(string backup,string operationRoot=null) { storage = backup;operation=operationRoot; SafeFiles.NoLinks(backup); Directory.CreateDirectory(backup); journal = Path.Combine(backup, "file-journal.json");records=Path.Combine(backup,"file-journal.d");Json.Save(journal, changes);Directory.CreateDirectory(records);Json.Save(Path.Combine(backup,"file-journal-format.json"),new {Schema=2}); }
   void Record(Change change) {
    // The immutable per-file intent is durable before mutation. Checkpoints do not grant write permission.
@@ -113,21 +140,45 @@ namespace YeMan.Setup {
    if(!batching)Json.Save(journal,changes);
   }
   public string Backup { get { return storage; } }
+  internal bool HasChangesUnder(string root) { return changes.Exists(change=>SafeFiles.Under(change.Target,root)); }
+  internal bool MatchesExpectedFile(string target,string sha256) {
+   string digest;return sha256!=null&&expected.TryGetValue(Path.GetFullPath(target),out digest)&&digest!=null&&string.Equals(sha256,digest,StringComparison.OrdinalIgnoreCase);
+  }
   public static string StagingPath(string target,string operationRoot){using(var stream=new MemoryStream(Encoding.UTF8.GetBytes(Path.GetFullPath(operationRoot).ToLowerInvariant()+"\0"+Path.GetFullPath(target).ToLowerInvariant())))return Path.Combine(Path.GetDirectoryName(target),".ymcc-"+SafeFiles.Hash(stream).Substring(0,32)+".tmp");}
+  string NewBackupPath(){return Path.Combine(storage,Guid.NewGuid().ToString("N")+".bak");}
+  void CapturePreimage(Change change,string observedDigest=null) {
+   // Snapshot opens and publication share one wait budget. A failed or
+   // partial snapshot never authorizes writes, and no later file reuses it.
+   publicationLocks.Run(()=>{
+    SafeFiles.NoLinks(change.Target);SafeFiles.NoLinks(change.Backup);
+    change.OriginalAttributes=(int)File.GetAttributes(change.Target);
+    change.OriginalSha256=SafeFiles.CopyDurableHash(change.Target,change.Backup);
+   });
+   WorkSecurity.Seal(change.Backup);
+   publicationLocks.Run(()=>{if(SafeFiles.HashOnce(change.Backup)!=change.OriginalSha256)throw new IOException("写入前备份校验失败："+change.Target);});
+   if(observedDigest!=null&&observedDigest!=change.OriginalSha256)throw new IOException("备份期间检测到安装以外的改动，已保留："+change.Target);
+  }
   public void Put(string source, string target) {
    SafeFiles.NoLinks(source); SafeFiles.NoLinks(target);
    string sourceHash=SafeFiles.Hash(source);expected[Path.GetFullPath(target)]=sourceHash;
-   if (File.Exists(target) && sourceHash == SafeFiles.Hash(target)) return;
+   bool existed=File.Exists(target);string originalDigest=null;
+   if(existed){publicationLocks.Run(()=>originalDigest=SafeFiles.HashOnce(target));if(sourceHash==originalDigest)return;}
    Directory.CreateDirectory(Path.GetDirectoryName(target));
-   var c = new Change { Target = Path.GetFullPath(target), Existed = File.Exists(target), Backup = Path.Combine(storage, changes.Count.ToString("D6") + ".bak") };
-   if (c.Existed) { c.OriginalAttributes=(int)File.GetAttributes(target);SafeFiles.CopyDurable(target,c.Backup);WorkSecurity.Seal(c.Backup);c.OriginalSha256=SafeFiles.Hash(c.Backup); } c.NewSha256=sourceHash;
+   var c = new Change { Target = Path.GetFullPath(target), Existed = existed, Backup = NewBackupPath(), NewSha256 = sourceHash };
+   if(c.Existed)CapturePreimage(c,originalDigest);
    c.Staging=operation==null?Path.Combine(Path.GetDirectoryName(target),".ymcc-"+Guid.NewGuid().ToString("N")+".tmp"):StagingPath(target,operation);Record(c);
    // Move in the destination directory avoids cross-volume moves and torn copies.
    string temp = c.Staging;
    try {
     if(SafeFiles.CopyDurableHash(source,temp)!=sourceHash)throw new IOException("安装源在复制期间改变："+source);
-    if(File.Exists(target)){if(!c.Existed||SafeFiles.Hash(target)!=c.OriginalSha256)throw new IOException("写入前检测到安装以外的改动，已保留："+target);MakeWritable(target);File.Replace(SafeFiles.IoPath(temp),SafeFiles.IoPath(target),null);}
-    else{if(c.Existed)throw new IOException("写入前原文件已消失，已停止覆盖："+target);File.Move(SafeFiles.IoPath(temp),SafeFiles.IoPath(target));}
+    bool firstPublication=true;
+    publicationLocks.Run(()=>{
+     SafeFiles.NoLinks(target);SafeFiles.NoLinks(temp);
+     if(!firstPublication&&SafeFiles.HashOnce(temp)!=sourceHash)throw new IOException("写入重试前暂存内容已改变："+target);
+     firstPublication=false;
+     if(File.Exists(target)){if(!c.Existed||SafeFiles.HashOnce(target)!=c.OriginalSha256)throw new IOException("写入前检测到安装以外的改动，已保留："+target);MakeWritable(target);File.Replace(SafeFiles.IoPath(temp),SafeFiles.IoPath(target),null);}
+     else{if(c.Existed)throw new IOException("写入前原文件已消失，已停止覆盖："+target);File.Move(SafeFiles.IoPath(temp),SafeFiles.IoPath(target));}
+    });
    }
    finally { if (File.Exists(temp)) File.Delete(temp); }
    if (sourceHash != SafeFiles.Hash(target)) throw new IOException("写入后校验失败：" + target);
@@ -135,17 +186,23 @@ namespace YeMan.Setup {
   public void Remove(string target) {
    expected[Path.GetFullPath(target)]=null;
    SafeFiles.NoLinks(target); if (!File.Exists(target)) return;
-   var c = new Change { Target = target, Existed = true, Backup = Path.Combine(storage, changes.Count.ToString("D6") + ".bak") };
-   c.OriginalAttributes=(int)File.GetAttributes(target);SafeFiles.CopyDurable(target,c.Backup);WorkSecurity.Seal(c.Backup);c.OriginalSha256=SafeFiles.Hash(c.Backup);c.Staging=operation==null?Path.Combine(Path.GetDirectoryName(target),".ymcc-"+Guid.NewGuid().ToString("N")+".tmp"):StagingPath(target,operation);Record(c);MakeWritable(target);File.Delete(target);
+   var c = new Change { Target = Path.GetFullPath(target), Existed = true, Backup = NewBackupPath() };
+   CapturePreimage(c);c.Staging=operation==null?Path.Combine(Path.GetDirectoryName(target),".ymcc-"+Guid.NewGuid().ToString("N")+".tmp"):StagingPath(target,operation);Record(c);
+   publicationLocks.Run(()=>{
+    SafeFiles.NoLinks(target);
+    if(!File.Exists(target)||SafeFiles.HashOnce(target)!=c.OriginalSha256)throw new IOException("删除前检测到安装以外的改动，已保留："+target);
+    MakeWritable(target);File.Delete(target);
+   });
   }
   public void VerifyApplied() {
    foreach(var e in expected){SafeFiles.NoLinks(e.Key);if(e.Value==null){if(File.Exists(e.Key))throw new IOException("应删除的文件仍然存在："+e.Key);}else if(!File.Exists(e.Key)||SafeFiles.Hash(e.Key)!=e.Value)throw new IOException("最终文件完整性核验失败，可能被占用、隔离或外部修改："+e.Key);}
   }
-  public void Tree(string source, string target, bool preserveConfig, Predicate<string> preservePath=null, bool optional=false) {
+  public void Tree(string source, string target, bool preserveConfig, Predicate<string> preservePath=null, bool optional=false, Predicate<string> excludePath=null) {
    SafeFiles.NoLinks(source); SafeFiles.NoLinks(target);
    bool previous=batching;batching=true;try {
    foreach (var p in SafeFiles.TreeFiles(source)) {
     string relative = p.Substring(source.Length).TrimStart('\\'); string to = Path.Combine(target, relative);
+    if (excludePath!=null&&excludePath(relative)) continue;
     if (File.Exists(to) && ((preservePath!=null&&preservePath(relative)) || (preserveConfig && (relative.EndsWith(".ini", StringComparison.OrdinalIgnoreCase) || relative.EndsWith(".cfg", StringComparison.OrdinalIgnoreCase) || Path.GetFileName(relative).Equals("config_USER.json", StringComparison.OrdinalIgnoreCase) || Path.GetFileName(relative).Equals("app.config.json", StringComparison.OrdinalIgnoreCase))))) continue;
     try{Put(p,to);}
     catch(Exception e){if(!optional||!CanSkipFile(e))throw;throw new InstallTargetBusyException(relative,e);}
@@ -160,30 +217,32 @@ namespace YeMan.Setup {
   }
   internal void RestorePaths(Predicate<string> match) {
    // Keep durable intents for crash recovery, but stop verifying files restored to their original state.
-   for(int i=changes.Count-1;i>=0;i--)if(match(changes[i].Target))Restore(changes[i]);
+   var locks=new LockBudget();
+   for(int i=changes.Count-1;i>=0;i--)if(match(changes[i].Target))RestoreWithRetry(changes[i],locks);
    var keys=new List<string>(expected.Keys);foreach(string key in keys)if(match(key))expected.Remove(key);
   }
   static void RestoreAttributes(Change c){if(c.OriginalAttributes.HasValue&&File.GetAttributes(c.Target)!=(FileAttributes)c.OriginalAttributes.Value)File.SetAttributes(c.Target,(FileAttributes)c.OriginalAttributes.Value);}
+  static void RestoreWithRetry(Change c,LockBudget locks){locks.Run(()=>Restore(c));}
   static void Restore(Change c) {
    SafeFiles.NoLinks(c.Target);SafeFiles.NoLinks(c.Backup);
-   if(c.Existed&&(!File.Exists(c.Backup)||SafeFiles.Hash(c.Backup)!=c.OriginalSha256))throw new IOException("备份校验失败："+c.Target);
+   if(c.Existed&&(!File.Exists(c.Backup)||SafeFiles.HashOnce(c.Backup)!=c.OriginalSha256))throw new IOException("备份校验失败："+c.Target);
    ValidateStaging(c);if(c.Staging!=null&&File.Exists(c.Staging)){SafeFiles.NoLinks(c.Staging);File.Delete(c.Staging);}
-   if(File.Exists(c.Target)) {string now=SafeFiles.Hash(c.Target);if(now==c.OriginalSha256){RestoreAttributes(c);return;}if(now!=c.NewSha256)throw new IOException("检测到安装以外的改动，已保留："+c.Target);}
+   if(File.Exists(c.Target)) {string now=SafeFiles.HashOnce(c.Target);if(now==c.OriginalSha256){RestoreAttributes(c);return;}if(now!=c.NewSha256)throw new IOException("检测到安装以外的改动，已保留："+c.Target);}
    if(c.Existed) {
     Directory.CreateDirectory(Path.GetDirectoryName(c.Target));
     // Reuse the journaled sibling path. A crash while restoring never truncates the installed file.
     string temp=c.Staging??StagingPath(c.Target,c.Backup);SafeFiles.NoLinks(temp);
     if(File.Exists(temp))File.Delete(temp);
     try {
-     SafeFiles.CopyDurable(c.Backup,temp);if(SafeFiles.Hash(temp)!=c.OriginalSha256)throw new IOException("恢复暂存校验失败："+c.Target);
-     if(File.Exists(c.Target)){string now=SafeFiles.Hash(c.Target);if(now==c.OriginalSha256){RestoreAttributes(c);return;}if(now!=c.NewSha256)throw new IOException("恢复前检测到安装以外的改动，已保留："+c.Target);MakeWritable(c.Target);File.Replace(SafeFiles.IoPath(temp),SafeFiles.IoPath(c.Target),null);}
+     SafeFiles.CopyDurable(c.Backup,temp);if(SafeFiles.HashOnce(temp)!=c.OriginalSha256)throw new IOException("恢复暂存校验失败："+c.Target);
+     if(File.Exists(c.Target)){string now=SafeFiles.HashOnce(c.Target);if(now==c.OriginalSha256){RestoreAttributes(c);return;}if(now!=c.NewSha256)throw new IOException("恢复前检测到安装以外的改动，已保留："+c.Target);MakeWritable(c.Target);File.Replace(SafeFiles.IoPath(temp),SafeFiles.IoPath(c.Target),null);}
      else File.Move(SafeFiles.IoPath(temp),SafeFiles.IoPath(c.Target));
-     if(SafeFiles.Hash(c.Target)!=c.OriginalSha256)throw new IOException("恢复后校验失败："+c.Target);RestoreAttributes(c);
+     if(SafeFiles.HashOnce(c.Target)!=c.OriginalSha256)throw new IOException("恢复后校验失败："+c.Target);RestoreAttributes(c);
     }finally{if(File.Exists(temp))File.Delete(temp);}
    }else if(File.Exists(c.Target))File.Delete(c.Target);
   }
   static void ValidateStaging(Change c){if(c.Staging==null)return;if(!Path.IsPathRooted(c.Staging)||!string.Equals(Path.GetDirectoryName(Path.GetFullPath(c.Staging)),Path.GetDirectoryName(Path.GetFullPath(c.Target)),StringComparison.OrdinalIgnoreCase)||!System.Text.RegularExpressions.Regex.IsMatch(Path.GetFileName(c.Staging),@"^\.ymcc-[0-9a-f]{32}\.tmp$"))throw new IOException("恢复临时路径无效");}
-  public static void Recover(string storage,Predicate<string> permittedTarget=null,Action<string[]> beforeRestore=null) {
+  public static void Recover(string storage,Predicate<string> permittedTarget=null,Action<string[]> beforeRestore=null,Predicate<string> preserveTarget=null) {
    SafeFiles.NoLinks(storage);string p=Path.Combine(storage,"file-journal.json");if(!File.Exists(p))return;
    var items=Json.Read<Change[]>(File.ReadAllText(p));
    if(items==null)throw new IOException("恢复记录为空");
@@ -201,16 +260,22 @@ namespace YeMan.Setup {
    }
    foreach(var c in items)if(c==null||!SafeFiles.Under(c.Backup,storage)||c.Target==null||!Path.IsPathRooted(c.Target)||(permittedTarget!=null&&!permittedTarget(c.Target)))throw new IOException("恢复记录不安全或超出安装范围");
    foreach(var c in items)ValidateStaging(c);
+   var errors=new List<string>();
+   if(preserveTarget!=null)items=Array.FindAll(items,c=>{
+    if(!preserveTarget(c.Target))return true;
+    errors.Add(c.Target+"：用户配置已保留，旧事务需人工检查");return false;
+   });
    if(beforeRestore!=null)beforeRestore(Array.ConvertAll(items,c=>c.Target));
-   var errors=new List<string>();for(int i=items.Length-1;i>=0;--i)try{Restore(items[i]);}catch(Exception e){errors.Add(items[i].Target+"："+e.Message);}
+   var locks=new LockBudget();for(int i=items.Length-1;i>=0;--i)try{RestoreWithRetry(items[i],locks);}catch(Exception e){errors.Add(items[i].Target+"："+e.Message);}
    Json.Save(Path.Combine(storage,"rollback.json"),new {Complete=errors.Count==0,Errors=errors,RecoveryUtc=DateTime.UtcNow.ToString("o")});
    if(errors.Count>0)throw new IOException("回滚尚未完成；已继续恢复其他文件："+string.Join("；",errors));
   }
   public void Rollback() {
+   var locks=new LockBudget();
    List<string> errors = new List<string>();
    for (int i=changes.Count-1; i>=0; --i) { var c = changes[i]; try {
     SafeFiles.NoLinks(c.Target);
-    Restore(c);
+    RestoreWithRetry(c,locks);
    } catch (Exception e) { errors.Add(c.Target + ": " + e.Message); } }
    Json.Save(Path.Combine(storage, "rollback.json"), new { Complete = errors.Count == 0, Errors = errors });
    if (errors.Count > 0) throw new IOException("回滚尚未完成；备份在 " + storage + "；" + string.Join("；", errors));

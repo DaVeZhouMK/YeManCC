@@ -12,6 +12,7 @@
 #include <vector>
 #include "settings_baseline.h"
 #include "boot_mode_preferences.h"
+#include "sleep_power_revocation.h"
 using json=nlohmann::json;
 static json document;
 static std::mutex settingsMx;
@@ -24,12 +25,33 @@ static std::map<std::string,std::function<json(const json&)>> chargeHandlers;
 static void ipc_on(const std::string& name,std::function<json(const json&)> handler){chargeHandlers[name]=std::move(handler);}
 // ORIGINAL_DISPLAY_TYPES
 // ORIGINAL_DISPLAY_PORTS
-static bool nativeRememberDisplayPreference(const json& patch){++preferenceWrites;return ymcc::bootPreferences::rememberDisplay(document,patch);}
+using namespace ymcc::sleeppower;
+static SharedPowerV1 fixturePower;
+static RevocationMirrors displayRevocations;
+static int __cdecl readPower(SharedPowerV1* out,std::uint32_t size){if(size!=sizeof(*out))return 0;*out=fixturePower;return 1;}
+static bool captureSharedPowerLifecycle(SharedPowerV1& value){return capturePower(&readPower,value);}
+static bool sharedPowerLifecycleCurrent(const SharedPowerV1& value){return powerCurrent(&readPower,value);}
+static auto observeSharedPowerRevocation(const SharedPowerV1& value){return displayRevocations.observe(&readPower,value);}
+// ORIGINAL_POWER_SCOPE
+static bool revokeBeforePreference=false;
+static bool nativeRememberDisplayPreference(const json& patch,const std::function<bool()>& current){if(revokeBeforePreference)displayRevocations.revoke();if(!current())return false;++preferenceWrites;return ymcc::bootPreferences::rememberDisplay(document,patch);}
+static unsigned topologyCalls=0;
+static UINT32 topologyFlags=0;
+static LONG topologyResult=ERROR_SUCCESS;
+static bool revokeAtTopologyCall=false;
+static LONG fixtureSetDisplayConfig(UINT32 pathCount, DISPLAYCONFIG_PATH_INFO* paths, UINT32 modeCount, DISPLAYCONFIG_MODE_INFO* modes, UINT32 flags){
+ if(pathCount||paths||modeCount||modes)throw std::runtime_error("Unexpected display paths or modes");
+ ++topologyCalls;topologyFlags=flags;
+ if(revokeAtTopologyCall)displayRevocations.revoke();
+ return topologyResult;
+}
+#define SetDisplayConfig fixtureSetDisplayConfig
 #define ChangeDisplaySettingsExW fixtureChangeDisplaySettingsExW
 #define EnumDisplaySettingsExW fixtureEnumDisplaySettingsExW
 // ORIGINAL_DISPLAY_REGISTRATION
 #undef EnumDisplaySettingsExW
 #undef ChangeDisplaySettingsExW
+#undef SetDisplayConfig
 static void need(bool value,const std::string& message){if(!value)throw std::runtime_error(message);}
 static std::string stage,change;
 static bool changed=false;
@@ -42,6 +64,9 @@ static void mutate(){
  if(change=="observed")document["input"]["startupObservedBoot"]="replacement-boot";
  if(change=="ack")document["input"]["hostAcknowledgedRevision"]=17;
  if(change=="unrelated")document["extensions"]["peer"]=true;
+ if(change=="deferred")document["extensions"]["bootModesDeferredBoot"]="peer-boot";
+ if(change=="claim")document["extensions"].erase("bootModesGlobalClaimBoot");
+ if(change=="migration")document["extensions"]["bootModesIdentityMigration"]["to"]="peer-boot";
 }
 static void reset(const json& defaults,const json& wire){
  document=defaults;document["input"]=wire.at("expectedBootContext").at("input");document["extensions"]=wire.at("expectedBootContext").at("extensions");
@@ -49,6 +74,7 @@ static void reset(const json& defaults,const json& wire){
  fixtureDisplayModes={{displayModeId(1920,1080,120,0),1920,1080,120,0},{displayModeId(1280,720,60,0),1280,720,60,0}};
  fixtureDisplayTests=fixtureDisplayApplies=settingsReads=preferenceWrites=0;fixtureDisplayReadback=true;fixtureDisplayMismatch=false;
  fixtureDisplayTestCode=fixtureDisplayApplyCode=DISP_CHANGE_SUCCESSFUL;fixtureDisplayBeforeReturn=nullptr;fixtureDisplayBoundary=nullptr;changed=false;
+ fixturePower={};fixturePower.generation=4;fixturePower.suspendSerial=7;fixturePower.observedNotificationSequence=11;fixturePower.publicationRevision=2;fixturePower.flags=kKnown|kHardwareAllowed;revokeBeforePreference=false;
 }
 int main(int argc,char** argv){
  json rows=json::array(),controls=json::array();
@@ -57,7 +83,7 @@ int main(int argc,char** argv){
   std::ifstream defaultsFile(argv[1]),wireFile(argv[2]);json defaults,wires;defaultsFile>>defaults;wireFile>>wires;
   const bool before=std::string(argv[3])=="before";need(before||std::string(argv[3])=="all","Unknown display selection");
   std::ofstream observations(argv[4],std::ios::app|std::ios::binary);need(bool(observations),"Owned observation stream unavailable");reg_display();
-  for(const auto& wire:wires.at("modes"))for(const char* boundary:{"dispatch","enumerate","test","apply","readback"})for(const char* kind:{"revision","hash","mode","result","observed","ack","unrelated","current"}){
+  for(const auto& wire:wires.at("modes"))for(const char* boundary:{"dispatch","enumerate","test","apply","readback"})for(const char* kind:{"revision","hash","mode","result","observed","ack","unrelated","current","deferred","claim","migration"}){
    const auto mode=wire.at("mode").get<std::string>();stage=boundary;change=kind;
    if(before&&(mode!="global"||stage!="test"||change!="hash"))continue;
    reset(defaults,wire);json args=wire.at("request");
@@ -94,6 +120,41 @@ int main(int argc,char** argv){
    fixtureDisplayModes.push_back({displayModeId(1920,1080,60,0),1920,1080,60,0});
    const auto refreshResult=chargeHandlers.at("display.setMode")(refresh);
    need(refreshResult.value("ok",false)&&fixtureDisplayApplies==1&&fixtureDisplayCurrent.dmFields==DM_DISPLAYFREQUENCY,"Refresh-only request wrote resolution or orientation fields");controls.push_back("refresh-only-win32-field");
+   for(const char* boundary:{"missing","stale","enumerate","test","apply","readback","preference"}) {
+    reset(defaults,wire);stage=boundary;
+    auto request=wires.at("ordinary");
+    if(stage=="missing")request.erase("powerScope");
+    if(stage=="stale")++fixturePower.observedNotificationSequence;
+    if(stage=="preference")revokeBeforePreference=true;
+    fixtureDisplayBoundary=[](const char* at){if(stage==at)displayRevocations.revoke();};
+    error.clear();try{chargeHandlers.at("display.setMode")(request);}catch(const std::exception& e){error=e.what();}
+    const bool committed=stage=="apply"||stage=="readback"||stage=="preference";
+    need(error=="DISPLAY_POWER_EXPIRED"&&fixtureDisplayApplies==(committed?1u:0u)&&preferenceWrites==0,"Display power boundary failed: "+stage);
+    controls.push_back("power-"+stage);
+   }
+   const std::map<std::string,UINT32> expectedTopologies={{"internal",SDC_TOPOLOGY_INTERNAL},{"external",SDC_TOPOLOGY_EXTERNAL},{"clone",SDC_TOPOLOGY_CLONE},{"extend",SDC_TOPOLOGY_EXTEND}};
+   const auto& applyTopology=chargeHandlers.at("display.setTopology");
+   for(const auto& request:wires.at("topologies")){
+    reset(defaults,wire);topologyCalls=0;
+    const auto topology=request.at("topology").get<std::string>();
+    need(applyTopology(request)==true&&topologyCalls==1&&topologyFlags==(SDC_APPLY|expectedTopologies.at(topology))&&preferenceWrites==0,"Wrong topology dispatch: "+topology);
+    controls.push_back("topology-"+topology);
+   }
+   for(const std::string boundary:{"missing-scope","missing-publication","stale-notification","same-scope-republished","invalid","os-error","revoked-after-commit"}){
+    reset(defaults,wire);topologyCalls=0;topologyResult=ERROR_SUCCESS;revokeAtTopologyCall=false;
+    auto request=wires.at("topologies").at(0);
+    std::string expected="DISPLAY_POWER_EXPIRED";
+    if(boundary=="missing-scope")request.erase("powerScope");
+    if(boundary=="missing-publication")request.erase("powerPublicationRevision");
+    if(boundary=="stale-notification")++fixturePower.observedNotificationSequence;
+    if(boundary=="same-scope-republished")++fixturePower.publicationRevision;
+    if(boundary=="invalid"){request["topology"]="bad";expected="Invalid display topology";}
+    if(boundary=="os-error"){topologyResult=ERROR_NOT_SUPPORTED;expected="Display topology change failed: "+std::to_string(ERROR_NOT_SUPPORTED);}
+    if(boundary=="revoked-after-commit")revokeAtTopologyCall=true;
+    error.clear();try{applyTopology(request);}catch(const std::exception& e){error=e.what();}
+    need(error==expected&&topologyCalls==((topologyResult!=ERROR_SUCCESS||revokeAtTopologyCall)?1u:0u)&&preferenceWrites==0,"Topology boundary failed: "+boundary+" ("+error+")");
+    controls.push_back("topology-"+boundary);
+   }
   }
   observations.close();need(!observations.fail(),"Owned observation stream did not close");
   std::cout<<json{{"status","PASS"},{"rows",rows},{"controls",controls},{"realMonitorWrites",0},{"settingsPort","owned-memory"}}.dump()<<'\n';return 0;

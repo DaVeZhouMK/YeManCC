@@ -471,6 +471,42 @@ int main() {
             }
         }
     });
+    run("Expired external read-only selection reoffers current native foreground isolation", [] {
+        reset(); w.persona="disabled"; w.host=false; w.nativeIsolationBusy=true;
+        step(1000); step(1500); step(2000);
+        const auto reoffers=[&] { return std::count(w.events.begin(),w.events.end(),"foreground-reoffer"); };
+        CHECK(g_externalPrioritySourceMask.load()!=0); CHECK(reoffers()==1);
+        w.devices.back().fresh=false;
+        step(2500); step(3000);
+        CHECK(g_externalPrioritySourceMask.load()!=0); CHECK(reoffers()==1);
+        step(3500);
+        CHECK(g_externalPrioritySourceMask.load()==0); CHECK(reoffers()==2);
+        CHECK(!g_externalPriorityVirtualSuspended.load()); CHECK(noMutations());
+        step(4000); CHECK(reoffers()==2);
+        w.devices.back().fresh=true; step(4500);
+        CHECK(g_externalPrioritySourceMask.load()!=0); CHECK(reoffers()==3); CHECK(noMutations());
+    });
+    run("External provider fault reoffers native foreground only without owned return duty", [] {
+        for(const bool ownsReturn:{false,true}){
+            reset(); w.persona="disabled"; w.host=false;
+            w.nativeIsolationBusy=!ownsReturn;
+            step(1000); step(1500); step(2000);
+            if(ownsReturn){ complete(); step(2500); }
+            const auto reoffers=[&] { return std::count(w.events.begin(),w.events.end(),"foreground-reoffer"); };
+            CHECK(g_externalPrioritySourceMask.load()!=0); CHECK(reoffers()==1);
+            const auto hidden=w.visibility.hidden;
+            const auto launches=w.launches;
+            w.settingsThrow=true; step(w.now+500); step(w.now+3000);
+            CHECK(g_externalPrioritySourceDeadline.load()==0);
+            CHECK(g_externalPriorityVirtualSuspended.load()==ownsReturn);
+            CHECK(w.visibility.hidden==hidden); CHECK(w.launches==launches);
+            CHECK(reoffers()==(ownsReturn?1:2));
+            if(ownsReturn){ CHECK(w.durable.refreshPending); continue; }
+            CHECK(g_externalPrioritySourceMask.load()==0); CHECK(noMutations());
+            w.settingsThrow=false; step(w.now+3000);
+            CHECK(g_externalPrioritySourceMask.load()!=0); CHECK(reoffers()==3); CHECK(noMutations());
+        }
+    });
     run("Win5 external slot is selected while foreground isolation returns its builtin hide", [] {
         reset(); w.persona="disabled"; w.host=false; w.nativeIsolationBusy=true;
         g_machineIdentity.deviceClass="HandheldCompanion.Devices.GPDWin5";

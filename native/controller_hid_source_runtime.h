@@ -93,8 +93,6 @@ static json pipelineObservation() {
     for(unsigned i=0;i<static_cast<unsigned>(PipelineStage::Count);++i)
         result[pipelineNames[i]]=pipelineCounts[i].load(std::memory_order_relaxed);
     result["lastObservedSequence"]=pipelineLastObservedSequence.load(std::memory_order_relaxed);
-    result["snapshotAtomic"]=false;
-    result["scope"]="current-process diagnostic-enabled observations only; no device absence or delivery proof";
     return result;
 }
 // Physical reading is independent of virtual output and the overlay switch. No new
@@ -315,7 +313,8 @@ static void observeRead(ReadObservation reason,const Epoch& e,bool contextKnown,
     const unsigned evaluatedMask=eligibility?eligibility->evaluatedMask:0u;
     const unsigned valueMask=eligibility?eligibility->valueMask:0u;
     const bool changed=reason!=lastReason || evaluatedMask!=lastEvaluatedMask || valueMask!=lastValueMask;
-    if(!changed && (!allowed || used) && currentPipelineVersion==lastPipelineVersion)return;
+    const bool requiresPipelineUpdate=!allowed || used;
+    if(!changed && requiresPipelineUpdate && currentPipelineVersion==lastPipelineVersion)return;
     const DWORD savedError=GetLastError();
     struct RestoreError {DWORD value;~RestoreError(){SetLastError(value);}} restoreError{savedError};
     try {
@@ -325,27 +324,19 @@ static void observeRead(ReadObservation reason,const Epoch& e,bool contextKnown,
         lastTick=now;lastReason=reason;lastPipelineVersion=currentPipelineVersion; // Bound diagnostic failures as well.
         lastEvaluatedMask=evaluatedMask;lastValueMask=valueMask;
         ymcc::inputHost::diagnostics::Scope diagnosticScope;
-        const auto condition=[eligibility](unsigned bit)->json {
-            if(!eligibility || !(eligibility->evaluatedMask&bit))return nullptr;
-            return (eligibility->valueMask&bit)!=0;
-        };
-        json observation={{"schemaVersion",1},{"diagnosticOnly",true},
+        // The versioned reader restores only the invariant scope fields.
+        json observation={{"schemaVersion",1},{"commonHidScopeV1",1},
+            {"observationKind",changed?"first-or-changed":requiresPipelineUpdate?"pipeline-update":"steady-sample"},
             {"reason",readObservationName(reason)},{"selected",used},{"contextKnown",contextKnown},
             {"applicableSession",allowed},{"currentHidSamplePresent",samplePresent},
             {"pipeline",pipelineObservation()},
             {"isolationSharedReader",{{"bound",isolationDirect::reader.port().bound()},
                 {"pending",isolationDirect::reader.port().pending()},{"reportSequence",isolationDirect::reportSequence},
-                {"lastError",isolationDirect::reader.port().lastError},
-                {"scope","actual completed shared HID reads; separate from Raw Input pipeline counters"}}},
+                {"lastError",isolationDirect::reader.port().lastError}}},
             {"comparedSlot",e.slot},{"power",e.power},{"topology",e.topology},{"identity",e.identity},
-            {"observedTick",now},{"minimumReasonChangeMs",1000},{"waitingRepeatMs",10000},
-            {"absenceIsControllerFault",false},{"repairRequested",false},{"gameConsumptionProven",false},
-            {"scope","original read-path observation; bounded read-only process registration; no input authority or recovery action"},
-            {"eligibility",{{"evaluatedMask",eligibility?eligibility->evaluatedMask:0u},
-                {"captureEnabled",condition(1u)},{"externalPriorityPermits",condition(2u)},
-                {"physicalReleasePermits",condition(4u)},{"fseActive",condition(8u)},
-                {"scope","this read's original short-circuit conditions; null means not evaluated; no extra platform query"}}}};
-        observation["registration"]=gamepadRawInputRegistrationEvidence();
+            {"observedTick",now},
+            {"eligibility",{{"evaluatedMask",evaluatedMask},{"valueMaskV1",valueMask}}}};
+        observation["registration"]=gamepadRawInputRegistrationEvidence(true);
         appendNativeLifecycleLog("gamepad-common-hid-observation",observation);
     }catch(...) { /* Diagnostic failure never replaces the input read. */ }
 }

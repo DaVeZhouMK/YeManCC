@@ -38,9 +38,20 @@ internal sealed partial class FanHostEngine
                     throw new FanApiException(409, "FAN_PUBLIC_POWER_SUPERSEDED", reason);
                 entry = RegisterImportedPower(offer, imported, imported.SendSettlement);
             }
-            if (entry.Finalized || entry.Offer != offer || entry.Scope.Purpose != purpose)
+            if (entry.Offer != offer || entry.Scope.Purpose != purpose)
                 throw FanRemotePowerContext.Superseded();
-            return SharedPowerContext.EnterImportedRoot(entry.Scope);
+            try
+            {
+                if (entry.Finalized) throw FanRemotePowerContext.Superseded();
+                return SharedPowerContext.EnterImportedRoot(entry.Scope);
+            }
+            catch (FanApiException error) when (error.Code == "FAN_PUBLIC_POWER_SUPERSEDED" &&
+                purpose == RemotePowerPurpose.FanWrite && entry.Scope.FinalReturnPrepared)
+            {
+                // Exact imported offer, refused before business dispatch. This is not a settlement ACK.
+                error.Details = new { offerFinalized = true };
+                throw;
+            }
         }
     }
 

@@ -10,7 +10,7 @@ import { applyJointTriageVerdict, frozenJointEvidencePlan, parseArgs, planAdapte
 import { auditLifecycleAcceptance } from './capability-lifecycle/index.mjs';
 import { lifecycleContract as deckyContract } from './decky-persistent-lifecycle/contract.mjs';
 import { getExtraAdapters } from './extra-adapters.mjs';
-import { runProcess, executeAdapter, validateAdapters, verdictFor, MAX_ARTIFACT_INPUTS } from './runner.mjs';
+import { runProcess, executeAdapter, validateAdapters, verdictFor, compareRuns, makeCoverageWorkItems, MAX_ARTIFACT_INPUTS } from './runner.mjs';
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
 const coreWorkspace = path.resolve(repo, '../../../Testing/YMCC/Workspace');
 const tempParent = fs.existsSync(coreWorkspace) ? coreWorkspace : os.tmpdir();
@@ -99,6 +99,20 @@ test('frozen joint triage preserves dispatch, lifecycle reporting and non-accept
   }
  }
 });
+test('global report counts a parent-dependent skip as not run',()=>{
+ const out=fs.mkdtempSync(path.join(temp,'parent-skip-report-'));
+ const results=[{id:'fixture.child',domain:'plugins',source:'tools/child.mjs',scope:'behavioral-mock',status:'NOT_RUN_PARENT',executedThisRun:false,actualPassedThisRun:false,durationMs:0}];
+ const verdict=verdictFor({results,selectedCount:1});
+ writeReport({runId:'parent-skip',mode:'run',profile:'desktop',results,verdict},out);
+ assert.equal(verdict.status,'BLOCKED');
+ assert.match(fs.readFileSync(path.join(out,'report.md'),'utf8'),/记录 1 项，0 项本轮通过，1 项未运行/);
+ const prior={...results[0],status:'PASS',executedThisRun:true,actualPassedThisRun:true,durationMs:100};
+ const diff=compareRuns({results:[prior]},{results});
+ assert.equal(diff.comparisonComplete,false);
+ assert.deepEqual(diff.differences.map(r=>[r.comparableCase,r.regressed,r.durationDeltaMs]),[[false,false,null]]);
+ const queue=makeCoverageWorkItems({surfaces:[{domain:'plugins',path:'native/source.h',adapterIds:[prior.id]}]},results);
+ assert.deepEqual(queue.items[0].pendingAdapterIds,[prior.id]);
+});
 test('global plan reports invalid core before loading adapters', () => {
  const output=path.join(temp,'invalid-core-plan');
  const picked='sleep.exit-inflight-consumer';
@@ -135,8 +149,10 @@ test('Decky parent plan reports both declared payloads without changing executio
  fs.writeFileSync(path.join(root,inputs[1]),'inert plan input');
  assert.deepEqual(plan(),ready);
 });
+// Load only the registrations exercised by each candidate wiring test.
+function candidateRegistrations(...ids){return getExtraAdapters(repo,{selectedIds:ids}).filter(row=>ids.includes(row.id));}
 test('source-only regressions retain their original arguments and do not mutate registrations', () => {
-  const registered=getExtraAdapters(), before=structuredClone(registered);
+  const registered=candidateRegistrations('fan.runtime-connection','lighting.signal-consumer'), before=structuredClone(registered);
   const configured=byId(configureCandidateAdapters(registered));
   for(const id of ['fan.runtime-connection','lighting.signal-consumer']) {
     assert.deepEqual(configured[id].args, byId(before)[id].args);
@@ -145,7 +161,7 @@ test('source-only regressions retain their original arguments and do not mutate 
   assert.deepEqual(registered,before);
 });
 test('Host and lighting candidates reach their distinct public consumer flags', () => {
-  const original=byId(getExtraAdapters());const rows=byId(configureCandidateAdapters(Object.values(original),options));
+  const original=byId(candidateRegistrations('fan.runtime-connection','lighting.signal-consumer'));const rows=byId(configureCandidateAdapters(Object.values(original),options));
   assert.deepEqual(rows['fan.runtime-connection'].args.slice(original['fan.runtime-connection'].args.length),
     ['-RuntimeRoot',options.runtimeRoot,'-SharedRuntimeRoot',options.sharedRuntimeRoot,'-HostPayloadRoot',options.payloadRoot]);
   assert.deepEqual(rows['lighting.signal-consumer'].args.slice(original['lighting.signal-consumer'].args.length),
@@ -154,12 +170,12 @@ test('Host and lighting candidates reach their distinct public consumer flags', 
 });
 test('a lighting payload requires a reviewed pin, and a pin cannot be silently ignored', () => {
   for(const item of [{lightingPayloadRoot:'D:/light'},{expectedHelperSha256:pin},{lightingPayloadRoot:'D:/light',expectedHelperSha256:'invalid'}])
-    assert.throws(()=>configureCandidateAdapters(getExtraAdapters(),item),/CANDIDATE|PIN/);
+    assert.throws(()=>configureCandidateAdapters(candidateRegistrations('lighting.signal-consumer'),item),/CANDIDATE|PIN/);
 });
 test('candidate inputs reject control characters without interpreting path characters', () => {
   for(const key of ['runtimeRoot','sharedRuntimeRoot','payloadRoot','hcVersion','hcProfile'])
     for(const value of ['',null,[], 'D:/candidate\n--unsafe','D:/candidate\0'])
-      assert.throws(()=>configureCandidateAdapters(getExtraAdapters(),{[key]:value}),/INVALID_CANDIDATE_INPUT/);
+      assert.throws(()=>configureCandidateAdapters(candidateRegistrations('fan.runtime-connection','lighting.signal-consumer'),{[key]:value}),/INVALID_CANDIDATE_INPUT/);
 });
 test('CLI parses explicit candidates without pinning a version or rewriting roots', () => {
  const parsed=parseArgs(['--runtime-root',options.runtimeRoot,'--shared-runtime-root',options.sharedRuntimeRoot,
@@ -243,7 +259,7 @@ test('parent exit contract blocks absent or incomplete roots without starting a 
 });
 test('the actual child process receives spaces, dollar signs and shell syntax as literal arguments', async () => {
  const value='D:/candidate space/$() `literal` & no-shell';
- const rows=byId(configureCandidateAdapters(getExtraAdapters(),{lightingPayloadRoot:value,expectedHelperSha256:pin}));
+ const rows=byId(configureCandidateAdapters(candidateRegistrations('lighting.signal-consumer'),{lightingPayloadRoot:value,expectedHelperSha256:pin}));
  const args=rows['lighting.signal-consumer'].args.slice(2);
  const file=path.join(temp,'capture.mjs');fs.writeFileSync(file,'console.log(JSON.stringify(process.argv.slice(2)));');
  const result=await runProcess(process.execPath,[file,...args],{cwd:repo,env:{SystemRoot:process.env.SystemRoot},timeoutMs:3000});
@@ -283,7 +299,7 @@ test('artifact paths must be explicit absolute files with a bounded schema', () 
 });
 
 test('a newly installed candidate never replaces the pinned old Host failure control', () => {
- const source=getExtraAdapters();const oldRoot='D:/immutable old baseline';
+ const source=candidateRegistrations('fan.open-side-effect-isolation');const oldRoot='D:/immutable old baseline';
  const rows=byId(configureCandidateAdapters(source,{...options,legacyHostRoot:oldRoot}));
  const args=rows['fan.open-side-effect-isolation'].args;
  assert(args.includes(oldRoot));assert(!args.includes(options.payloadRoot));
@@ -292,7 +308,7 @@ test('a newly installed candidate never replaces the pinned old Host failure con
  assert(!noOverride.args.includes('--legacy-host-root'));assert(!noOverride.args.includes(options.payloadRoot));
 });
 test('the CLR compatibility consumer receives the same exact runtime, shared and new Host roots', () => {
- const rows=byId(configureCandidateAdapters(getExtraAdapters(),options));
+ const rows=byId(configureCandidateAdapters(candidateRegistrations('lifecycle.runtime-connectivity'),options));
  const args=rows['lifecycle.runtime-connectivity'].args;
  for(const [flag,value] of [['--runtime-root',options.runtimeRoot],['--shared-runtime-root',options.sharedRuntimeRoot],['--host-payload-root',options.payloadRoot]])
   assert.equal(args[args.indexOf(flag)+1],value);
@@ -300,7 +316,7 @@ test('the CLR compatibility consumer receives the same exact runtime, shared and
 });
 
 test('OneX coexistence consumes the explicit current candidate and never reuses the MSI pre-fix override',()=>{
- const result=byId(configureCandidateAdapters(getExtraAdapters(),{...options,legacyHostRoot:'D:/MSI-old-5e'}))['fan.onex-lighting-coexistence'];
+ const result=byId(configureCandidateAdapters(candidateRegistrations('fan.onex-lighting-coexistence'),{...options,legacyHostRoot:'D:/MSI-old-5e'}))['fan.onex-lighting-coexistence'];
  assert.equal(result.args[result.args.indexOf('--candidate-host-root')+1],options.payloadRoot);
  assert.equal(result.args[result.args.indexOf('--hc-assembly')+1],path.join(options.runtimeRoot,'HandheldCompanion.dll'));
  assert(!result.args.includes('D:/MSI-old-5e'));assert(!result.args.includes('--legacy-root'));
@@ -313,13 +329,13 @@ function wholeHostSelection(){
  fs.writeFileSync(contractPath,JSON.stringify(contract));return {contractPath,contract};
 }
 test('whole Host stays blocked until a complete reviewed contract is explicitly selected',()=>{
- const a=getExtraAdapters().find(x=>x.id==='fan.complete-host-selftest');assert(a);
+ const a=candidateRegistrations('fan.complete-host-selftest').find(x=>x.id==='fan.complete-host-selftest');assert(a);
  const current=configureCandidateAdapters([a],{payloadRoot:'D:/reviewed candidate'})[0];
  assert.equal(current.blockedReason,'EXPLICIT_COMPLETE_HOST_CONTRACT_REQUIRED');assert.deepEqual(current.args,[]);
 });
 test('whole Host candidate binds all payload members and actual Node from its explicit contract',()=>{
  const {contractPath,contract}=wholeHostSelection(),payloadRoot=path.join(temp,'whole payload');
- const a=configureCandidateAdapters(getExtraAdapters(),{payloadRoot,completeHostContract:contractPath}).find(x=>x.id==='fan.complete-host-selftest');
+ const a=configureCandidateAdapters(candidateRegistrations('fan.complete-host-selftest'),{payloadRoot,completeHostContract:contractPath}).find(x=>x.id==='fan.complete-host-selftest');
  assert.equal(a.blockedReason,undefined);assert.equal(a.requiresExclusiveHost,true);assert.equal(a.requiresPayloadRoot,true);
  assert.deepEqual(a.args,['-EvidenceDir','{outDir}','-ContractPath',contractPath,'-NodeExe',process.execPath]);
  assert.equal(a.artifactInputs.length,contract.payloadFiles.length+2);
@@ -328,10 +344,10 @@ test('whole Host candidate binds all payload members and actual Node from its ex
 });
 test('whole Host cannot infer its candidate or accept relative, unsafe, or non-selftest contracts',()=>{
  const {contractPath,contract}=wholeHostSelection();
- assert.throws(()=>configureCandidateAdapters(getExtraAdapters(),{completeHostContract:contractPath}),/REQUIRES_PAYLOAD_ROOT/);
- for(const completeHostContract of ['relative.json','D:/contract\ninvalid'])assert.throws(()=>configureCandidateAdapters(getExtraAdapters(),{completeHostContract,payloadRoot:temp}),/EXPLICIT_COMPLETE_HOST_CONTRACT_REQUIRED/);
+ assert.throws(()=>configureCandidateAdapters(candidateRegistrations('fan.complete-host-selftest'),{completeHostContract:contractPath}),/REQUIRES_PAYLOAD_ROOT/);
+ for(const completeHostContract of ['relative.json','D:/contract\ninvalid'])assert.throws(()=>configureCandidateAdapters(candidateRegistrations('fan.complete-host-selftest'),{completeHostContract,payloadRoot:temp}),/EXPLICIT_COMPLETE_HOST_CONTRACT_REQUIRED/);
  contract.hostArguments.push('--real-backend');fs.writeFileSync(contractPath,JSON.stringify(contract));
- assert.throws(()=>configureCandidateAdapters(getExtraAdapters(),{completeHostContract:contractPath,payloadRoot:temp}),/ONLY_COMPLETE_SELFTEST_ARGUMENT_ALLOWED/);
+ assert.throws(()=>configureCandidateAdapters(candidateRegistrations('fan.complete-host-selftest'),{completeHostContract:contractPath,payloadRoot:temp}),/ONLY_COMPLETE_SELFTEST_ARGUMENT_ALLOWED/);
 });
 test('whole Host contract CLI option is explicit and cannot be provided twice',()=>{
  const p=path.join(temp,'contract.json');assert.equal(parseArgs(['--complete-host-contract',p]).completeHostContract,p);

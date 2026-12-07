@@ -216,14 +216,20 @@ static unsigned sleepActivityNativeTests(){
         const auto admitted=calls.all();for(unsigned i=0;i<1000;++i)sgSleepActivityOnFact(admission,json::object());
         check(calls.all()==admitted&&captured.size()==1,"activity repeated admission facts cannot reuse consumed pending intent");
         advance(30000);
-        sgSleepActivityOnFact("s0-wake-message",{{"acceptedUserWake",false},{"latestKernel507FileTime100ns",testFileTime-1000*10000ULL},{"reason",32}});expectSamples(2);
+        for(const auto unusable:{0ULL,testEpoch-1,testFileTime+1}){
+            sgSleepActivityOnFact("s0-wake-message",{{"userWakeCandidate",false},{"eventFileTime100ns",unusable},{"latestKernel507FileTime100ns",testFileTime},{"reason",32}});
+            expectSamples(1);
+        }
+        sgSleepActivityOnFact("s0-wake-message",{{"userWakeCandidate",false},{"eventFileTime100ns",testFileTime-1000*10000ULL},{"latestKernel507FileTime100ns",testFileTime},{"reason",32}});expectSamples(2);
         check(fact().at("boundary")=="checkpoint"&&fact().at("source")=="kernel-power-507-window-message"&&
             fact().at("eventReason")==32&&fact().at("eventDeliveryAgeMs")==1000&&
-            fact().at("eventTimeAssociation")=="507-window checkpoints use latest callback high-water; not exact window-message identity","activity nonhuman wake fact observes using its original507 time and reason");
-        const auto beforeWake=calls.all();sgSleepActivityOnFact("s0-wake-message",{{"acceptedUserWake",true}});
-        check(calls.all()==beforeWake&&g_sleepActivityWindow.active(),"activity accepted wake label alone cannot end a cycle without the original shared wake high-water mark");
+            fact().at("eventTimeAssociation")=="507-window checkpoints use the original time carried by that message","activity nonhuman wake fact observes using its original507 time and reason");
         g_sgLastPowerButtonWakeEventFileTime=testFileTime;
-        sgSleepActivityOnFact("s0-wake-message",{{"acceptedUserWake",true}});expectSamples(3);
+        const auto beforeWake=calls.all();sgSleepActivityOnFact("s0-wake-message",{{"userWakeCandidate",true}});
+        sgSleepActivityOnFact("s0-user-wake-accepted",{{"eventFileTime100ns",testEpoch-1},{"generation",testPowerGeneration}});
+        sgSleepActivityOnFact("s0-user-wake-accepted",{{"eventFileTime100ns",testFileTime},{"generation",testPowerGeneration+1}});
+        check(calls.all()==beforeWake&&g_sleepActivityWindow.active(),"activity candidate, older exact wake and foreign generation cannot end the current cycle even with newer callback high-water");
+        sgSleepActivityOnFact("s0-user-wake-accepted",{{"eventFileTime100ns",testFileTime},{"generation",testPowerGeneration}});expectSamples(3);
         check(!g_sleepActivityWindow.active()&&captured.size()==3&&fact().at("boundary")=="end"&&fact().at("source")=="power-button-wake"&&
             forwardedFacts==3&&maxForwardDepth==1,"activity own begin checkpoint and end records reenter the real dispatcher once each without recursive sampling or logging");audit();
     }
@@ -232,7 +238,7 @@ static unsigned sleepActivityNativeTests(){
         if(rejected==0)sgSleepActivityOnFact("s0-intent-ignored",json::object());
         if(rejected==1)sgSleepActivityOnFact("user-initiated-sleep",{{"reason",3},{"fileTime100ns",testEpoch}});
         if(rejected==2)sgSleepActivityOnFact("user-initiated-sleep",{{"reason",1}});
-        if(rejected==3)sgSleepActivityOnFact("s0-wake-message",{{"acceptedUserWake",true}});
+        if(rejected==3)sgSleepActivityOnFact("s0-user-wake-accepted",{{"eventFileTime100ns",testEpoch},{"generation",testPowerGeneration}});
         sgSleepActivityOnFact("s0-intent-accepted",json::object());
         check(g_sleepActivityPendingIntent==0&&!g_sleepActivityWindow.active()&&calls.all()==Calls{}.all()&&captured.empty(),
             "activity ignored intent replacement reason3 missing timestamp or accepted wake clears pending before later admission");audit();
@@ -261,17 +267,17 @@ static unsigned sleepActivityNativeTests(){
         captured[2].first=="sleep-activity-evidence"&&captured[2].second.at("boundary")=="begin"&&forwardedFacts==3&&maxForwardDepth==2,
         "activity extracted production dispatch appends begin after the admitted original fact and reenters once without recursive sampling");
     const auto beforeBadFacts=calls.all();
-    const json unknown={{"unrecognized",true}},badIntent={{"reason","bad-int"}},badWake={{"acceptedUserWake","bad-bool"}};
+    const json unknown={{"unrecognized",true}},badIntent={{"reason","bad-int"}},badWake={{"userWakeCandidate","bad-bool"}};
     sgRecordFact("unknown-original",unknown);sgRecordFact("user-initiated-sleep",badIntent);
     sgRecordFact("s0-wake-message",badWake);sgRecordFact("power-broadcast",json::array({1,2,3}));
     check(calls.all()==beforeBadFacts&&captured.size()==7&&captured[3].second==unknown&&captured[4].second==badIntent&&
         captured[5].second==badWake&&captured[6].second==json::array({1,2,3})&&g_sleepActivityWindow.active(),
         "activity original try/catch isolates malformed detail exceptions and unknown facts after each original fact is preserved");
     advance(30000);
-    sgRecordFact("s0-wake-message",{{"acceptedUserWake",false},{"latestKernel507FileTime100ns",testFileTime-1000*10000ULL},{"reason",32}});expectSamples(2);
+    sgRecordFact("s0-wake-message",{{"userWakeCandidate",false},{"eventFileTime100ns",testFileTime-1000*10000ULL},{"latestKernel507FileTime100ns",testFileTime},{"reason",32}});expectSamples(2);
     check(captured.size()==9&&fact().at("boundary")=="checkpoint"&&fact().at("eventDeliveryAgeMs")==1000,
-        "activity original main dispatch consumes the latest callback high-water as an explicitly qualified observation");
-    g_sgLastPowerButtonWakeEventFileTime=testFileTime;sgRecordFact("s0-wake-message",{{"acceptedUserWake",true}});expectSamples(3);
+        "activity original main dispatch consumes the message's time, not the later callback high-water");
+    sgRecordFact("s0-user-wake-accepted",{{"eventFileTime100ns",testFileTime},{"generation",testPowerGeneration}});expectSamples(3);
     check(captured.size()==11&&fact().at("boundary")=="end"&&!g_sleepActivityWindow.active()&&g_sleepActivityPendingIntent==0,
         "activity original main dispatch emits terminal wake evidence after preserving the wake fact");
     const auto afterHookEnd=calls.all();sgRecordFact("power-broadcast",{{"code",18}});

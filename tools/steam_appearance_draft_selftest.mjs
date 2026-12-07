@@ -29,9 +29,10 @@ for(const [scenario,expected] of [['pre-dispatch',1],['late click',2],['partial'
   let dispatch,finish;const dispatched=new Promise(r=>dispatch=r),result=new Promise(r=>finish=r);
   const receipt=()=>({ok:true,saved:true,renderConfirmed:true,renderContextsComplete:true,snapshot:structuredClone(f.actual)});
   f.deps.refresh=async onDispatch=>{if(++f.calls.refresh===1){await dispatched;onDispatch?.();return result;}onDispatch?.();return receipt();};
-  const first=f.q.flush();
+  const receipts=[];
+  const first=f.q.flush(true,()=>receipts.push('initial'));
   if(scenario==='late click'){dispatch();await flush();}
-  for(let i=0;i<10;i++)void f.q.flush();
+  for(let i=0;i<10;i++)void f.q.flush(true,()=>receipts.push(i));
   if(scenario==='new switch intent'){f.q.set({Round:false});void f.q.flush();}
   if(scenario==='new directory')f.setTarget('b'.repeat(16));
   if(scenario==='new Steam session')f.actual.steamBirth='101';
@@ -42,6 +43,7 @@ for(const [scenario,expected] of [['pre-dispatch',1],['late click',2],['partial'
   if(scenario==='unconfirmed')Object.assign(reply,{ok:false,renderConfirmed:false});
   finish(reply);await first;await f.advance(60000);
   assert.equal(f.calls.refresh,expected);assert.equal(f.calls.apply.length,scenario==='new switch intent'?1:0);assert.equal(f.timers.size,0);
+  assert.deepEqual(receipts,['new directory','new Steam session','new switch intent'].includes(scenario)?[]:[9]);
   if(scenario==='pre-dispatch'){await f.q.flush();assert.equal(f.calls.refresh,2,'A new click after completion must still reapply');}
  });
 }

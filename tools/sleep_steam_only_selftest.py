@@ -116,7 +116,7 @@ struct Pending {Trigger kind;unsigned long long generation=0,sequence=0,notBefor
 // Host-state ports only; the event producer and bounded queue bodies are exact.
 struct Control {std::mutex mx;std::condition_variable cv;bool stop=false;std::deque<Pending> pending;
  std::atomic<bool> startupPending{false},enabled{false};
- unsigned long long latestPower=0,deferredWake=0,sequence=0,observationSequence=0;std::shared_ptr<void> observationEvent;};
+ unsigned long long latestPower=0,deferredWake=0,capacityDeferredWake=0,sequence=0,observationSequence=0;std::shared_ptr<void> observationEvent;};
 static std::shared_ptr<Control> fixtureControl=std::make_shared<Control>();
 static std::shared_ptr<Control> current(){return fixtureControl;}
 // This consumer has no startup request; the dedicated worker fixture covers it.
@@ -184,9 +184,10 @@ link_dense_seam=(link_source[link_source.index('struct Handle {'):link_source.in
  +queue_module.extract(link_source,r'^static bool originalGroupCandidate\([^;{}]*\)\s*\{')[0]+'\n'
  +queue_module.extract(link_source,r'^static json discoveryEvidence\(\)\s*\{')[0]+'\n'
  +link_source[link_source.index('static Game discoverGame('):link_source.index('static json base()')])
-binding_begin=link_source.index('if(clientHandle.value&&gameHandle.value&&tracker.complete')
-binding_end=link_source.index('){',binding_begin)
-initial_binding_predicate=link_source[binding_begin+3:binding_end]
+binding_begin=link_source.index('                    const char* refused=nullptr;')
+binding_end=link_source.index('                    if(!refused){',binding_begin)
+initial_binding_gate=link_source[binding_begin:binding_end]
+steam_lifecycle_projection=queue_module.extract(main,r'^static json nativeSteamGameLinkLogDetail\(const json& detail\)\s*\{')[0]
 steam_log_source_port=r'''
 // Deterministic original SleepOnly OS/readTail seam; no new product owner.
 #include "game_steam_scope.h"
@@ -571,16 +572,25 @@ bool sgEnsureMarkerDir(const std::wstring& dir){std::error_code e;fspath::create
 // One controlled synchronous port used only by the finish-evidence helper.
 std::function<void()> fixtureFinishEvidenceWriteHook;
 bool fixtureFinishEvidenceWriteFailure=false;
-bool sgWriteFileAtomic(const std::wstring& file,const std::string& text){
+bool sgWriteFileAtomicFlags(const std::wstring& file,const std::string& text,bool,
+                           const std::function<void()>& prepare,const std::function<bool()>& current){
+ if(current&&!current())return false;
+ if(prepare)prepare();
  if(fixtureFinishEvidenceWriteHook&&file==SG_DIR+L"\\wake-recovery-last.json"){
   auto once=std::move(fixtureFinishEvidenceWriteHook);fixtureFinishEvidenceWriteHook={};once();
   if(fixtureFinishEvidenceWriteFailure)return false;
  }
+ if(current&&!current())return false;
  std::ofstream f{fspath::path(file),std::ios::binary};f<<text;return bool(f);
 }
+bool sgWriteFileAtomic(const std::wstring& file,const std::string& text){return sgWriteFileAtomicFlags(file,text,true,{},{});}
 std::string readFile(const std::wstring& file){std::ifstream f{fspath::path(file),std::ios::binary};return {std::istreambuf_iterator<char>(f),{}};}
 std::vector<std::pair<std::string,json>> facts,events;
-void sgRecordFact(const char* name,json data=json::object()){facts.push_back({name,data});}
+std::string fixtureFailNextFact;
+void sgRecordFact(const char* name,json data=json::object()){
+ if(fixtureFailNextFact==name){fixtureFailNextFact.clear();throw std::runtime_error("fixture-fact-write-failed");}
+ facts.push_back({name,data});
+}
 void ipc_emit(const std::string& name,json data){events.push_back({name,data});}
 namespace SleepRecoveryApi {
 __TAIL__
@@ -704,8 +714,8 @@ HWND fakeForeground(){return reinterpret_cast<HWND>(uintptr_t{100});}
 bool pidWindowExists=false,pidWindowResponsive=true,pidApiAccepted=true,pidActivationFocusesOriginal=true,pidWindowMismatch=false,inputInteractiveIdle=true;
 unsigned pidFindCalls=0,pidProbeCalls=0,pidActivateCalls=0;std::function<void()> onPidProbe,onPidActivation;
 DWORD fakeWindowPid(HWND window,DWORD* out){if(reinterpret_cast<uintptr_t>(window)>=1000){if(out)*out=static_cast<DWORD>(reinterpret_cast<uintptr_t>(window)-1000);return 1;}if(out)*out=reinterpret_cast<uintptr_t>(window)==200?(pidWindowMismatch?6000:selected.pid):(foregroundPid?foregroundPid:selected.pid);return 1;}
-HWND focusFindWindowForPid(DWORD pid){++pidFindCalls;if(onCaptureWindow)onCaptureWindow(pid);if(captureWindowPids.count(pid))return reinterpret_cast<HWND>(uintptr_t{1000}+pid);if(captureProcesses.count(pid)||pid!=selected.pid)return nullptr;return pidWindowExists?reinterpret_cast<HWND>(uintptr_t{200}):nullptr;}
-bool focusIsRestorableExactWindow(HWND w,DWORD pid){if(reinterpret_cast<uintptr_t>(w)>=1000)return captureWindowPids.count(pid)&&reinterpret_cast<uintptr_t>(w)==1000+pid;return w&&pidWindowExists&&!pidWindowMismatch&&pid==selected.pid;}
+HWND focusFindWindowForPid(DWORD pid,const void* =nullptr,const char** lookupStage=nullptr){if(lookupStage)*lookupStage=nullptr;++pidFindCalls;if(onCaptureWindow)onCaptureWindow(pid);if(captureWindowPids.count(pid))return reinterpret_cast<HWND>(uintptr_t{1000}+pid);if(captureProcesses.count(pid)||pid!=selected.pid)return nullptr;return pidWindowExists?reinterpret_cast<HWND>(uintptr_t{200}):nullptr;}
+bool focusIsRestorableExactWindow(HWND w,DWORD pid,const char** rejectionStage=nullptr){const bool accepted=reinterpret_cast<uintptr_t>(w)>=1000?captureWindowPids.count(pid)&&reinterpret_cast<uintptr_t>(w)==1000+pid:w&&pidWindowExists&&!pidWindowMismatch&&pid==selected.pid;if(rejectionStage)*rejectionStage=accepted?nullptr:"window-owner-not-confirmed";return accepted;}
 LRESULT fakeSendTimeout(HWND,UINT,WPARAM,LPARAM,UINT,UINT,PDWORD_PTR){++pidProbeCalls;tick+=pidWindowResponsive?1:150;if(onPidProbe)onPidProbe();return pidWindowResponsive?1:0;}
 DWORD fakeCurrentThread(){return 2;}
 BOOL fakeVisible(HWND){return true;}BOOL fakeIconic(HWND){return false;}BOOL fakeShowAsync(HWND,int){return true;}
@@ -845,16 +855,34 @@ static std::optional<ymcc::steamrecordwin::TypedNativeRoleObservation> nativeSte
 #include "sleep_steam_recovery.h"
 __TRACKER_SOURCE_PORTS__
 #include "steam_game_link_state.h"
+#include "steam_game_link_log_policy.h"
+#include "sleep_fact_log_record.h"
+#include <charconv>
+#include "runtime_build_identity.h"
+__STEAM_LIFECYCLE_PROJECTION__
 __FRESH_SOURCE_PORT__
 namespace DenseTrackerRuntimeSeam {
 using namespace ymcc::sleepsteam;using namespace ymcc::steamlink;
 using Game=SleepSteamRecovery::Game;using Client=SleepSteamRecovery::Session;
 __LINK_DENSE_SEAM__
 static bool fixtureInitialBindingCurrent(const Handle& clientHandle,const Handle& gameHandle,const TrackerRead& tracker,
-    const Client& client,unsigned long long epoch,const NativeGameSelectionReceipt& selectedIdentity) {
+    const Client& client,unsigned long long epoch,const NativeGameSelectionReceipt& selectedIdentity,
+    const char** reportedStage=nullptr) {
     const auto& target=selectedIdentity.target.game;
     const Game game{target.pid,target.processCreated,target.path};
-    return __INITIAL_BINDING_PREDICATE__;
+    json binding;
+    __INITIAL_BINDING_GATE__
+    if(reportedStage)*reportedStage=refused;
+    if(refused&&binding.contains("reason"))assert(binding.at("reason")=="running-link-selected-final-check-refused");
+    const bool trackerRefusal=refused&&std::string_view(refused).find("pre-bind-")==0;
+    if(tracker.log.contains("fixtureExpectedPreBindRead")){
+        assert(binding.contains("preBindTrackerReadV1")==trackerRefusal);
+        if(trackerRefusal){
+            assert(binding.at("preBindTrackerReadV1")==tracker.log.at("fixtureExpectedPreBindRead"));
+            assert(!logpolicy::compact({{"binding",binding}}).contains("preBindTrackerReadV1"));
+        }
+    }
+    return !refused;
 }
 }
 #undef QueryFullProcessImageNameW
@@ -954,12 +982,18 @@ void complete(bool simulateConnectedContext=true){
 void begin(bool capture=true,ULONGLONG firstTick=1500){SleepRecoveryAuto::set({{"enabled",true}});if(capture){g_powerLifecycle=PowerLifecycle::Suspending;sleepRecoveryAutoCaptureSuspend(7);if(!jobs.empty())job();g_powerLifecycle=PowerLifecycle::Ready;steamReads=0;}sleepRecoveryAutoArm(7);tick=firstTick;sleepRecoveryAutoTick();}
 // Synchronous port interleaving proves terminal snapshot attribution, not a native race crash.
 static json fixtureRunFinishEvidenceSnapshotCases(){
- const char* names[]={"stable-finish","next-generation-arm","off-on-next-generation-arm","save-failed-next-generation-arm"};
+ const char* names[]={"stable-finish","next-generation-arm","off-on-next-generation-arm","current-write-failed","off-on-same-power-generation",
+  "result-journal-failed-report-saved","result-journal-failed-report-not-saved","current-report-write-threw","retired-report-write-threw"};
  json rows=json::array();unsigned checks=0,failed=0;
- for(int mode=0;mode<4;++mode){
+ for(int mode=0;mode<9;++mode){
   fixtureFinishEvidenceWriteHook={};fixtureFinishEvidenceWriteFailure=false;reset();
-  SleepRecoveryAuto::set({{"enabled",true}});SleepRecoveryAuto::arm(7);
+  const auto priorStatus=SleepRecoveryAuto::get();
+  const auto saveStatus=SleepRecoveryAuto::set({{"enabled",true}});
+  const auto readStatus=SleepRecoveryAuto::get();
+  SleepRecoveryAuto::arm(7);
   const auto oldEpoch=g_sleepRecoveryAutoConfigEpoch.load();
+  const auto previousReport=json{{"generation",6},{"configEpoch",oldEpoch},{"phase","recorded"}}.dump();
+  assert(sgEnsureMarkerDir(SG_DIR)&&sgWriteFileAtomic(SleepRecoveryAuto::reportPath(),previousReport));
   const json oldReadiness={{"generation",7},{"configEpoch",oldEpoch},{"basis","finish-owned-old-episode"},{"operationAllowed",true},{"healthVerified",false}};
   const json oldAttempts={{"list",1},{"input",1},{"inputDispatches",2u}};
   {
@@ -968,17 +1002,24 @@ static json fixtureRunFinishEvidenceSnapshotCases(){
    SleepRecoveryAuto::state.listAttempted=true;SleepRecoveryAuto::state.inputAttempted=true;SleepRecoveryAuto::state.inputDispatches=2;
   }
   unsigned writeHookCalls=0;
-  fixtureFinishEvidenceWriteFailure=mode==3;
+  size_t statusEventsBeforeFinish=0;
+  const bool journalFails=mode==5||mode==6,reportSaved=mode==0||mode==5;
+  fixtureFinishEvidenceWriteFailure=mode==3||mode==6;
   fixtureFinishEvidenceWriteHook=[&,mode]{
    ++writeHookCalls;
-   if(mode==0)return;
-   if(mode==2){SleepRecoveryAuto::set({{"enabled",false}});SleepRecoveryAuto::set({{"enabled",true}});}
-   generation=8;SleepRecoveryAuto::arm(8);
+   if(mode==2||mode==4){SleepRecoveryAuto::set({{"enabled",false}});SleepRecoveryAuto::set({{"enabled",true}});}
+   if(mode==1||mode==2||mode==8){generation=8;SleepRecoveryAuto::arm(8);}
+   statusEventsBeforeFinish=events.size();
+   if(mode==7||mode==8)throw std::runtime_error("fixture-report-write-failed");
   };
-  SleepRecoveryAuto::finish(7,oldEpoch,"recorded","finish-evidence-owned-terminal",json::object());
-  json result;unsigned resultFacts=0;
+  if(journalFails)fixtureFailNextFact="sleep-recovery-automatic-result";
+  bool finishThrew=false;
+  try{SleepRecoveryAuto::finish(7,oldEpoch,"recorded","finish-evidence-owned-terminal",json::object());}catch(...){finishThrew=true;}
+  const bool injected=fixtureFailNextFact.empty();fixtureFailNextFact.clear();
+  json result=json::object();unsigned resultFacts=0;
   for(const auto& fact:facts)if(fact.first=="sleep-recovery-automatic-result"){++resultFacts;result=fact.second;}
-  const auto expectedGeneration=mode==0?7ULL:8ULL,expectedEpoch=oldEpoch+(mode==2?2ULL:0ULL);
+  const bool superseded=mode==1||mode==2||mode==8;
+  const auto expectedGeneration=superseded?8ULL:7ULL,expectedEpoch=oldEpoch+(mode==2?2ULL:0ULL);
   json current;
   {
    std::lock_guard<std::mutex> lock(SleepRecoveryAuto::mx);
@@ -988,18 +1029,101 @@ static json fixtureRunFinishEvidenceSnapshotCases(){
   }
   json assertions=json::array();unsigned caseChecks=0,caseFailed=0;
   const auto check=[&](bool ok,const char* name){++checks;++caseChecks;if(!ok){++failed;++caseFailed;}assertions.push_back({{"name",name},{"passed",ok}});};
-  check(resultFacts==1&&writeHookCalls==1&&!fixtureFinishEvidenceWriteHook,"one-old-result-and-one-write-port");
-  check(result.value("generation",0ULL)==7,"old-result-generation-retained");
-  check(result.value("wakeReadiness",json())==oldReadiness,"old-result-wake-readiness-snapshot");
-  check(result.value("attempts",json())==oldAttempts,"old-result-three-attempt-fields-snapshot");
-  check(result.value("feedbackSaved",true)==(mode!=3),"feedback-save-result-retained");
+  check(!finishThrew&&injected&&resultFacts==(journalFails?0u:1u)&&writeHookCalls==1&&!fixtureFinishEvidenceWriteHook,"one-result-attempt-and-one-write-port");
+  unsigned long long lastNotice=priorStatus.value("statusRevision",0ULL);
+  for(const auto& entry:events){
+   if(entry.first=="sleep.recovery-auto"&&entry.second.value("statusRevision",0ULL)<saveStatus.value("statusRevision",0ULL))
+    lastNotice=entry.second.value("statusRevision",0ULL);
+  }
+  check(priorStatus.value("statusRevision",0ULL)>0&&lastNotice>priorStatus.value("statusRevision",0ULL)&&
+        saveStatus.value("statusRevision",0ULL)>lastNotice&&readStatus.value("statusRevision",0ULL)>saveStatus.value("statusRevision",0ULL),
+        "notice-save-and-read-share-one-status-revision-order");
+  if(!journalFails){
+   check(result.value("generation",0ULL)==7,"old-result-generation-retained");
+   check(result.value("configEpoch",0ULL)==oldEpoch,"old-result-config-epoch-retained");
+   check(result.value("wakeReadiness",json())==oldReadiness,"old-result-wake-readiness-snapshot");
+   check(result.value("attempts",json())==oldAttempts,"old-result-three-attempt-fields-snapshot");
+   check(result.value("feedbackSaved",true)==reportSaved,"feedback-save-result-retained");
+  }
+  const auto stored=readFile(SleepRecoveryAuto::reportPath());
+  check(reportSaved?json::parse(stored)["generation"]==7:stored==previousReport,"last-completed-report-preserved-on-rejection");
   check(current.value("generation",0ULL)==expectedGeneration&&current.value("configEpoch",0ULL)==expectedEpoch,"actual-current-generation-and-config-epoch");
-  check(current.value("phase",std::string())==(mode==0?"recorded":"waiting"),"new-state-phase-preserved");
-  check(g_sleepRecoveryAutoPending.load()==(mode!=0),"new-state-pending-preserved");
-  check(current.value("list",false)==(mode==0)&&current.value("input",false)==(mode==0)&&current.value("inputDispatches",0u)==(mode==0?2u:0u)&&current.value("readiness",json())==(mode==0?oldReadiness:json()),"current-state-counters-and-readiness-preserved");
+  check(g_sleepRecoveryAutoConfigEpoch.load()==oldEpoch+((mode==2||mode==4)?2ULL:0ULL),"coordinator-configuration-epoch");
+  const char* phases[]={"recorded","waiting","waiting","blocked","idle","recorded","blocked","blocked","waiting"};
+  check(current.value("phase",std::string())==phases[mode],"new-state-phase-preserved");
+  check(g_sleepRecoveryAutoPending.load()==superseded,"new-state-pending-preserved");
+  const bool delivers=mode==0||mode==3||journalFails||mode==7;
+  check(events.size()==statusEventsBeforeFinish+(delivers?1u:0u)&&
+        (!delivers||(events.back().first=="sleep.recovery-auto"&&events.back().second["phase"]==phases[mode]&&
+          events.back().second["reason"]==(reportSaved?"finish-evidence-owned-terminal":"log-write-failed"))),
+        "only-current-finish-notifies-actual-status");
+  check(current.value("list",false)==!superseded&&current.value("input",false)==!superseded&&current.value("inputDispatches",0u)==(superseded?0u:2u)&&current.value("readiness",json())==(superseded?json():oldReadiness),"current-state-counters-and-readiness-preserved");
   check(steamReads==0&&scopeCalls==0&&inputCalls==0&&pidActivateCalls==0&&jobs.empty(),"zero-steam-input-scope-pid-actions-or-jobs");
+  reset();SleepRecoveryAuto::set({{"enabled",true}});SleepRecoveryAuto::arm(7);
+  {
+   std::lock_guard<std::mutex> lock(SleepRecoveryAuto::mx);
+   SleepRecoveryAuto::state.phase="recorded";
+   SleepRecoveryAuto::state.steamStatus={{"associationVerified",true}};
+   SleepRecoveryAuto::state.inputStatus={{"contextMatched",true}};
+  }
+  const auto beforeRevoke=SleepRecoveryAuto::get();
+  const auto epochBeforeRevoke=g_sleepRecoveryAutoConfigEpoch.load();
+  json duringRevoke;
+  const auto savedOff=SleepRecoveryAuto::set({{"enabled",false}},nullptr,[&](const std::function<void()>& action){
+   action();
+   if(duringRevoke.is_null()&&g_sleepRecoveryAutoConfigEpoch.load()!=epochBeforeRevoke)
+    duringRevoke=SleepRecoveryAuto::get();
+  });
+  check(beforeRevoke["phase"]=="recorded"&&beforeRevoke["steamInputRecovery"]["contextMatched"]==true&&
+        duringRevoke["enabled"]==false&&duringRevoke["phase"]=="off"&&duringRevoke["generation"]==0&&
+        duringRevoke["steamRecovery"].is_null()&&duringRevoke["steamInputRecovery"].is_null()&&savedOff["phase"]=="off",
+        "revoked-configuration-never-publishes-old-task-status-before-cleanup");
   rows.push_back({{"name",names[mode]},{"checks",caseChecks},{"failed",caseFailed},{"passed",caseFailed==0},{"assertions",assertions}});
   fixtureFinishEvidenceWriteHook={};fixtureFinishEvidenceWriteFailure=false;
+ }
+ for(const bool enable:{false,true}){
+  reset();
+  SleepRecoveryAuto::set({{"enabled",!enable}});
+  if(!enable)SleepRecoveryAuto::arm(7);
+  const auto epoch=g_sleepRecoveryAutoConfigEpoch.load();
+  const auto notices=events.size();unsigned writes=0;
+  json receipt=json::object();bool threw=false;
+  fixtureFailNextFact="sleep-recovery-automatic-preference";
+  try{receipt=SleepRecoveryAuto::set({{"enabled",enable}},[&](bool desired){++writes;return desired==enable;});}catch(...){threw=true;}
+  const bool injected=fixtureFailNextFact.empty();fixtureFailNextFact.clear();
+  json assertions=json::array();unsigned caseFailed=0;
+  const auto check=[&](bool ok,const char* name){++checks;if(!ok){++failed;++caseFailed;}assertions.push_back({{"name",name},{"passed",ok}});};
+  check(injected&&writes==1,"one-preference-save-followed-by-injected-diagnostic-failure");
+  check(!threw&&receipt.value("ok",false)&&receipt.value("enabled",!enable)==enable,"saved-preference-has-success-receipt");
+  check(g_sleepRecoveryAutoEnabled.load()==enable&&g_sleepRecoveryAutoConfigEpoch.load()==epoch+1,"configuration-committed-once");
+  check(!g_sleepRecoveryAutoPending&&jobs.empty()&&inputCalls==0&&scopeCalls==0,"never-rearm-or-start-recovery-from-setting");
+  check(events.size()==notices+1&&events.back().first=="sleep.recovery-auto"&&events.back().second["phase"]==(enable?"idle":"off"),"one-current-setting-status-notification");
+  rows.push_back({{"name",enable?"enable-preference-journal-failed":"disable-preference-journal-failed"},
+   {"checks",assertions.size()},{"failed",caseFailed},{"passed",caseFailed==0},{"assertions",assertions}});
+ }
+ for(int mode=0;mode<6;++mode){
+  reset();SleepRecoveryAuto::set({{"enabled",true}});SleepRecoveryAuto::arm(7);
+  SleepRecoveryAuto::finish(7,g_sleepRecoveryAutoConfigEpoch.load(),"recorded","writer-binding",json::object());
+  const auto path=SleepRecoveryAuto::reportPath();auto previous=json::parse(readFile(path));
+  if(mode==1)previous.erase("writerProcessCreation100ns");
+  if(mode==2)previous["writerProcessCreation100ns"]="1";
+  if(mode==3)previous["writerPid"]=GetCurrentProcessId()+1;
+  if(mode>=1&&mode<=3)assert(sgWriteFileAtomic(path,previous.dump()));
+  if(mode==4)generation=8;
+  if(mode==5)++g_sleepRecoveryAutoConfigEpoch;
+  const auto snapshotPath=SleepRecoveryAuto::exportCurrentSnapshot();
+  const auto snapshot=json::parse(readFile(snapshotPath));
+  const auto& last=snapshot.at("lastCompletedReport");
+  const bool readable=last["available"]==true&&last["generation"]==7&&last["reason"]=="writer-binding";
+  const bool bound=last["sameGenerationAsCurrent"]==(mode==0);
+  const bool classified=snapshot["reportState"]==(mode>=4?"superseded":"terminal")&&snapshot["phase"]=="recorded";
+  checks+=3;failed+=!readable+!bound+!classified;
+  const char* descriptions[]={"same-writer-report","legacy-report-without-writer-birth","same-pid-other-writer-birth","same-birth-other-writer-pid",
+   "terminal-report-after-power-generation-advanced","terminal-report-after-config-epoch-advanced"};
+  rows.push_back({{"name",descriptions[mode]},{"checks",3},{"failed",!readable+!bound+!classified},{"passed",readable&&bound&&classified},
+   {"assertions",json::array({{{"name","historical-report-remains-readable"},{"passed",readable}},
+                              {{"name","same-generation-requires-current-task-and-same-writer"},{"passed",bound}},
+                              {{"name","superseded-task-keeps-terminal-evidence"},{"passed",classified}}})}});
  }
  return {{"selection","finish-evidence-only"},{"tests",rows.size()},{"checks",checks},{"failed",failed},{"passed",failed==0},{"cases",rows},
   {"synchronousPortInterleave",true},{"nativeRaceCrashReproduced",false},{"fullSuiteExecuted",false}};
@@ -1070,13 +1194,22 @@ static void fixtureQueuedWakeContinuation(int mode,const std::function<void(bool
  tick=1500;sleepRecoveryAutoRecordKernelWake(8,507,1,-1,sgNowFileTime());sleepRecoveryAutoArm(8);
  tick=3000;sleepRecoveryAutoTick();check(jobs.size()==1,"first-inspection-not-queued");const auto oldReads=steamReads;
  tick=3100;sleepRecoveryAutoRecordKernelWake(8,506,1,-1,sgNowFileTime());if(mode==0)job();
- sleepRecoveryAutoTick();check(!g_sleepRecoveryAutoPending&&SleepRecoveryAuto::get()["phase"]=="wake-proof-wait","unused-cycle-not-parked");
+ const auto noticesBefore=events.size();
+ if(mode>=3)fixtureFailNextFact=mode==3?"sleep-steam-wake-readiness":"sleep-steam-wake-proof-revoked-before-action";
+ bool threw=false;
+ try{sleepRecoveryAutoTick();}catch(...){threw=true;}
+ const bool injected=fixtureFailNextFact.empty();fixtureFailNextFact.clear();
+ check(!threw&&injected,"retirement-journal-failure-interrupted-consumer");
+ check(!g_sleepRecoveryAutoPending&&SleepRecoveryAuto::get()["phase"]=="wake-proof-wait","unused-cycle-not-parked");
+ check(events.size()==noticesBefore+1&&events.back().first=="sleep.recovery-auto"&&
+       events.back().second["phase"]=="wake-proof-wait"&&events.back().second["generation"]==8,
+       "parked-status-not-published-exactly-once");
  check(steamReads==oldReads&&inputCalls==0&&scopeCalls==0,"old-inspection-performed-work");
  tick=mode==2?31500:3500;sleepRecoveryAutoRecordKernelWake(8,507,1,-1,sgNowFileTime());
  sleepRecoveryAutoInteractiveResume(8,7,tick);sleepRecoveryAutoPowerReady(8);sleepRecoveryAutoTick();
  if(mode==2){check(!g_sleepRecoveryAutoPending&&jobs.size()==1,"expired-cycle-requeued");job();check(steamReads==oldReads&&inputCalls==0&&scopeCalls==0,"expired-inspection-performed-work");return;}
  check(g_sleepRecoveryAutoPending&&SleepRecoveryAuto::state.armed==1500&&jobs.size()==(mode==0?1:2),"new-join-lost-first-budget-or-queue");
- if(mode==1){job();check(steamReads==oldReads&&inputCalls==0&&scopeCalls==0&&jobs.size()==1,"stale-job-claimed-current-offer");}
+ if(mode!=0){job();check(steamReads==oldReads&&inputCalls==0&&scopeCalls==0&&jobs.size()==1,"stale-job-claimed-current-offer");}
  job();check(inputCalls==1&&scopeCalls==0,"new-offer-did-not-restore-once");complete(false);check(inputCalls==1,"new-offer-replayed-return");
 }
 static json fixtureRunWakeAdmissionCases(){
@@ -1107,6 +1240,8 @@ static json fixtureRunWakeAdmissionCases(){
   check(fixturePendingWakeCount()==1,"duplicate-relayed-engine-wake");});
  test("new-entry-revokes-queued-read-and-does-not-create-return",[&]{setup();for(char part:std::string("ICR"))component(part);sleepRecoveryAutoTick();check(!jobs.empty(),"first-read-not-queued");++tick;sleepRecoveryAutoRecordKernelWake(7,506,1,-1,sgNowFileTime());job();check(inputCalls==0&&scopeCalls==0,"new-sleep-used-old-authority");});
  for(int mode=0;mode<3;++mode)test(mode==0?"queued-wake-worker-arrives-before-parking":mode==1?"queued-wake-worker-cannot-claim-new-offer":"queued-wake-worker-cannot-renew-expired-budget",[&]{fixtureQueuedWakeContinuation(mode,check);});
+ test("readiness-log-failure-does-not-interrupt-wake-retirement",[&]{fixtureQueuedWakeContinuation(3,check);});
+ test("retirement-log-failure-does-not-interrupt-wake-retirement",[&]{fixtureQueuedWakeContinuation(4,check);});
  test("dynamic-proof-expires-from-received-pbt-not-late-join",[&]{setup();component('I');component('C');tick+=59000;component('R');check(admitted(),"still-fresh-late-join-refused");tick+=1001;check(!SleepRecoveryAuto::wakeOperationAllows(7,1),"late-join-extended-proof-lifetime");});
  test("stable-readback-keeps-last-poll-inside-interactive-proof",[&]{setup();
   const auto received=tick-1100;
@@ -1285,7 +1420,10 @@ static void fixtureRunDenseTrackerConsumers(){
    if(kind==0)assert(DeleteFileW(file.c_str()));else assert(sgWriteFileAtomic(file,std::string(trackerMaximumBytes+1,'x')));
    assert(!SleepSteamRecovery::nativePrimaryAllowsOriginal(client,game,2399932135U));
    assert(!SleepSteamRecovery::selectPreSleepSteamTarget(client,fileTimeBase,game).game.pid);
-   assert(!DenseTrackerRuntimeSeam::tracking(client,game).complete);json evidence;assert(!DenseTrackerRuntimeSeam::discoverGame(client,1,evidence).pid);
+   assert(!DenseTrackerRuntimeSeam::tracking(client,game).complete);
+   pidWindowExists=true;
+   json evidence;assert(!DenseTrackerRuntimeSeam::discoverGame(client,1,evidence).pid);
+   assert(evidence.at("stageV1")=="association-tracker-incomplete");
    assert(inputCalls==0&&scopeCalls==0);
   }
   pass("dense fix preserves unavailable and file-truncated tracker refusal in production readers");
@@ -1304,6 +1442,29 @@ static SleepSteamRecovery::Session fixtureLinkSetup(){
 static void fixtureRunGameLinkSelectionCases(){
  using namespace DenseTrackerRuntimeSeam;
  {
+  reset();captureExcludes={L"blocked"};captureWhitelist={L"allowed"};captureConfigured={L"configured"};
+  const auto rules=SleepSteamRecovery::captureGameRules();
+  const auto* published=g_gameRulesSnapshot.get();
+  ++g_gameRulesEpoch;captureWhitelist.clear();const auto updated=SleepSteamRecovery::captureGameRules();
+  g_gameRulesSnapshot.reset();
+  fixtureLinkRequire(rules.snapshot.get()==published&&rules.snapshot!=updated.snapshot&&rules.epoch+1==updated.epoch&&
+   rules.snapshot->excludes==captureExcludes&&rules.snapshot->whitelist==std::vector<std::wstring>{L"allowed"}&&
+   rules.snapshot->configured==captureConfigured&&updated.snapshot->whitelist.empty(),
+   "rule-capture-borrows-the-exact-publication-and-keeps-it-alive-across-replacement");
+ }
+ {
+  const char* field="bindingSelectionReadCheckpointV1";
+  const auto project=[&](const char* stage,const char* checkpoint){
+   return nativeSteamGameLinkLogDetail({{"phase","idle"},{"reason","waiting-unique-original-instance"},
+    {"active",false},{"linked",false},{"bindingStageV1",stage},{field,checkpoint}});
+  };
+  fixtureLinkRequire(project("selection-qualified-no-game","before-client-discovery").value(field,"")=="before-client-discovery"&&
+   project("selection-observation-pending","after-client-discovery").value(field,"")=="after-client-discovery"&&
+   !project("selection-qualified-no-game","after-client-discovery").contains(field)&&
+   !project("window-unavailable","before-client-discovery").contains(field)&&
+   !project("selection-cached-empty","unknown").contains(field),"final-native-lifecycle-projection-preserves-only-valid-read-checkpoints");
+ }
+ {
   const auto client=fixtureLinkSetup();const auto original=selected;json detail;NativeGameSelectionReceipt receipt;
   const auto scans=g_gameValveOnePidChecks.load();const auto found=discoverGame(client,1,detail,&receipt);
   fixtureLinkRequire(found.pid==original.pid&&found.created==original.processCreated&&found.path==original.path&&
@@ -1312,6 +1473,28 @@ static void fixtureRunGameLinkSelectionCases(){
    g_gameValveOnePidChecks.load()==scans,"selected-exact-pid-birth-path-is-consumed-once-without-second-election");
   const auto tracked=tracking(client,found);Handle clientHandle(reinterpret_cast<HANDLE>(uintptr_t{client.pid})),gameHandle(reinterpret_cast<HANDLE>(uintptr_t{found.pid}));
   fixtureLinkRequire(fixtureInitialBindingCurrent(clientHandle,gameHandle,tracked,client,1,receipt),"actual-initial-binding-predicate-accepts-current-selection");
+  auto refusedTracker=tracked;
+  refusedTracker.complete=false;refusedTracker.binding.status="unknown";refusedTracker.gameId.clear();
+  refusedTracker.log={{"available",true},{"truncated",false},{"ignored","not-exported"},
+   {"reason","read-denied"},{"win32Error",5u},
+   {"sharedFresh",{{"stage","claim"},{"reason","fresh-source-busy"},{"ignored",true}}},
+   {"fixtureExpectedPreBindRead",{{"available",true},{"truncated",false},{"reason","read-denied"},{"win32Error",5u},
+       {"sharedFresh",{{"stage","claim"},{"reason","fresh-source-busy"}}}}}};
+  const auto checkRefusal=[&](const Handle& c,const Handle& g,const char* expected){
+   const char* stage=nullptr;
+   const bool rejected=!fixtureInitialBindingCurrent(c,g,refusedTracker,client,1,receipt,&stage);
+   const auto projected=logpolicy::compact({{"binding",{{"stageV1",stage?stage:""}}}});
+   fixtureLinkRequire(rejected&&stage&&std::string_view(stage)==expected&&
+    projected.value("bindingStageV1","")==expected,expected);
+  };
+  const Handle missing;
+  checkRefusal(missing,missing,"client-pin-unavailable");
+  checkRefusal(clientHandle,missing,"game-pin-unavailable");
+  checkRefusal(clientHandle,gameHandle,"pre-bind-tracker-incomplete");
+  refusedTracker.complete=true;
+  checkRefusal(clientHandle,gameHandle,"pre-bind-target-not-tracked");
+  refusedTracker.binding.status="tracked";
+  checkRefusal(clientHandle,gameHandle,"pre-bind-game-id-unavailable");
   ++g_gameValveTarget.generation;
   fixtureLinkRequire(nativeValveSelectionCurrent(receipt)&&fixtureInitialBindingCurrent(clientHandle,gameHandle,tracked,client,1,receipt),"ordinary-publication-heartbeat-keeps-selection-lease");
   g_gameValveTarget.game.path=L"e:\\game\\tmnt.EXE";
@@ -1327,7 +1510,8 @@ static void fixtureRunGameLinkSelectionCases(){
   assert(sgWriteFileAtomic(steamRoot+L"\\logs\\console_log.txt","["+SleepSteamRecovery::localSecond(fileTimeBase)+"] Game process updated : AppID 945360 \"other\", ProcID "+std::to_string(other.pid)+", IP 0.0.0.0:0\n"));
   json detail;NativeGameSelectionReceipt receipt;receipt.target.identityGeneration=123;
   fixtureLinkRequire(!discoverGame(client,1,detail,&receipt).pid&&!receipt.target.identityGeneration&&selected.pid==original.pid&&
-   detail.value("acceptedCandidateCount",0)==0,"steam-tracked-game-b-never-replaces-ymcc-selected-game-a");
+   detail.value("acceptedCandidateCount",0)==0&&detail.at("stageV1")=="association-target-not-tracked",
+   "steam-tracked-game-b-never-replaces-ymcc-selected-game-a");
  }
  for(int mode=0;mode<9;++mode){
   const auto client=fixtureLinkSetup();const auto original=selected;json detail;NativeGameSelectionReceipt receipt;
@@ -1344,7 +1528,10 @@ static void fixtureRunGameLinkSelectionCases(){
   if(mode==7)selected.processCreated=g_gameValveTarget.game.processCreated=client.created-1;
   if(mode==8)g_gameValveTarget.identityGeneration=0;
   fixtureLinkRequire(!discoverGame(client,1,detail,&receipt).pid&&!receipt.target.identityGeneration&&
-   detail.value("acceptedCandidateCount",0)==0&&!detail.value("repairAuthorized",true),names[mode]);
+   detail.value("acceptedCandidateCount",0)==0&&!detail.value("repairAuthorized",true)&&
+   ((mode==6||mode==7)?!detail.contains("selectionReadCheckpointV1"):
+      detail.value("selectionReadCheckpointV1","")=="after-client-discovery"&&
+      logpolicy::compact({{"binding",detail}}).value("bindingSelectionReadCheckpointV1","")=="after-client-discovery"),names[mode]);
  }
  for(int mode=0;mode<8;++mode){
   const auto client=fixtureLinkSetup();json detail;NativeGameSelectionReceipt receipt;
@@ -1361,7 +1548,9 @@ static void fixtureRunGameLinkSelectionCases(){
    if(mode==6)g_gameValveTarget.game.pid=0;
    if(mode==7)g_gameValveTarget.discoveryState=NativeGameDiscoveryState::Unavailable;};
   fixtureLinkRequire(!discoverGame(client,1,detail,&receipt).pid&&!receipt.target.identityGeneration&&
-   detail.value("reason","")=="running-link-selected-identity-changed",names[mode]);
+   detail.value("reason","")=="running-link-selected-identity-changed"&&
+   detail.at("stageV1")== (mode==4?"selection-cache-rules-epoch-unverified":
+     (mode==5||mode==7)?"selection-cache-current-observation-incomplete":"selection-cache-current-identity-differs"),names[mode]);
  }
  for(int mode=0;mode<4;++mode){
   fixtureLinkSetup();NativeGameSelectionReceipt receipt;
@@ -1377,7 +1566,9 @@ static void fixtureRunGameLinkSelectionCases(){
   const char* names[]={"off-before-initial-binding-rejected","config-change-before-initial-binding-rejected","sleep-before-initial-binding-rejected","rules-change-before-initial-binding-rejected"};
   if(mode==0)g_sleepRecoveryAutoEnabled=false;if(mode==1)++g_sleepRecoveryAutoConfigEpoch;
   if(mode==2)g_powerLifecycle=PowerLifecycle::Resuming;if(mode==3)++g_gameRulesEpoch;
-  fixtureLinkRequire(!fixtureInitialBindingCurrent(clientHandle,gameHandle,tracked,client,1,receipt),names[mode]);
+  const char* refusal=nullptr;
+  fixtureLinkRequire(!fixtureInitialBindingCurrent(clientHandle,gameHandle,tracked,client,1,receipt,&refusal)&&
+   refusal&&std::string_view(refusal)==(mode<2?"config-changed":mode==2?"power-not-ready":"selection-cache-rules-epoch-unverified"),names[mode]);
  }
  {
   const auto client=fixtureLinkSetup();json detail;NativeGameSelectionReceipt receipt;
@@ -2471,6 +2662,9 @@ reset();running=true;inputContextAvailable=true;steamFocusedApp=2399932135U;capt
  reset();running=true;inputContextAvailable=true;uiReadbackStale=true;bool switchedAfterPostflight=false;
  onSteamCall=[&](const std::string& op){if(op=="sleep.inspect"&&!switchedAfterPostflight&&std::any_of(facts.begin(),facts.end(),[](const auto& f){return f.first=="sleep-steam-input-resume-result";})){foregroundPid=steamPid;steamFocusedApp=769;switchedAfterPostflight=true;}};
  begin();job();assert(switchedAfterPostflight&&g_sleepRecoveryAutoPending&&inputCalls==1&&SleepRecoveryAuto::state.postReturnForegroundWait);
+ const auto inputReceiptFact=std::find_if(facts.begin(),facts.end(),[](const auto& f){return f.first=="sleep-steam-input-resume-result";});
+ assert(inputReceiptFact!=facts.end()&&inputReceiptFact->second["generation"]==7&&
+        inputReceiptFact->second.value("configEpoch",0ULL)==g_sleepRecoveryAutoConfigEpoch.load());
  assert(SleepRecoveryAuto::state.receipt["inputResume"]["windowReturnObserved"]==true&&SleepRecoveryAuto::state.last["originalGameRecovery"]["originalWindowFocused"]==false);
  onSteamCall={};foregroundPid=selected.pid;steamFocusedApp=2399932135U;complete(false);
  assert(SleepRecoveryAuto::get()["phase"]=="recorded"&&inputCalls==1&&SleepRecoveryAuto::state.receipt["inputResume"]["accepted"]==false);
@@ -2872,13 +3066,15 @@ reset();running=true;inputContextAvailable=true;steamFocusedApp=2399932135U;capt
  reset();prepare();admit();assert(sleepSteamWakeOperationAllows(7,g_sleepRecoveryAutoConfigEpoch.load()));start();complete(false);
  auto saved=json::parse(readFile(SleepRecoveryAuto::reportPath()));
  assert(saved["implementation"]=="steam-wake-round50-native-record-diagnostic"&&saved["wakeReadiness"]["basis"]=="bound-final-kernel-wake-during-resuming");
+ assert(std::any_of(facts.begin(),facts.end(),[&](const auto& f){return f.first=="sleep-recovery-automatic-armed"&&
+     f.second.value("generation",0ULL)==7&&f.second.value("configEpoch",json())==saved["configEpoch"];}));
  assert(saved["wakeReadiness"]["sharedReady"]==false&&saved["wakeReadiness"]["sharedStateModified"]==false&&saved["wakeReadiness"]["inputDeviceGateUsed"]==false);
  assert(std::any_of(facts.begin(),facts.end(),[](const auto& f){return f.first=="sleep-recovery-automatic-result"&&f.second.contains("wakeReadiness")&&f.second.contains("attempts");}));
  assert(saved["after"]["game"]["pid"]==selected.pid&&saved["after"]["originalGameRecovery"]["jointBindingVerified"]==true&&saved["after"]["originalGameRecovery"]["gameInputVerified"]==false);
  assert(!sleepSteamWakeOperationAllows(7,g_sleepRecoveryAutoConfigEpoch.load())&&g_powerLifecycle==PowerLifecycle::Resuming);
  SleepRecoveryAuto::exportCurrentSnapshot();auto exported=json::parse(readFile(SG_DIR+L"\\wake-recovery-current.json"));
  assert(exported["wakeReadiness"]["basis"]==saved["wakeReadiness"]["basis"]&&exported["attempts"]["input"]==1);
- const auto finishEvidenceSnapshot=fixtureRunFinishEvidenceSnapshotCases();assert(finishEvidenceSnapshot["tests"]==4&&finishEvidenceSnapshot["checks"]==40&&finishEvidenceSnapshot["failed"]==0);
+ const auto finishEvidenceSnapshot=fixtureRunFinishEvidenceSnapshotCases();assert(finishEvidenceSnapshot["tests"]==17&&finishEvidenceSnapshot["checks"]==162&&finishEvidenceSnapshot["failed"]==0);
  pass("automatic result/current export retain true shared-Resuming/Steam-only wake basis and joint PID evidence without claiming device admission or gameplay success");
  reset();prepare();tick=1000;sleepRecoveryAutoRecordKernelWake(7,507,1,-1,sgNowFileTime());g_powerLifecycle=PowerLifecycle::Resuming;
  assert(!sleepSteamWakeOperationAllows(7,g_sleepRecoveryAutoConfigEpoch.load())&&!g_sleepRecoveryAutoPending&&jobs.empty());
@@ -3133,8 +3329,9 @@ reset();running=true;inputContextAvailable=true;steamFocusedApp=2399932135U;capt
 
  std::cout<<"Steam-only production-header selftest: "<<passed<<" groups PASS\n";
 }
-'''.replace('__GAME_SELECTION_CACHE_ONLY__','true' if args.game_selection_cache_only else 'false').replace('__GAME_LINK_SELECTION_ONLY__','true' if args.game_link_selection_only else 'false').replace('__VALVE_SNAPSHOT__',valve_snapshot).replace('__VALVE_SELECTION__',valve_selection).replace('__INITIAL_BINDING_PREDICATE__',initial_binding_predicate).replace('__SAME_IDENTITY_EPOCH__',same_identity_epoch).replace('__SHARED_ACCOUNT_ONLY__','true' if args.shared_account_only else 'false').replace('__ORIGINAL_RECOVERY_EVENTS__',queue_consumer).replace('__WAKE_ADMISSION_ONLY__','true' if args.wake_admission_only else 'false').replace('__CAPTURE_BUDGET_ONLY__','true' if args.capture_budget_only else 'false').replace('__COORDINATOR_COST_ONLY__','true' if args.coordinator_cost_only else 'false').replace('__LINK_DENSE_SEAM__',link_dense_seam).replace('__STEAM_LOG_SOURCE_PORT__',steam_log_source_port).replace('__FRESH_SOURCE_PORT__',fresh_source_port).replace('__CAPTURE_BUDGET_BASELINE__','true' if args.expect_capture_budget_rejected else 'false').replace('__TAIL__',tail).replace('__ONE_PID__',one_pid).replace('__WS_CONSTANTS__',ws_constants).replace('__LIVE_WRAPPER__',live_wrapper).replace('__PREDISPATCH_GUARD__',cancel_guard).replace('__PREDISPATCH_BASELINE__','true' if args.expect_native_predispatch_blocked else 'false').replace('__FIELD_PREDISPATCH_ELAPSED__',str(field_predispatch['terminalElapsedMs'])).replace('__DELAYED_WINDOW_BASELINE__','1' if args.expect_delayed_window_blocked else '0').replace('__NATIVE_PRIMARY_BASELINE__','true' if args.expect_native_primary_old_target else 'false').replace('__FINISH_EVIDENCE_ONLY__','true' if args.finish_evidence_only else 'false')
+'''.replace('__GAME_SELECTION_CACHE_ONLY__','true' if args.game_selection_cache_only else 'false').replace('__GAME_LINK_SELECTION_ONLY__','true' if args.game_link_selection_only else 'false').replace('__VALVE_SNAPSHOT__',valve_snapshot).replace('__VALVE_SELECTION__',valve_selection).replace('__INITIAL_BINDING_GATE__',initial_binding_gate).replace('__SAME_IDENTITY_EPOCH__',same_identity_epoch).replace('__SHARED_ACCOUNT_ONLY__','true' if args.shared_account_only else 'false').replace('__ORIGINAL_RECOVERY_EVENTS__',queue_consumer).replace('__WAKE_ADMISSION_ONLY__','true' if args.wake_admission_only else 'false').replace('__CAPTURE_BUDGET_ONLY__','true' if args.capture_budget_only else 'false').replace('__COORDINATOR_COST_ONLY__','true' if args.coordinator_cost_only else 'false').replace('__LINK_DENSE_SEAM__',link_dense_seam).replace('__STEAM_LOG_SOURCE_PORT__',steam_log_source_port).replace('__FRESH_SOURCE_PORT__',fresh_source_port).replace('__CAPTURE_BUDGET_BASELINE__','true' if args.expect_capture_budget_rejected else 'false').replace('__TAIL__',tail).replace('__ONE_PID__',one_pid).replace('__WS_CONSTANTS__',ws_constants).replace('__LIVE_WRAPPER__',live_wrapper).replace('__PREDISPATCH_GUARD__',cancel_guard).replace('__PREDISPATCH_BASELINE__','true' if args.expect_native_predispatch_blocked else 'false').replace('__FIELD_PREDISPATCH_ELAPSED__',str(field_predispatch['terminalElapsedMs'])).replace('__DELAYED_WINDOW_BASELINE__','1' if args.expect_delayed_window_blocked else '0').replace('__NATIVE_PRIMARY_BASELINE__','true' if args.expect_native_primary_old_target else 'false').replace('__FINISH_EVIDENCE_ONLY__','true' if args.finish_evidence_only else 'false')
 cpp=cpp.replace('__STEAM_TRANSPORT_HELPERS__',transport_helpers).replace('__STEAM_TRANSPORT_OWNED__',transport_owned).replace('__RULE_OWNER_FUNCTIONS__',rule_owner_functions).replace('__GROUP_DIAGNOSTIC__',group_diagnostic).replace('__GROUP_FUNCTION__',group_function).replace('__TRACKER_SOURCE_PORTS__',tracker_source_ports)
+cpp=cpp.replace('__STEAM_LIFECYCLE_PROJECTION__',steam_lifecycle_projection,1)
 fixture_start=cpp.index('static auto fixtureNativeWake()')
 fixture_cases=cpp[fixture_start:]
 for consumer,fixture in (('sleepRecoveryAutoRecordKernelWake','fixtureKernelWake'),('sleepRecoveryAutoInteractiveResume','fixtureInteractiveResume'),('sleepRecoveryAutoPowerReady','fixturePowerReady')):

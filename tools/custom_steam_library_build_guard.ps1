@@ -21,8 +21,21 @@ function Assert-CustomSteamLibraryCompilation {
 # Keep the actual compiler inputs (including dependencies/resources) rather than
 # hashing whatever happens to be on disk after compilation. A mid-build edit
 # must fail closed instead of blessing a stale executable with a new fingerprint.
+function Get-CslShortcutLauncherSourcePaths {
+  'native/custom-steam-library/build_shortcut_lifetime_launcher.bat'
+  'native/custom-steam-library/steam_shortcut_lifetime_launcher.cpp'
+  'native/custom-steam-library/steam_shortcut_process_tree.h'
+}
+
 function Get-CustomSteamLibrarySourceIndex {
-  param([string]$ProjectRoot, [ValidateSet('host','worker')][string]$Kind)
+  param([string]$ProjectRoot, [ValidateSet('host','worker','launcher')][string]$Kind)
+  if ($Kind -eq 'launcher') {
+    foreach ($relative in @(Get-CslShortcutLauncherSourcePaths)) {
+      $pin = Get-CslStagePin (Join-Path $ProjectRoot $relative)
+      [pscustomobject]@{path=$relative;sha256=$pin.sha256}
+    }
+    return
+  }
   $native = Join-Path $ProjectRoot 'native\custom-steam-library'
   $stem = if ($Kind -eq 'host') { 'workspace_host' } else { 'steam_artwork_lab' }
   $paths = @(
@@ -57,7 +70,7 @@ function Get-CustomSteamLibrarySourceIndex {
       'native/sleep_power_observation.h','native/sleep_power_revocation.h',
       'native/shared_game_media_shortcut.h','native/shared_game_media_identity_worker.h','native/shared_game_media_video_request.h',
       'native/steam_source_lease_contract.h','native/steam_source_lease_transfer.h',
-      'native/steamdeck_mouse_vdf.h',
+      'native/steamdeck_mouse_vdf.h','native/library_key_feedback.h',
       'deps/webview2/build/native/include/WebView2.h',
       'deps/webview2/build/native/include/WebView2EnvironmentOptions.h',
       'deps/webview2/build/native/x64/WebView2LoaderStatic.lib')
@@ -72,7 +85,7 @@ function Get-CustomSteamLibrarySourceIndex {
 }
 
 function Assert-CustomSteamLibrarySourceIndex {
-  param([string]$ProjectRoot, [ValidateSet('host','worker')][string]$Kind, [object[]]$SourceIndex)
+  param([string]$ProjectRoot, [ValidateSet('host','worker','launcher')][string]$Kind, [object[]]$SourceIndex)
   $current = @(Get-CustomSteamLibrarySourceIndex -ProjectRoot $ProjectRoot -Kind $Kind)
   $declared = @{}
   foreach ($entry in $SourceIndex) {
@@ -110,10 +123,81 @@ function Assert-CustomSteamLibraryMainlineIdentity {
   }
 }
 
+function Get-CslShortcutLauncherFromManifest {
+  param($Manifest, [switch]$AllowPrivateAcceptance)
+  if ($Manifest.privateAcceptanceOnly -and !$AllowPrivateAcceptance) {
+    throw 'Private Steam shortcut acceptance packages cannot be exported or deployed.'
+  }
+  $name = 'YeManSteamShortcut.exe'
+  $declared = [string]$Manifest.shortcutLifetimeLauncher
+  $indexedPaths = @($Manifest.fileIndex | ForEach-Object { $_.path })
+  foreach ($paths in @(@{items=@($Manifest.files)}, @{items=@($Manifest.managedPaths)},
+                      @{items=$indexedPaths}, @{items=@($Manifest.updater.requiredStoppedProcesses)})) {
+    $launcherEntries = @($paths.items | Where-Object { (([string]$_ -split '[\\/]')[-1]) -ieq $name })
+    if ($declared) {
+      if ($declared -cne $name -or $launcherEntries.Count -ne 1 -or $launcherEntries[0] -cne $name) {
+        throw 'Steam shortcut launcher must be an exact, unique managed root executable with an upgrade stop requirement.'
+      }
+    } elseif ($launcherEntries.Count) {
+      throw 'Steam shortcut launcher payload or stop requirement is missing its manifest declaration.'
+    }
+  }
+  $buildHash = [string]$Manifest.sourceBuild.launcher
+  $buildSources = @($Manifest.sourceBuild.launcherSources | Where-Object { $null -ne $_ })
+  if (!$declared) {
+    if ($buildHash -or $buildSources.Count) { throw 'Steam shortcut launcher build metadata has no managed payload declaration.' }
+    return
+  }
+  $row = $Manifest.fileIndex | Where-Object { $_.path -ceq $name }
+  if ($buildHash -cnotmatch '^[a-f0-9]{64}$' -or $row.sha256 -cne $buildHash) {
+    throw 'Steam shortcut launcher file index differs from its build fingerprint.'
+  }
+  $expected = @(Get-CslShortcutLauncherSourcePaths)
+  if ($buildSources.Count -ne $expected.Count) { throw 'Steam shortcut launcher source coverage is incomplete.' }
+  foreach ($relative in $expected) {
+    $matches = @($buildSources | Where-Object { $_.path -ceq $relative -and $_.sha256 -cmatch '^[a-f0-9]{64}$' })
+    if ($matches.Count -ne 1) { throw "Invalid Steam shortcut launcher source fingerprint: $relative" }
+  }
+  return $name
+}
+
+function Assert-CslShortcutLauncherBuild {
+  param([string]$ProjectRoot, [string]$PackageRoot, $Manifest, [switch]$AllowPrivateAcceptance)
+  $name = Get-CslShortcutLauncherFromManifest $Manifest -AllowPrivateAcceptance:$AllowPrivateAcceptance
+  if (!$name) { return }
+  $pin = Get-CslStagePin (Join-Path $PackageRoot $name)
+  $row = $Manifest.fileIndex | Where-Object { $_.path -ceq $name }
+  if ($pin.sha256 -cne $Manifest.sourceBuild.launcher -or $pin.bytes -ne $row.bytes) {
+    throw 'Steam shortcut launcher executable differs from its build fingerprint.'
+  }
+  Assert-CustomSteamLibrarySourceIndex -ProjectRoot $ProjectRoot -Kind launcher -SourceIndex @($Manifest.sourceBuild.launcherSources)
+}
+
+function Assert-CslShortcutLauncherIdle([string]$InstallDirectory) {
+  $name = 'YeManSteamShortcut'
+  $expected = [IO.Path]::GetFullPath((Join-Path $InstallDirectory "$name.exe"))
+  if (![IO.File]::Exists($expected)) { return }
+  $processes = @(Get-Process -Name $name -ErrorAction SilentlyContinue)
+  try {
+    foreach ($process in $processes) {
+      if ($process.HasExited) { continue }
+      $image = $process.Path
+      if ($process.HasExited) { continue }
+      if (!$image) { throw 'Cannot verify the live Steam shortcut launcher path; deployment deferred.' }
+      if ([IO.Path]::GetFullPath($image) -ieq $expected) {
+        throw 'Exit the Steam game before replacing its shortcut launcher.'
+      }
+    }
+  } finally {
+    foreach ($process in $processes) { $process.Dispose() }
+  }
+}
+
 function Assert-CustomSteamLibrarySourceFreshness {
-  param([string]$ProjectRoot, [string]$PackageRoot)
+  param([string]$ProjectRoot, [string]$PackageRoot, [switch]$AllowPrivateAcceptance)
   $manifestPath = Join-Path $PackageRoot 'package-manifest.json'
   $manifest = Get-Content -LiteralPath $manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
+  Assert-CslShortcutLauncherBuild -ProjectRoot $ProjectRoot -PackageRoot $PackageRoot -Manifest $manifest -AllowPrivateAcceptance:$AllowPrivateAcceptance
   if ([int]$manifest.backgroundSteamSourceProtocol -ne 1 -or [int]$manifest.backgroundMediaProtocol -ne 1 -or [int]$manifest.backgroundCatalogProtocol -ne 1 -or [int]$manifest.backgroundIdentityProtocol -ne 1 -or [int]$manifest.backgroundVideoQualityPolicy -lt 3 -or [int]$manifest.backgroundManualProtocol -ne 1 -or [int]$manifest.backgroundVideoSelectionProtocol -ne 1) { throw 'Child download/catalog/shortcut-identity capability is missing; rebuild the current library host before export' }
   if ([int]$manifest.backgroundSharedSleepProtocol -ne 1) { throw 'Child shared sleep capability is missing or incompatible; rebuild the current library host before export' }
   if ([int]$manifest.backgroundPlayback30Protocol -ne 1) { throw 'Child 720p30 playback capability is missing or incompatible; rebuild the current library host before export' }

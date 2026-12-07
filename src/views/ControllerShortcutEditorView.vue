@@ -6,7 +6,9 @@ import { computed, inject, nextTick, onActivated, onBeforeUnmount, onDeactivated
 import { controllerEditorBackgroundHoldKey } from '@/bridge/backgroundPolicy';
 import Dropdown from '@/components/Dropdown.vue';
 import { preserveControllerShortcutRecords } from '@/bridge/controllerShortcutStorage';
-import { globalShortcutContainer, effectiveShortcutContainer, hasModeShortcutOverride, hasStoredGlobalShortcuts } from '@/bridge/bootModeSharedShortcuts';
+import { controllerDiagramPersona } from '@/bridge/controllerDeviceDiagram';
+import { equalSettingsDocuments } from '@/bridge/settingsBaseline';
+import { globalShortcutContainer, hasModeShortcutOverride, hasStoredGlobalShortcuts } from '@/bridge/bootModeSharedShortcuts';
 import GamepadVisualizer from '@/components/GamepadVisualizer.vue';
 import { useControllerEditorViewport } from '@/composables/useControllerEditorViewport';
 import { useShortcutPreviewFocus } from '@/composables/useShortcutPreviewFocus';
@@ -15,15 +17,17 @@ import SegButton from '@/components/SegButton.vue';
 import ControllerActionControls from '@/components/ControllerActionControls.vue';
 import ControllerEditorGlobalActions from '@/components/ControllerEditorGlobalActions.vue';
 import ControllerComboInput from '@/components/ControllerComboInput.vue';
-import { keyboardSequenceFor, keyboardSequenceLabel, type KeyboardOutputKey } from '@/bridge/controllerKeyboardSequence';
+import { KEYBOARD_OUTPUT_HOLD_MS, keyboardOutputKeyValid, keyboardSequenceFor, keyboardSequenceLabel, parseKeyboardSequence, type KeyboardOutputKey } from '@/bridge/controllerKeyboardSequence';
 import ControllerOutputAction from '@/components/ControllerOutputAction.vue';
 import { useKeyboardPressFeedback } from '@/composables/useKeyboardPressFeedback';
 import ControllerKeyboardPreview from '@/components/ControllerKeyboardPreview.vue';
 import { on as onIpc, isNativeRuntime } from '@/bridge/ipc';
 import { windowApi } from '@/bridge/api';
-import { oemKeysGet, setShortcutRecording, getShortcutRecordingState, summonGet, summonSet, type GamepadSettings } from '@/bridge/yeman';
+import { oemKeysGet, setShortcutRecording, getShortcutRecordingState, summonGet, syncSummonShortcutRules, type GamepadSettings } from '@/bridge/yeman';
 import { compareAndSwapInputSettings, loadSettings, type InputSettingsSnapshot } from '@/bridge/settingsRepository';
 import { focusGamepadElement } from '@/gamepad/focus';
+import { gamepadTargetInCurrentLayer, isControlAvailable, openGamepadDropdown, topGamepadModal } from '@/gamepad/controlScope';
+import { captureKeyFeedbackAction, captureKeyFeedbackActivationPower, captureKeyFeedbackGamepadPower, captureKeyFeedbackPopupActivation, captureKeyFeedbackPower, createPopupKeyFeedback, sendKeyFeedback, type KeyFeedbackScope } from '@/bridge/keyFeedback';
 import { formatControllerShortcutDisplayInputs } from '@/bridge/controllerOemPresentation';
 import {
   CONTROLLER_BUTTONS,
@@ -55,8 +59,8 @@ import {
 } from '@/bridge/controllerShortcutRules';
 
 export interface ControllerShortcutPresetDraft { name:string; rules:ControllerShortcutRule[]; apps?:Array<{name:string;path:string}>; }
-const props = withDefaults(defineProps<{ presetDraft?: ControllerShortcutPresetDraft; initialActionId?: string; persona?: string; teleportTo?: string | HTMLElement; layoutVariant?: 'dock' | 'inline' | 'popover'; globalActionsLayout?: 'top' | 'bottom' | 'split'; inputFlowVariant?: 'quick' | 'confirm' | 'picker'; outputActionVariant?: 'tiles' | 'steps' | 'library' }>(), { persona: '', teleportTo: 'body', layoutVariant: 'popover', globalActionsLayout: 'top', inputFlowVariant: 'quick', outputActionVariant: 'tiles' });
-const emit = defineEmits<{ (event: 'close'): void; (event:'preset-apply',rules:ControllerShortcutRule[]):void }>();
+const props = withDefaults(defineProps<{ feedbackOrigin?: KeyFeedbackScope | null; presetDraft?: ControllerShortcutPresetDraft; initialActionId?: string; persona?: string; teleportTo?: string | HTMLElement; layoutVariant?: 'dock' | 'inline' | 'popover'; globalActionsLayout?: 'top' | 'bottom' | 'split'; inputFlowVariant?: 'quick' | 'confirm' | 'picker'; outputActionVariant?: 'tiles' | 'steps' | 'library' }>(), { persona: '', teleportTo: 'body', layoutVariant: 'popover', globalActionsLayout: 'top', inputFlowVariant: 'quick', outputActionVariant: 'tiles' });
+const emit = defineEmits<{ (event: 'close', restoreFocus: boolean): void; (event:'preset-apply',rules:ControllerShortcutRule[]):void }>();
 const acquireBackgroundHold = inject(controllerEditorBackgroundHoldKey, null);
 let releaseBackgroundHold: (() => void) | null = null;
 function holdCoveredBackground(): void {
@@ -95,8 +99,22 @@ const diagramPersonaOptions = [{value:'steamdeck',label:'Steam Deck'},{value:'du
 watch(()=>props.persona,()=>{selectedDiagramPersona.value=''});
 const keyboardLiveCodes=useKeyboardPressFeedback(dialogEl);
 const diagramPersona = computed(() => selectedDiagramPersona.value || props.persona || (snapshot.value?.outputTarget?.buttonMappingEnabled ? snapshot.value.outputTarget.persona : 'xbox'));
-const diagramTitle = computed(() => diagramPersona.value === 'steamdeck' ? 'Steam Deck' : ['ps5', 'dualsense-edge'].includes(diagramPersona.value) ? 'PS5' : 'Xbox');
-const gamepad = ref<GamepadSettings>({ enabled: true, bDoubleMinimize: true, startDoubleF7: false, tdpShortcut: true, fpsShortcut: true, killGame: true, openKeyboard: true, returnDesktop: true, mouseToggle: true, mouseBackend: 'joyxoff' });
+const diagramSelection = computed(() => {
+  const persona = controllerDiagramPersona(diagramPersona.value);
+  return persona === 'ps5' ? 'dualsense-edge' : persona === 'xbox' ? 'elite' : persona;
+});
+const diagramTitle = computed(() => diagramPersonaOptions.find(option => option.value === diagramSelection.value)!.label);
+async function chooseDiagram(value: string | number, accepted: () => void): Promise<void> {
+  const previous = diagramSelection.value;
+  if (triggerDisabled.value || closing.value || editorDisposed) return;
+  await nextTick();
+  if (!canEditDraft() || previous !== diagramSelection.value || previous === value) return;
+  const option = diagramPersonaOptions.find(candidate => candidate.value === value);
+  if (!option) return;
+  selectedDiagramPersona.value = option.value;
+  accepted();
+}
+const gamepad = ref<GamepadSettings>({ enabled: true, bDoubleMinimize: true, startDoubleF7: false, tdpShortcut: true, fpsShortcut: true, killGame: true, openKeyboard: true, returnDesktop: true, mouseToggle: true, mouseBackend: 'ymcc' });
 const rules = ref<ControllerShortcutRule[]>([]);
 const activeId = ref('');
 const previewFocus = useShortcutPreviewFocus();
@@ -115,6 +133,23 @@ const closeCancel = ref<HTMLButtonElement | null>(null);
 const closeDialog = ref<HTMLElement | null>(null);
 const closeSaving = ref(false);
 const closeProblem = ref('');
+const editorFeedback = createPopupKeyFeedback(), closeFeedback = createPopupKeyFeedback(), managementFeedback = createPopupKeyFeedback();
+const closing = ref(false);
+function managementPanel() {
+  return dialogEl.value?.querySelector<HTMLElement>('[data-gp-modal="controller-action-management"]') ?? null;
+}
+function ownsFeedbackLayer(panel: HTMLElement | null): boolean {
+  if (!panel || editorDisposed || !panel.isConnected || !isControlAvailable(panel)) return false;
+  const root = panel.getRootNode() as Document | ShadowRoot;
+  return topGamepadModal(root) === panel && !openGamepadDropdown(panel, undefined, root);
+}
+function canUseEditorControl(event: MouseEvent): boolean {
+  const target = event.currentTarget;
+  return target instanceof HTMLElement && isControlAvailable(target) && gamepadTargetInCurrentLayer(target);
+}
+function confirmFeedback(panel: HTMLElement | null, origin: KeyFeedbackScope | null) {
+  if (origin && ownsFeedbackLayer(panel)) sendKeyFeedback('DefaultOk', panel, origin);
+}
 const hasUnsavedChanges = computed(() => dirty.value || Boolean(newDraft.value || pendingCombination.value));
 let closeFocus: HTMLElement | null = null;
 const busy = ref(false);
@@ -170,11 +205,22 @@ const rulePage = ref(0);
 const rulePageCount = computed(() => Math.max(1, Math.ceil(visibleRules.value.length / RULES_PER_PAGE)));
 const safeRulePage = computed(() => Math.min(rulePage.value, rulePageCount.value - 1));
 const pagedRules = computed(() => visibleRules.value.slice(safeRulePage.value * RULES_PER_PAGE, (safeRulePage.value + 1) * RULES_PER_PAGE));
-function turnRulePage(delta: number): void {
-  if (recording.value || recordingBusy.value || busy.value) return;
-  rulePage.value = Math.max(0, Math.min(rulePageCount.value - 1, safeRulePage.value + delta));
+function turnRulePage(delta: number, event: MouseEvent): void {
+  if (!canEditDraft()) return;
+  const next = Math.max(0, Math.min(rulePageCount.value - 1, safeRulePage.value + delta));
+  if (next === safeRulePage.value) return;
+  const origin = captureKeyFeedbackPopupActivation(event);
+  const panel = overlayEl.value;
+  const focused = document.activeElement;
+  rulePage.value = next;
   managementId.value = '';
   previewFocus.reset();
+  void nextTick(() => {
+    if (!canEditDraft() || overlayEl.value !== panel || safeRulePage.value !== next) return;
+    if (document.activeElement !== focused && document.activeElement !== document.body) return;
+    const first = dialogEl.value?.querySelector<HTMLElement>('.rule-list .rule-row:not(:disabled)');
+    if (first && first.dataset.ruleId === pagedRules.value[0]?.id && focusGamepadElement(first)) confirmFeedback(panel, origin);
+  });
 }
 const activeRule = computed(() => visibleRules.value.find((rule) => rule.id === activeId.value) || null);
 // Hover/focus previews a rule without changing the rule being edited.
@@ -191,10 +237,10 @@ const activeAction = computed(() => {
     parameters: action.parameters?.map(parameter => parameter.id === 'preset'
       ? { ...parameter, options: virtualTargetOptions(parameter.options || [], virtualTargetPolicy.value) } : parameter) };
 });
-const keyGridParameter = computed(() => activeAction.value?.parameters?.find((parameter) => parameter.presentation === 'key-grid'));
+const actionParameters = computed(() => activeAction.value?.parameters?.filter(parameter => parameter.presentation !== 'key-grid') || []);
 const validation = computed(() => validateControllerShortcutRules(rulesToValidate(rules.value), oemKeys.value));
 const inputIssue = computed(()=>creationProblem.value || validation.value[0] || '');
-const notice = computed(()=>/失败|异常|已保存|已取消全部|无法|未能|已加入|草稿已保留/.test(status.value)?status.value:'');
+const notice = computed(()=>/失败|异常|已保存|已取消全部|无法|未能|已加入|草稿已保留|本机不可用/.test(status.value)?status.value:'');
 
 // ── 掌机专用键（背部/专用）输入：机型库清单由 native oem.keys.get 提供 ──
 const oemKeys = ref<OemKeysSnapshot>(OEM_EMPTY_SNAPSHOT);
@@ -222,38 +268,84 @@ const activeGpdMenu = computed(() => activeRule.value?.inputs.some(isGpdMenu) ||
 const activeOemClickOnly = computed(() => !activeGpdMenu.value && (activeRule.value?.inputs.some(input => input.source === 'oem' && oemKeys.value.keys.some(key => key.keyId === input.code && key.triggerCapability === 'click-only')) || false));
 const oemTriggerOptions = computed(() => {
   if (activeGpdMenu.value) return CONTROLLER_TRIGGER_OPTIONS.filter((option) => option.value === 'press');
+  if (activeRule.value?.actionId === 'input.gyroPower' && !activeOemClickOnly.value) return CONTROLLER_TRIGGER_OPTIONS.filter((option) => option.value !== 'repeat');
   if (!activeOemClickOnly.value) return CONTROLLER_TRIGGER_OPTIONS;
   return CONTROLLER_TRIGGER_OPTIONS.filter((option) => option.value === 'press' || option.value === 'double');
 });
-function changeInputMethod(value: 'record' | 'oem'): void {
-  if (busy.value || recordingBusy.value || value === inputMethod.value) return;
-  cancelRecording();
-  pendingCombination.value = null;
-  inputMethod.value = value;
-  recordingStatus.value = value === 'oem' ? '选择真实专用键或背部按键，无需按下实体键。' : '按下录制后输入组合；将尝试临时屏蔽专用按键的原动作。';
+const triggerOptions = computed(() => {
+  const rule = activeRule.value;
+  return rule?.actionId.startsWith('keyboard.') && parseKeyboardSequence(rule.params.keySequence)?.mode === 'toggle'
+    ? oemTriggerOptions.value.filter(option => option.value !== 'repeat') : oemTriggerOptions.value;
+});
+const showTriggerControls = computed(() => (!creating.value || newStep.value === 'trigger') &&
+  (!outputPickerOpen.value || props.outputActionVariant === 'library'));
+const triggerDisabled = computed(() => busy.value || recording.value || recordingBusy.value);
+const triggerHasTiming = computed(() => triggerOptions.value.some(option => option.value === activeRule.value?.trigger));
+function chooseTrigger(value: string | number, event: MouseEvent): void {
+  runDraftCommand(event, () => {
+    const rule = activeRule.value;
+    const option = triggerOptions.value.find(candidate => candidate.value === value);
+    if (!showTriggerControls.value || !rule || !option || rule.trigger === option.value) return false;
+    updateRule({ trigger: option.value as ControllerShortcutRule['trigger'] });
+    return true;
+  });
 }
-function bindOemKey(keyId: string): void {
-  if (busy.value || recording.value || recordingBusy.value || inputMethod.value !== 'oem') return;
-  const key = oemKeys.value.keys.find((candidate) => candidate.keyId === keyId);
-  if (!oemSupported.value || !key || key.captureImplemented === false) return;
-  const before = pendingCombination.value || activeRule.value?.inputs.filter(input => input.source === 'oem') || [];
-  const present = before.some(input => input.source === 'oem' && input.code === keyId);
-  if (!present && before.length >= CONTROLLER_SHORTCUT_MAX_INPUTS) { recordingStatus.value = '最多选择 4 个输入，请先取消一个按键。'; return; }
-  pendingCombination.value = present ? before.filter(input => input.source !== 'oem' || input.code !== keyId) : [...before, { source: 'oem', code: keyId }];
-  recordingStatus.value = '已更新预览，点击“使用所选按键”确认。';
+function changeInputMethod(value: 'record' | 'oem', event: MouseEvent): void {
+  if (value === inputMethod.value) return;
+  runDraftCommand(event, () => {
+    cancelRecording();
+    pendingCombination.value = null;
+    inputMethod.value = value;
+    recordingStatus.value = value === 'oem' ? '选择真实专用键或背部按键，无需按下实体键。' : '按下录制后输入组合；将尝试临时屏蔽专用按键的原动作。';
+    return true;
+  }, true);
 }
-function confirmOemCombination(): void {
-  if (inputMethod.value !== 'oem' || !pendingCombination.value?.length || busy.value || recording.value || recordingBusy.value) return;
+function bindOemKey(keyId: string, event: MouseEvent): void {
+  if (inputMethod.value !== 'oem') return;
+  runDraftCommand(event, () => {
+    const key = oemKeys.value.keys.find((candidate) => candidate.keyId === keyId);
+    if (!oemSupported.value || !key || key.captureImplemented === false) return false;
+    const before = pendingCombination.value ?? activeRule.value?.inputs.filter(input => input.source === 'oem') ?? [];
+    const present = before.some(input => input.source === 'oem' && input.code === keyId);
+    if (!present && before.length >= CONTROLLER_SHORTCUT_MAX_INPUTS) {
+      recordingStatus.value = '最多选择 4 个输入，请先取消一个按键。';
+      return false;
+    }
+    pendingCombination.value = present ? before.filter(input => input.source !== 'oem' || input.code !== keyId) : [...before, { source: 'oem', code: keyId }];
+    recordingStatus.value = '已更新预览，点击“使用所选按键”确认。';
+    return true;
+  });
+}
+function confirmOemCombination(event: MouseEvent): void {
   const inputs = pendingCombination.value;
-  if (hasUnavailableOemInput(inputs)) return;
-  stageCombination(inputs);
-  recordingStatus.value = '已使用所选按键；应用保存后保存。';
-  void nextTick(() => focusEditorControl(true));
+  const rule = activeRule.value;
+  if (inputMethod.value !== 'oem' || !inputs?.length || !rule) return;
+  runDraftCommand(event, () => {
+    if (hasUnavailableOemInput(inputs)) return false;
+    const panel = overlayEl.value;
+    const focused = document.activeElement;
+    const changed = stageCombination(inputs);
+    recordingStatus.value = '已使用所选按键；应用保存后保存。';
+    void nextTick(() => {
+      if (!canEditDraft() || overlayEl.value !== panel || activeRule.value?.id !== rule.id ||
+          inputMethod.value !== 'oem' || pendingCombination.value !== null) return;
+      if (document.activeElement === focused || document.activeElement === document.body) focusEditorControl(true);
+    });
+    return changed;
+  });
 }
 
-function commitCombination(inputs: ControllerShortcutInput[]): void {
+function cancelOemCombination(event: MouseEvent): void {
+  if (inputMethod.value !== 'oem' || pendingCombination.value === null) return;
+  runDraftCommand(event, () => {
+    pendingCombination.value = null;
+    return true;
+  });
+}
+
+function commitCombination(inputs: ControllerShortcutInput[]): boolean {
   const current = activeRule.value;
-  if (!current) return;
+  if (!current) return false;
   // A chord recorded in a different order is still the same binding.
   const changed = inputs.length > 0 && (inputs.length !== current.inputs.length ||
     inputs.some(input => !current.inputs.some(previous => inputIdentity(previous) === inputIdentity(input))));
@@ -261,12 +353,15 @@ function commitCombination(inputs: ControllerShortcutInput[]): void {
   const resetTrigger = changed || (inputs.some(isGpdMenu) && current.trigger !== 'press') ||
     (clickOnly && current.trigger !== 'press' && current.trigger !== 'double');
   updateRule({ inputs, ...(resetTrigger ? { trigger: 'press' as const } : {}) });
+  return resetTrigger;
 }
-function stageCombination(inputs: ControllerShortcutInput[]): void {
+function stageCombination(inputs: ControllerShortcutInput[]): boolean {
   pendingCombination.value = null;
-  commitCombination(inputs);
+  const changed = commitCombination(inputs);
   recordMode.value = shortcutRecordMode(inputs);
+  const advanced = creating.value && newStep.value !== 'trigger';
   if (creating.value) {newStep.value='trigger';creationProblem.value=''}
+  return changed || advanced;
 }
 
 function acceptCombination(): void {
@@ -282,12 +377,20 @@ function toggleManualButton(code: string): void {
   if (!present && inputs.length >= CONTROLLER_SHORTCUT_MAX_INPUTS) return;
   commitCombination(present ? inputs.filter(input => input.code !== code) : [...inputs, { source: 'controller', code }]);
 }
-function clearCombination(): void {
-  if (inputMethod.value === 'oem') { pendingCombination.value = []; recordingStatus.value = '已清空选择，请选择专用键或背部按键。'; return; }
-  if (busy.value || recording.value || recordingBusy.value) return;
-  pendingCombination.value = null;
-  if (recordMode.value === 'oem') clearOemInputs();
-  else updateRule({ inputs: [] });
+function clearCombination(event: MouseEvent): void {
+  runDraftCommand(event, () => {
+    if (inputMethod.value === 'oem') {
+      if (!(pendingCombination.value ?? activeRule.value?.inputs)?.length) return false;
+      pendingCombination.value = [];
+      recordingStatus.value = '已清空选择，请选择专用键或背部按键。';
+      return true;
+    }
+    if (!activeRule.value?.inputs.length) return false;
+    pendingCombination.value = null;
+    if (recordMode.value === 'oem') clearOemInputs();
+    else updateRule({ inputs: [] });
+    return true;
+  });
 }
 function clearOemInputs(): void {
   if (!activeRule.value) return;
@@ -354,14 +457,16 @@ function availableActionId(): string {
     ?? allActionOptions[0]?.value
     ?? 'window.summon';
 }
-function selectRule(id: string, manage = false): void {
+function selectRule(id: string, manage = false, origin: KeyFeedbackScope | null = null): void {
   if (recording.value || recordingBusy.value || (manage && busy.value)) return;
   previewFocus.reset();
   const selected = visibleRules.value.find((rule) => rule.id === id);
   inputMethod.value = 'record';
   pendingCombination.value = null;
   activeId.value = selected?.id || '';
-  managementId.value = manage && selected?.id !== newDraft.value?.id ? activeId.value : '';
+  const nextManagement = manage && selected?.id !== newDraft.value?.id ? activeId.value : '';
+  if (managementId.value !== nextManagement) managementFeedback.close(false, null);
+  managementId.value = nextManagement;
   outputPickerOpen.value=false;creationProblem.value='';
   if (selected) rulePage.value = Math.floor(visibleRules.value.findIndex(rule => rule.id === selected.id) / RULES_PER_PAGE);
   if (selected) recordMode.value = shortcutRecordMode(selected.inputs);
@@ -369,7 +474,11 @@ function selectRule(id: string, manage = false): void {
     const owner = managementId.value;
     void nextTick(() => {
       if (!editorDisposed && managementId.value === owner) {
-        focusGamepadElement(dialogEl.value?.querySelector<HTMLElement>('[data-gp-modal="controller-action-management"] [role="switch"]') || null);
+        const panel = managementPanel();
+        if (ownsFeedbackLayer(panel)) {
+          managementFeedback.show(panel, origin);
+          focusGamepadElement(panel?.querySelector<HTMLElement>('[role="switch"]') ?? null);
+        }
       }
     });
   }
@@ -380,9 +489,35 @@ function focusRuleCard(id: string): void {
   const card = Array.from(root?.querySelectorAll<HTMLElement>('.rule-row') || []).find(el => el.dataset.ruleId === id);
   focusGamepadElement(card || root?.querySelector<HTMLElement>('.new-action:not(:disabled)') || null);
 }
-function closeActionManagement(): void {
+function openActionManagement(id: string, event: MouseEvent): void {
+  if (!canEditDraft() || !(event.currentTarget instanceof HTMLElement) || !isControlAvailable(event.currentTarget)) return;
+  if (id === newDraft.value?.id) {
+    if (id === activeId.value) return;
+    const confirm = captureKeyFeedbackAction(event);
+    selectRule(id);
+    if (id === activeId.value) confirm?.();
+    return;
+  }
+  selectRule(id, true, captureKeyFeedbackPopupActivation(event));
+}
+function canManageRule(id: string): boolean {
+  return managementId.value === id && activeRule.value?.id === id && !triggerDisabled.value &&
+    !closing.value && ownsFeedbackLayer(managementPanel());
+}
+function commitRuleEnabled(id: string, enabled: boolean, accepted: () => void): void {
+  const rule = activeRule.value;
+  if (!rule || !canManageRule(id) || enabled === rule.enabled) return;
+  if (enabled && rule.actionId === 'input.virtualGamepadToggle') {
+    const blocked = virtualTargetSelectionError(rule.params.preset ?? 'steamdeck', currentVirtualTargetPolicy());
+    if (blocked) { status.value = '本机不可用：' + blocked; return; }
+  }
+  updateRule({ enabled });
+  accepted();
+}
+function closeActionManagement(origin: KeyFeedbackScope | null): void {
   const owner = managementId.value;
-  if (!owner) return;
+  if (!owner || !canManageRule(owner)) return;
+  managementFeedback.close(true, origin);
   managementId.value = '';
   void nextTick(() => { if (!managementId.value) focusRuleCard(owner); });
 }
@@ -425,8 +560,16 @@ function chooseAction(value: string | number): void {
   updateRule({
     actionId,
     params,
+    ...(actionId === 'input.gyroPower' && activeRule.value?.trigger === 'repeat' ? { trigger: 'press' as const } : {}),
   });
   if(creating.value){newOutputChosen.value=true;newStep.value='finish';creationProblem.value=''}
+}
+function choosePickerAction(actionId: string, accepted: () => void): void {
+  const rule = activeRule.value;
+  if (!rule || closing.value || busy.value || recording.value || recordingBusy.value ||
+      !isControllerShortcutActionVisible(actionId) || (rule.actionId === actionId && !(creating.value && !newOutputChosen.value))) return;
+  chooseAction(actionId);
+  accepted();
 }
 function outputLabel(rule: ControllerShortcutRule): string {
   const action = actionById(rule.actionId);
@@ -438,133 +581,265 @@ function outputLabel(rule: ControllerShortcutRule): string {
   }
   return action?.label || '未知动作';
 }
-function chooseKeyboardSequence(value:string):void {
-  updateParameter('keySequence',value);
-  if(activeRule.value?.trigger==='repeat'&&keyboardSequenceFor(activeRule.value).mode==='toggle')updateRule({trigger:'press'});
-}
-function chooseOutputCombo(keys: KeyboardOutputKey[]): void {
-  if (!keys.length) return;
-  const existing = activeRule.value?.actionId.startsWith('keyboard.') ? keyboardSequenceFor(activeRule.value) : {version:1 as const,steps:[],mode:'once' as const,repeatCount:1,intervalMs:150};
-  const index = existing.steps.findIndex(step => 'keys' in step);
-  if (index < 0) existing.steps.unshift({keys,holdMs:80});
-  else existing.steps[index] = {keys,holdMs:'keys' in existing.steps[index] ? existing.steps[index].holdMs : 80};
-  const first = keys[keys.length-1];
-  chooseAction(first.actionId);
-  updateRule({params:{...activeRule.value!.params,key:first.code,keySequence:JSON.stringify(existing)}});
-}
-function chooseOutputKey(actionId: string, code: string): void {
-  if (activeRule.value?.params.keySequence) { chooseOutputCombo([{actionId,code}]); return; }
-  if (activeRule.value?.actionId.startsWith('keyboard.') && isControllerShortcutActionVisible(actionId)) {
-    // The full keyboard changes the output key, leaving trigger/timing and
-    // unknown parameters with their current values.
-    updateRule({ actionId, params: { ...activeRule.value.params, key: code } });
-    if (creating.value) {newOutputChosen.value=true;newStep.value='finish';creationProblem.value=''}
-  } else {
-    chooseAction(actionId);
-    updateParameter('key', code);
+function chooseKeyboardSequence(id: string, value: string, accept: (changed: boolean) => void): void {
+  const rule = activeRule.value;
+  if (!rule || rule.id !== id || !rule.actionId.startsWith('keyboard.') ||
+      busy.value || closing.value || recording.value || recordingBusy.value || editorDisposed) return;
+  const sequence = parseKeyboardSequence(value);
+  if (!sequence) return;
+  const repairTrigger = rule.trigger === 'repeat' && sequence.mode === 'toggle';
+  const changed = value !== JSON.stringify(keyboardSequenceFor(rule));
+  if (changed || repairTrigger) {
+    updateRule({ ...(changed ? { params: { ...rule.params, keySequence: value } } : {}),
+      ...(repairTrigger ? { trigger: 'press' as const } : {}) });
   }
+  accept(changed || repairTrigger);
 }
-function updateNumber(key: 'holdMs' | 'doubleWindowMs' | 'intervalMs', event: Event): void {
-  const value = Number((event.target as HTMLInputElement).value);
-  if (!Number.isFinite(value)) return;
-  updateRule({ [key]: Math.round(value) });
+function chooseKeyboardOutput(id: string, keys: KeyboardOutputKey[], kind: 'single' | 'combo', accept: (changed: boolean) => void): void {
+  const rule = activeRule.value;
+  const primary = keys[keys.length - 1];
+  if (!rule || rule.id !== id || !primary || keys.length > 4 || (kind === 'single' && keys.length !== 1) ||
+      busy.value || closing.value || recording.value || recordingBusy.value || editorDisposed ||
+      !keys.every(key => keyboardOutputKeyValid(key) && isControllerShortcutActionVisible(key.actionId))) return;
+
+  const wasKeyboard = rule.actionId.startsWith('keyboard.');
+  const hasSequence = wasKeyboard && Object.prototype.hasOwnProperty.call(rule.params, 'keySequence');
+  const existing = hasSequence ? parseKeyboardSequence(rule.params.keySequence) : null;
+  const firstStep = existing?.steps.find(step => 'keys' in step);
+  const repairTrigger = existing?.mode === 'toggle' && rule.trigger === 'repeat';
+  const advancing = creating.value && !newOutputChosen.value;
+  const sameKeys = firstStep
+    ? firstStep.keys.length === keys.length && firstStep.keys.every((key, index) => key.code === keys[index].code && key.actionId === keys[index].actionId)
+    : !hasSequence && rule.actionId === primary.actionId && rule.params.key === primary.code && keys.length === 1;
+  if (sameKeys) {
+    if (repairTrigger) updateRule({ trigger: 'press' });
+    if (advancing) { newOutputChosen.value = true; newStep.value = 'finish'; creationProblem.value = ''; }
+    accept(Boolean(repairTrigger || advancing));
+    return;
+  }
+
+  const owned = wasKeyboard ? null : new Set(actionById(rule.actionId)?.parameters?.map(parameter => parameter.id));
+  const params = wasKeyboard ? { ...rule.params } : Object.fromEntries(Object.entries(rule.params).filter(([key]) => key !== 'keySequence' && !owned?.has(key)));
+  params.key = primary.code;
+  if (kind === 'combo' || existing || hasSequence) {
+    const sequence = existing ?? { version: 1, steps: [], mode: 'once', repeatCount: 1, intervalMs: 150 };
+    const steps = [...sequence.steps];
+    if (firstStep) steps[steps.indexOf(firstStep)] = { ...firstStep, keys };
+    else steps.unshift({ keys, holdMs: KEYBOARD_OUTPUT_HOLD_MS });
+    const encoded = JSON.stringify({ ...sequence, steps });
+    if (!parseKeyboardSequence(encoded)) return;
+    params.keySequence = encoded;
+  }
+  updateRule({ actionId: primary.actionId, params, ...(repairTrigger ? { trigger: 'press' as const } : {}) });
+  if (creating.value) { newOutputChosen.value = true; newStep.value = 'finish'; creationProblem.value = ''; }
+  accept(true);
 }
-function updateTiming(key: 'holdMs' | 'doubleWindowMs' | 'intervalMs', value: string | number): void {
-  const numeric = Number(value);
-  if (!Number.isFinite(numeric)) return;
-  const rounded = Math.round(numeric);
+function isDefaultSummon(rule: ControllerShortcutRule): boolean {
+  return rule.defaultKey === 'enabled' && rule.origin === 'native-default' && rule.actionId === 'window.summon';
+}
+async function updateTiming(key: 'holdMs' | 'doubleWindowMs' | 'intervalMs', value: string | number, accepted: () => void): Promise<void> {
   const current = activeRule.value;
-  if (key === 'holdMs' && current?.defaultKey === 'enabled' && current.origin === 'native-default' && current.actionId === 'window.summon') {
+  if (!current || typeof value !== 'number' || triggerDisabled.value || closing.value || editorDisposed) return;
+  // Dropdown has retired its own menu. Let the DOM clear its expanded state before checking the editor layer.
+  await nextTick();
+  if (current !== activeRule.value || !showTriggerControls.value || !triggerHasTiming.value || !canEditDraft()) return;
+  const trigger = current.trigger;
+  const options = key === 'holdMs' ? (trigger === 'repeat' ? repeatHoldTimeOptions : trigger === 'hold' ? holdTimeOptions : [])
+    : key === 'doubleWindowMs' ? (trigger === 'double' ? doubleTimeOptions : [])
+    : trigger === 'repeat' ? repeatIntervalOptions : [];
+  if (!options.some(option => option.value === value)) return;
+  if (key === 'holdMs' && isDefaultSummon(current)) {
     // An explicit 500 ms edit is not the stored 500 ms factory template.
-    updateRule({ holdMs: rounded, params: { ...current.params, explicitSummonHold: rounded === 500 } });
-  } else updateRule({ [key]: rounded });
+    const explicitSummonHold = value === 500;
+    if (current.holdMs === value && (current.params.explicitSummonHold === true) === explicitSummonHold) return;
+    updateRule({ holdMs: value, params: { ...current.params, explicitSummonHold } });
+  } else {
+    if (current[key] === value) return;
+    updateRule({ [key]: value });
+  }
+  accepted();
 }
-function updateParameter(id: string, value: string | number | boolean): void {
+function canEditParameter(): boolean {
+  return !outputPickerOpen.value && (!creating.value || newStep.value === 'output' || newStep.value === 'finish') && canEditDraft();
+}
+function toggleActionHelp(event: MouseEvent): void {
+  const target = event.currentTarget;
+  if (!(target instanceof HTMLElement) || !event.cancelable || event.defaultPrevented || event.button !== 0) return;
+  const details = target.parentElement;
+  if (!(details instanceof HTMLDetailsElement)) return;
+  // Own the open-state change so the cue follows it for both native and gamepad clicks.
+  event.preventDefault();
+  if (closing.value || outputPickerOpen.value || !ownsFeedbackLayer(overlayEl.value) || !isControlAvailable(target)) return;
+  const power = captureKeyFeedbackActivationPower(event);
+  const open = !details.open;
+  details.open = open;
+  if (power && details.open === open) sendKeyFeedback('DefaultOk', target, power);
+}
+function updateParameter(id: string, value: string | number | boolean): boolean {
   const current = activeRule.value;
-  if (!current) return;
+  const parameter = actionParameters.value.find(param => param.id === id);
+  if (!current || !parameter) return false;
+  const previous = current.params[id] ?? parameter.default;
+  if (parameter.type === 'select') {
+    if (typeof value !== 'string' || !parameter.options?.some(option => option.value === value) || value === String(previous)) return false;
+  } else if (parameter.type === 'boolean') {
+    if (typeof value !== 'boolean' || value === Boolean(previous)) return false;
+  } else if (typeof value !== 'number' || !Number.isFinite(value) || value === Number(previous) ||
+             value < (parameter.min ?? -Infinity) || value > (parameter.max ?? Infinity)) return false;
   if (current.actionId === 'input.virtualGamepadToggle' && id === 'preset') {
     const blocked = virtualTargetSelectionError(value, currentVirtualTargetPolicy());
-    if (blocked) { status.value = blocked; return; }
+    if (blocked) { status.value = '本机不可用：' + blocked; return false; }
   }
   updateRule({ params: { ...current.params, [id]: value } });
+  return true;
 }
-function addRule(): void {
-  if(newDraft.value){selectRule(newDraft.value.id);return}
+async function chooseParameter(id: string, value: string | number, accepted: () => void): Promise<void> {
+  const rule = activeRule.value;
+  if (!rule || triggerDisabled.value || closing.value || editorDisposed) return;
+  // Do not mistake the dropdown's old DOM for a different open menu.
+  await nextTick();
+  if (rule === activeRule.value && canEditParameter() && updateParameter(id, value)) accepted();
+}
+function toggleParameter(event: MouseEvent, id: string, fallback: boolean | string | number): void {
+  const target = event.currentTarget;
+  const rule = activeRule.value;
+  if (!rule || !canEditParameter() || !(target instanceof HTMLElement) || !isControlAvailable(target)) return;
+  const value = !Boolean(rule.params[id] ?? fallback);
+  const confirm = captureKeyFeedbackAction(event, value ? 'ToggleOn' : 'ToggleOff');
+  if (updateParameter(id, value)) confirm?.();
+}
+function changeNumericParameter(id: string, event: Event): void {
+  const target = event.currentTarget as HTMLInputElement;
+  const previous = Number(activeRule.value?.params[id] ?? actionParameters.value.find(param => param.id === id)?.default);
+  const value = target.valueAsNumber;
+  if (!canEditParameter() || !isControlAvailable(target) || !target.validity.valid || !updateParameter(id, value)) {
+    target.value = String(previous);
+    return;
+  }
+  if (event.isTrusted) sendKeyFeedback('DefaultOk', target, captureKeyFeedbackPower());
+}
+function canEditDraft(allowRecording = false): boolean {
+  return !closing.value && !busy.value && (allowRecording || !recording.value) && !recordingBusy.value && ownsFeedbackLayer(overlayEl.value);
+}
+function runDraftCommand(event: MouseEvent, apply: () => boolean, allowRecording = false): void {
+  if (!canEditDraft(allowRecording)) return;
+  const confirm = captureKeyFeedbackAction(event);
+  if (apply()) confirm?.();
+}
+function addRule(): boolean {
+  if(newDraft.value){selectRule(newDraft.value.id);return false}
   const next={...newControllerShortcutRule(`${Date.now()}-${rules.value.length}`,availableActionId()),inputs:[]};
   newDraft.value=next;newStep.value='input';newOutputChosen.value=false;creationProblem.value='';
   selectRule(next.id);
   void nextTick(()=>focusEditorControl());
+  return true;
 }
-function cancelNewAction(): void {
-  if(recording.value||recordingBusy.value||busy.value)return;
+function cancelNewAction(): boolean {
+  if(!creating.value)return false;
   newDraft.value=null;newOutputChosen.value=false;creationProblem.value='';
   selectRule(visibleRules.value[0]?.id||'');
+  return true;
 }
-function finishNewAction(): void {
-  if(!newDraft.value||!newOutputChosen.value||busy.value||recording.value)return;
+function finishNewAction(): boolean {
+  if(!creating.value||!newDraft.value||newStep.value!=='finish'||!newOutputChosen.value)return false;
   const problems=validateControllerShortcutRules([newDraft.value],oemKeys.value);
-  if(problems.length){creationProblem.value=problems[0];newStep.value='input';return}
+  if(problems.length){creationProblem.value=problems[0];newStep.value='input';return false}
   const draft=newDraft.value;rules.value=[...rules.value,draft];newDraft.value=null;
   selectRule(draft.id);touch();status.value='新动作已加入列表，点击顶部“应用保存”保存。';
+  return true;
 }
-function returnToInputStep(): void {if(creating.value&&!recording.value)newStep.value='input'}
-function continueToOutputStep(): void {
-  if (!creating.value || newStep.value !== 'trigger' || busy.value || recording.value) return;
+function returnToInputStep(): boolean {
+  if (!creating.value || newStep.value === 'input') return false;
+  newStep.value = 'input';
+  return true;
+}
+function continueToOutputStep(): boolean {
+  if (!creating.value || newStep.value !== 'trigger') return false;
   newStep.value = 'output';
   void nextTick(() => {
-    if (editorDisposed || !creating.value || newStep.value !== 'output') return;
+    if (!canEditDraft() || !creating.value || newStep.value !== 'output') return;
     focusGamepadElement(dialogEl.value?.querySelector<HTMLElement>('.output-summary:not(:disabled)') || null);
   });
+  return true;
 }
 
-function removeRule(): void {
+function removeRule(id: string, event: MouseEvent): void {
   const current = activeRule.value;
-  if (!current || current.id===newDraft.value?.id) return;
+  const target = event.currentTarget;
+  if (!current || !canManageRule(id) || id === newDraft.value?.id || !(target instanceof HTMLElement) || !isControlAvailable(target)) return;
+  const confirm = captureKeyFeedbackAction(event);
+  const focused = document.activeElement;
   const index = visibleRules.value.findIndex((rule) => rule.id === current.id);
   rules.value = rules.value.filter((rule) => rule.id !== current.id);
   selectRule(visibleRules.value[Math.max(0, index - 1)]?.id || '');
   touch();
-  void nextTick(() => focusRuleCard(activeId.value));
+  confirm?.();
+  const next = activeId.value;
+  void nextTick(() => {
+    if (activeId.value === next && canEditDraft() && (document.activeElement === document.body || document.activeElement === focused)) focusRuleCard(next);
+  });
 }
-function restoreNativeDefaults(): void {
-  newDraft.value=null;creationProblem.value='';
-  explicitFields.clear();
+function restoreNativeDefaults(event: MouseEvent): void {
+  if (!canEditDraft()) return;
+  const resetFields = new Map<string, Set<keyof ControllerShortcutRule>>();
   const entries = NATIVE_DEFAULT_SHORTCUTS.map((definition) => {
     const template = nativeDefaultRule(definition.defaultKey, true);
     const previous = rules.value.find(rule => rule.origin === 'native-default' && rule.defaultKey === definition.defaultKey);
     const ownedParameters = new Set(actionById(previous?.actionId || '')?.parameters?.map(parameter => parameter.id));
     const extensions = Object.fromEntries(Object.entries(previous?.params || {}).filter(([key]) => !ownedParameters.has(key)));
-    explicitFields.set(template.id, new Set(Object.keys(template) as (keyof ControllerShortcutRule)[]));
+    resetFields.set(template.id, new Set(Object.keys(template) as (keyof ControllerShortcutRule)[]));
     // Preset application returns these records directly to its outer draft;
     // retain unowned data here as well as at the global storage boundary.
     return { ...previous, ...template, params: { ...extensions, ...template.params } };
   });
+  // Hidden legacy actions are not user-reachable, but resetting visible defaults
+  // must not silently delete their previously saved definitions.
+  const restored = [...entries, ...rules.value.filter((rule) => !isControllerShortcutActionVisible(rule.actionId) &&
+    !(rule.origin === 'native-default' && NATIVE_DEFAULT_SHORTCUTS.some(definition => definition.defaultKey === rule.defaultKey)))];
+  if (!newDraft.value && !pendingCombination.value && equalSettingsDocuments(rules.value, restored)) {
+    if (props.presetDraft) return;
+    const raw = snapshot.value?.buttonMapping?.rules;
+    const baseline = readControllerShortcutRules(raw);
+    const pending = dirty.value ? preserveControllerShortcutRecords(raw, baseline, rules.value, explicitFields) : raw?.shortcutRules;
+    // Equal normalized rows can still hide a needed repair of stored fields.
+    if (equalSettingsDocuments(pending, preserveControllerShortcutRecords(raw, baseline, restored, resetFields))) return;
+  }
+  const origin = captureKeyFeedbackPopupActivation(event);
+  newDraft.value=null;creationProblem.value='';
+  explicitFields.clear();
+  for (const [id, fields] of resetFields) explicitFields.set(id, fields);
   gamepad.value = {
     ...gamepad.value,
     ...Object.fromEntries(NATIVE_DEFAULT_SHORTCUTS.map((definition) => [definition.defaultKey, true])),
   };
-  // Hidden legacy actions are not user-reachable, but resetting visible defaults
-  // must not silently delete their previously saved definitions.
-  rules.value = [...entries, ...rules.value.filter((rule) => !isControllerShortcutActionVisible(rule.actionId) &&
-    !(rule.origin === 'native-default' && NATIVE_DEFAULT_SHORTCUTS.some(definition => definition.defaultKey === rule.defaultKey)))];
+  rules.value = restored;
   selectRule(entries.find((rule) => rule.enabled)?.id || entries[0]?.id || '');
   touch();
   status.value = '已恢复原版默认设置；点击“应用保存”后写入。';
+  confirmFeedback(overlayEl.value, origin);
 }
-async function load(): Promise<void> {
-  if(props.presetDraft){
-    rules.value=cloneRules(props.presetDraft.rules);quickAppChoices.value=(props.presetDraft.apps||[]).map(app=>({value:app.path,label:app.name}));
+async function load(canAdopt = () => !editorDisposed, requireReady = false): Promise<boolean> {
+  const preset = props.presetDraft;
+  if (preset) {
+    const catalog = await oemKeysGet().catch(() => OEM_EMPTY_SNAPSHOT);
+    if (!canAdopt() || props.presetDraft !== preset) return false;
+    rules.value=cloneRules(preset.rules);quickAppChoices.value=(preset.apps||[]).map(app=>({value:app.path,label:app.name}));
     gamepad.value={...gamepad.value,...Object.fromEntries(NATIVE_DEFAULT_SHORTCUTS.map(definition=>[definition.defaultKey,rules.value.some(rule=>rule.origin==='native-default'&&rule.defaultKey===definition.defaultKey&&rule.enabled)]))};
-    oemKeys.value=await oemKeysGet().catch(()=>OEM_EMPTY_SNAPSHOT);previewFocus.reset();newDraft.value=null;creationProblem.value='';rulePage.value=0;
-    selectRule(visibleRules.value.find(rule=>rule.enabled)?.id||visibleRules.value[0]?.id||'');explicitFields.clear();dirty.value=false;status.value='正在编辑 '+props.presetDraft.name+' 的手柄预设，应用保存后由外层保存。';return;
+    oemKeys.value=catalog;previewFocus.reset();newDraft.value=null;creationProblem.value='';rulePage.value=0;
+    selectRule(visibleRules.value.find(rule=>rule.enabled)?.id||visibleRules.value[0]?.id||'');explicitFields.clear();dirty.value=false;status.value='正在编辑 '+preset.name+' 的手柄预设，应用保存后由外层保存。';return true;
   }
-  const settings = await loadSettings();
+  const settings = await loadSettings(requireReady ? { requireReady: true } : undefined);
+  if (!canAdopt()) return false;
+  const currentGamepad = await summonGet().catch(() => gamepad.value);
+  if (!canAdopt()) return false;
+  const catalog = await oemKeysGet().catch(() => OEM_EMPTY_SNAPSHOT);
+  if (!canAdopt() || props.presetDraft !== preset) return false;
   const sharedRules = globalShortcutContainer(settings);
   snapshot.value = { ...settings.input, buttonMapping: { ...settings.input.buttonMapping, rules: sharedRules } };
   const apps = settings.quickApps?.apps;
   quickAppChoices.value = Array.isArray(apps) ? apps.filter(app=>app && typeof app.path === 'string' && app.path && typeof app.name === 'string').map(app=>({value:app.path,label:app.name})) : [];
-  gamepad.value = await summonGet().catch(() => gamepad.value);
-  oemKeys.value = await oemKeysGet().catch(() => OEM_EMPTY_SNAPSHOT);
+  gamepad.value = currentGamepad;
+  oemKeys.value = catalog;
   const persisted = readControllerShortcutRules(sharedRules);
   // A current mode may own different native flags. Its applied output must not
   // replace saved global defaults while editing the shared rule list.
@@ -582,12 +857,22 @@ async function load(): Promise<void> {
     : reconciled.seeded > 0
     ? `已按默认模板生成 ${reconciled.seeded} 条默认快捷；修改后点击“应用保存”才会写入配置。`
     : visibleRules.value.length ? '已读取规则草稿。修改后需点击“应用保存”才会写入配置。' : '尚无快捷规则。可在左侧新建动作，或在顶部恢复默认。';
+  return true;
 }
-async function discardChanges(): Promise<void> {
-  if (busy.value || recording.value || recordingBusy.value) return;
+async function discardChanges(event: MouseEvent): Promise<void> {
+  if (!canEditDraft() || !hasUnsavedChanges.value) return;
+  const origin = captureKeyFeedbackPopupActivation(event);
+  const panel = overlayEl.value;
+  const canAdopt = () => !closing.value && overlayEl.value === panel && ownsFeedbackLayer(panel);
   busy.value = true;
-  try { await load(); status.value = '已取消全部未保存修改。'; }
-  catch { status.value = '重新读取配置失败，未应用的修改已保留。'; }
+  try {
+    if (await load(canAdopt, true)) {
+      status.value = '已取消全部未保存修改。';
+      confirmFeedback(panel, origin);
+    }
+  } catch {
+    if (canAdopt()) status.value = '重新读取配置失败，未应用的修改已保留。';
+  }
   finally { busy.value = false; }
 }
 async function apply(): Promise<boolean> {
@@ -638,18 +923,16 @@ async function apply(): Promise<boolean> {
         : result.reason === 'cancelled' ? '保存已取消，草稿已保留。' : '专属配置正在接管，草稿已保留。';
       return false;
     }
-    snapshot.value = { ...result.value, buttonMapping: { ...result.value.buttonMapping, rules: result.globalShortcutRules ?? result.value.buttonMapping?.rules } };
-    rules.value = readControllerShortcutRules(snapshot.value.buttonMapping?.rules);
+    const committed = result.globalShortcutRules ?? result.value.buttonMapping?.rules ?? {};
+    snapshot.value = { ...result.value, buttonMapping: { ...result.value.buttonMapping, rules: committed } };
+    rules.value = readControllerShortcutRules(committed);
     explicitFields.clear();
-    const effectiveRules = readControllerShortcutRules(effectiveShortcutContainer({ input: result.value }));
-    const nativeSettings = Object.fromEntries(NATIVE_DEFAULT_SHORTCUTS.map((definition) => [definition.defaultKey, effectiveRules.some((rule) => rule.origin === 'native-default' && rule.defaultKey === definition.defaultKey && rule.enabled)]));
-    gamepad.value = await summonGet().catch(() => gamepad.value);
     let nativeSyncFailed = false;
-    gamepad.value = await summonSet(nativeSettings).catch(() => { nativeSyncFailed = true; return gamepad.value; });
+    gamepad.value = await syncSummonShortcutRules(committed).catch(() => { nativeSyncFailed = true; return gamepad.value; });
     dirty.value = nativeSyncFailed;
     // 单源同步（2026-09-28）：把原生开关推给前端手柄引擎，并通知控制器页卡片
     // 重新读取同一份规则，避免卡片停留在旧值（此前编辑器保存后两处不同步）。
-    window.dispatchEvent(new CustomEvent('ipc:gamepad.settings', { detail: gamepad.value }));
+    if (!nativeSyncFailed) window.dispatchEvent(new CustomEvent('ipc:gamepad.settings', { detail: gamepad.value }));
     window.dispatchEvent(new CustomEvent('ipc:controller-shortcuts.updated'));
     status.value = nativeSyncFailed ? '规则已保存，但默认快捷开关未同步，草稿已保留，请再次应用。'
       : hasModeShortcutOverride(await loadSettings()) ? '全局快捷已保存；当前模式使用单独设置，跟随全局的模式会使用新快捷键。'
@@ -663,6 +946,13 @@ async function apply(): Promise<boolean> {
       if (!active || active === document.body || active.hasAttribute('disabled') || !active.isConnected) focusEditorControl(true);
     });
   }
+}
+
+async function applyFromClick(event: MouseEvent): Promise<void> {
+  if (!canEditDraft() || closeConfirm.value || !dirty.value) return;
+  const panel = overlayEl.value;
+  const origin = captureKeyFeedbackPopupActivation(event);
+  if (await apply() && overlayEl.value === panel) confirmFeedback(panel, origin);
 }
 
 function clearDesktopRecording(): void {
@@ -715,8 +1005,17 @@ function cancelRecording(reason = '已取消录制。'): void {
   clearDesktopRecording();
   void stopNativeRecording();
 }
-async function startRecording(): Promise<void> {
+function cancelRecordingFromClick(event: MouseEvent): void {
+  if (!recording.value || inputMethod.value !== 'record') return;
+  runDraftCommand(event, () => {
+    cancelRecording();
+    return true;
+  }, true);
+}
+async function startRecording(event: MouseEvent): Promise<void> {
   if (!activeRule.value || inputMethod.value !== 'record' || busy.value || recording.value || recordingBusy.value || editorDisposed) return;
+  const origin = captureKeyFeedbackPopupActivation(event);
+  const target = event.currentTarget as HTMLElement;
   pendingCombination.value = null;
   clearDesktopRecording();
   const generation = ++recordingGeneration;
@@ -731,6 +1030,9 @@ async function startRecording(): Promise<void> {
     }
     recording.value = true;
     recordingStatus.value = '按下组合后全部松开；正在尝试屏蔽专用键原动作，屏蔽失败仍可录制，最多 4 键。';
+    if (origin && target.isConnected && target.getClientRects().length && getComputedStyle(target).visibility === 'visible') {
+      confirmFeedback(overlayEl.value, origin);
+    }
     if (isNativeRuntime) recordingSuppressionTimer = window.setTimeout(() => { void refreshRecordingSuppression(generation); }, 250);
   } catch (error) { recordingStatus.value = `录制启动失败：${(error as Error).message}`; }
   finally { recordingBusy.value = false; }
@@ -846,36 +1148,55 @@ function onNativeRecordingStopped(data: { reason?: unknown }): void {
   cancelRecording(`录制已停止：${typeof data?.reason === 'string' ? data.reason : '输入所有权变化'}`);
 }
 /** B, Esc, the close button and backdrop share the same unsaved-change guard. */
-function requestClose(): void {
-  if (busy.value || closeSaving.value || editorDisposed) return;
+function requestClose(origin: KeyFeedbackScope | null): void {
+  if (busy.value || closing.value || closeSaving.value || editorDisposed || !ownsFeedbackLayer(overlayEl.value)) return;
   if (hasUnsavedChanges.value) {
     if (closeConfirm.value) return;
     cancelRecording();
     closeFocus = document.activeElement as HTMLElement | null;
     closeProblem.value = '';
     closeConfirm.value = true;
-    void nextTick(() => { if (!editorDisposed && closeConfirm.value) focusGamepadElement(closeCancel.value); });
+    void nextTick(() => {
+      if (closeConfirm.value && ownsFeedbackLayer(closeDialog.value)) {
+        closeFeedback.show(closeDialog.value, origin);
+        focusGamepadElement(closeCancel.value);
+      }
+    });
     return;
   }
-  cancel();
+  cancel(() => {
+    if (!ownsFeedbackLayer(overlayEl.value)) return;
+    // A standalone editor did not originate from an in-document popup opener.
+    if (props.feedbackOrigin === undefined) sendKeyFeedback('HideModal', overlayEl.value, origin);
+    else editorFeedback.close(true, origin);
+  });
 }
-function resumeEditing(): void {
-  if (busy.value || closeSaving.value || editorDisposed) return;
+function closeFromControl(event: MouseEvent): void {
+  if (canUseEditorControl(event)) requestClose(captureKeyFeedbackPopupActivation(event));
+}
+function resumeEditing(origin: KeyFeedbackScope | null): void {
+  if (!closeConfirm.value || busy.value || closing.value || closeSaving.value || !ownsFeedbackLayer(closeDialog.value)) return;
+  const focused = document.activeElement;
+  const canRestore = focused === document.body || closeDialog.value?.contains(focused);
+  closeFeedback.close(true, origin);
   closeConfirm.value = false;
   closeProblem.value = '';
   void nextTick(() => {
-    if (editorDisposed || closeConfirm.value) return;
-    if (closeFocus?.isConnected && dialogEl.value?.contains(closeFocus) && focusGamepadElement(closeFocus)) return;
+    if (!canRestore || document.activeElement !== document.body || closing.value || closeConfirm.value || !ownsFeedbackLayer(overlayEl.value)) return;
+    if (closeFocus?.isConnected && dialogEl.value?.contains(closeFocus) && isControlAvailable(closeFocus) && focusGamepadElement(closeFocus)) return;
     focusEditorControl();
   });
 }
-function discardAndClose(): void {
-  if (!closeConfirm.value || busy.value || closeSaving.value || editorDisposed) return;
-  closeConfirm.value = false;
-  cancel();
+function discardAndClose(event: MouseEvent): void {
+  if (!closeConfirm.value || busy.value || closing.value || closeSaving.value || !ownsFeedbackLayer(closeDialog.value) || !canUseEditorControl(event)) return;
+  const origin = captureKeyFeedbackPopupActivation(event);
+  cancel(() => {
+    if (ownsFeedbackLayer(closeDialog.value)) closeFeedback.close(true, origin);
+  });
 }
-async function saveAndClose(): Promise<void> {
-  if (!closeConfirm.value || busy.value || closeSaving.value || editorDisposed) return;
+async function saveAndClose(event: MouseEvent): Promise<void> {
+  if (!closeConfirm.value || busy.value || closing.value || closeSaving.value || !ownsFeedbackLayer(closeDialog.value) || !canUseEditorControl(event)) return;
+  const origin = captureKeyFeedbackPopupActivation(event);
   closeProblem.value = '';
   // Half-created actions and unconfirmed input must never be silently omitted.
   if (newDraft.value || pendingCombination.value) {
@@ -889,11 +1210,12 @@ async function saveAndClose(): Promise<void> {
       return;
     }
     if (editorDisposed) return;
-    closeConfirm.value = false;
-    cancel();
+    cancel(() => confirmFeedback(closeDialog.value, origin));
   } finally {
     closeSaving.value = false;
-    void nextTick(() => { if (!editorDisposed && closeConfirm.value) focusGamepadElement(closeCancel.value); });
+    void nextTick(() => {
+      if (!closing.value && closeConfirm.value && ownsFeedbackLayer(closeDialog.value) && document.activeElement === document.body) focusGamepadElement(closeCancel.value);
+    });
   }
 }
 function closeKeydown(event: KeyboardEvent): void {
@@ -904,22 +1226,33 @@ function closeKeydown(event: KeyboardEvent): void {
   const index = controls.indexOf(document.activeElement as HTMLElement);
   focusGamepadElement(controls[(index + (event.shiftKey ? -1 : 1) + controls.length) % controls.length]);
 }
-function cancel(): void {
-  if (editorDisposed) return;
+function cancel(acknowledge: () => void): void {
+  if (editorDisposed || closing.value) return;
+  closing.value = true;
   cancelRecording();
+  const finish = () => {
+    if (editorDisposed) return;
+    const layer = closeConfirm.value ? closeDialog.value : overlayEl.value;
+    const focused = document.activeElement;
+    const restoreFocus = ownsFeedbackLayer(layer) && (focused === document.body || !!layer?.contains(focused));
+    acknowledge();
+    emit('close', restoreFocus);
+  };
   // Preset rules belong to the outer draft; closing needs no native reload.
-  if (props.presetDraft) { emit('close'); return; }
+  if (props.presetDraft) { finish(); return; }
   // 关闭路径必须总是能退出：重读失败也照常关闭（页面激活时会重新加载）。
-  void load().catch(() => undefined).finally(() => { if (!editorDisposed) emit('close'); });
+  void load().catch(() => undefined).finally(finish);
 }
 function onKeydown(event: KeyboardEvent): void {
   if (event.defaultPrevented || !dialogEl.value?.getClientRects().length) return;
   if (recording.value) return;
   if (event.key === 'Escape') {
+    if (!ownsFeedbackLayer(closeDialog.value ?? managementPanel() ?? overlayEl.value)) return;
     event.preventDefault();
-    if (closeConfirm.value) resumeEditing();
-    else if (managementId.value) closeActionManagement();
-    else requestClose();
+    const origin = captureKeyFeedbackActivationPower(event);
+    if (closeConfirm.value) resumeEditing(origin);
+    else if (managementId.value) closeActionManagement(origin);
+    else requestClose(origin);
   }
 }
 
@@ -930,7 +1263,7 @@ function onKeydown(event: KeyboardEvent): void {
  * underneath on the next A/D-pad frame.
  */
 function focusEditorControl(preferTrigger = false): void {
-  if (editorDisposed) return;
+  if (closing.value || !ownsFeedbackLayer(closeConfirm.value ? closeDialog.value : overlayEl.value)) return;
   if (closeConfirm.value) { if (!closeSaving.value) focusGamepadElement(closeCancel.value); return; }
   const root = dialogEl.value;
   if (!root) return;
@@ -952,26 +1285,36 @@ function onGamepadBack(event: Event): void {
   if (!root || !root.getClientRects().length) return;
   // A Dropdown listener may already have consumed B in the same dispatch.
   // Respect that decision and keep the editor mounted.
-  if (event.defaultPrevented || root.querySelector('.output-picker, [data-gp-modal="keyboard-output"]')) return;
-  if (closeConfirm.value) { event.preventDefault(); resumeEditing(); return; }
+  if (event.defaultPrevented || root.querySelector('.output-picker, [data-gp-modal="keyboard-output"]') ||
+      !ownsFeedbackLayer(closeDialog.value ?? managementPanel() ?? overlayEl.value)) return;
+  const origin = captureKeyFeedbackGamepadPower();
+  if (closeConfirm.value) { event.preventDefault(); resumeEditing(origin); return; }
   const openTrigger = Array.from(root.querySelectorAll<HTMLElement>(
     '[aria-expanded="true"][aria-haspopup="listbox"]',
   )).find((el) => root.contains(el));
   if (openTrigger) return;
   event.preventDefault();
-  if (managementId.value) { closeActionManagement(); return; }
-  requestClose();
+  if (managementId.value) { closeActionManagement(origin); return; }
+  requestClose(origin);
 }
 
 let firstLoadPending = true;
 onMounted(() => {
+  const initialFocus = document.activeElement;
+  if (props.feedbackOrigin) editorFeedback.show(overlayEl.value, props.feedbackOrigin);
   holdCoveredBackground();
   observePreviewStage();
   void setEditorWindowWidth();
   void load()
-    .then(() => { if (props.initialActionId) { const existing = rules.value.find(rule => rule.actionId === props.initialActionId); if (existing) selectRule(existing.id); else addRule(); } })
+    .then(loaded => { if (loaded && props.initialActionId) { const existing = rules.value.find(rule => rule.actionId === props.initialActionId); if (existing) selectRule(existing.id); else addRule(); } })
     .catch((error) => { status.value = `读取失败：${(error as Error).message}`; })
-    .finally(() => { firstLoadPending = false; void nextTick(() => focusEditorControl()); });
+    .finally(() => {
+      firstLoadPending = false;
+      void nextTick(() => {
+        const focused = document.activeElement;
+        if (focused === initialFocus || focused === document.body || focused === dialogEl.value) focusEditorControl();
+      });
+    });
   document.addEventListener('keydown', onKeydown);
   window.addEventListener('ipc:gamepad-back', onGamepadBack);
   window.addEventListener('keydown', onCaptureKeydown, true);
@@ -982,7 +1325,12 @@ onMounted(() => {
   window.addEventListener('blur', onWindowBlur);
   stopGamepadRecording = onIpc('shortcut.recording.gamepad', onNativeGamepadRecording);
   stopGamepadRecordingState = onIpc('shortcut.recording.stopped', onNativeRecordingStopped);
-  nextTick(() => dialogEl.value?.focus({ preventScroll: true }));
+  void nextTick(() => {
+    const focused = document.activeElement;
+    if ((focused === initialFocus || focused === document.body) && !closing.value && !closeConfirm.value && ownsFeedbackLayer(overlayEl.value)) {
+      dialogEl.value?.focus({ preventScroll: true });
+    }
+  });
 });
 onActivated(() => { holdCoveredBackground(); if (!firstLoadPending && !props.initialActionId && !dirty.value && !recording.value) void load().catch(() => undefined); });
 onDeactivated(releaseCoveredBackground);
@@ -1008,12 +1356,12 @@ onBeforeUnmount(() => {
 
 <template>
   <Teleport :to="props.teleportTo">
-    <div ref="overlayEl" class="editor-overlay" data-gp-modal="controller-shortcut-editor" data-gp-scope="controller-shortcut-editor" data-gp-spatial="nearest" data-gp-pane-bridge @pointerdown.self="requestClose">
+    <div ref="overlayEl" class="editor-overlay" data-gp-modal="controller-shortcut-editor" data-gp-scope="controller-shortcut-editor" data-gp-spatial="nearest" data-gp-pane-bridge @pointerdown.self="requestClose(captureKeyFeedbackPopupActivation($event))">
       <div class="editor-stage" :style="stageStyle">
-      <section ref="dialogEl" class="editor-dialog" :data-controller-editor-scale="editorScale" :inert="closeConfirm || undefined" :data-layout-variant="layoutVariant" :data-global-layout="globalActionsLayout" :data-input-flow="'record'" :data-output-variant="outputActionVariant" role="dialog" aria-modal="true" aria-label="自定义快捷规则编辑器" tabindex="-1">
+      <section ref="dialogEl" class="editor-dialog" :data-controller-editor-scale="editorScale" :inert="closeConfirm || closing || undefined" :data-layout-variant="layoutVariant" :data-global-layout="globalActionsLayout" :data-input-flow="'record'" :data-output-variant="outputActionVariant" role="dialog" aria-modal="true" aria-label="自定义快捷规则编辑器" tabindex="-1">
         <header class="editor-top">
           <div class="editor-heading"><div><h3>{{presetDraft?'手柄自定义':'快捷动作'}}</h3><small class="shortcut-scope">{{ presetDraft ? presetDraft.name : '全局快捷动作' }}</small></div><span class="editor-save-state" :class="{ dirty: dirty || Boolean(newDraft) }" aria-live="polite"><i aria-hidden="true" />{{ newDraft ? '正在新建' : dirty ? '未保存修改' : '已同步' }}</span></div>
-          <div class="editor-toolbar"><label class="preview-selector"><span>手柄图示</span><Dropdown :teleport-to="teleportTo" :model-value="selectedDiagramPersona || diagramPersona" :options="diagramPersonaOptions" aria-label="手柄图示" :disabled="busy || recording || recordingBusy" @update:model-value="selectedDiagramPersona=String($event)"/><small v-if="previewKind==='keyboard'">当前预览：键盘</small></label><ControllerEditorGlobalActions v-if="globalActionsLayout !== 'bottom'" :mode="globalActionsLayout === 'split' ? 'draft' : 'all'" :dirty="dirty" :pending="Boolean(pendingCombination || newDraft)" :busy="busy" :recording="recording || recordingBusy" @restore="restoreNativeDefaults" @discard="discardChanges" @apply="apply" @close="requestClose" /></div>
+          <div class="editor-toolbar"><label class="preview-selector"><span>手柄图示</span><Dropdown :teleport-to="teleportTo" :model-value="diagramSelection" :options="diagramPersonaOptions" aria-label="手柄图示" :disabled="triggerDisabled" :commit="chooseDiagram"/><small v-if="previewKind==='keyboard'">当前预览：键盘</small></label><ControllerEditorGlobalActions v-if="globalActionsLayout !== 'bottom'" :mode="globalActionsLayout === 'split' ? 'draft' : 'all'" :dirty="dirty" :pending="Boolean(pendingCombination || newDraft)" :busy="busy" :recording="recording || recordingBusy" @restore="restoreNativeDefaults" @discard="discardChanges" own-feedback @apply="applyFromClick" @close="closeFromControl" /></div>
         </header>
         <main class="editor-layout">
           <aside class="preview-column">
@@ -1034,12 +1382,14 @@ onBeforeUnmount(() => {
               <div v-if="!visibleRules.length" class="empty"><p>尚无动作</p></div>
               <div v-else class="rule-list">
                 <div v-for="(rule, index) in pagedRules" :key="rule.id" class="rule-item" :class="{ selected: activeId === rule.id, managing: managementId === rule.id, 'menu-above': index >= pagedRules.length - 2, creating: rule.id===newDraft?.id }">
-                  <button type="button" class="rule-row" :data-rule-id="rule.id" :class="{ active: activeId === rule.id, disabled: !rule.enabled, creating: rule.id===newDraft?.id }" :disabled="busy || recording || recordingBusy" :aria-expanded="managementId === rule.id" @mouseenter="previewFocus.enter(rule.id)" @mouseleave="previewFocus.leave(rule.id)" @focus="previewFocus.focus(rule.id)" @blur="previewFocus.blur(rule.id)" @click="selectRule(rule.id, true)">
+                  <button type="button" class="rule-row" :data-rule-id="rule.id" :class="{ active: activeId === rule.id, disabled: !rule.enabled, creating: rule.id===newDraft?.id }" :disabled="busy || recording || recordingBusy" :aria-expanded="managementId === rule.id" @mouseenter="previewFocus.enter(rule.id)" @mouseleave="previewFocus.leave(rule.id)" @focus="previewFocus.focus(rule.id)" @blur="previewFocus.blur(rule.id)" data-key-feedback-own-cue @click="openActionManagement(rule.id, $event)">
                     <span class="rule-copy"><b><template v-if="rule.id===newDraft?.id"><i class="creation-dot" aria-hidden="true"/>正在新建</template><template v-else>{{ outputLabel(rule) }}</template></b><span class="rule-metadata"><small>{{ rule.id===newDraft?.id ? (rule.inputs.length ? '已录制输入 · 等待完成' : '先录制输入') : formatInputs(rule.inputs) || '未录入输入' }}</small><span v-if="rule.id!==newDraft?.id" class="rule-state" :class="{ enabled: rule.enabled }"><i aria-hidden="true" />{{ rule.enabled ? '已启用' : '已停用' }}</span></span></span>
                   </button>
                   <div v-if="managementId === rule.id && rule.id!==newDraft?.id && layoutVariant !== 'dock'" class="rule-context" data-gp-modal="controller-action-management" data-gp-scope="controller-action-management" data-gp-spatial="nearest" role="group" :aria-label="`${outputLabel(rule)}的动作操作`" @keydown="managementKeydown" :class="{ 'rule-context-popover': layoutVariant === 'popover' }">
                     <span v-if="layoutVariant === 'popover'" class="rule-context-title">{{ actionById(rule.actionId)?.label || '动作操作' }}</span>
-                    <ControllerActionControls :name="actionById(rule.actionId)?.label || '当前动作'" :enabled="rule.enabled" :disabled="busy || recording || recordingBusy" @toggle="updateRule({ enabled: !rule.enabled })" @remove="removeRule" @cancel="closeActionManagement" />
+                    <ControllerActionControls :name="actionById(rule.actionId)?.label || '当前动作'" :enabled="rule.enabled" :disabled="triggerDisabled"
+                      :commit-toggle="(enabled, accepted) => commitRuleEnabled(rule.id, enabled, accepted)"
+                      @remove="removeRule(rule.id, $event)" @cancel="closeActionManagement(captureKeyFeedbackPopupActivation($event))" />
                   </div>
                 </div>
               </div>
@@ -1047,12 +1397,14 @@ onBeforeUnmount(() => {
                 <div v-if="layoutVariant === 'dock'" class="action-management-dock" :class="{ open: managementId && activeRule }" :data-gp-modal="managementId && activeRule ? 'controller-action-management' : undefined" :data-gp-scope="managementId && activeRule ? 'controller-action-management' : undefined" data-gp-spatial="nearest" @keydown="managementKeydown">
                   <template v-if="managementId && activeRule">
                     <span class="rule-context-title">{{ activeAction?.label || '当前动作' }}</span>
-                    <ControllerActionControls :name="activeAction?.label || '当前动作'" :enabled="activeRule.enabled" :disabled="busy || recording || recordingBusy" @toggle="updateRule({ enabled: !activeRule.enabled })" @remove="removeRule" @cancel="closeActionManagement" />
+                    <ControllerActionControls :key="activeRule.id" :name="activeAction?.label || '当前动作'" :enabled="activeRule.enabled" :disabled="triggerDisabled"
+                      :commit-toggle="(enabled, accepted) => commitRuleEnabled(activeRule.id, enabled, accepted)"
+                      @remove="removeRule(activeRule.id, $event)" @cancel="closeActionManagement(captureKeyFeedbackPopupActivation($event))" />
                   </template>
                   <span v-else class="action-management-hint">选择卡片管理动作</span>
                 </div>
-                <button class="new-action small-action" type="button" :disabled="busy || recording || recordingBusy || Boolean(newDraft)" @click="addRule">{{newDraft?'正在新建…':'+ 新建动作'}}</button>
-                <nav class="rule-pagination" aria-label="快捷规则分页"><button type="button" :disabled="safeRulePage === 0 || recording || recordingBusy || busy" @click="turnRulePage(-1)">上一页</button><span aria-live="polite">{{ safeRulePage + 1 }} / {{ rulePageCount }}</span><button type="button" :disabled="safeRulePage + 1 >= rulePageCount || recording || recordingBusy || busy" @click="turnRulePage(1)">下一页</button></nav>
+                <button class="new-action small-action" type="button" :disabled="busy || recording || recordingBusy || Boolean(newDraft)" data-key-feedback-own-cue @click="runDraftCommand($event, addRule)">{{newDraft?'正在新建…':'+ 新建动作'}}</button>
+                <nav class="rule-pagination" aria-label="快捷规则分页"><button type="button" :disabled="safeRulePage === 0 || recording || recordingBusy || busy" data-key-feedback-own-cue @click="turnRulePage(-1, $event)">上一页</button><span aria-live="polite">{{ safeRulePage + 1 }} / {{ rulePageCount }}</span><button type="button" :disabled="safeRulePage + 1 >= rulePageCount || recording || recordingBusy || busy" data-key-feedback-own-cue @click="turnRulePage(1, $event)">下一页</button></nav>
               </div>
             </section>
           </section>
@@ -1060,17 +1412,62 @@ onBeforeUnmount(() => {
           <section class="edit-column" data-gp-pane="shortcut-settings">
             <section v-if="activeRule" class="card rule-editor-card" :class="{'rule-editor-card--creating':creating}">
               <nav class="io-flow" aria-label="输入到输出的编辑流程"><template v-for="(step,index) in creationSteps.slice(0,3)" :key="step.id"><span v-if="index" class="flow-arrow" aria-hidden="true">→</span><span :class="{current:creating && newStep===step.id}">{{step.label}}</span></template></nav>
-              <div v-if="creating" class="creation-guide" aria-live="polite"><div class="creation-guide-row"><b>新建动作 · {{creationSteps.findIndex(step=>step.id===newStep)+1}} / 4</b><button v-if="newStep==='input' && inputMethod==='record'" class="creation-record-entry" type="button" :disabled="busy||recording||recordingBusy" @click="startRecording">开始录制</button></div><p>{{creationHelp}}</p></div>
+              <div v-if="creating" class="creation-guide" aria-live="polite"><div class="creation-guide-row"><b>新建动作 · {{creationSteps.findIndex(step=>step.id===newStep)+1}} / 4</b><button v-if="newStep==='input' && inputMethod==='record'" class="creation-record-entry" type="button" :disabled="busy||recording||recordingBusy" data-key-feedback-own-cue @click="startRecording">开始录制</button></div><p>{{creationHelp}}</p></div>
               <p v-if="inputIssue" class="input-issue" role="alert" data-input-issue><InlineIcon name="warning"/>{{inputIssue}}</p>
 
-              <div v-show="(!creating || newStep==='input') && (!outputPickerOpen || outputActionVariant === 'library')" class="editor-bubble recorder-bubble"><ControllerComboInput :method="inputMethod" :variant="inputFlowVariant" :mode="recordMode" :persona="diagramPersona" :inputs="activeRule.inputs" :captured="recordingInputs" :candidate="pendingCombination" :catalog="oemKeys" :recording="recording" :busy="busy" :recording-busy="recordingBusy" :status="recordingStatus" @mode="onRecordingMode" @method="changeInputMethod" @oem-key="bindOemKey" @confirm-oem="confirmOemCombination" @cancel-oem="pendingCombination=null" @record="startRecording" @cancel-recording="cancelRecording" @clear="clearCombination" @oem="bindOemKey" @toggle-button="toggleManualButton" @accept="acceptCombination" @discard-candidate="pendingCombination = null" /></div>
+              <div v-show="(!creating || newStep==='input') && (!outputPickerOpen || outputActionVariant === 'library')" class="editor-bubble recorder-bubble"><ControllerComboInput :method="inputMethod" :variant="inputFlowVariant" :mode="recordMode" :persona="diagramPersona" :inputs="activeRule.inputs" :captured="recordingInputs" :candidate="pendingCombination" :catalog="oemKeys" :recording="recording" :busy="busy" :recording-busy="recordingBusy" :status="recordingStatus" @mode="onRecordingMode" @method="changeInputMethod" @oem-key="bindOemKey" @confirm-oem="confirmOemCombination" @cancel-oem="cancelOemCombination" @record="startRecording" @cancel-recording="cancelRecordingFromClick" @clear="clearCombination" @toggle-button="toggleManualButton" @accept="acceptCombination" @discard-candidate="pendingCombination = null" /></div>
 
-              <div v-show="(!creating || newStep==='trigger') && (!outputPickerOpen || outputActionVariant === 'library')" class="editor-bubble action-trigger-bubble"><div class="action-trigger-grid"><div><span class="field-label">怎么触发</span><SegButton :model-value="activeRule.trigger" :options="oemTriggerOptions" full :disabled="busy || recording" @update:model-value="updateRule({ trigger: $event as ControllerShortcutRule['trigger'] })" /><p v-if="activeOemClickOnly" class="field-hint">当前专用键为一次性点击事件，仅支持按下/双击。</p><div class="timing-row"><label v-if="activeRule.trigger === 'hold' || activeRule.trigger === 'repeat'"><span>长按阈值</span><Dropdown :teleport-to="teleportTo" :model-value="activeRule.holdMs" :options="activeRule.trigger === 'repeat' ? repeatHoldTimeOptions : holdTimeOptions" color="accent" :disabled="busy || recording" @update:model-value="updateTiming('holdMs', $event)" /></label><label v-if="activeRule.trigger === 'double'"><span>双击窗口</span><Dropdown :teleport-to="teleportTo" :model-value="activeRule.doubleWindowMs" :options="doubleTimeOptions" color="accent" :disabled="busy || recording" @update:model-value="updateTiming('doubleWindowMs', $event)" /></label><label v-if="activeRule.trigger === 'repeat'"><span>连发间隔</span><Dropdown :teleport-to="teleportTo" :model-value="activeRule.intervalMs" :options="repeatIntervalOptions" color="accent" :disabled="busy || recording" @update:model-value="updateTiming('intervalMs', $event)" /></label></div></div></div></div>
-              <div v-show="!creating || newStep==='output' || newStep==='finish'" class="editor-bubble output-bubble"><ControllerOutputAction :summary-label="outputLabel(activeRule)" :variant="outputActionVariant" :unselected="creating && !newOutputChosen" :rule="activeRule" :disabled="busy || recording || recordingBusy" @action="chooseAction" @key="chooseOutputKey" @combo="chooseOutputCombo" @sequence="chooseKeyboardSequence" @open="outputPickerOpen = $event">
-              <div v-if="activeAction?.parameters?.some(p => p.presentation !== 'key-grid')" class="editor-bubble"><span class="field-label">动作参数</span><details v-if="activeAction.description" class="output-help"><summary>功能说明</summary><p class="field-hint">{{ activeAction.description }}</p></details><div class="parameter-grid" :class="{ 'keyboard-key-grid': keyGridParameter }" :style="keyGridParameter ? { '--key-grid-columns': keyGridParameter.gridColumns || 6 } : undefined"><template v-for="parameter in (activeAction?.parameters || []).filter(p => p.presentation !== 'key-grid')" :key="parameter.id"><template v-if="parameter.presentation === 'key-grid'"><button v-for="option in parameter.options || []" :key="option.value" class="keyboard-key-action" :class="{ active: String(activeRule.params[parameter.id] ?? parameter.default) === option.value }" type="button" :disabled="busy || recording" @click="updateParameter(parameter.id, option.value)">{{ option.label }}</button></template><label v-else-if="parameter.type !== 'boolean'"><span>{{ parameter.label }}</span><Dropdown :teleport-to="teleportTo" v-if="parameter.type === 'select'" :model-value="String(activeRule.params[parameter.id] ?? parameter.default)" :options="parameter.options || []" color="accent" :disabled="busy || recording" @update:model-value="updateParameter(parameter.id, $event)" /><input v-else type="number" :min="parameter.min" :max="parameter.max" :step="parameter.step || 1" :value="Number(activeRule.params[parameter.id] ?? parameter.default)" :disabled="busy || recording" @change="updateParameter(parameter.id, Number(($event.target as HTMLInputElement).value))"></label><label v-else class="parameter-toggle-field"><span>{{ parameter.label }}</span><button class="parameter-toggle-action" :class="{ active: Boolean(activeRule.params[parameter.id] ?? parameter.default) }" type="button" :disabled="busy || recording" @click="updateParameter(parameter.id, !Boolean(activeRule.params[parameter.id] ?? parameter.default))">{{ parameter.label }}{{ Boolean(activeRule.params[parameter.id] ?? parameter.default) ? '已开启' : '已关闭' }}</button></label></template></div></div>
+              <div v-show="showTriggerControls" class="editor-bubble action-trigger-bubble">
+                <div class="action-trigger-grid"><div>
+                  <span class="field-label">怎么触发</span>
+                  <SegButton :model-value="activeRule.trigger" :options="triggerOptions" full :disabled="triggerDisabled" :commit="chooseTrigger" />
+                  <p v-if="activeOemClickOnly" class="field-hint">当前专用键为一次性点击事件，仅支持按下/双击。</p>
+                  <div v-if="triggerHasTiming" :key="activeRule.id + ':' + activeRule.trigger" class="timing-row">
+                    <label v-if="activeRule.trigger === 'hold' || activeRule.trigger === 'repeat'">
+                      <span>长按阈值</span>
+                      <Dropdown :teleport-to="teleportTo" :model-value="activeRule.holdMs" :options="activeRule.trigger === 'repeat' ? repeatHoldTimeOptions : holdTimeOptions" color="accent" :disabled="triggerDisabled"
+                        :retry-current="activeRule.holdMs === 500 && isDefaultSummon(activeRule) && activeRule.params.explicitSummonHold !== true"
+                        :commit="(value, accepted) => updateTiming('holdMs', value, accepted)" />
+                    </label>
+                    <label v-if="activeRule.trigger === 'double'">
+                      <span>双击窗口</span>
+                      <Dropdown :teleport-to="teleportTo" :model-value="activeRule.doubleWindowMs" :options="doubleTimeOptions" color="accent" :disabled="triggerDisabled"
+                        :commit="(value, accepted) => updateTiming('doubleWindowMs', value, accepted)" />
+                    </label>
+                    <label v-if="activeRule.trigger === 'repeat'">
+                      <span>连发间隔</span>
+                      <Dropdown :teleport-to="teleportTo" :model-value="activeRule.intervalMs" :options="repeatIntervalOptions" color="accent" :disabled="triggerDisabled"
+                        :commit="(value, accepted) => updateTiming('intervalMs', value, accepted)" />
+                    </label>
+                  </div>
+                </div></div>
+              </div>
+              <div v-show="!creating || newStep==='output' || newStep==='finish'" class="editor-bubble output-bubble"><ControllerOutputAction :summary-label="outputLabel(activeRule)" :variant="outputActionVariant" :unselected="creating && !newOutputChosen" :rule="activeRule" :disabled="busy || recording || recordingBusy" @action="choosePickerAction" @keyboard="chooseKeyboardOutput" @sequence="chooseKeyboardSequence" @open="outputPickerOpen = $event">
+                <div v-if="actionParameters.length" :key="activeRule.id + ':' + activeRule.actionId" class="editor-bubble">
+                  <span class="field-label">动作参数</span>
+                  <details v-if="activeAction?.description" class="output-help"><summary data-key-feedback-own-cue @click="toggleActionHelp">功能说明</summary><p class="field-hint">{{ activeAction.description }}</p></details>
+                  <div class="parameter-grid">
+                    <label v-for="parameter in actionParameters" :key="parameter.id" :class="{ 'parameter-toggle-field': parameter.type === 'boolean' }">
+                      <span>{{ parameter.label }}</span>
+                      <Dropdown v-if="parameter.type === 'select'" :teleport-to="teleportTo" :model-value="String(activeRule.params[parameter.id] ?? parameter.default)"
+                        :options="parameter.options || []" color="accent" :disabled="triggerDisabled"
+                        :commit="(value, accepted) => chooseParameter(parameter.id, value, accepted)" />
+                      <input v-else-if="parameter.type === 'number'" type="number" :min="parameter.min" :max="parameter.max" :step="parameter.step || 1"
+                        :value="Number(activeRule.params[parameter.id] ?? parameter.default)" :disabled="triggerDisabled" @change="changeNumericParameter(parameter.id, $event)">
+                      <button v-else class="parameter-toggle-action" :class="{ active: Boolean(activeRule.params[parameter.id] ?? parameter.default) }"
+                        type="button" :disabled="triggerDisabled" role="switch" :aria-checked="Boolean(activeRule.params[parameter.id] ?? parameter.default)"
+                        data-key-feedback-own-cue @click="toggleParameter($event, parameter.id, parameter.default)">{{ parameter.label }}{{ Boolean(activeRule.params[parameter.id] ?? parameter.default) ? '已开启' : '已关闭' }}</button>
+                    </label>
+                  </div>
+                </div>
               </ControllerOutputAction></div>
 
-              <div v-if="creating && !recording" class="creation-controls"><button v-if="newStep!=='input'" type="button" class="creation-back" :disabled="busy" @click="returnToInputStep">重新录制输入</button><button v-if="newStep==='trigger'" class="creation-next" type="button" @click="continueToOutputStep">下一步：选择动作</button><button v-if="newStep==='finish'" class="creation-finish" type="button" @click="finishNewAction">完成新建</button><button type="button" class="creation-cancel" @click="cancelNewAction">取消新建</button></div>
+              <div v-if="creating && !recording" class="creation-controls">
+                <button v-if="newStep!=='input'" type="button" class="creation-back" :disabled="busy || recordingBusy" data-key-feedback-own-cue @click="runDraftCommand($event, returnToInputStep)">重新录制输入</button>
+                <button v-if="newStep==='trigger'" class="creation-next" type="button" :disabled="busy || recordingBusy" data-key-feedback-own-cue @click="runDraftCommand($event, continueToOutputStep)">下一步：选择动作</button>
+                <button v-if="newStep==='finish'" class="creation-finish" type="button" :disabled="busy || recordingBusy" data-key-feedback-own-cue @click="runDraftCommand($event, finishNewAction)">完成新建</button>
+                <button type="button" class="creation-cancel" :disabled="busy || recordingBusy" data-key-feedback-own-cue @click="runDraftCommand($event, cancelNewAction)">取消新建</button>
+              </div>
 
             </section>
             <section v-else class="card empty-editor"><InlineIcon name="keyboard" /><h3>选择一个动作</h3><p>从左侧选择或新建动作，在这里编辑组合输入与参数。</p></section>
@@ -1078,19 +1475,19 @@ onBeforeUnmount(() => {
           </section>
         </main>
         <footer v-if="globalActionsLayout !== 'top'" class="editor-global-footer" :class="{ 'editor-global-footer-split': globalActionsLayout === 'split' }">
-          <ControllerEditorGlobalActions :mode="globalActionsLayout === 'split' ? 'commit' : 'all'" :dirty="dirty" :pending="Boolean(pendingCombination || newDraft)" :busy="busy" :recording="recording || recordingBusy" @restore="restoreNativeDefaults" @discard="discardChanges" @apply="apply" @close="requestClose" />
+          <ControllerEditorGlobalActions :mode="globalActionsLayout === 'split' ? 'commit' : 'all'" :dirty="dirty" :pending="Boolean(pendingCombination || newDraft)" :busy="busy" :recording="recording || recordingBusy" @restore="restoreNativeDefaults" @discard="discardChanges" own-feedback @apply="applyFromClick" @close="closeFromControl" />
         </footer>
       </section>
       </div>
-      <div v-if="closeConfirm" class="editor-close-shade" @pointerdown.self="resumeEditing">
+      <div v-if="closeConfirm" class="editor-close-shade" @pointerdown.self="resumeEditing(captureKeyFeedbackPopupActivation($event))">
         <section ref="closeDialog" class="editor-close-dialog" :style="{ zoom: editorScale }" role="dialog" aria-modal="true" aria-label="退出前保存修改" data-gp-modal="controller-editor-unsaved" data-gp-scope="controller-editor-unsaved" data-gp-spatial="nearest" data-gp-page-lock @keydown="closeKeydown">
           <h2>有未保存的修改</h2>
           <p>{{ presetDraft ? '是否将修改保存到当前模式草稿后退出？模式仍需在外层保存。' : '是否保存这些修改后退出手柄编辑菜单？' }}</p>
           <p v-if="closeProblem" class="editor-close-error" role="alert">{{ closeProblem }}</p>
           <div class="editor-close-actions">
-            <button class="discard" type="button" data-close-choice="discard" :disabled="busy || closeSaving" @click="discardAndClose">放弃变动并退出</button>
-            <button class="save" type="button" data-close-choice="save" :disabled="busy || closeSaving" @click="saveAndClose">{{ closeSaving ? '保存中…' : '保存并退出' }}</button>
-            <button ref="closeCancel" type="button" data-close-choice="cancel" :disabled="busy || closeSaving" @click="resumeEditing"><span class="controller-key" data-controller-key="B">B</span> 取消</button>
+            <button class="discard" type="button" data-close-choice="discard" data-key-feedback-own-cue :disabled="busy || closeSaving || closing" @click="discardAndClose">放弃变动并退出</button>
+            <button class="save" type="button" data-close-choice="save" data-key-feedback-own-cue :disabled="busy || closeSaving || closing" @click="saveAndClose">{{ closeSaving ? '保存中…' : '保存并退出' }}</button>
+            <button ref="closeCancel" type="button" data-close-choice="cancel" data-key-feedback-own-cue :disabled="busy || closeSaving || closing" @click="canUseEditorControl($event) && resumeEditing(captureKeyFeedbackPopupActivation($event))"><span class="controller-key" data-controller-key="B">B</span> 取消</button>
           </div>
         </section>
       </div>

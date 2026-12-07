@@ -117,11 +117,11 @@ export function observeTdpCapability(value: unknown): void {
   if (catalog.modelRegistered === true && v.ready === false) captureBug('capability.tdp-adapter-unavailable', { model: catalog.modelId });
 }
 
-export async function setBugReportPreference(patch: { enabled?: boolean; hours?: number }): Promise<void> {
-  if (!available.value || !preferenceReady.value || preferenceSaving.value) return;
+export async function setBugReportPreference(patch: { enabled?: boolean; hours?: number }): Promise<boolean> {
+  if (!available.value || !preferenceReady.value || preferenceSaving.value) return false;
   const data = sync();
   const next = { enabled: patch.enabled ?? data.enabled, hours: HOURS.includes(patch.hours as never) ? patch.hours! : data.hours };
-  if (next.enabled === data.enabled && next.hours === data.hours) return;
+  if (next.enabled === data.enabled && next.hours === data.hours) return false;
   preferenceSaving.value = true;
   if (!next.enabled) {
     inFlight?.abort();
@@ -136,10 +136,12 @@ export async function setBugReportPreference(patch: { enabled?: boolean; hours?:
     Object.assign(latest, next);
     if (!save(latest)) throw new Error('bug-report-profile-write-failed');
     info.value = '';
+    return true;
   } catch {
     // Never keep sending after an opt-out that could not be saved.
     if (!next.enabled) { const latest = sync(); latest.enabled = false; save(latest); }
     info.value = '无法保存上传设置';
+    return false;
   } finally {
     preferenceSaving.value = false;
     schedule();

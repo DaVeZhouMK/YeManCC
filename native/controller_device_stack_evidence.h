@@ -202,6 +202,22 @@ inline Json nodeIdentity(DEVINST node, const std::wstring& expected) {
     if (!result["exactMatch"].get<bool>()) result["error"] = "device-id-mismatch";
     return result;
 }
+enum class HidHidePresence {Unknown, NotListed, Listed};
+inline HidHidePresence readHidHidePresence(const std::string& instance,RawBudget& budget) noexcept {
+    try {
+        std::wstring id;
+        if(exactId(instance,id))return HidHidePresence::Unknown;
+        DEVINST node=0;
+        if(CM_Locate_DevNodeW(&node,id.data(),CM_LOCATE_DEVNODE_NORMAL)!=CR_SUCCESS ||
+            !nodeIdentity(node,id).value("exactMatch",false))return HidHidePresence::Unknown;
+        const auto stack=readProperty(node,stackKey,DEVPROP_TYPE_STRING_LIST,"reported-device-stack",budget);
+        if(!stack["decode"].is_object() || !nodeIdentity(node,id).value("exactMatch",false))return HidHidePresence::Unknown;
+        const auto result=hidHideListed(stack["decode"],true);
+        if(result=="listed")return HidHidePresence::Listed;
+        if(result=="not-listed")return HidHidePresence::NotListed;
+    } catch (...) {}
+    return HidHidePresence::Unknown;
+}
 inline Json capture(const std::vector<std::string>& exactInstances) noexcept {
     Json result;
     try {

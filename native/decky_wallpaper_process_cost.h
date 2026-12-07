@@ -11,6 +11,17 @@
 #include "input_idle_scope.h"
 namespace ymcc::deckycost {
 using Json=nlohmann::json;
+class SampleCadence {
+    bool sampled_=false;
+    ULONGLONG tick_=0,generation_=0;
+public:
+    static constexpr ULONGLONG intervalMs=1000;
+    void reset() noexcept {sampled_=false;}
+    bool claim(ULONGLONG now,ULONGLONG generation) noexcept {
+        if(sampled_&&generation_==generation&&now>=tick_&&now-tick_<intervalMs)return false;
+        sampled_=true;tick_=now;generation_=generation;return true;
+    }
+};
 struct Target {
     DWORD pid=0; ULONGLONG birth=0;
     std::wstring expectedImage;
@@ -142,7 +153,7 @@ public:
             append(true);
         }
         for(auto& s:slots_)if(!s.used)close(s);
-        Json result={{"schemaVersion",1},{"sampleTick",now},{"powerGeneration",generation},{"intervalPolicyMs",1000},{"logicalProcessors",logicalProcessors},
+        Json result={{"schemaVersion",1},{"sampleTick",now},{"powerGeneration",generation},{"intervalPolicyMs",SampleCadence::intervalMs},{"logicalProcessors",logicalProcessors},
             {"processes",std::move(rows)}};
         if(includeScope)result["cpuScope"]=ymcc::idle::SteamDeckyCpuScope;
         if(compactAttribution)result[idle::DeckyRoleAttributionSchemaField]=idle::DeckyRoleAttributionSchema;

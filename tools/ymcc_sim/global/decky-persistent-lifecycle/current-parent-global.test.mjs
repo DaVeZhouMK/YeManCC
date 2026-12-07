@@ -8,6 +8,88 @@ import vm from 'node:vm';
 import {OBSERVER_PUBLICATION_GENERATOR} from '../../../fixtures/steam_session_observer_publication.mjs';
 import {OWNED_SOURCES} from './owned-adapter.mjs';
 import {validateCurrentEnvelope,validateBaselineReceipt,aggregateSeven,coverageMap,allocateBudget,sourceMap,naturalExit,verifyCurrentDisk,parentDeclaration,legacyMigration,EXACT_25,REQUIREMENTS,JS_REGRESSIONS,NATIVE_REGRESSIONS,BUDGETS,currentChildToolPins} from './current-parent-global.mjs';
+import {deckyParentDeadline,dispatchDeckyStage,runParent} from './current-parent-global.mjs';
+import {requireSerialBaselineBudget,verifyCompoundRecovery} from './current-parent-global.mjs';
+
+test('both Decky baseline routes distinguish timeout from a missing result',async()=>{
+ const source=fs.readFileSync(new URL('./current-parent-global.mjs',import.meta.url),'utf8');
+ const start=source.indexOf('else if(initialBaseline){process=persistRaw');
+ const end=source.indexOf('report.rawEvidence.push(pin(rawPath));validateBaselineReceipt',start);
+ assert(start>=0&&end>start,'BASELINE_ROUTE_TEST_ANCHORS');
+ const branches=source.slice(start,end);
+ for(const initial of [false,true])for(const timedOut of [false,true]){
+  let persisted=0;
+  const proof={id:'original.plugins.decky-update-recovery',timedOut};
+  const context={assert,path,initialBaseline:initial?{wait:async()=>proof}:null,initialBaselineOut:'inert/initial',core:'inert',out:'inert',
+   fs:{existsSync:()=>false,mkdirSync(){},realpathSync:p=>p},key:p=>p,crypto:{randomUUID:()=> '0123456789'},
+   persistRaw:p=>{persisted++;return p;},exec:()=>{persisted++;return proof;},repo:'inert',processExec:'inert',report:{sourceInputs:[]}};
+  const run=vm.runInNewContext(`(async()=>{let process,rawPath,value;if(false){} ${branches}})`,context);
+  await assert.rejects(run(),timedOut?/BASELINE_PROCESS_TIMEOUT/:/BASELINE_RESULT_MISSING/);
+  assert.equal(persisted,1);
+ }
+});
+
+test('Decky compound recovery rejects stale generations and exit resource debt',()=>{
+ const sample={expectedGeneration:14,observedGeneration:14,initialNativeCommittedGeneration:2,
+  automaticSnapshots:1,explicitReadRequestsAfterReady:0,writesWhileSleeping:0,
+  runId:'fixture-run',ownerDenial:{type:'reply',id:'held:1',runId:'fixture-run',ok:false},
+  compoundRecovery:Array.from({length:12},(_,i)=>({generation:i+3,healthy:true,automaticReadySnapshots:1,writes:0})),
+  exitAfterRecovery:{lastHealthyGeneration:14,retiredReadyGeneration:15,lateRetryCallbacksDelivered:1,lateCommittedReadyDelivered:1,
+   terminalConnected:false,reopenedSockets:0,newDeliveries:0,newReplies:0,newRequests:0,writes:0,
+   remainingAfterExit:{timers:0,subscriptions:0},remainingAfterLate:{timers:0,subscriptions:0}}};
+ verifyCompoundRecovery(sample,{required:true});
+ verifyCompoundRecovery({}); // Historical receipt without compound coverage.
+ assert.throws(()=>verifyCompoundRecovery({},{required:true}),/COMPOUND_RECOVERY_REQUIRED/);
+ for(const [mutate,reason] of [
+  [s=>s.explicitReadRequestsAfterReady=1,/AUTOMATIC_READY_EVIDENCE/],
+  [s=>s.writesWhileSleeping=1,/AUTOMATIC_READY_EVIDENCE/],
+  [s=>s.ownerDenial.runId='retired-run',/SLEEP_WRITE_DENIAL_EVIDENCE/],
+  [s=>s.ownerDenial.id='other-request',/SLEEP_WRITE_DENIAL_EVIDENCE/],
+  [s=>s.compoundRecovery[1].generation=3,/COMPOUND_WAKE_EVIDENCE/],
+  [s=>s.exitAfterRecovery.reopenedSockets=1,/COMPOUND_EXIT_EVIDENCE/],
+  [s=>s.exitAfterRecovery.remainingAfterLate.timers=1,/COMPOUND_EXIT_RESOURCES/],
+  [s=>delete s.exitAfterRecovery,/COMPOUND_EXIT_EVIDENCE/],
+ ]){
+  const changed=structuredClone(sample);
+  mutate(changed);
+  assert.throws(()=>verifyCompoundRecovery(changed),reason);
+ }
+});
+
+test('Decky stage charges input observation against the launch budget',()=>{
+ const stage={startedAt:1000,deadline:2500,budget:2000};
+ let now=2000;
+ const result=dispatchDeckyStage(stage,()=>{now=2400;return 'observed';},(timeout,begin)=>({timeout,begin,childDeadline:begin+timeout}),()=>now);
+ assert.deepEqual(result.child,{timeout:100,begin:2400,childDeadline:2500});
+ assert.equal(result.observed,'observed');
+ const shorter=dispatchDeckyStage({...stage,budget:50},()=>null,(timeout,begin)=>begin+timeout,()=>now);
+ assert.equal(shorter.child,2450);
+ now=2000;
+ assert.throws(()=>dispatchDeckyStage(stage,()=>{now=2500;},()=>assert.fail('unexpected launch'),()=>now),/PARENT_DEADLINE_EXHAUSTED/);
+ assert.throws(()=>dispatchDeckyStage(stage,()=>assert.fail('unexpected observation'),()=>assert.fail('unexpected launch'),()=>now),/PARENT_DEADLINE_EXHAUSTED/);
+});
+
+test('serial Decky baseline requires its original window inside the case deadline',async t=>{
+ assert.equal(deckyParentDeadline(1000,'2500'),2500);
+ assert.equal(deckyParentDeadline(1000,'999999'),1000+BUDGETS.parent);
+ assert.throws(()=>deckyParentDeadline(1000,'2e5'),/DECKY_INVALID_INHERITED_DEADLINE/);
+ assert.deepEqual(allocateBudget(1000,2000,5000,2500),{originalMs:5000,timeoutMs:500,parentRemainingMs:500,clipped:true});
+ assert.throws(()=>allocateBudget(1000,2500,5000,2500),/PARENT_DEADLINE_EXHAUSTED/);
+ const now=1000000;
+ requireSerialBaselineBudget(now,String(now+BUDGETS.baseline+1));
+ for(const remaining of [113000,BUDGETS.baseline,0,-1])
+  assert.throws(()=>requireSerialBaselineBudget(now,String(now+remaining)),/DECKY_SERIAL_BASELINE_BUDGET_REQUIRED/);
+ assert.throws(()=>requireSerialBaselineBudget(now,'bad'),/DECKY_INVALID_INHERITED_DEADLINE/);
+ assert.throws(()=>requireSerialBaselineBudget(now,String(now+BUDGETS.baseline+1000),now+BUDGETS.baseline),/DECKY_SERIAL_BASELINE_BUDGET_REQUIRED/);
+ requireSerialBaselineBudget(now,String(now+BUDGETS.baseline+1000),now+BUDGETS.baseline+1);
+ const key='YMCC_SIM_CASE_DEADLINE_EPOCH_MS',prior=process.env[key];
+ const resolve=t.mock.method(fs,'realpathSync',()=>assert.fail('expired parent must not resolve input paths'));
+ try{
+  process.env[key]='1';
+  await assert.rejects(runParent({repoRoot:'unused'}),/PARENT_DEADLINE_EXHAUSTED/);
+  assert.equal(resolve.mock.callCount(),0);
+ }finally{if(prior===undefined)delete process.env[key];else process.env[key]=prior;}
+});
 import {typedIds,verifyDeferredResourceRevalidation,verifyDeferredResourceExecution,verifyDeferredResourceProof} from './typed-binding-gate.mjs';
 import {validateOriginalResult as validateCurrentOriginal,ORIGINAL_CASES as originalCoreCases} from './owned-run.mjs';
 import {createRequiredStageGuard,raceInitialProducerFailure,initialResourceRelease,waitForInitialPackageWindow,collectInitialProducersAfterFailure,originalJsRegressionArgs,parseOriginalHostProof} from './current-parent-global.mjs';
@@ -59,6 +141,7 @@ if(requiredStageFilterText!==undefined){
   const requestPin=pin(write('request.json',request)),logs=Object.fromEntries(['stdout','stderr'].map(name=>[name,pin(write(name+'.raw','SYNTHETIC metadata-only log'))]));
   const declared=[...request.sources.map(row=>({role:'sources',...row})),...request.tools.map(row=>({role:'tools',...row}))];
   const terminal={schemaVersion:1,kind:'ymcc-raw-program-terminal-v1',reason:'NATURAL',collectionComplete:true,cancelled:false,ownerLost:false,residualDescendants:false,timedOut:false,outputLimitExceeded:false,logsClosedAndFlushed:true,declaredPinsUnchanged:true,
+   maxOutputBytes:16*1024*1024,stdoutBytes:logs.stdout.bytes,stderrBytes:logs.stderr.bytes,
    request:{...requestPin,bytes:fs.statSync(requestPin.path).size},argumentsPin,launcher:{pid:222,program:launcher,helper},owner:{pid:111,expectedStartTicks:'638355968000000000',handleBound:true},
    business:{pid:333,program,arguments:args,cwd:directory,atomicJobAdmission:true,originalDeadlineEpochMs:deadlineEpochMs,runCutoffEpochMs:deadlineEpochMs-5000,cleanupReserveMs:5000},businessExitCode:0,
    job:{activeProcessesFinal:0,zeroObservedBeforeDispose:true,disposed:true,terminateRequested:false,cleanupError:null},logs,declaredInputsBefore:declared,declaredInputsAfter:declared.map(({path,bytes,sha256})=>({path,bytes,sha256})),startedEpochMs:launchRequestedEpochMs+1,finishedEpochMs:launchRequestedEpochMs+123,deadlineEpochMs,runCutoffEpochMs:deadlineEpochMs-5000,cleanupReserveMs:5000,helperExitCode:0};editTerminal(terminal);
@@ -242,6 +325,8 @@ if(requiredStageFilterText!==undefined){
   }],
   ['raw baseline admits exact allocation with six milliseconds of request setup',()=>{const c=budgetControl();assert.equal(c.process.timeoutMs,239994);assert.equal(c.process.rawExecution.budget.allocatedBudgetMs,240000);assert.equal(c.process.budgetClipped,false);assert.strictEqual(admitBudget(c),c.result);} ],
   ['raw closing pins accept the actual roleless helper schema',()=>{const c=budgetControl();assert.strictEqual(admitBudget(c),c.result);} ],
+  ['raw baseline rejects a counter smaller than the pinned output',()=>{const c=budgetControl({editTerminal:t=>t.stdoutBytes--});assert.throws(()=>admitBudget(c),/RAW_OUTPUT_LOG_SIZE_MISMATCH:stdout/);} ],
+  ['raw baseline accepts an omitted output limit only with the guard default',()=>{const editRequest=q=>delete q.maxOutputBytes;const c=budgetControl({editRequest});assert.strictEqual(admitBudget(c),c.result);const wrong=budgetControl({editRequest,editTerminal:t=>t.maxOutputBytes=8*1024*1024});assert.throws(()=>admitBudget(wrong),/RAW_OUTPUT_LIMIT_MISMATCH/);} ],
   ['raw closing pins reject missing input',()=>{const c=budgetControl({editTerminal:t=>t.declaredInputsAfter.pop()});assert.throws(()=>admitBudget(c),/RAW_BUDGET_DECLARED_AFTER_COUNT/);} ],
   ['raw closing pins reject equal-count duplicated input',()=>{const c=budgetControl({editTerminal:t=>t.declaredInputsAfter[1]={...t.declaredInputsAfter[0]}});assert.throws(()=>admitBudget(c),/RAW_BUDGET_DECLARED_AFTER:/);} ],
   ['raw closing pins reject changed hash',()=>{const c=budgetControl({editTerminal:t=>t.declaredInputsAfter[0].sha256='f'.repeat(64)});assert.throws(()=>admitBudget(c),/RAW_BUDGET_DECLARED_AFTER:/);} ],
@@ -373,6 +458,8 @@ const original=read(seal.actualEvidence.run.path),clone=()=>structuredClone(orig
 const processReceipt=()=>({exitCode:2,elapsedMs:40000,timeoutMs:285000,error:null,signal:null,timedOut:false,outputTruncated:false});
 const controls=[];
 function check(name,fn){test(name,()=>{fn();controls.push({name,passed:true});});}
+let sharedDeclaration;
+const declareParent=()=>sharedDeclaration??=parentDeclaration(repo);
 check('original immutable r5 25/7 INCOMPLETE envelope is accepted only as selected child',()=>{
  assert.equal(validateCurrentEnvelope(original,processReceipt()),original);assert.equal(original.passed,false);assert.equal(original.status,'INCOMPLETE');assert.equal(EXACT_25.length,25);
 });
@@ -412,6 +499,23 @@ for(const [name,id,edit]of [
  ['late process can never become zero restarts','native.late-actual-recovery-callback-after-exit',m=>m.additionalStarts=1],
  ['connected-only cannot replace current health','consumer.sleep-rejects-write-and-automatically-publishes-current-ready',m=>m.healthObserved=false]
 ])check(name,()=>{const value=clone();edit(value.cases.find(r=>r.id===id).measurements);assert.throws(()=>aggregateSeven(value));});
+check('shared user OFF must name the same measured exit and raw evidence',()=>{
+ const value=clone();
+ const exit=value.cases.find(row=>row.id==='native.exit-clears-owned-process-job-worker-event');
+ const off=value.cases.find(row=>row.id==='native.explicit-off-and-fatal-off-veto-late-wakes');
+ off.measurements.userOff=structuredClone(exit.measurements);
+ off.measurements.userOffSameRunCase=exit.id;
+ off.evidence=structuredClone(exit.evidence);
+ assert.equal(aggregateSeven(value).cases.length,7);
+ off.measurements.userOff.lateCallbacksDelivered++;
+ assert.throws(()=>aggregateSeven(value),/USER_OFF_SHARED_MEASUREMENTS_MISMATCH/);
+ off.measurements.userOff=structuredClone(exit.measurements);
+ off.evidence={...exit.evidence,sha256:'0'.repeat(64)};
+ assert.throws(()=>aggregateSeven(value),/USER_OFF_SHARED_EVIDENCE_MISMATCH/);
+ off.evidence=structuredClone(exit.evidence);
+ off.measurements.userOffSameRunCase=off.id;
+ assert.throws(()=>aggregateSeven(value),/USER_OFF_SHARED_CASE_MISMATCH/);
+});
 check('historical frozen raw retains its verdict but cannot authorize the current expanded producer',()=>{
  const toolMap=new Map(original.toolArtifacts.map(r=>[path.resolve(r.path).toLowerCase(),r]));const sources=sourceMap(original.sourceInputs);
  const root=path.dirname(seal.actualEvidence.run.path),work=path.dirname(path.dirname(original.currentProducer.raw.path));
@@ -453,9 +557,13 @@ check('all old47 rows mapped while old three failures stay immutable',()=>{
  assert.equal(mapping[0].currentCases[0].status,'NOT_RUN');const invalid=structuredClone(old);invalid.cases[24].passed=true;assert.throws(()=>coverageMap(invalid,[]));
 });
 check('candidate declaration binds vendor lock, exact regressions/tools and unchanged adapter budget',()=>{
- const plan=parentDeclaration(repo);assert(plan.evidenceInputs.includes('decky-plugin/vendor/decky-loader.lock.json'));for(const source of ["tools/decky_update_release_gate.ps1", "tools/decky-loader-upgrade.ps1", "decky-plugin/plugin.json", "decky-plugin/vendor/DECKY-API-LOCK.json", "decky-plugin/vendor/decky-api-1.1.3/dist/index.js", "decky-plugin/vendor/decky-api-1.1.3/dist/types.js", "decky-plugin/vendor/decky-api-1.1.3/LICENSE", "decky-plugin/vendor/decky-api-1.1.3/package.json"])assert(plan.evidenceInputs.includes(source),'metadata and complete official SDK closure must be prebound: '+source);assert(plan.evidenceInputs.includes('tools/ymcc_sim/global/capability-lifecycle/index.mjs'));
+ const plan=declareParent();assert(plan.evidenceInputs.includes('decky-plugin/vendor/decky-loader.lock.json'));for(const source of ["tools/decky_update_release_gate.ps1", "tools/decky-loader-upgrade.ps1", "decky-plugin/plugin.json", "decky-plugin/vendor/DECKY-API-LOCK.json", "decky-plugin/vendor/decky-api-1.1.3/dist/index.js", "decky-plugin/vendor/decky-api-1.1.3/dist/types.js", "decky-plugin/vendor/decky-api-1.1.3/LICENSE", "decky-plugin/vendor/decky-api-1.1.3/package.json"])assert(plan.evidenceInputs.includes(source),'metadata and complete official SDK closure must be prebound: '+source);assert(plan.evidenceInputs.includes('tools/ymcc_sim/global/capability-lifecycle/index.mjs'));
  const workflows=fs.readdirSync(path.join(repo,'.github/workflows')).filter(name=>/\.ya?ml$/.test(name));assert(workflows.includes('release.yml'));for(const name of workflows)assert(plan.evidenceInputs.includes('.github/workflows/'+name),'actual publication workflow source must be prebound: '+name);
  assert.equal(plan.timeoutMs,480000);assert(plan.artifactInputs.length<=3072);assert.equal(JS_REGRESSIONS.length,6);assert.equal(NATIVE_REGRESSIONS.length,6);
+ for(const source of ['src/bridge/deckySidebar.ts','src/bridge/api.ts','src/bridge/steamInstallationFacts.ts','src/bridge/sleepRecovery.ts',
+  'src/bridge/bootModeGlobalPreferences.ts','src/bridge/inputConfigHash.ts','src/bridge/settingsBaseline.ts','PowerControl/settings-baseline.json']){
+  assert(plan.evidenceInputs.includes(source),'Decky safety regression input must be prebound: '+source);
+ }
  assert.equal(BUDGETS.baseline,240000);assert.equal(plan.requiredComponentsAreNotMutated,true);assert(plan.resultFiles.includes('decky-persistent-lifecycle/result.json'));
  const gaps=legacyMigration(repo);assert(gaps.length>0&&gaps.every(g=>g.promotionAllowed===false&&g.originalCompileOrExecutionFailureNeverMasked));
 });
@@ -474,7 +582,7 @@ check('current tool scope cannot admit unknown paths, duplicates or fall back to
  assert.throws(()=>currentChildToolPins({},map));
 });
 check('real parent pins the package compiler while native child keeps its original explicit scope',()=>{
- const d=parentDeclaration(repo),compiler='c:/windows/microsoft.net/framework64/v4.0.30319/csc.exe';
+ const d=declareParent(),compiler='c:/windows/microsoft.net/framework64/v4.0.30319/csc.exe';
  assert(d.artifactInputs.some(p=>path.resolve(p).replaceAll('\\','/').toLowerCase()===compiler));
  assert(!d.currentChildArtifactInputs.some(p=>path.resolve(p).replaceAll('\\','/').toLowerCase()===compiler));
  assert(d.currentChildArtifactInputs.length>0&&d.artifactInputs.length<=3072);

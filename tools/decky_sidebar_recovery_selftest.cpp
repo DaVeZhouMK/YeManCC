@@ -517,7 +517,58 @@ static void pageAttemptCooldownCase(){
  std::cout<<"PAGE_ATTEMPT_COOLDOWN_CONTROLS 9 PASS\n";
 }
 static void bigPictureRecoveryCases();
+static int retainedLoaderHandoffCases(){
+    using namespace ymcc::deckysidebar;
+    using Action=ConnectionRecoveryWindow::Action;
+    const auto expect=[](bool ok,const char* why){if(!ok)throw std::runtime_error(why);};
+    const ConnectionHealth missing{true,false,"authenticated-peer-missing",false,"win5-same-session-and-power"};
+    const auto returned=[&]{auto health=missing;health.connected=true;health.transportConnected=true;return health;}();
+    for(const std::string_view scenario:{"healthy","timeout","watch-lost","off","identity-change","no-binding","official-only"}){
+        ConnectionRecoveryWindow window;
+        unsigned pageReservations=0;
+        const auto reserve=[&](Action){++pageReservations;return true;};
+        const auto certified=[&](ULONGLONG now,const ConnectionHealth& health){return window.observe(now,health,reserve);};
+        auto health=missing;
+        if(scenario=="official-only")health.transportConnected=true;
+        const auto first=certified(1000,health);
+        if(scenario=="official-only")expect(first==Action::recycle,"official-only starts at recycle");
+        else{
+            expect(first==Action::reconnect,"lost mirror starts at reconnect");
+            window.failed(Action::reconnect,1124);
+            expect(certified(1125,health)==Action::recycle,"old Loader exit reaches recycle");
+        }
+        window.noOwnedLoader(1125,!health.transportConnected);
+        window.retainedOnlyAdmission(1125);
+        if(scenario!="no-binding")window.retainedBindingReady(1126);
+        if(scenario=="no-binding"||scenario=="official-only"){
+            expect(certified(1127,health)==Action::rebuild&&pageReservations==1,"no replacement transport must not delay page recovery");
+            continue;
+        }
+        window.retainedOnlyAdmission(1127);
+        expect(certified(1127,health)==Action::none&&pageReservations==0,"fresh retained transport must not rebuild before handshake deadline");
+        expect(window.stageBudget()==7000&&window.remaining(1127)==6999,"reuse original transport deadline");
+        window.retainedBindingReady(2000);
+        expect(window.remaining(2000)==6126,"duplicate binding does not refill time");
+        if(scenario=="healthy")expect(certified(2200,returned)==Action::recovered&&pageReservations==0,"verified handshake wins without a page action");
+        if(scenario=="off")expect(certified(2200,ConnectionHealth{})==Action::stopped&&pageReservations==0,"OFF ends the episode");
+        if(scenario=="identity-change"){
+            health.identity="different-session-or-power";
+            expect(certified(2200,health)==Action::reconnect&&window.episode()==2&&pageReservations==0,"new identity cannot inherit the grace");
+        }
+        if(scenario=="watch-lost"){
+            window.failed(Action::recycle,2200);
+            window.retainedBindingReady(2201);
+            expect(certified(2201,health)==Action::rebuild&&pageReservations==1,"a real watch failure still ends the grace");
+        }
+        if(scenario=="timeout"){
+            expect(certified(8125,health)==Action::none&&pageReservations==0,"no early page reservation");
+            expect(certified(8126,health)==Action::rebuild&&pageReservations==1,"one page step at original deadline");
+        }
+    }
+    std::cout<<"RETAINED_LOADER_HANDOFF 7 PASS\n";return 0;
+}
 int main(int argc,char** argv){
+if(argc==2&&std::string_view(argv[1])=="--retained-loader-handoff"){try{return retainedLoaderHandoffCases();}catch(const std::exception& e){std::cerr<<e.what()<<'\n';return 1;}}
 if(argc==2&&std::string_view(argv[1])=="--bigpicture-recovery"){bigPictureRecoveryCases();return 0;}
 if(argc==3&&std::string_view(argv[1])=="--health-observation-timer"&&std::string_view(argv[2])=="--control-extra-startup-read"){
  try{return healthObservationTimerCase(2);}catch(const std::exception& error){std::cerr<<error.what()<<'\n';return 1;}

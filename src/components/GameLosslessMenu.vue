@@ -4,12 +4,15 @@ import AppIcon from '@/components/AppIcon.vue';
 import losslessAppIcon from '@/assets/apps/lossless-scaling.png';
 import OverflowGameName from '@/components/OverflowGameName.vue';
 import { focusGamepadElement, getGamepadPopupPlacement, getGamepadViewportSafeArea } from '@/gamepad/focus';
+import { topGamepadModal } from '@/gamepad/controlScope';
+import { captureKeyFeedbackActivationPower, captureKeyFeedbackGamepadPower, captureKeyFeedbackPopupActivation, createPopupKeyFeedback, type KeyFeedbackScope } from '@/bridge/keyFeedback';
 
-const props = defineProps<{ gameName: string; removable: boolean; disabled: boolean }>();
+const props = defineProps<{ gameName: string; removable: boolean; disabled: boolean; origin: KeyFeedbackScope | null }>();
 const emit = defineEmits<{
   (e: 'close'): void;
-  (e: 'action', action: 'off' | 'remove'): void;
+  (e: 'action', action: 'off' | 'remove', origin: KeyFeedbackScope | null): void;
 }>();
+const feedback = createPopupKeyFeedback();
 const panel = ref<HTMLElement | null>(null);
 const style = ref<Record<string, string>>({ position: 'fixed' });
 let anchor: HTMLElement | null = null;
@@ -37,28 +40,51 @@ function position(): void {
 function anchorScrolled(event: Event): void {
   if (anchor && (event.target === document || event.target instanceof Element && event.target.contains(anchor))) position();
 }
-function close(): void {
-  if (closed) return;
-  closed = true;
-  emit('close');
-  void nextTick(() => { if (anchor?.isConnected) focusGamepadElement(anchor); });
+function ownsPanel(): boolean {
+  return !closed && !!panel.value && topGamepadModal(document) === panel.value;
 }
-function action(value: 'off' | 'remove'): void {
-  if (closed || props.disabled || value === 'remove' && !props.removable) return;
+function close(origin: KeyFeedbackScope | null): void {
+  const active = document.activeElement;
+  const restoreFocus = active === document.body || panel.value?.contains(active);
   closed = true;
-  emit('action', value);
+  feedback.close(true, origin);
+  emit('close');
+  void nextTick(() => {
+    if (!restoreFocus || !anchor?.isConnected || (document.activeElement !== document.body && document.activeElement !== active)) return;
+    const modal = topGamepadModal(document);
+    if (!modal || modal.contains(anchor)) focusGamepadElement(anchor);
+  });
+}
+function dismiss(event: MouseEvent): void {
+  if (ownsPanel()) close(captureKeyFeedbackPopupActivation(event));
+}
+function action(event: MouseEvent, value: 'off' | 'remove'): void {
+  if (!ownsPanel() || props.disabled || value === 'remove' && !props.removable) return;
+  closed = true;
+  feedback.close(false);
+  emit('action', value, captureKeyFeedbackPopupActivation(event));
 }
 function back(event: Event): void {
-  if (closed) return;
+  if (event.defaultPrevented || !ownsPanel()) return;
   event.preventDefault();
   event.stopImmediatePropagation();
-  close();
+  close(event instanceof KeyboardEvent ? captureKeyFeedbackActivationPower(event) : captureKeyFeedbackGamepadPower());
+}
+function pageCommand(event: Event): void {
+  if ((event as CustomEvent<{ action?: string }>).detail?.action === 'back') back(event);
 }
 function keydown(event: KeyboardEvent): void { if (event.key === 'Escape') back(event); }
 onMounted(() => {
   anchor = document.querySelector<HTMLElement>('[data-gp-game-control="lossless-scaling"]');
   position();
-  void nextTick(() => { position(); focusGamepadElement(panel.value?.querySelector<HTMLElement>('button:not(:disabled)') || null); });
+  void nextTick(() => {
+    if (!ownsPanel()) return;
+    position();
+    focusGamepadElement(panel.value?.querySelector<HTMLElement>('button:not(:disabled)') ?? null);
+    feedback.show(panel.value, props.origin);
+  });
+  // Claim B before the enclosing game menu reserves the legacy back event.
+  window.addEventListener('gp:page-command', pageCommand);
   window.addEventListener('ipc:gamepad-back', back, true);
   window.addEventListener('keydown', keydown, true);
   window.addEventListener('resize', position);
@@ -67,6 +93,9 @@ onMounted(() => {
   if (panel.value) resize.observe(panel.value);
 });
 onBeforeUnmount(() => {
+  closed = true;
+  feedback.close(false);
+  window.removeEventListener('gp:page-command', pageCommand);
   window.removeEventListener('ipc:gamepad-back', back, true);
   window.removeEventListener('keydown', keydown, true);
   window.removeEventListener('resize', position);
@@ -77,13 +106,13 @@ onBeforeUnmount(() => {
 
 <template>
   <Teleport to="body">
-    <div class="lossless-menu-shade" @click.self="close">
+    <div class="lossless-menu-shade" @click.self="dismiss">
       <section ref="panel" class="lossless-menu" :style="style" data-gp-modal data-gp-scope="lossless-menu" data-gp-game-quick-dialog data-lossless-menu role="dialog" aria-modal="true" aria-label="小黄鸭操作">
         <div class="lossless-menu-heading"><img class="lossless-app-icon" :src="losslessAppIcon" alt="" aria-hidden="true" /><strong>一键插帧-小黄鸭</strong></div>
         <div class="lossless-menu-game"><OverflowGameName :name="gameName" /></div>
-        <button type="button" class="lossless-menu-action" data-gp-row="0" data-gp-col="0" data-lossless-off :disabled="disabled" @click="action('off')"><span>关闭小黄鸭</span></button>
-        <button type="button" class="lossless-menu-action danger" data-gp-row="1" data-gp-col="0" data-gp-game-control="lossless-remove" :disabled="disabled || !removable" @click="action('remove')"><AppIcon name="trash" /><span>删除此游戏</span></button>
-        <button type="button" class="lossless-menu-cancel" data-gp-row="2" data-gp-col="0" @click="close"><b>B</b> 关闭</button>
+        <button type="button" class="lossless-menu-action" data-gp-row="0" data-gp-col="0" data-lossless-off data-key-feedback-own-cue :disabled="disabled" @click="action($event, 'off')"><span>关闭小黄鸭</span></button>
+        <button type="button" class="lossless-menu-action danger" data-gp-row="1" data-gp-col="0" data-gp-game-control="lossless-remove" data-key-feedback-own-cue :disabled="disabled || !removable" @click="action($event, 'remove')"><AppIcon name="trash" /><span>删除此游戏</span></button>
+        <button type="button" class="lossless-menu-cancel" data-gp-row="2" data-gp-col="0" data-key-feedback-own-cue @click="dismiss"><b>B</b> 关闭</button>
       </section>
     </div>
   </Teleport>

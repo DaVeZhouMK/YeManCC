@@ -34,6 +34,9 @@ function Assert-YmccQuickExportFloor([string]$ProjectRoot, [string]$SourceVersio
       if ([version]$SourceVersion -lt [version]$release.version) {
         throw "QUICK_EXPORT_VERSION_ROLLBACK: snapshot $SourceVersion is older than published $($release.version). Recapture the mainline; do not reuse the old export context."
       }
+      if ([version]$SourceVersion -gt [version]$release.version) {
+        throw "QUICK_EXPORT_VERSION_NOT_SYNCED: snapshot $SourceVersion differs from published $($release.version). For the release candidate use the isolated FastRelease route; sync the quick-export baseline after publication."
+      }
       return
     }
     $base = $base.Parent
@@ -41,9 +44,16 @@ function Assert-YmccQuickExportFloor([string]$ProjectRoot, [string]$SourceVersio
 }
 
 function Assert-YmccExportPackageVersion([string]$WorkspaceRoot, [string]$ExpectedVersion) {
+  Assert-YmccReleaseZipVersion -ZipPath (Join-Path $WorkspaceRoot 'Release/Packages/YeManCC.zip') -ManifestPath (Join-Path $WorkspaceRoot 'Release/version.json') -ExpectedVersion $ExpectedVersion
+}
+
+function Assert-YmccReleaseZipVersion([string]$ZipPath, [string]$ManifestPath, [string]$ExpectedVersion) {
   Add-Type -AssemblyName System.IO.Compression.FileSystem
-  $zipPath = Join-Path $WorkspaceRoot 'Release/Packages/YeManCC.zip'
-  $external = Get-Content -LiteralPath (Join-Path $WorkspaceRoot 'Release/version.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+  $external = Get-Content -LiteralPath $ManifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
+  if (!$ExpectedVersion) { $ExpectedVersion = [string]$external.version }
+  if ($ExpectedVersion -cnotmatch '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$') {
+    throw 'EXPORT_VERSION_READBACK_FAILED: invalid release version.'
+  }
   $zipHash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash
   if ([string]$external.version -cne $ExpectedVersion -or [string]$external.sha256 -ine $zipHash) {
     throw 'EXPORT_VERSION_READBACK_FAILED: external manifest and complete ZIP differ.'

@@ -16,14 +16,16 @@ export interface FanMirrorOwner {
   applyPreset(preset: FanPreset, nodes: readonly FanNode[]): Promise<FanState>;
   /** Retire an in-flight curve before the mirror submits the latest saved one. */
   stagePendingControlCurve?: (nodes: readonly FanNode[]) => void;
-  disable(): Promise<FanState>;
+  disable(onRelease?: (stillCurrent: () => boolean) => void): Promise<FanState>;
 }
 export interface FanMirrorDeps {
   owner: FanMirrorOwner;
   enabled: () => boolean;
   currentPreset: () => FanPreset;
   curve: (preset: FanPreset) => FanNode[];
-  save: (nodes: readonly FanNode[], preset: FanPreset) => Promise<void>;
+  save?: (nodes: readonly FanNode[], preset: FanPreset) => Promise<void>;
+  /** Persist selection using current storage, returning only the acknowledged curve. */
+  select?: (preset: FanPreset) => Promise<FanNode[]>;
   updateActive: (active: boolean) => void;
   updateDuty: (duty: number) => void;
   power: (signal?: AbortSignal) => Promise<PowerLifecycleState>;
@@ -36,6 +38,7 @@ export interface MirrorMutationContext {
   generation: number;
   checkpoint: () => void;
   readPower?: (load: (signal: AbortSignal) => Promise<PowerLifecycleState>) => Promise<PowerLifecycleState>;
+  onFanOffRelease?: (stillCurrent: () => boolean) => void;
 }
 export interface MirrorActionResult { saved: boolean; applied: boolean; pending?: boolean; notice: string; }
 type StagedFanPreset = { preset: FanPreset; nodes: FanNode[]; ready: Promise<void>; ownerRevision?: number };
@@ -66,6 +69,12 @@ export function createFanMirrorActions(deps: FanMirrorDeps) {
   // A retained curve can outlive a failed replacement. Allow a fresh manual ON.
   const canReuseControl = () => deps.enabled() && deps.owner.hasControlIntent && deps.owner.controlReady
     && deps.owner.state === 'ready' && !deps.owner.recoveryActive && !deps.owner.recoveryNeedsAttention;
+  const saveSelection = async (preset: FanPreset, nodes: FanNode[]): Promise<FanNode[]> => {
+    if (deps.select) return deps.select(preset);
+    if (!deps.save) throw Error('FAN_MIRROR_SAVE_UNAVAILABLE');
+    await deps.save(nodes, preset);
+    return nodes;
+  };
   const requirePower = async (context: MirrorMutationContext) => {
     context.checkpoint();
     const power = await (context.readPower ? context.readPower(signal => deps.power(signal)) : deps.power());
@@ -116,7 +125,7 @@ export function createFanMirrorActions(deps: FanMirrorDeps) {
         if (desired === false) {
           // The original owner cancels recovery, restores OEM, and releases the existing lease.
           try {
-            const disabled = deps.owner.disable();
+            const disabled = context.onFanOffRelease ? deps.owner.disable(context.onFanOffRelease) : deps.owner.disable();
             // This synchronous increment belongs to this OFF, so its receipt
             // must not invalidate its own mirror context. Later OFFs still do.
             ownerCancellationRevision = deps.owner.controlCancellationRevision;
@@ -133,10 +142,10 @@ export function createFanMirrorActions(deps: FanMirrorDeps) {
         }
         const preset = command === 'fan.setPreset' ? args.preset as FanPreset : deps.currentPreset();
         // Freeze the original saved curve. Never synthesize/reset curves or read mutable view nodes later.
-        const nodes = deps.curve(preset).map(node => ({ tempC:node.tempC,dutyPercent:node.dutyPercent }));
+        let nodes = command === 'fan.setPreset' && deps.select ? [] : deps.curve(preset).map(node => ({ tempC:node.tempC,dutyPercent:node.dutyPercent }));
         let saved = false;
         if (command === 'fan.setPreset') {
-          await deps.save(nodes,preset); saved = true;
+          nodes = await saveSelection(preset,nodes); saved = true;
           context.checkpoint();
           // Settings completion cannot grant an old preset a new hardware intent.
           if (presetOwnerRevision !== undefined && presetOwnerRevision !== deps.owner.controlIntentRevision) {
@@ -218,8 +227,8 @@ export function createFanMirrorActions(deps: FanMirrorDeps) {
         if(waiting || deps.enabled()&&deps.owner.hasControlIntent)return actions.request('fan.setPreset',{preset:args.choice},context);
         const choiceOwnerRevision = deps.owner.controlIntentRevision;
         await requirePower(context);
-        const preset=args.choice as FanPreset,nodes=deps.curve(preset).map(n=>({...n}));
-        await deps.save(nodes,preset);context.checkpoint();
+        const preset=args.choice as FanPreset;
+        await saveSelection(preset,deps.select ? [] : deps.curve(preset).map(n=>({...n})));context.checkpoint();
         // A saved choice is not a new ON after another entry accepted control.
         if (choiceOwnerRevision !== undefined && choiceOwnerRevision !== deps.owner.controlIntentRevision)
           return { saved:true,applied:false,notice:'风扇挡位已保存；较新的控制意图由 YMCC 处理' };
@@ -236,6 +245,7 @@ export function createFanMirrorActions(deps: FanMirrorDeps) {
           requested=false;waiting=false;pendingPreset=null;const own=++revision;
           deps.updateActive(false);deps.display({preset:deps.currentPreset(),active:false,pending:true,notice:'开启意图已取消，等待 YMCC 确认交还风扇'});
           const owned:MirrorMutationContext={generation:context.generation,checkpoint:()=>{synchronizeOwnerCancellation();if(own!==revision||!deps.featureAllowed())throw Error('FAN_MIRROR_INTENT_CANCELED');}};
+          if(context.onFanOffRelease)owned.onFanOffRelease=current=>context.onFanOffRelease?.(()=>own===revision&&deps.featureAllowed()&&current());
           acceptedContexts.add(owned);
           void actions.execute(command,args,owned).catch(()=>{if(own===revision)deps.display({preset:deps.currentPreset(),active:false,pending:false,notice:'开启意图已取消；YMCC 风扇交还尚未确认'});});
           return {saved:false,applied:false,pending:true,notice:'开启意图已取消，等待 YMCC 确认交还风扇'};
@@ -270,21 +280,25 @@ export function createFanMirrorActions(deps: FanMirrorDeps) {
       }
       if(command==='fan.setPreset' && waiting) {
         if(Object.keys(args).length!==1||!presetNames.has(args.preset as FanPreset))throw Error('FAN_MIRROR_INVALID_PRESET');
-        const own=revision,preset=args.preset as FanPreset,nodes=deps.curve(preset).map(n=>({...n}));
+        const own=revision,preset=args.preset as FanPreset,nodes=deps.select ? [] : deps.curve(preset).map(n=>({...n}));
         // Register before even the power read. The original owner may finish
         // Open on the next microtask; it must see this curve before first enable.
         const staged: StagedFanPreset = {
-          preset, nodes, ready: Promise.resolve().then(() => deps.save(nodes, preset)),
+          preset, nodes, ready: Promise.resolve().then(async () => { staged.nodes = await saveSelection(preset, nodes); }),
         };
         // Observe a failed save while native power is pending. Keep awaiting
         // the original promise below so failure still rejects this request.
         void staged.ready.catch(() => {});
         pendingPreset=staged;
-        deps.owner.stagePendingControlCurve?.(nodes);
+        if (!deps.select) deps.owner.stagePendingControlCurve?.(nodes);
         staged.ownerRevision = deps.owner.controlIntentRevision;
         try { await requirePower(context); await staged.ready; context.checkpoint(); }
         catch (error) { if (pendingPreset===staged) pendingPreset=null; throw error; }
         if(own!==revision||!waiting)return {saved:true,applied:false,notice:'风扇挡位已保存；较新的控制意图由 YMCC 处理'};
+        if (deps.select && pendingPreset === staged && staged.ownerRevision === deps.owner.controlIntentRevision) {
+          deps.owner.stagePendingControlCurve?.(staged.nodes);
+          staged.ownerRevision = deps.owner.controlIntentRevision;
+        }
         deps.display({preset,active:true,pending:true,notice:'风扇挡位已保存，等待 YMCC 原生命周期；不重复启动'});
         return {saved:true,applied:false,pending:true,notice:'风扇挡位已保存，等待 YMCC 原生命周期'};
       }

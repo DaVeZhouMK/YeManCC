@@ -35,5 +35,28 @@ int main(){
     a.enable(true,2000);std::thread producer([&]{for(unsigned i=0;i<1000;++i)a.submit(centerNoise,true,false,{},2000+i);});uint64_t total=0;
     for(unsigned i=0;i<20;++i)total+=a.take(3000+i).accepted.samples;producer.join();total+=a.take(4000).accepted.samples;
     check("owner snapshots never lose concurrent producer counts",total==1000);
+    using Json=nlohmann::json;
+    const auto empty=channelJson({},4000);
+    Channel retained{};retained.observe(p,2000);retained.clearWindow();
+    const auto history=channelJson(retained,4000);
+    Channel recent{};recent.lastMeaningfulTick=3500;
+    const auto ageOnly=channelJson(recent,4000);
+    Json idle={{IdleChannelFields[0],empty},{IdleChannelFields[1],history},{IdleChannelFields[2],ageOnly}};
+    const auto original=idle;
+    Json emitted;
+    emitCompactIdleChannels(idle,[&]{emitted=idle;});
+    check("only a wholly empty channel is abbreviated",emitted.at(EmptyChannelMaskField)==1&&
+        emitted.at(IdleChannelFields[0])==Json{{"samples",0}}&&emitted.at(IdleChannelFields[1])==history&&
+        emitted.at(IdleChannelFields[2])==ageOnly);
+    check("full objects restored before low-frequency mirrors",idle==original);
+    try {emitCompactIdleChannels(idle,[]{throw 1;});} catch(int) {}
+    check("writer exception restores the full row",idle==original);
+    idle.erase(IdleChannelFields[2]);
+    emitCompactIdleChannels(idle,[&]{emitted=idle;});
+    check("missing channel cannot synthesize a known-empty window",emitted==idle&&!emitted.contains(EmptyChannelMaskField));
+    idle={{IdleChannelFields[0],empty},{IdleChannelFields[1],empty},{IdleChannelFields[2],empty}};
+    auto full=idle;
+    emitCompactIdleChannels(idle,[&]{emitted=idle;});
+    check("all three positions encode together",emitted.at(EmptyChannelMaskField)==7&&idle==full);
     std::cout<<"cases="<<cases<<" failed="<<failed<<"\n";return failed?3:0;
 }

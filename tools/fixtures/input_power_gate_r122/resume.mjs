@@ -20,6 +20,16 @@ export function prepareInputResumeSource(main,template){
  const timerTail=main.slice(timerAt),timerFunction='static LRESULT fixtureActualTimer() '+timerTail.slice(timerTail.indexOf('{'));
  const timerBody=extract(timerFunction,'function','fixtureActualTimer','native/main.cpp',[]).slice('static LRESULT fixtureActualTimer() '.length),timer='if(w==kSleepPowerRedeliveryTimer)'+timerBody;
  const parts={POWER_ENUM:powerEnum[0],MESSAGES:['#define WM_POWER_RESUME_COMMIT ','#define WM_POWER_INPUT_RECOVER ','static constexpr UINT kSleepPowerForwardMessage=','static constexpr UINT kSharedPowerStateMessage=','static constexpr UINT_PTR kSleepPowerRedeliveryTimer='].map(line).join('\n'),ROG_GUARDS:guardParts,ROG_PENDING:pending,ROG_BIND:bind.replace('static bool rogRecoverBindSerialized(','static bool productionRogRecoverBindSerialized('),ROG_CONSUME:take('rogRemapConsumeDeferredRecover'),ROG_INVOKE:scoped?'return productionRogRecoverBindSerialized(why,generation,dispatched);':'(void)generation;if(dispatched)*dispatched=true;return productionRogRecoverBindSerialized(why);',GAMEPAD_PROGRESS:main.includes('struct GamepadResumeProgress {')?structure('GamepadResumeProgress'):'',RECOVER:take('gamepadRecoverAfterResume'),DELIVERY:[line('static std::atomic<unsigned long long> g_powerResumeCommitRedelivery'),take('sleepPowerArmRedelivery'),...(main.includes('static bool sleepPowerArmUnknownRedelivery(')?[take('sleepPowerArmUnknownRedelivery')]:[]),...(main.includes('static void sleepPowerRetainCommittedDelivery(')?[take('sleepPowerRetainCommittedDelivery')]:[]),take('sleepPowerRedeliverCommitted')].join('\n'),INPUT_CASE:wholeCase,TIMER:timer,CLEAR_ROG_PENDING:scoped?'std::lock_guard<std::mutex> lock(g_rogRecoverPendingMx);g_rogRecoverPending={};':'g_rogRecoverPendingGen.store(0);',HAS_ROG_PENDING:scoped?'std::lock_guard<std::mutex> lock(g_rogRecoverPendingMx);return g_rogRecoverPending.device!=0;':'return g_rogRecoverPendingGen.load()!=0;'};
+ if(bind.includes('const std::function<bool()>& admitted'))parts.ROG_INVOKE='return productionRogRecoverBindSerialized(why,generation,dispatched,admitted);';
+ if(bind.includes('rogRemapTryDrainDeferredRecover(')){
+  const declarations=[...main.matchAll(/^static void rogRemapTryDrainDeferredRecover\([^;{}]*\) noexcept;/gm)];
+  assert.equal(declarations.length,1,'Unique original ROG deferred drain declaration');
+  const drainDeclaration=declarations[0][0];
+  parts.ROG_GUARDS=drainDeclaration+'\n'+parts.ROG_GUARDS;
+  parts.ROG_PENDING+='\n'+line('static std::atomic<bool> g_rogRecoverPowerPending');
+  parts.ROG_CONSUME+='\n'+take('rogRemapTryDrainDeferredRecover');
+  parts.CLEAR_ROG_PENDING+='g_rogRecoverPowerPending.store(false);';
+ }
  if(timerBody.includes('sgRedeliverS4Wake(h);')){
   const state=[...main.matchAll(/^static struct SgFailedS4Delivery \{[\s\S]*?^\} g_sgFailedS4Delivery;/gm)];assert.equal(state.length,1,'Unique original S4 delivery state');
   const redelivery=take('sgRedeliverS4Wake');

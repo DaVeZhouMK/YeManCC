@@ -73,15 +73,36 @@ const mocks = {
       const callbacks = window.__fixture.events[name] ??= new Set();
       callbacks.add(cb); return () => callbacks.delete(cb);
     }
-    export async function invoke(method) {
+    export async function invoke(method, _payload, options) {
       window.__fixture.requests.push(method);
-      if (method === 'oem.keys.status') return structuredClone(window.__fixture.oemCatalog ?? { schemaVersion: 1, deviceClass: 'unsupported', supported: false, keys: [] });
-      if (method === 'power.lifecycle') return structuredClone(window.__fixture.power);
+      if (method === 'oem.keys.status') {
+        const f = window.__fixture;
+        if (f.dropOemStatus) {
+          f.dropOemStatus = false;
+          f.expireOemStatus = () => {};
+          await new Promise((_, reject) => {
+            if (options?.timeoutMs > 0) f.expireOemStatus = () => reject(new IpcTimeoutError('Lost OEM status response'));
+          });
+        }
+        return structuredClone(f.oemCatalog ?? { schemaVersion: 1, deviceClass: 'unsupported', supported: false, keys: [] });
+      }
+      if (method === 'power.lifecycle') {
+        if (window.__fixture.powerReadUnavailable) throw new Error('Lost public power read');
+        return structuredClone(window.__fixture.power);
+      }
       if (method === 'input.shortcutRuntime.get') {
         const f = window.__fixture;
         const reply = { active: false, persona: 'disabled', virtualEnabled: false, gyroEnabled: false, ...f.shortcut };
+        if (f.dropShortcut) {
+          f.dropShortcut = false;
+          f.expireShortcut = () => {};
+          await new Promise((_, reject) => {
+            if (options?.timeoutMs > 0) f.expireShortcut = () => reject(new IpcTimeoutError('Lost shortcut response'));
+          });
+        }
         if (f.holdShortcut) { f.holdShortcut = false; await new Promise(resolve => { f.releaseShortcut = resolve; }); f.heldShortcutReturned = true; }
         if (f.failShortcut) { f.failShortcut = false; throw new Error('Lost shortcut read'); }
+        if (f.incompleteShortcut) { f.incompleteShortcut = false; return { active: false }; }
         return reply;
       }
       if (method === 'input.shortcutRuntime.clear') { window.__fixture.shortcut = null; return { ok: true }; }
@@ -143,8 +164,8 @@ const entry = `
   import { computeInputConfigHash } from './src/bridge/inputConfigHash';
   import { externalControllerPriorityPresentation, virtualOutputPresentation } from './src/bridge/virtualOutputStatus';
   import { notifyOverride } from '@/bridge/gameInputOverride';
-  ${shortcutPowerOnly ? `import { onInputShortcutRuntime } from './src/bridge/inputShortcutRuntimeState';
-  import { requestSharedPowerLifecycleReconcile } from './src/bridge/powerLifecycleState';
+  ${shortcutPowerOnly || priorityPowerOnly ? `import { onInputShortcutRuntime } from './src/bridge/inputShortcutRuntimeState';
+  import { onSharedPowerLifecycle, requestSharedPowerLifecycleReconcile } from './src/bridge/powerLifecycleState';
   window.__observeShortcut = () => onInputShortcutRuntime(value => { window.__fixture.observedShortcut = value; });
   window.__confirmPower = () => requestSharedPowerLifecycleReconcile('shortcut-foreground');` : ''}
   const settings = normalizeSettings({ input: {
@@ -161,6 +182,7 @@ const entry = `
   window.__audit = { normalizeSettings, evaluateInputCas, evaluateInputCasWrite, compareAndSwapInputSettings,
     externalControllerPriorityPresentation, virtualOutputPresentation, notifyOverride, loadSettings,
     acceptInputReceipt(input) { return acceptNativeInputSettingsCommit(input,input.revision,computeInputConfigHash(input)); } };
+  ${shortcutPowerOnly ? 'window.__offQueuedPowerProbe = onSharedPowerLifecycle(() => {}, {onReadyRecheck: () => { const f=window.__fixture; if (!f.queueShortcutOnConfirmation) return; f.queueShortcutOnConfirmation=false; f.powerReadUnavailable=true; f.failShortcut=true; window.__emit("input.shortcutRuntime", {active:true,persona:"elite",virtualEnabled:true,gyroEnabled:false}); }});' : ''}
   let app = createApp(Page); app.mount('#app');
   window.__unmount = () => app.unmount();
   window.__reload = () => { app.unmount(); clearSettingsCache(); app = createApp(Page); app.mount('#app'); };
@@ -239,23 +261,34 @@ try {
     assert.match(await toggle.getAttribute('title'),/^已开启，状态待确认/,'suspend must withdraw the old passthrough status');
     assert.equal(await status.textContent(),'待确认','suspend must withdraw the old virtual output');
     await notice([3,2,10]);assert.match(await toggle.getAttribute('title'),/^已开启，状态待确认/,'old receipt delivered after suspend is rejected');
+    await publish({phase:'resuming',observedNotificationSequence:12,publicationRevision:12});
     await notice([3,3,12]);assert.match(await toggle.getAttribute('title'),/^已开启，状态待确认/,'a future receipt cannot authorize its own scope');
-    await publish({phase:'ready',hardwareWritesAllowed:true,observedNotificationSequence:12,publicationRevision:12});
+    await publish({phase:'ready',hardwareWritesAllowed:true,observedNotificationSequence:12,publicationRevision:13});
     assert.match(await toggle.getAttribute('title'),/^外接手柄直通/,'matching Ready applies the retained receipt without another device event');
     assert.equal(await status.textContent(),'外接优先暂停','matching Ready applies virtual output from the same receipt');
-    await publish({publicationRevision:13});
+    await publish({publicationRevision:14});
     assert.match(await toggle.getAttribute('title'),/^外接手柄直通/,'metadata-only publication preserves the current report');
     await notice([3,2,10],{...priority,state:'degraded'}, {state:'recovering',requestedPersona:'steamdeck',startProtection:{requestId:7,phase:'pending',locked:true,elapsedMs:0,remainingMs:30000}});
     assert.match(await toggle.getAttribute('title'),/^外接手柄直通/,'late old receipt cannot replace the current report');
     assert.equal(await status.textContent(),'外接优先暂停','late prior-round lock cannot replace the current virtual output');
     assert.equal(await page.getByRole('button',{name:'PS5',exact:true}).isDisabled(),false);
-    await publish({phase:'suspended',hardwareWritesAllowed:false,suspendSerial:4,observedNotificationSequence:13,publicationRevision:14});
+    await publish({phase:'suspended',hardwareWritesAllowed:false,suspendSerial:4,observedNotificationSequence:13,publicationRevision:15});
     await notice([3,3,12]);
-    await page.evaluate(() => { window.__fixture.oemCatalog = { schemaVersion: 1, supported: true,
+    await page.evaluate(() => { window.__fixture.dropOemStatus = true; window.__fixture.oemCatalog = { schemaVersion: 1, supported: true,
       familyId: 'onexplayer', deviceClass: 'HandheldCompanion.Devices.OneXPlayerApex',
       keys: [{keyId:'turbo',label:'Turbo',backIndex:null,captureImplemented:true,triggerCapability:'full'}] }; });
-    await publish({phase:'ready',hardwareWritesAllowed:true,observedNotificationSequence:14,publicationRevision:15});
+    await publish({phase:'ready',hardwareWritesAllowed:true,observedNotificationSequence:14,publicationRevision:16});
     const dedicated = page.locator('[data-feature="dedicated"] strong');
+    await page.waitForFunction(() => typeof window.__fixture.expireOemStatus === 'function');
+    const readCount = method => page.evaluate(method => window.__fixture.requests.filter(value => value === method).length, method);
+    const heldOemReads = await readCount('oem.keys.status'), beforeConfirmation = await readCount('power.lifecycle');
+    await page.evaluate(() => window.__confirmPower());
+    await page.waitForFunction(count => window.__fixture.requests.filter(value => value === 'power.lifecycle').length > count, beforeConfirmation);
+    assert.equal(await readCount('oem.keys.status'), heldOemReads, 'Ready confirmation must not overlap the held OEM read');
+    await page.evaluate(() => window.__fixture.expireOemStatus());
+    await page.waitForFunction(() => document.querySelector('[data-feature="dedicated"] strong')?.textContent === '待按键确认', null, {timeout:2000})
+      .catch(() => assert.fail('Lost OEM status must expire and use the retained same-scope Ready confirmation'));
+    assert.equal(await readCount('oem.keys.status'), heldOemReads + 1, 'the expired OEM read resumes once');
     await page.waitForFunction(() => document.querySelector('[data-feature="dedicated"] strong')?.textContent === '待按键确认', null, {timeout:3000});
     await emit({inputReceiptPowerScope:[3,3,12],oemPressedKeys:['turbo']});
     assert.equal(await dedicated.textContent(),'待按键确认','prior-round sampled OEM press cannot confirm a key in the new round');
@@ -270,12 +303,35 @@ try {
     assert.equal(await switchTarget.isDisabled(),true,'current protection still locks the target selector');
     await notice([3,4,14],priority,{...paused,startProtection:{requestId:8,phase:'success',locked:false}});
     assert.equal(await switchTarget.isDisabled(),false,'current terminal receipt releases the target selector');
+    await publish({phase:'resuming',hardwareWritesAllowed:false,publicationRevision:17});
+    assert.equal(await status.textContent(),'待确认','withdrawn Ready clears the current report');
+    await notice([3,4,14]);
+    await publish({phase:'ready',hardwareWritesAllowed:true,publicationRevision:18});
+    assert.equal(await status.textContent(),'待确认','late receipt from a withdrawn Ready scope is not replayed');
+    await publish({phase:'suspended',hardwareWritesAllowed:false,suspendSerial:5,observedNotificationSequence:15,publicationRevision:19});
+    await notice([3,5,16],priority,{...paused,startProtection:{requestId:9,phase:'success',locked:false}});
+    assert.equal(await status.textContent(),'待确认','strictly newer receipt still waits for the shared owner');
+    await publish({phase:'ready',hardwareWritesAllowed:true,observedNotificationSequence:16,publicationRevision:20});
+    assert.equal(await status.textContent(),'外接优先暂停','receipt ahead of the phase publication also survives');
+    await publish({phase:'ready',hardwareWritesAllowed:false,notificationPending:true,suspendSerial:6,observedNotificationSequence:17,publicationRevision:21});
+    await notice([3,6,17],priority,{...paused,startProtection:{requestId:10,phase:'success',locked:false}});
+    assert.equal(await status.textContent(),'待确认','pending Ready cannot authorize a device observation');
+    await publish({hardwareWritesAllowed:true,notificationPending:false,publicationRevision:22});
+    assert.equal(await status.textContent(),'外接优先暂停','confirmed Ready must consume the held receipt from its exact scope');
+    await publish({hardwareWritesAllowed:false,notificationPending:true,suspendSerial:7,observedNotificationSequence:18,publicationRevision:23});
+    await notice([3,7,18],priority,{...paused,startProtection:{requestId:11,phase:'success',locked:false}});
+    await publish({phase:'suspended',notificationPending:false,suspendSerial:8,observedNotificationSequence:19,publicationRevision:24});
+    await publish({phase:'ready',hardwareWritesAllowed:true,publicationRevision:25});
+    assert.equal(await status.textContent(),'待确认','a new suspend retires the receipt held for an unconfirmed Ready');
+    await notice([3,8,19],priority,{...paused,startProtection:{requestId:12,phase:'success',locked:false}});
+    assert.equal(await status.textContent(),'外接优先暂停','current receipt can still confirm after the next suspend');
     assert.equal(await page.evaluate(()=>window.__fixture.writes.length),0);
     assert.deepEqual(errors,[]);
-    console.log(JSON.stringify({status:'PASS',cases:['unscoped-receipt-cannot-confirm-priority-or-output','suspend-retires-priority-and-output','late-receipt-cannot-replace-status-or-lock-switch','early-receipt-replayed-after-matching-ready','metadata-preserves-current-priority','next-ready-requires-its-own-receipt','current-protection-locks-and-releases-switch'],hardwareCalls:0}));
+    console.log(JSON.stringify({status:'PASS',cases:['unscoped-receipt-cannot-confirm-priority-or-output','suspend-retires-priority-and-output','late-receipt-cannot-replace-status-or-lock-switch','same-scope-resuming-receipt-replayed-after-matching-ready','metadata-preserves-current-priority','next-ready-requires-its-own-receipt','current-protection-locks-and-releases-switch','withdrawn-ready-receipt-not-replayed','receipt-before-matching-phase-retained','pending-ready-retains-exact-scope-receipt','new-suspend-retires-pending-ready-receipt'],hardwareCalls:0}));
   } else if (shortcutPowerOnly) {
     const reads=()=>page.evaluate(()=>window.__fixture.requests.filter(method=>method==='input.shortcutRuntime.get').length);
     const activePersona=()=>page.locator('.persona-btn.active').textContent();
+    const powerReads=()=>page.evaluate(()=>window.__fixture.requests.filter(method=>method==='power.lifecycle').length);
     const power=patch=>page.evaluate(patch=>{
       const f=window.__fixture;Object.assign(f.power,patch);
       window.__emit('power.lifecycleChanged',structuredClone(f.power));
@@ -293,22 +349,83 @@ try {
     assert.equal(await reads(),initial+1);
     await page.evaluate(()=>{const f=window.__fixture;f.failShortcut=true;f.shortcut={active:true,persona:'dualsense-edge',virtualEnabled:true,gyroEnabled:false};});
     await power({phase:'ready',hardwareWritesAllowed:true,observedNotificationSequence:12,publicationRevision:12});
-    await page.waitForFunction(()=>window.__fixture.failShortcut===false);
-    assert.equal(await activePersona(),'SteamDeck');
-    assert.equal(await reads(),initial+2);
-    await page.evaluate(()=>window.__confirmPower());
-    await page.waitForFunction(()=>document.querySelector('.persona-btn.active')?.textContent==='PS5');
-    assert.equal(await reads(),initial+3,'same-scope confirmation repairs the failed read once');
+    await page.waitForFunction(()=>document.querySelector('.persona-btn.active')?.textContent==='PS5',null,{timeout:3000});
+    assert.equal(await reads(),initial+3,'the failed read recovers with one shared recheck without a foreground hint');
     await page.evaluate(()=>window.__fixture.releaseShortcut());
     await page.waitForFunction(()=>window.__fixture.heldShortcutReturned===true);
     assert.equal(await activePersona(),'PS5','old reply cannot replace the recovered runtime');
     assert.equal(await page.evaluate(()=>window.__fixture.observedShortcut?.persona),'dualsense-edge');
+    await power({phase:'suspended',hardwareWritesAllowed:false,suspendSerial:4,observedNotificationSequence:13,publicationRevision:13});
+    await page.evaluate(()=>{window.__fixture.incompleteShortcut=true;});
+    await power({phase:'ready',hardwareWritesAllowed:true,observedNotificationSequence:14,publicationRevision:14});
+    await page.waitForFunction(()=>document.querySelector('.persona-btn.active')?.textContent==='PS5',null,{timeout:3000});
+    assert.equal(await reads(),initial+5,'the incomplete read recovers with one shared recheck without a foreground hint');
+    await power({phase:'suspended',hardwareWritesAllowed:false,suspendSerial:5,observedNotificationSequence:15,publicationRevision:15});
+    await page.evaluate(()=>{const f=window.__fixture;f.failShortcut=true;f.incompleteShortcut=true;});
+    const beforeRepair=await powerReads();
+    await power({phase:'ready',hardwareWritesAllowed:true,observedNotificationSequence:16,publicationRevision:16});
+    await page.waitForFunction(()=>!window.__fixture.failShortcut&&!window.__fixture.incompleteShortcut);
+    assert.equal(await reads(),initial+7,'a second failure must not loop');
+    assert.equal(await powerReads(),beforeRepair+1,'failed retry must not request another shared read');
+    assert.equal(await activePersona(),'SteamDeck','an incomplete response cannot publish runtime');
+    await page.evaluate(()=>window.__confirmPower());
+    await page.waitForFunction(()=>document.querySelector('.persona-btn.active')?.textContent==='PS5');
+    assert.equal(await reads(),initial+8,'a later external confirmation still repairs the current read');
+    const beforeRuntimeNotice=await powerReads();
+    await page.evaluate(()=>{
+      const f=window.__fixture;
+      f.failShortcut=true;
+      f.shortcut={active:true,persona:'elite',virtualEnabled:true,gyroEnabled:false};
+      for(let i=0;i<5;i++)window.__emit('input.shortcutRuntime',f.shortcut);
+    });
+    await page.waitForFunction(()=>window.__fixture.observedShortcut?.persona==='elite',null,{timeout:3000});
+    assert.equal(await reads(),initial+10,'a new Native runtime notice permits one repair after its first failure');
+    assert.equal(await powerReads(),beforeRuntimeNotice+1,'a burst of runtime notices shares one public confirmation');
+    await power({phase:'suspended',hardwareWritesAllowed:false,suspendSerial:6,observedNotificationSequence:17,publicationRevision:17});
+    await page.evaluate(()=>{
+      const f=window.__fixture;
+      f.dropShortcut=true;
+      f.shortcut={active:true,persona:'dualsense-edge',virtualEnabled:true,gyroEnabled:false};
+    });
+    await power({phase:'ready',hardwareWritesAllowed:true,observedNotificationSequence:18,publicationRevision:18});
+    await page.waitForFunction(()=>typeof window.__fixture.expireShortcut==='function');
+    const beforeHeldConfirmation=await powerReads();
+    await page.evaluate(()=>window.__confirmPower());
+    await page.waitForFunction(count=>window.__fixture.requests.filter(method=>method==='power.lifecycle').length>count,beforeHeldConfirmation);
+    assert.equal(await reads(),initial+11,'a Ready confirmation cannot overlap the held read');
+    await page.evaluate(()=>window.__fixture.expireShortcut());
+    await page.waitForFunction(()=>window.__fixture.observedShortcut?.persona==='dualsense-edge',null,{timeout:2000})
+      .catch(()=>assert.fail('A lost post-wake runtime reply must expire and use the retained Ready confirmation'));
+    assert.equal(await reads(),initial+12,'the expired read resumes exactly once');
+    await power({phase:'suspended',hardwareWritesAllowed:false,suspendSerial:7,observedNotificationSequence:19,publicationRevision:19});
+    await page.evaluate(()=>{window.__fixture.expireShortcut=null;window.__fixture.dropShortcut=true;});
+    await power({phase:'ready',hardwareWritesAllowed:true,observedNotificationSequence:20,publicationRevision:20});
+    await page.waitForFunction(()=>typeof window.__fixture.expireShortcut==='function');
+    const confirmDuringRead=async()=>{
+      const before=await powerReads();
+      await page.evaluate(()=>window.__confirmPower());
+      await page.waitForFunction(count=>window.__fixture.requests.filter(method=>method==='power.lifecycle').length>count,before);
+    };
+    await confirmDuringRead();
+    await page.evaluate(()=>{const f=window.__fixture;f.dropShortcut=true;const expire=f.expireShortcut;f.expireShortcut=null;expire();});
+    await page.waitForFunction(()=>typeof window.__fixture.expireShortcut==='function');
+    assert.equal(await reads(),initial+14);
+    await confirmDuringRead();
+    await page.evaluate(async()=>{window.__fixture.expireShortcut();await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));});
+    assert.equal(await reads(),initial+14,'confirmations during one pending recovery cannot chain a second retry');
+    await page.evaluate(()=>window.__confirmPower());
+    await page.waitForFunction(()=>window.__fixture.observedShortcut?.persona==='dualsense-edge');
+    assert.equal(await reads(),initial+15,'an independent confirmation after the failed retry remains eligible');
+    await page.evaluate(()=>{window.__fixture.queueShortcutOnConfirmation=true;window.__confirmPower();});
+    await page.waitForFunction(()=>window.__fixture.observedShortcut?.persona==='elite',null,{timeout:2000})
+      .catch(()=>assert.fail('same-fanout confirmation must repair the queued shortcut read even when subsequent public reads fail'));
+    assert.equal(await reads(),initial+17,'queued shortcut confirmation permits exactly one repair');
     assert.equal(await page.evaluate(()=>window.__fixture.writes.length),0);
     assert.deepEqual(await page.evaluate(()=>window.__fixture.requests.filter(method=>method==='input.shortcutRuntime.clear')),[]);
-    await page.evaluate(()=>{window.__unmount();window.__offShortcut();});
+    await page.evaluate(()=>{window.__unmount();window.__offShortcut();window.__offQueuedPowerProbe();});
     assert.equal(await page.evaluate(()=>window.__fixture.events['input.shortcutRuntime'].size),0);
     assert.deepEqual(errors,[]);
-    console.log(JSON.stringify({status:'PASS',cases:['single-read-for-page-and-shared-observer','same-scope-ready-repairs-failed-read','old-reply-cannot-replace-current-runtime','last-observer-releases-listener'],initialReads:initial,totalReads:await reads(),hardwareCalls:0}));
+    console.log(JSON.stringify({status:'PASS',cases:['single-read-for-page-and-shared-observer','same-scope-ready-repairs-failed-read','old-reply-cannot-replace-current-runtime','same-scope-ready-repairs-incomplete-read','failed-retry-does-not-loop','later-confirmation-still-recovers','new-native-notice-rearms-one-confirmation','lost-runtime-reply-expires-and-uses-retained-confirmation','pending-retry-does-not-chain-another-retry','independent-confirmation-recovers-after-retry','same-fanout-confirmation-survives-queued-read','last-observer-releases-listener'],initialReads:initial,totalReads:await reads(),hardwareCalls:0}));
   } else {
   if (!frontendIsolationOnly) {
   await checked(false);assert.equal(await page.evaluate(()=>window.__fixture.writes.length),0);

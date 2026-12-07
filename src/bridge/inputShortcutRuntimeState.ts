@@ -1,59 +1,73 @@
 import {onBeforeUnmount,onMounted,readonly,shallowRef,watch} from 'vue';
 import {invoke,on} from './ipc';
 import {isControllerPersona,type ControllerPersona} from './controllerPersona';
-import {getSharedPowerLifecycle,isUiPowerReady,onSharedPowerLifecycle,type SharedPowerLifecycleSnapshot} from './powerLifecycleState';
+import {getSharedPowerLifecycle,isUiPowerReady,onSharedPowerLifecycle,requestSharedPowerLifecycleReconcile,type SharedPowerLifecycleSnapshot} from './powerLifecycleState';
 
 export interface InputShortcutRuntimeSnapshot {
   active:boolean;persona:ControllerPersona;virtualEnabled:boolean;gyroEnabled:boolean;
 }
 const state=shallowRef<InputShortcutRuntimeSnapshot|null>(null);
 let owners=0,stop:(()=>void)|undefined;
-function accept(raw:unknown):void {
+function decode(raw:unknown):InputShortcutRuntimeSnapshot|null {
   const value=raw as Partial<InputShortcutRuntimeSnapshot>|null;
   if(!value||!isControllerPersona(value.persona)||typeof value.active!=='boolean'||typeof value.virtualEnabled!=='boolean'||typeof value.gyroEnabled!=='boolean'){
-    state.value=null;return;
+    return null;
   }
-  state.value={active:value.active===true,persona:value.persona,virtualEnabled:value.virtualEnabled,gyroEnabled:value.gyroEnabled};
+  return {active:value.active,persona:value.persona,virtualEnabled:value.virtualEnabled,gyroEnabled:value.gyroEnabled};
 }
 function observationKey(power:SharedPowerLifecycleSnapshot|null):string|undefined {
   if(!power||!isUiPowerReady(power))return;
   return JSON.stringify([power.generation,power.suspendSerial,power.observedNotificationSequence,power.admissionRevision]);
 }
 function observeRuntime():()=>void {
-  let active=true,scope:string|undefined,queued=false,failed=false;
-  let reading:{controller:AbortController;rechecked:boolean}|undefined;
-  const retire=()=>{const old=reading;reading=undefined;failed=false;old?.controller.abort();};
-  const refresh=()=>{
+  type ReadIntent={rechecked:boolean;canRetainConfirmation:boolean};
+  let active=true,scope:string|undefined,failed=false,repairRequested=false;
+  let queued:ReadIntent|undefined,reading:(ReadIntent&{controller:AbortController})|undefined;
+  const retire=()=>{const old=reading;queued=reading=undefined;failed=false;old?.controller.abort();};
+  const refresh=(canRetainConfirmation=true)=>{
     if(!active||!scope||queued)return;
-    queued=true;
+    const intent=queued={rechecked:false,canRetainConfirmation};
     queueMicrotask(()=>{
-      queued=false;
+      if(queued!==intent)return;
+      queued=undefined;
       const origin=scope;
       if(!active||!origin||reading||observationKey(getSharedPowerLifecycle())!==origin)return;
-      const read=reading={controller:new AbortController(),rechecked:false};
+      const read=reading={...intent,controller:new AbortController()};
       failed=false;
       const current=()=>active&&reading===read&&scope===origin&&observationKey(getSharedPowerLifecycle())===origin;
-      void invoke<InputShortcutRuntimeSnapshot>('input.shortcutRuntime.get',{},{signal:read.controller.signal}).then(value=>{
+      const finish=(value:InputShortcutRuntimeSnapshot|null)=>{
         if(!current())return;
-        reading=undefined;accept(value);
-      },()=>{
-        if(!current())return;
-        reading=undefined;failed=true;
-        if(read.rechecked)refresh();
-      }).finally(()=>{if(reading===read)reading=undefined;});
+        reading=undefined;failed=value===null;
+        state.value=value;
+        if(!failed||!active||scope!==origin||observationKey(getSharedPowerLifecycle())!==origin)return;
+        if(read.rechecked){repairRequested=true;refresh(false);}
+        else if(!repairRequested){
+          repairRequested=true;
+          requestSharedPowerLifecycleReconcile('input-shortcut-runtime-read-failed');
+        }
+      };
+      void invoke<unknown>('input.shortcutRuntime.get',{},{signal:read.controller.signal,timeoutMs:3000})
+        .then(value=>finish(decode(value)),()=>finish(null))
+        .finally(()=>{if(reading===read)reading=undefined;});
     });
   };
   const offPower=onSharedPowerLifecycle(power=>{
     const next=observationKey(power);
     if(!active||next===scope)return;
-    scope=next;retire();state.value=null;refresh();
+    scope=next;repairRequested=false;retire();state.value=null;refresh();
   },{observeSuspendSerial:true,observeNotificationSequence:true,onReadyRecheck:power=>{
     if(!active||!scope||observationKey(power)!==scope)return;
-    if(reading)reading.rechecked=true;
-    else if(failed)refresh();
+    const intent=reading??queued;
+    if(intent){
+      if(intent.canRetainConfirmation)intent.rechecked=true;
+    }else if(failed)refresh(false);
   }});
   // Native events carry no sleep stamp. Only the current read may publish.
-  const offRuntime=on('input.shortcutRuntime',()=>{retire();state.value=null;refresh();});
+  const offRuntime=on('input.shortcutRuntime',()=>{
+    // New runtime evidence can need its own readback in the same power scope.
+    repairRequested=false;
+    retire();state.value=null;refresh();
+  });
   return ()=>{active=false;scope=undefined;retire();offRuntime();offPower();};
 }
 function retainRuntime():()=>void {
@@ -61,7 +75,10 @@ function retainRuntime():()=>void {
   let retained=true;
   return ()=>{
     if(!retained)return;retained=false;if(--owners)return;
-    stop?.();stop=undefined;state.value=null;
+    // Aborting the old read can synchronously mount a new owner.
+    const retired=stop;
+    stop=undefined;
+    try{state.value=null;}finally{retired?.();}
   };
 }
 export function onInputShortcutRuntime(listener:(value:InputShortcutRuntimeSnapshot|null)=>void):()=>void {

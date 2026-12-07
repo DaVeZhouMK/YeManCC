@@ -16,7 +16,8 @@
     "oxp3-wmi-ec",
     "valve-deck-firmware",
     "gpd-win-mini-2025",
-    "oxp-superx-dual-ec"
+    "oxp-superx-dual-ec",
+    "gpd-tool-charge-ec"
   ],
   "reviewedExtensionModels": [
     "AYANEO3",
@@ -27,7 +28,11 @@
     "AYANEOAIRPlusNxx",
     "OneXPlayer3",
     "OneXPlayerSuperX",
-    "OneXPlayerX2MiniPro"
+    "OneXPlayerX2MiniPro",
+    "GPDWinMax3",
+    "GPDWinMiniUltra",
+    "GPDPocket4",
+    "GPDDuo"
   ],
   "disabledSourceModels": [
     {
@@ -40,7 +45,8 @@
   "reviewedRouteOverlays": [
     "native/BatteryHost/oxp3-battery-route.json",
     "native/BatteryHost/superx-charge-route.json",
-    "capabilities/upstream/onexconsole-0.10.4-fix3/X2MiniProCharge.source-facts.json"
+    "capabilities/upstream/onexconsole-0.10.4-fix3/X2MiniProCharge.source-facts.json",
+    "capabilities/gpdtool-1.70-charge.source-facts.json"
   ],
   "sourceProvenance": [
     "capabilities/hc-battery-policy.json",
@@ -51,6 +57,7 @@
     "native/BatteryHost/SuperXUmaChargeReader.cs",
     "native/BatteryHost/SuperXCheckedEcWriter.cs",
     "native/BatteryHost/SuperXChargeProvider.cs",
+    "native/BatteryHost/GpdChargeProvider.cs",
     "native/BatteryHost/Oxp3WmiProvider.cs",
     "native/BatteryHost/Program.cs",
     "native/BatteryHost/InProcessEntry.cs",

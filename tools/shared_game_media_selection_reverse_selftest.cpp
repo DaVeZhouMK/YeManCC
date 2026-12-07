@@ -90,6 +90,7 @@ int wmain(int argc,wchar_t** argv){try{
  // entry and official candidate catalog already agree on this Steam AppID.
  const std::string nobuExe="D:/Game/NOBU16/NOBU16.exe";
  const auto identityFile=[](const fs::path& root,const std::string& exe){auto segment=normalized(exe);for(auto& c:segment)if(!std::isalnum(static_cast<unsigned char>(c))&&c!='-'&&c!='_')c='_';return root/L"cache"/L"identity"/wide(segment+".json");};
+ const auto selectedForFixture=[](const fs::path& root,const Json& request,const std::function<bool()>& cancelled={}){return selectVideoForDownload(root,request,cancelled,[]{return true;},"fixture-ready");};
  const auto makeRequest=[&](const fs::path& root){
    Store media(root);auto file=media.registerEntry({{"executable",nobuExe}});
    auto bound=media.registerEntry({{"appId",1336980},{"verified",true},{"executable",nobuExe},{"name","NOBUNAGA'S AMBITION: Awakening"}});
@@ -97,6 +98,7 @@ int wmain(int argc,wchar_t** argv){try{
    bound["action"]="mode";bound["mode"]="dynamic";bound=media.edit(bound);
    atomicWrite(identityFile(root,nobuExe),{{"executable",nobuExe},{"steamAppId",1336980},{"formalName","NOBUNAGA'S AMBITION: Awakening"},{"manifestPath","missing-old-manifest.json"}});
    Json result={{"entryKey",bound["key"]},{"appId",1336980},{"bindingRevision",bound["bindingRevision"]},{"createdAt",now()},{"searchToken","nobu-official-catalog"},{"candidates",Json::array({{{"id","0"},{"url","https://video.akamai.steamstatic.com/store_trailers/1336980/580738/761be36be4793f63f54cb34deb2e8252ef00c304/1750674186/hls_264_master.m3u8?t=1687407694"},{"title","Overview Trailer"}}})}};
+   result["nativePowerPublication"]="fixture-ready";
    atomicWrite(root/L"cache"/L"jobs"/L"media-video-search"/L"steam-1336980.json",result);
    return Json{{"key",file["key"]},{"appId",1336980},{"executable",nobuExe},{"bindingRevision",bound["bindingRevision"]},{"searchToken",result["searchToken"]},{"candidateId","0"},{"preferredHeight",720}};
  };
@@ -104,21 +106,21 @@ int wmain(int argc,wchar_t** argv){try{
  nobuQueue.enqueue(Json::array({{{"appId",1336980},{"verified",true},{"executable",nobuExe}}}));
  check(nobuQueue.document()["jobs"].empty(),"automatic EXE admission still rejects the legacy identity cache");
  const auto beforeIdentity=read(identityFile(nobuRoot,nobuExe)),beforeEntry=nobuStore.resolve(nobu);
- nobuQueue.configure(false,"game-running");auto chosen=selectVideoForDownload(nobuRoot,nobu);auto admitted=nobuQueue.document();
+ nobuQueue.configure(false,"game-running");auto chosen=selectedForFixture(nobuRoot,nobu);auto admitted=nobuQueue.document();
  check(chosen["key"]=="steam-1336980"&&chosen["bindingRevision"]==beforeEntry.value("bindingRevision",uint64_t{0})+1,"legacy EXE alias selects exact canonical Nobu entry once");
  check(admitted["jobs"].contains("steam-1336980")&&admitted["jobs"]["steam-1336980"]["selectedVideo"]==chosen["selectedVideo"],"accepted choice exists in the durable queue before the success receipt");
  check(!admitted["jobs"]["steam-1336980"].contains("executable"),"explicit media AppID does not manufacture EXE verification");
  check(read(identityFile(nobuRoot,nobuExe))==beforeIdentity&&!nobuStore.identity(nobuExe).value("verified",false),"legacy identity cache remains unchanged and unverified");
  check(chosen["assets"]["static"]==beforeEntry["assets"]["static"]&&chosen.value("staticReady",false),"old wallpaper remains available until the selected download publishes");
  check(scopedManual(admitted)&&admitted["manualTargets"]==Json::array({"steam-1336980"})&&!admitted.value("enabled",true),"explicit candidate runs once without enabling automatic downloads");
- const auto firstChoice=chosen;auto duplicate=selectVideoForDownload(nobuRoot,nobu);
+ const auto firstChoice=chosen;auto duplicate=selectedForFixture(nobuRoot,nobu);
  check(duplicate["bindingRevision"]==firstChoice["bindingRevision"]&&nobuQueue.document()==admitted,"lost acknowledgement retry neither edits nor extends/restarts queue ownership");
- const auto nobuSession=nobuQueue.start();auto nobuClaim=nobuQueue.claim(nobuSession);auto running=nobuQueue.document();selectVideoForDownload(nobuRoot,nobu);
+ const auto nobuSession=nobuQueue.start();auto nobuClaim=nobuQueue.claim(nobuSession);auto running=nobuQueue.document();selectedForFixture(nobuRoot,nobu);
  check(!nobuSession.empty()&&nobuClaim.value("appId",0)==1336980&&nobuQueue.document()==running,"duplicate click preserves an active selected worker and its session");
- nobuQueue.result(nobuSession,"steam-1336980",true);nobuQueue.end(nobuSession,"completed");const auto done=nobuQueue.document();selectVideoForDownload(nobuRoot,nobu);
+ nobuQueue.result(nobuSession,"steam-1336980",true);nobuQueue.end(nobuSession,"completed");const auto done=nobuQueue.document();selectedForFixture(nobuRoot,nobu);
  check(nobuQueue.document()==done&&!manualRun(done),"duplicate acknowledgement cannot restart completed scoped work");
  auto intervening=nobuStore.resolve(nobu);intervening["action"]="playback";intervening["start"]=0;intervening["end"]=30;nobuStore.edit(intervening);
- check(rejected([&]{selectVideoForDownload(nobuRoot,nobu);}),"an intervening real edit fences even an otherwise identical retry");
+ check(rejected([&]{selectedForFixture(nobuRoot,nobu);}),"an intervening real edit fences even an otherwise identical retry");
  for(const auto* fault:{"token","revision","appid","executable","candidate","cancel","identity-conflict","offline"}){
    const auto root=base/wide(std::string("selection-")+fault);auto request=makeRequest(root);Store media(root);Queue q(root);const auto original=media.resolve(request);
    if(std::string_view(fault)=="token")request["searchToken"]="wrong";
@@ -132,20 +134,36 @@ int wmain(int argc,wchar_t** argv){try{
      atomicWrite(identityFile(root,nobuExe),{{"executable",nobuExe},{"match",match}});
    }
    if(std::string_view(fault)=="offline"){
-     auto selected=selectVideoForDownload(root,request);check(selected.value("appId",0)==1336980&&!media.identity(nobuExe).value("verified",false),"offline guess is ignored rather than promoted or allowed to redirect explicit media");
+     auto selected=selectedForFixture(root,request);check(selected.value("appId",0)==1336980&&!media.identity(nobuExe).value("verified",false),"offline guess is ignored rather than promoted or allowed to redirect explicit media");
    }else{
-     check(rejected([&]{selectVideoForDownload(root,request,[&]{return std::string_view(fault)=="cancel";});}),"invalid token/revision/AppID/EXE/candidate/cancellation/confirmed conflict is rejected");
+     check(rejected([&]{selectedForFixture(root,request,[&]{return std::string_view(fault)=="cancel";});}),"invalid token/revision/AppID/EXE/candidate/cancellation/confirmed conflict is rejected");
      check(media.resolve(request.value("appId",0)==570?Json{{"appId",1336980}}:Json{{"key","steam-1336980"}})==original&&q.document()["jobs"].empty(),"rejected selection cannot mutate the saved wallpaper or queue");
    }
  }
 
- const auto cancelledRoot=base/L"cancelled-receipt";auto cancelledRequest=makeRequest(cancelledRoot);Queue cancelledQueue(cancelledRoot);selectVideoForDownload(cancelledRoot,cancelledRequest);cancelledQueue.cancelManual();const auto cancelledState=cancelledQueue.document();
- check(rejected([&]{selectVideoForDownload(cancelledRoot,cancelledRequest);})&&cancelledQueue.document()==cancelledState,"a cancelled accepted request cannot return a false queued receipt or restart through retry");
+ for(const bool afterEdit:{false,true}){
+   const auto root=base/(afterEdit?L"cancel-after-edit":L"cancel-during-index-stage");
+   const auto request=makeRequest(root);Store media(root);Queue queue(root);
+   const auto original=media.resolve(request);const auto originalQueue=queue.document();
+   const auto config=root/L"config";
+   const auto staged=[&]{for(const auto& file:fs::directory_iterator(config))if(file.path().filename().wstring().starts_with(L"game-media.json.tmp."))return true;return false;};
+   bool retired=false;
+   try{
+     selectedForFixture(root,request,[&]{return afterEdit?read(config/L"game-media.json")["entries"]["steam-1336980"]["bindingRevision"]!=original["bindingRevision"]:staged();});
+   }catch(const std::runtime_error& error){retired=std::string_view(error.what())=="media-download-cancelled";}
+   check(retired&&queue.document()==originalQueue&&!staged(),"cancelled selection neither queues nor leaves an index temporary");
+   const auto settled=media.resolve(request);
+   check(afterEdit?settled["bindingRevision"].get<uint64_t>()==original["bindingRevision"].get<uint64_t>()+1:settled==original,"cancellation preserves exactly the durable selection state");
+   const auto retried=selectedForFixture(root,request);
+   check(retried["bindingRevision"].get<uint64_t>()==original["bindingRevision"].get<uint64_t>()+1&&queue.document()["manualTargetRevisions"]["steam-1336980"]==retried["bindingRevision"],"exact retry admits the selection once");
+ }
+ const auto cancelledRoot=base/L"cancelled-receipt";auto cancelledRequest=makeRequest(cancelledRoot);Queue cancelledQueue(cancelledRoot);selectedForFixture(cancelledRoot,cancelledRequest);cancelledQueue.cancelManual();const auto cancelledState=cancelledQueue.document();
+ check(rejected([&]{selectedForFixture(cancelledRoot,cancelledRequest);})&&cancelledQueue.document()==cancelledState,"a cancelled accepted request cannot return a false queued receipt or restart through retry");
  const auto supersededRoot=base/L"superseded-worker";auto oldRequest=makeRequest(supersededRoot);Store supersededStore(supersededRoot);Queue supersededQueue(supersededRoot);supersededQueue.configure(false,"");
- auto oldChoice=selectVideoForDownload(supersededRoot,oldRequest);const auto oldSession=supersededQueue.start();auto oldTarget=supersededQueue.claim(oldSession);auto oldLease=supersededStore.begin(oldTarget,supersededQueue.document().value("manualRequestId",std::string{}));
+ auto oldChoice=selectedForFixture(supersededRoot,oldRequest);const auto oldSession=supersededQueue.start();auto oldTarget=supersededQueue.claim(oldSession);auto oldLease=supersededStore.begin(oldTarget,supersededQueue.document().value("manualRequestId",std::string{}));
  check(oldLease.value("acquired",false),"old selected worker owns a real Store lease before concurrent selection");
  const auto supersededCatalog=supersededRoot/L"cache"/L"jobs"/L"media-video-search"/L"steam-1336980.json";auto nextCatalog=read(supersededCatalog);nextCatalog["bindingRevision"]=oldChoice["bindingRevision"];nextCatalog["searchToken"]="next-catalog";atomicWrite(supersededCatalog,nextCatalog);
- auto nextRequest=oldRequest;nextRequest["bindingRevision"]=oldChoice["bindingRevision"];nextRequest["searchToken"]="next-catalog";auto newChoice=selectVideoForDownload(supersededRoot,nextRequest);
+ auto nextRequest=oldRequest;nextRequest["bindingRevision"]=oldChoice["bindingRevision"];nextRequest["searchToken"]="next-catalog";auto newChoice=selectedForFixture(supersededRoot,nextRequest);
  const auto lateVideo=supersededRoot/L"late.mp4";{std::ofstream out(lateVideo,std::ios::binary);out.write("\0\0\0\x18" "ftypisom",12);}
  check(rejected([&]{supersededStore.publish(oldLease,lateVideo,false);}),"a superseded download cannot publish into the newer selected binding");
  supersededStore.fail(oldLease);check(supersededStore.resolve(nextRequest)["bindingRevision"]==newChoice["bindingRevision"],"late old failure cannot replace the newer choice");
@@ -160,14 +178,14 @@ int wmain(int argc,wchar_t** argv){try{
    if(std::string_view(fault)=="queue-full")for(int i=1;i<=10000;++i)doc["jobs"]["steam-"+std::to_string(i)]={{"appId",i},{"verified",true},{"state","pending"}};
    else {Json targets=Json::array();for(int i=1;i<=24;++i)targets.push_back({{"appId",i},{"verified",true}});q.enqueue(targets);for(int i=1;i<=24;++i)q.requestSupplement(true,"steam-"+std::to_string(i));doc=q.document();}
    atomicWrite(root/L"config"/L"game-media-downloads.json",doc);
-   check(rejected([&]{selectVideoForDownload(root,request);})&&media.resolve(request)==original,"known queue/manual capacity failure is checked before editing the wallpaper");
+   check(rejected([&]{selectedForFixture(root,request);})&&media.resolve(request)==original,"known queue/manual capacity failure is checked before editing the wallpaper");
  }
  for(const auto* blocked:{L"game-media-downloads.json",L"game-media-download-progress.json"}){
    const auto root=base/(std::wstring(L"write-recovery-")+blocked);auto request=makeRequest(root);Store media(root);Queue q(root);q.configure(false,"");const auto original=media.resolve(request);
    HANDLE block=CreateFileW((root/L"config"/blocked).c_str(),GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,OPEN_EXISTING,0,nullptr);check(block!=INVALID_HANDLE_VALUE,"fault injection owns an isolated queue file without delete sharing");
-   const bool failed=rejected([&]{selectVideoForDownload(root,request);});CloseHandle(block);
+   const bool failed=rejected([&]{selectedForFixture(root,request);});CloseHandle(block);
    check(failed&&media.resolve(request).value("bindingRevision",uint64_t{0})==original.value("bindingRevision",uint64_t{0})+1,"Store-success/queue-write-failure preserves the exact durable selection receipt");
-   auto recovered=selectVideoForDownload(root,request);auto doc=q.document();
+   auto recovered=selectedForFixture(root,request);auto doc=q.document();
    check(recovered["bindingRevision"]==media.resolve(request)["bindingRevision"]&&doc["jobs"].contains("steam-1336980")&&scopedManual(doc),"same candidate recovers queue/index/progress write failure without another edit");
  }
  Json target={{"appId",570},{"verified",true},{"sourceTier",3},{"name","chosen"}};
@@ -243,7 +261,18 @@ int wmain(int argc,wchar_t** argv){try{
  check(autoJob.value("attemptBudgetMs",int64_t{0})==automaticAttemptMs,"ordinary automatic work retains the original three-minute attempt ceiling");
  Store unscopedStore(base/L"unscoped-choice");auto unscoped=unscopedStore.registerEntry(timedTarget);unscoped["action"]="select-video";unscoped["selectedVideo"]={{"appId",570},{"url",url}};unscopedStore.edit(unscoped);Queue unscopedQueue(unscopedStore.root());unscopedQueue.configure(true,"");unscopedQueue.enqueue(Json::array({timedTarget}));const auto unscopedToken=unscopedQueue.start();
  check(unscopedQueue.claim(unscopedToken).value("attemptBudgetMs",int64_t{0})==automaticAttemptMs,"persisted choice alone cannot extend an automatic transfer without a live manual request");
- const auto legacy=base/L"legacy";fs::create_directories(legacy);fs::copy_file(fs::absolute(argv[0]),legacy/L"CustomSteamLibrary.exe");atomicWrite(legacy/L"package-manifest.json",{{"backgroundMediaProtocol",1},{"backgroundCatalogProtocol",1},{"backgroundIdentityProtocol",1},{"backgroundVideoQualityPolicy",2},{"backgroundManualProtocol",1}});Queue oldQueue(legacy);oldQueue.enqueue(Json::array({target}));oldQueue.requestSupplement(true,"steam-570");
+ // Let the original supervisor reach its protocol gate using a fixed Ready receipt.
+ namespace power=ymcc::sleeppower;
+ static power::RevocationMirrors mirrors;
+ static const power::task::Access access{
+   [](power::SharedPowerV1* value,uint32_t bytes)->int{
+     if(!value||bytes!=sizeof(*value))return 0;
+     *value=power::SharedPowerV1{};value->generation=1;value->publicationRevision=1;
+     value->flags=power::kKnown|power::kHardwareAllowed;return 1;
+   },&mirrors,[]()noexcept -> power::remote::NativeRemoteTransport* {return nullptr;}
+ };
+ check(power::task::bind(access),"fixture shared power reader bound");
+ const auto legacy=base/L"legacy";fs::create_directories(legacy);fs::copy_file(fs::absolute(argv[0]),legacy/L"CustomSteamLibrary.exe");atomicWrite(legacy/L"package-manifest.json",{{"backgroundSharedSleepProtocol",1},{"backgroundSteamSourceProtocol",1},{"backgroundMediaProtocol",1},{"backgroundCatalogProtocol",1},{"backgroundIdentityProtocol",1},{"backgroundVideoQualityPolicy",videoQualityPolicy},{"backgroundManualProtocol",1}});Queue oldQueue(legacy);oldQueue.enqueue(Json::array({target}));oldQueue.requestSupplement(true,"steam-570");
  {Controller owner(legacy,legacy/L"CustomSteamLibrary.exe",[](const Json&){},Limits{5000,10000,20000,50,0},ResourcePorts{[]{return 1;},[](uint64_t){return std::optional<double>{0};}});owner.background({{"enabled",false},{"pauseReason",""}});const auto start=GetTickCount64();while(GetTickCount64()-start<3000&&oldQueue.snapshot().value("reason",std::string{})!="download-video-selection-worker-upgrade-required")Sleep(20);check(oldQueue.snapshot().value("reason",std::string{})=="download-video-selection-worker-upgrade-required","old manual-capable child is not allowed to expand a scoped selection to full batch");check(oldQueue.snapshot().value("workerPid",DWORD{0})==0,"incompatible child remains unlaunched");}
  std::cout<<Json({{"ok",true},{"checks",checks},{"scope","production catalog selection, durable Queue/Controller and real isolated child refusal; no live cache, Steam, input or network"}}).dump()<<std::endl;return 0;
 }catch(const std::exception& error){std::cerr<<error.what()<<std::endl;return 2;}}

@@ -1,5 +1,8 @@
 <script setup lang="ts">
-import { feedbackOnChange } from '@/bridge/keyFeedback';
+import { captureKeyFeedbackPopupActivation, feedbackOnChange, feedbackOnSwitch, sendKeyFeedback } from '@/bridge/keyFeedback';
+import { topGamepadModal } from '@/gamepad/controlScope';
+import { focusGamepadElement } from '@/gamepad/focus';
+import { isUiVisible, onUiVisibilityChange } from '@/bridge/uiLifecycle';
 // [AI:USER:SETTINGS] 外观、诊断日志、更新各按对应控件作用；导出日志→生成日志包，不代表问题已诊断或功能已验收。
 // 更新进度/安装结果与设置保存分别呈现；修改本项保留其他模块用户配置，具体持久化读 bridge/settingsRepository.ts。
 import DiagnosticLogPauseClearButton from '@/components/DiagnosticLogPauseClearButton.vue';
@@ -10,6 +13,7 @@ import CcdCard from '@/components/CcdCard.vue';
 import UndervoltCard from '@/components/UndervoltCard.vue';
 import GpuDedicatedMemorySettings from '@/components/GpuDedicatedMemorySettings.vue';
 import UsbipUpgradeStatus from '@/components/UsbipUpgradeStatus.vue';
+import PcieLinkSavingsSettings from '@/components/PcieLinkSavingsSettings.vue';
 import BackgroundEffectPreview from '@/components/BackgroundEffectPreview.vue';
 import Slider from '@/components/Slider.vue';
 import KeyFeedbackSettings from '@/components/KeyFeedbackSettings.vue';
@@ -20,8 +24,8 @@ const settingsRoute=useRoute();
 import { tdpDiagnosticDeliveryFailures, tdpDiagnosticDeliveryEvidence } from '@/bridge/tdpStaticDiagnostics';
 import { frontendDiagnosticDeliveryFailures, frontendDiagnosticDeliveryEvidence } from '@/robust/frontendDiagnostics';
 import { getSharedPowerLifecycleDiagnostics } from '@/bridge/powerLifecycleState';
-import { getSharedPowerLifecycle, onSharedPowerLifecycle, requestSharedPowerLifecycleReadyConfirmation, sharedPowerOperationKey } from '@/bridge/powerLifecycleState';
-import { ref, onMounted, onActivated, onDeactivated, onBeforeUnmount, computed, watch, defineAsyncComponent } from 'vue';
+import { getSharedPowerLifecycle, onSharedPowerLifecycle, requestSharedPowerLifecycleReadyConfirmation, sharedPowerOperationKey, sharedPowerWriteScope } from '@/bridge/powerLifecycleState';
+import { ref, nextTick, onMounted, onActivated, onDeactivated, onBeforeUnmount, computed, watch, defineAsyncComponent } from 'vue';
 import Toggle from '@/components/Toggle.vue';
 import { radialTestingEnabled } from '@/radial/testingState';
 import { setRadialTestingPreference } from '@/radial/testing';
@@ -38,7 +42,7 @@ import {
   BACKGROUND_OPACITY_MIN,
   BACKGROUND_BLUR_MAX,
   BACKGROUND_BLUR_MIN,
-  backgroundGet,
+  backgroundReadSelection,
   backgroundInstall,
   backgroundClear,
   getBackgroundOpacity,
@@ -47,19 +51,15 @@ import {
   setBackgroundPosition,
   notifyBackgroundChanged,
   previewBackgroundOpacity,
-  setBackgroundOpacity,
   getBackgroundBlur,
   previewBackgroundBlur,
-  setBackgroundBlur,
+  saveBackgroundTuning,
+  refreshBackgroundTuning,
+  type BackgroundState,
 } from '@/bridge/background';
 import type { BackgroundPosition } from '@/bridge/backgroundPosition';
-import {
-  getDynamicBackgroundConfig,
-  refreshDynamicBackground,
-  setDynamicBackgroundEnabled,
-} from '@/bridge/dynamicBackground';
-import { cleanGameTitle, detectGame } from '@/bridge/gamedetect';
-import { getUiSetting, loadUiSettings, setUiSettings } from '@/bridge/uiSettings';
+import { getDynamicBackgroundConfig } from '@/bridge/dynamicBackground';
+import { getUiSetting, loadUiSettings, refreshUiDynamicBackgroundEnabled, setUiDynamicBackgroundEnabled, setUiSettings } from '@/bridge/uiSettings';
 import {
   getFanFeatureSettings,
   initializeFanFeature,
@@ -91,11 +91,12 @@ const fxSoundAutoRepair = ref(getUiSetting('fxSoundAutoRepair'));
 const fxSoundRepairBusy = ref(false);
 async function onFxSoundRepairChange(enabled: boolean, accepted: () => void): Promise<void> {
   if (fxSoundRepairBusy.value) return;
+  const epoch = settingsFeedbackEpoch;
   fxSoundRepairBusy.value = true;
   try {
     await setUiSettings({ fxSoundAutoRepair: enabled });
     fxSoundAutoRepair.value = getUiSetting('fxSoundAutoRepair');
-    if (fxSoundAutoRepair.value === enabled) accepted();
+    if (fxSoundAutoRepair.value === enabled && epoch === settingsFeedbackEpoch) accepted();
   } catch (error) {
     fxSoundAutoRepair.value = getUiSetting('fxSoundAutoRepair');
     errMsg.value = 'FxSound 修复设置保存失败：' + (error as Error).message;
@@ -104,17 +105,19 @@ async function onFxSoundRepairChange(enabled: boolean, accepted: () => void): Pr
 const radialTestingBusy = ref(false);
 async function onRadialTestingChange(enabled: boolean, accepted: () => void): Promise<void> {
   if (radialTestingBusy.value) return;
+  const epoch = settingsFeedbackEpoch;
   radialTestingBusy.value = true;
   try {
     await setRadialTestingPreference(enabled);
-    if (radialTestingEnabled.value === enabled) accepted();
+    if (radialTestingEnabled.value === enabled && epoch === settingsFeedbackEpoch) accepted();
   }
   catch (error) { errMsg.value = (error as Error).message; }
   finally { radialTestingBusy.value = false; }
 }
 const settingsSections=[{id:'appearance',title:'外观',description:'',icon:'layers'},{id:'device',title:'设置',description:'',icon:'battery'},{id:'diagnostics',title:'日志修复',description:'',icon:'signal'},{id:'updates',title:'更新反馈',description:'',icon:'tools'}];
 async function onUpdatePredownloadChange(enabled:boolean,accepted:()=>void){
-  try{if(await setUpdatePredownloadEnabled(enabled))accepted();}
+  const epoch = settingsFeedbackEpoch;
+  try{if(await setUpdatePredownloadEnabled(enabled) && epoch === settingsFeedbackEpoch)accepted();}
   catch(error){errMsg.value=(error as Error).message;}
 }
 const backgroundFileLabel=ref('未选择背景文件'),backgroundPreviewUrl=ref('');
@@ -122,18 +125,22 @@ const backgroundFileLabel=ref('未选择背景文件'),backgroundPreviewUrl=ref(
 const theme = ref<ThemeName>(getTheme());
 const bgEnabled = ref(false);
 const bgBusy = ref(false);
+let backgroundSelector = '', backgroundReadRevision = 0;
+let backgroundNeedsReconcile = false, stopBackgroundPower: (() => void) | undefined;
 const bgKind = ref<'image' | 'video'>('image');
 const videoBatteryPause = ref(getUiSetting('videoBatteryPause'));
 const windowPlacement = ref(getUiSetting('windowPlacement'));
+const windowPlacementBusy = ref(false);
 const floatingSummonEnabled = ref(getUiSetting('floatingSummonEnabled'));
 const floatingSummonBusy = ref(false);
 async function onFloatingSummonChange(enabled: boolean, accepted: () => void): Promise<void> {
   if (floatingSummonBusy.value) return;
+  const epoch = settingsFeedbackEpoch;
   floatingSummonBusy.value = true;
   try {
     await setUiSettings({ floatingSummonEnabled: enabled });
     floatingSummonEnabled.value = getUiSetting('floatingSummonEnabled');
-    if (floatingSummonEnabled.value === enabled) accepted();
+    if (floatingSummonEnabled.value === enabled && epoch === settingsFeedbackEpoch) accepted();
   }
   catch (error) { errMsg.value = '悬浮呼出设置保存失败：' + (error as Error).message; }
   finally {
@@ -141,24 +148,58 @@ async function onFloatingSummonChange(enabled: boolean, accepted: () => void): P
     floatingSummonBusy.value = false;
   }
 }
-const bgOpacity = ref(Math.round(getBackgroundOpacity() * 100));
 const bgOpacityMax = Math.round(BACKGROUND_OPACITY_MAX * 100);
 const bgOpacityMin = Math.round(BACKGROUND_OPACITY_MIN * 100);
-const bgBlur = ref(getBackgroundBlur());
-const bgPosition = ref(getBackgroundPosition());
+const bgPositionSaved = ref(getBackgroundPosition());
+const bgPosition = ref(bgPositionSaved.value), bgPositionSaving = ref(false);
 let bgPositionRevision = 0, bgPositionEditing = false;
+function capturePositionPower() {
+  const power = getSharedPowerLifecycle();
+  const powerScope = sharedPowerWriteScope(power), key = sharedPowerOperationKey(power);
+  const powerPublicationRevision = power?.publicationRevision;
+  if (!powerScope || !key || power?.known !== true || power.scopeReadbackPending ||
+      typeof powerPublicationRevision !== 'number' || !Number.isSafeInteger(powerPublicationRevision) || powerPublicationRevision < 0) return null;
+  return { wire: { powerScope, powerPublicationRevision }, current: () => {
+    const live = getSharedPowerLifecycle();
+    return live?.known === true && !live.scopeReadbackPending && live.publicationRevision === powerPublicationRevision &&
+      sharedPowerOperationKey(live) === key;
+  } };
+}
+let bgPositionPower: ReturnType<typeof capturePositionPower> = null;
 function previewPosition(value: BackgroundPosition) {
+  if (!bgPositionEditing) bgPositionPower = capturePositionPower();
   ++bgPositionRevision; bgPositionEditing = true;
   bgPosition.value = previewBackgroundPosition(value);
 }
-async function savePosition(value: BackgroundPosition) {
-  const revision = bgPositionRevision;
-  try { await setBackgroundPosition(value); }
-  catch (error) {
+function cancelPositionEdit() {
+  ++bgPositionRevision;
+  bgPositionEditing = false;
+  bgPositionPower = null;
+  bgPosition.value = previewBackgroundPosition(bgPositionSaved.value);
+}
+async function savePosition(value: BackgroundPosition, accepted?: () => void) {
+  if (bgPositionSaving.value) return;
+  const revision = bgPositionRevision, epoch = settingsFeedbackEpoch;
+  const permit = bgPositionEditing ? bgPositionPower : capturePositionPower();
+  const current = () => revision === bgPositionRevision && epoch === settingsFeedbackEpoch && settingsActive.value &&
+    settingsSection.value === 'appearance' && isUiVisible() && !!permit?.current();
+  if (!permit || !current()) { cancelPositionEdit(); return; }
+  bgPositionSaving.value = true;
+  try {
+    const saved = await setBackgroundPosition(bgPositionSaved.value, value, current, permit.wire);
+    if (revision !== bgPositionRevision) return;
+    bgPosition.value = previewBackgroundPosition(saved?.position ?? getBackgroundPosition());
+    if (!saved || !current()) return;
+    if (saved.changed) accepted?.();
+    else errMsg.value = '壁纸位置未保存：配置已变化，请重试。';
+  } catch (error) {
     if (revision !== bgPositionRevision) return;
     bgPosition.value = previewBackgroundPosition(getBackgroundPosition());
-    errMsg.value = `壁纸位置保存失败：${(error as Error).message}`;
-  } finally { if (revision === bgPositionRevision) bgPositionEditing = false; }
+    if (current()) errMsg.value = `壁纸位置保存失败：${(error as Error).message}`;
+  } finally {
+    bgPositionSaving.value = false;
+    if (revision === bgPositionRevision) { bgPositionEditing = false; bgPositionPower = null; }
+  }
 }
 const bgBlurMin = BACKGROUND_BLUR_MIN;
 const bgBlurMax = BACKGROUND_BLUR_MAX;
@@ -166,167 +207,286 @@ const dynamicEnabled = ref(getDynamicBackgroundConfig().enabled);
 // The fallback motion also previews visibility and blur without a video asset.
 const backgroundControlEnabled = true;
 const dynamicStatus = ref('等待识别当前游戏');
-let dynamicToggleGeneration = 0;
 const onDynamicProgress = (event: Event) => {
   dynamicStatus.value = (event as CustomEvent<string>).detail || '正在处理动态背景';
 };
 
-function previewOpacity(value: string | number): void {
-  const percent = Number(value);
-  if (!Number.isFinite(percent)) return;
-  bgOpacity.value = percent;
-  previewBackgroundOpacity(percent / 100);
-}
-
-
-async function saveOpacity(): Promise<void> {
-  try { bgOpacity.value = Math.round(await setBackgroundOpacity(bgOpacity.value / 100) * 100); }
-  catch (error) {
-    bgOpacity.value = Math.round(getBackgroundOpacity() * 100);
-    previewBackgroundOpacity(bgOpacity.value / 100);
-    errMsg.value = `背景透明度保存失败：${(error as Error).message}`;
+function createBackgroundTuning(channel: 'opacity' | 'blur', read: () => number, publish: (value: number) => void, label: string) {
+  const value = ref(read()), busy = ref(false);
+  let draft: { input: HTMLInputElement; baseline: number; permit: NonNullable<ReturnType<typeof capturePositionPower>> } | undefined;
+  const visible = () => settingsActive.value && settingsSection.value === 'appearance' && isUiVisible();
+  const present = (next: number) => {
+    if (value.value === next) return;
+    value.value = next;
+    publish(next);
+  };
+  function cancel() {
+    const input = draft?.input;
+    if (!input) return;
+    draft = undefined;
+    const panel = input.closest('.slider');
+    if (panel) window.dispatchEvent(new CustomEvent('gp:slider-edit-invalidated', { detail: { panel, input } }));
+    present(read());
   }
-}
-
-function previewBlur(value: string | number): void {
-  const blur = Number(value);
-  if (!Number.isFinite(blur)) return;
-  bgBlur.value = blur;
-  previewBackgroundBlur(blur);
-}
-
-
-async function saveBlur(): Promise<void> {
-  try { bgBlur.value = await setBackgroundBlur(bgBlur.value); }
-  catch (error) {
-    bgBlur.value = getBackgroundBlur();
-    previewBackgroundBlur(bgBlur.value);
-    errMsg.value = `背景模糊度保存失败：${(error as Error).message}`;
+  function begin(event: Event) {
+    const input = event.target;
+    if (!(input instanceof HTMLInputElement) || busy.value || !visible() || draft) return;
+    const permit = capturePositionPower();
+    if (permit) draft = { input, baseline: read(), permit };
   }
+  function preview(next: number) {
+    if (draft && (!visible() || !draft.permit.current())) cancel();
+    if (draft) present(next);
+  }
+  function observePower() { if (draft && !draft.permit.current()) cancel(); }
+  function sync() {
+    if (busy.value) return;
+    const saved = read();
+    if (!draft) present(saved);
+    else if (draft.baseline !== saved) cancel();
+  }
+  async function commit(next: number) {
+    if (!draft) return;
+    const { baseline, permit } = draft, epoch = settingsFeedbackEpoch;
+    const current = () => permit.current() && epoch === settingsFeedbackEpoch && visible();
+    if (!current() || read() !== baseline) { cancel(); return; }
+    draft = undefined;
+    if (next === baseline) { present(baseline); return; }
+    busy.value = true;
+    errMsg.value = '';
+    try {
+      const saved = await saveBackgroundTuning(channel, baseline, next, current, permit.wire);
+      if (!saved || !current()) { backgroundTuningNeedsRead = true; return; }
+      present(saved.value);
+      if (!saved.changed) errMsg.value = `${label}已被其他操作更改，请核对后重试。`;
+    } catch (error) {
+      backgroundTuningNeedsRead = true;
+      if (current()) errMsg.value = `${label}保存未确认：${error instanceof Error ? error.message : String(error)}`;
+    } finally {
+      busy.value = false;
+      sync();
+      reconcileBackgroundTuning();
+    }
+  }
+  return { value, busy, begin, preview, commit, cancel, sync, observePower };
+}
+
+const opacityTuning = createBackgroundTuning(
+  'opacity', () => Math.round(getBackgroundOpacity() * 100), value => previewBackgroundOpacity(value / 100), '背景可见度');
+const blurTuning = createBackgroundTuning('blur', getBackgroundBlur, previewBackgroundBlur, '背景模糊');
+const { value: bgOpacity, busy: opacitySaving } = opacityTuning;
+const { value: bgBlur, busy: blurSaving } = blurTuning;
+function cancelBackgroundTuning() { opacityTuning.cancel(); blurTuning.cancel(); }
+let backgroundTuningNeedsRead = false, backgroundTuningReading = false;
+function reconcileBackgroundTuning() {
+  opacityTuning.observePower(); blurTuning.observePower();
+  if (!backgroundTuningNeedsRead || backgroundTuningReading || !settingsActive.value || opacitySaving.value || blurSaving.value) return;
+  const permit = capturePositionPower();
+  if (!permit) return;
+  backgroundTuningReading = true;
+  const current = () => settingsActive.value && permit.current();
+  void refreshBackgroundTuning(current).then(ok => {
+    if (ok && current()) backgroundTuningNeedsRead = false;
+  }).catch(() => {}).finally(() => {
+    backgroundTuningReading = false;
+    if (!current() && settingsActive.value && capturePositionPower()) reconcileBackgroundTuning();
+  });
+}
+
+function applyBackgroundSelection(state: BackgroundState) {
+  backgroundSelector = typeof state.selector === 'string' ? state.selector : '';
+  bgEnabled.value = state.enabled === true;
+  bgKind.value = state.kind === 'video' ? 'video' : 'image';
+  backgroundFileLabel.value = bgEnabled.value ? state.file?.split(/[\\/]/).pop() || '已选择背景' : '未选择背景文件';
+  backgroundPreviewUrl.value = bgEnabled.value ? state.url || '' : '';
 }
 
 async function loadBackgroundState() {
-  const state = await backgroundGet().catch(() => null);
-  bgEnabled.value = Boolean(state?.enabled);
-  bgKind.value = state?.kind === 'video' ? 'video' : 'image';
-  backgroundFileLabel.value=state?.file?.split(/[\\/]/).pop() || '已选择背景';backgroundPreviewUrl.value=state?.enabled ? state.url || '' : '';
+  const reconcile = backgroundNeedsReconcile;
+  const permit = reconcile ? capturePositionPower() : undefined;
+  if (reconcile && !permit) return;
+  const read = ++backgroundReadRevision;
+  const state = await backgroundReadSelection().catch(() => null);
+  if (read !== backgroundReadRevision || (reconcile && !permit?.current())) return;
+  if (state && typeof state.enabled === 'boolean') {
+    applyBackgroundSelection(state);
+    if (reconcile) { backgroundNeedsReconcile = false; notifyBackgroundChanged(state); }
+  }
+  else backgroundSelector = '';
 }
 
-async function chooseBackground() {
-  if (bgBusy.value) return;
+async function changeBackground(event: MouseEvent, clearing = false) {
+  if (bgBusy.value || (clearing && !bgEnabled.value)) return;
+  const target = event.currentTarget as HTMLElement;
+  const epoch = settingsFeedbackEpoch;
+  const permit = capturePositionPower();
+  if (!permit) return;
+  const current = () => permit.current() && settingsActive.value && settingsSection.value === 'appearance' && epoch === settingsFeedbackEpoch;
+  const ownsPresentation = () => {
+    const modal = topGamepadModal(document);
+    return current() && isUiVisible() && target.isConnected && target.getClientRects().length > 0 &&
+      getComputedStyle(target).visibility === 'visible' && (!modal || modal.contains(target));
+  };
+  if (!ownsPresentation()) return;
+  const origin = captureKeyFeedbackPopupActivation(event);
+  const expected = backgroundSelector;
+  ++backgroundReadRevision;
   bgBusy.value = true;
   errMsg.value = '';
+  let submitted = false;
   try {
-    const picked = await dialog.openFile([
-      { name: '背景文件', extensions: ['jpg', 'jpeg', 'png', 'mp4'] },
-    ]);
-    if (!picked) return;
-    const state = await backgroundInstall(picked);
-    backgroundFileLabel.value=(state.file || picked).split(/[\\/]/).pop() || '已选择背景';backgroundPreviewUrl.value=state.url || '';
-    bgKind.value = state.kind === 'video' ? 'video' : 'image';
-    bgEnabled.value = Boolean(state.enabled);
+    if (!expected) {
+      await loadBackgroundState();
+      if (current() && !backgroundSelector) errMsg.value = '当前壁纸状态未确认，请重试。';
+      return;
+    }
+    let state: BackgroundState;
+    if (clearing) {
+      if (!current()) return;
+      submitted = true;
+      state = await backgroundClear(expected, permit.wire);
+    } else {
+      const picked = await dialog.openFile([
+        { name: '背景文件', extensions: ['jpg', 'jpeg', 'png', 'mp4'] },
+      ]);
+      if (!picked || !ownsPresentation()) return;
+      submitted = true;
+      state = await backgroundInstall(picked, expected, permit.wire);
+    }
+    if (!current()) return;
+    if (typeof state?.selector !== 'string' || !state.selector || state.selector === expected ||
+        (clearing ? state.enabled !== false || state.url !== '' : state.enabled !== true || !state.file || !state.url ||
+          (state.kind !== 'image' && state.kind !== 'video'))) throw new Error('BACKGROUND_RECEIPT_UNKNOWN');
+    const fallback = clearing && document.activeElement === target ? target.parentElement?.querySelector('button') : null;
+    ++backgroundReadRevision;
+    backgroundNeedsReconcile = false;
+    applyBackgroundSelection(state);
     notifyBackgroundChanged(state);
+    if (origin && ownsPresentation()) sendKeyFeedback('DefaultOk', target, origin);
+    if (fallback) void nextTick(() => {
+      if (ownsPresentation() && (document.activeElement === target || document.activeElement === document.body)) {
+        focusGamepadElement(fallback);
+      }
+    });
   } catch (e) {
     const message = (e as Error).message;
-    if (message === 'BACKGROUND_SETTINGS_BUSY_CONFIRM') {
-      await loadBackgroundState();
-      errMsg.value = '壁纸已保存，但设置忙，暂未确认是否生效。';
-    } else {
-      errMsg.value = /^BACKGROUND_SETTINGS_BUSY_(RESERVE|COMMIT)$/.test(message)
-        ? '设置正在忙，原壁纸未更改，请稍后重试。'
-        : '壁纸设置失败：' + message;
-    }
+    if (message === 'BACKGROUND_POWER_SUPERSEDED') { backgroundNeedsReconcile = true; return; }
+    if (!current()) return;
+    await loadBackgroundState();
+    if (!current()) return;
+    errMsg.value = message === 'BACKGROUND_SELECTION_CONFLICT' ? '壁纸已被其他操作更改，请核对后重试。'
+      : message === 'BACKGROUND_SETTINGS_BUSY_CONFIRM' || message === 'BACKGROUND_RECEIPT_UNKNOWN' ? '壁纸更新未确认，请核对当前壁纸。'
+      : /^BACKGROUND_SETTINGS_BUSY_(RESERVE|COMMIT)$/.test(message) ? '设置正在忙，原壁纸未更改，请稍后重试。'
+      : (clearing ? '清除背景失败：' : '壁纸设置失败：') + message;
   } finally {
     bgBusy.value = false;
+    if (submitted && !current()) backgroundNeedsReconcile = true;
+    if (backgroundNeedsReconcile && settingsActive.value) void loadBackgroundState();
   }
 }
 
-async function clearBackground() {
-  if (bgBusy.value || !bgEnabled.value) return;
-  bgBusy.value = true;
-  errMsg.value = '';
+const dynamicToggleBusy = ref(false);
+let dynamicNeedsReconcile = false, dynamicReconcileBusy = false;
+
+async function reconcileDynamicSetting(): Promise<void> {
+  if (!dynamicNeedsReconcile || dynamicToggleBusy.value || dynamicReconcileBusy) return;
+  const permit = capturePositionPower();
+  if (!permit) return;
+  dynamicReconcileBusy = true;
   try {
-    const state = await backgroundClear();
-    bgEnabled.value = false;
-    bgKind.value = 'image';backgroundPreviewUrl.value='';backgroundFileLabel.value='未选择背景文件';
-    notifyBackgroundChanged(state);
-  } catch (e) {
-    errMsg.value = '清除背景图片失败：' + (e as Error).message;
-  } finally {
-    bgBusy.value = false;
+    const result = await refreshUiDynamicBackgroundEnabled(permit.current);
+    if (!result || !permit.current()) return;
+    dynamicNeedsReconcile = false;
+    dynamicEnabled.value = result.enabled;
+    dynamicStatus.value = result.enabled ? '' : '已关闭';
+    window.dispatchEvent(new CustomEvent('dynamic-background:settings-changed', { detail: { reconciled: true } }));
+  } catch { /* The next Ready or page activation can recheck the persisted setting. */ }
+  finally {
+    dynamicReconcileBusy = false;
+    if (!permit.current() && capturePositionPower()) void reconcileDynamicSetting();
   }
 }
 
 async function onDynamicToggle(value: boolean, accepted: () => void): Promise<void> {
-  const generation = ++dynamicToggleGeneration;
-  dynamicEnabled.value = value;
+  if (dynamicToggleBusy.value || dynamicReconcileBusy) return;
+  const permit = capturePositionPower();
+  if (!permit) return;
+  const epoch = settingsFeedbackEpoch;
+  dynamicToggleBusy.value = true;
+  errMsg.value = '';
   try {
-    await setDynamicBackgroundEnabled(value);
+    await setUiDynamicBackgroundEnabled(value, permit.current, permit.wire);
+    if (!permit.current()) { dynamicNeedsReconcile = true; return; }
+    dynamicNeedsReconcile = false;
+    dynamicEnabled.value = getDynamicBackgroundConfig().enabled;
+    dynamicStatus.value = value ? '正在识别当前游戏' : '已关闭';
+    window.dispatchEvent(new CustomEvent('dynamic-background:settings-changed', { detail: { current: permit.current } }));
+    if (permit.current() && epoch === settingsFeedbackEpoch) accepted();
   } catch (error) {
-    if (generation !== dynamicToggleGeneration) return;
-    dynamicEnabled.value = !value;
-    dynamicStatus.value = '设置保存失败';
-    errMsg.value = `动态壁纸开关保存失败：${(error as Error).message || '未知错误'}`;
-    return;
-  }
-  if (generation !== dynamicToggleGeneration) return;
-  accepted();
-  window.dispatchEvent(new CustomEvent('dynamic-background:settings-changed'));
-  dynamicStatus.value = value ? '正在识别当前游戏' : '已关闭';
-  if (value) void syncDynamicRecognition(generation);
-}
-
-async function syncDynamicRecognition(generation = dynamicToggleGeneration): Promise<void> {
-  if (generation !== dynamicToggleGeneration || !getDynamicBackgroundConfig().enabled) return;
-  dynamicStatus.value = '正在识别当前游戏';
-  const game = await detectGame(true).catch(() => null);
-  if (generation !== dynamicToggleGeneration || !getDynamicBackgroundConfig().enabled) return;
-  if (!game) {
-    dynamicStatus.value = '未识别到当前游戏进程';
-    return;
-  }
-  const title = cleanGameTitle(game.title || game.name);
-  dynamicStatus.value = `已识别当前游戏：${title}`;
-  try {
-    await refreshDynamicBackground(game);
-  } catch (error) {
-    if (generation !== dynamicToggleGeneration || !getDynamicBackgroundConfig().enabled) return;
-    dynamicStatus.value = `失败：${(error as Error).message || 'Steam 连接失败'}`;
+    dynamicNeedsReconcile = true;
+    if (permit.current() && epoch === settingsFeedbackEpoch) {
+      dynamicStatus.value = '设置保存未确认';
+      errMsg.value = `动态壁纸开关保存未确认：${error instanceof Error ? error.message : String(error)}`;
+    }
+  } finally {
+    dynamicToggleBusy.value = false;
+    void reconcileDynamicSetting();
   }
 }
 
-let videoBatteryPauseBusy = false;
+const videoBatteryPauseBusy = ref(false);
 async function onVideoBatteryPauseChange(value: boolean, accepted: () => void): Promise<void> {
-  if (videoBatteryPauseBusy) return;
-  videoBatteryPauseBusy = true;
+  if (videoBatteryPauseBusy.value) return;
+  const epoch = settingsFeedbackEpoch;
+  videoBatteryPauseBusy.value = true;
   errMsg.value = '';
   try {
     await setUiSettings({ videoBatteryPause: value });
     videoBatteryPause.value = getUiSetting('videoBatteryPause');
     if (videoBatteryPause.value !== value) return;
     window.dispatchEvent(new CustomEvent('background:video-battery-pause-changed', { detail: { enabled: value } }));
-    accepted();
+    if (epoch === settingsFeedbackEpoch) accepted();
   } catch (error) {
     videoBatteryPause.value = getUiSetting('videoBatteryPause');
     errMsg.value = '离电暂停视频设置保存失败：' + (error instanceof Error ? error.message : String(error));
-  } finally { videoBatteryPauseBusy = false; }
+  } finally { videoBatteryPauseBusy.value = false; }
 }
 
-function onThemeChange(value: string | number): void {
-  const next = value as ThemeName;
-  theme.value = next;
-  setTheme(next);
-}
-async function onWindowPlacementChange(value: string | number): Promise<void> {
-  if (value !== 'left' && value !== 'right') return;
+const themeSaving = ref(false);
+async function onThemeChange(value: string | number, event: MouseEvent): Promise<void> {
+  if (!settingsActive.value || themeSaving.value || value === theme.value ||
+      (value !== 'blue-black' && value !== 'red-black' && value !== 'cyberpunk')) return;
+  const epoch = settingsFeedbackEpoch;
+  themeSaving.value = true;
   errMsg.value = '';
   try {
-    await setUiSettings({ windowPlacement: value });
-    windowPlacement.value = getUiSetting('windowPlacement');
+    await feedbackOnChange(event, 'DefaultOk', value,
+      () => epoch === settingsFeedbackEpoch ? theme.value : null,
+      async () => {
+        await setTheme(value);
+        theme.value = getTheme();
+      });
+  } catch (error) {
+    theme.value = getTheme();
+    errMsg.value = '主题设置保存失败：' + (error as Error).message;
+  } finally { themeSaving.value = false; }
+}
+async function onWindowPlacementChange(event: MouseEvent, value: 'left' | 'right'): Promise<void> {
+  if (windowPlacementBusy.value || windowPlacement.value === value) return;
+  const epoch = settingsFeedbackEpoch;
+  windowPlacementBusy.value = true;
+  errMsg.value = '';
+  try {
+    await feedbackOnChange(event, 'DefaultOk', value,
+      () => epoch === settingsFeedbackEpoch ? windowPlacement.value : null,
+      async () => {
+        await setUiSettings({ windowPlacement: value });
+        windowPlacement.value = getUiSetting('windowPlacement');
+      });
   } catch (error) {
     windowPlacement.value = getUiSetting('windowPlacement');
     errMsg.value = '窗口位置保存失败：' + (error instanceof Error ? error.message : String(error));
-  }
+  } finally { windowPlacementBusy.value = false; }
 }
 
 // ── 识别软件关闭野蛮系统前端：总开关 + 可编辑进程名列表 ──
@@ -408,45 +568,132 @@ const uaBusy = ref(false);
 const uaReading = ref(false);
 const settingsActive = ref(false);
 const settingsSection = ref('');
+let settingsFeedbackEpoch = 0;
+watch([settingsActive, settingsSection], () => {
+  ++settingsFeedbackEpoch;
+  cancelBackgroundTuning();
+}, { flush: 'sync' });
+
+watch(settingsActive, (active, _, onCleanup) => {
+  if (active) onCleanup(onUiVisibilityChange((state, source) => {
+    if (source !== 'initial' && !state.visible) {
+      ++settingsFeedbackEpoch;
+      cancelBackgroundTuning();
+    }
+  }));
+}, { flush: 'sync' });
 
 watch(settingsActive, (active, _, onCleanup) => {
   if (!active) return;
   let observing = true;
   let scope = sharedPowerOperationKey(getSharedPowerLifecycle());
   let cancelConfirmation: (() => void) | undefined;
+  type WakeRead = { scope: NonNullable<typeof scope>; phase: 'initial' | 'waiting' | 'retry' | 'exhausted' | 'done'; rechecked: boolean };
+  let pending: WakeRead | undefined;
+  const current = (read: WakeRead) => observing && settingsActive.value && pending === read &&
+    read.scope === sharedPowerOperationKey(getSharedPowerLifecycle());
+  const readOnceMore = (read: WakeRead) => {
+    if (!current(read) || read.phase !== 'exhausted') return;
+    read.phase = 'done';
+    void ensureUpdateManager();
+  };
+  const resume = (next: typeof scope) => {
+    if (next === undefined) return;
+    const read: WakeRead = { scope: next, phase: 'initial', rechecked: false };
+    pending = read;
+    // Let the manager's subscriber retire the previous read before taking its slot.
+    queueMicrotask(async () => {
+      if (!current(read)) return;
+      const ok = await ensureUpdateManager();
+      if (!current(read)) return;
+      if (ok) { read.phase = 'done'; return; }
+      read.phase = 'waiting';
+      const retry = () => {
+        // The read starting this retry also reaches onReadyRecheck synchronously.
+        queueMicrotask(async () => {
+          if (!current(read) || read.phase !== 'waiting') return;
+          read.rechecked = false;
+          read.phase = 'retry';
+          const recovered = await ensureUpdateManager();
+          if (!current(read)) return;
+          read.phase = recovered ? 'done' : 'exhausted';
+          if (read.rechecked) readOnceMore(read);
+        });
+      };
+      if (read.rechecked) { retry(); return; }
+      cancelConfirmation = requestSharedPowerLifecycleReadyConfirmation(confirmed => {
+        cancelConfirmation = undefined;
+        if (sharedPowerOperationKey(confirmed) === next) retry();
+      });
+    });
+  };
+  const initialScope = scope;
   const stop = onSharedPowerLifecycle(state => {
     const next = sharedPowerOperationKey(state);
     if (next === scope) return;
+    cancelBackgroundTuning();
     scope = next;
+    pending = undefined;
     cancelConfirmation?.();
     cancelConfirmation = undefined;
-    if (next === undefined) return;
-    const current = () => observing && settingsActive.value && next === scope &&
-      next === sharedPowerOperationKey(getSharedPowerLifecycle());
-    // Let the manager's subscriber retire the previous read before taking its slot.
-    queueMicrotask(async () => {
-      if (!current() || await ensureUpdateManager() || !current()) return;
-      cancelConfirmation = requestSharedPowerLifecycleReadyConfirmation(confirmed => {
-        cancelConfirmation = undefined;
-        if (sharedPowerOperationKey(confirmed) !== next) return;
-        queueMicrotask(() => { if (current()) void ensureUpdateManager(); });
-      });
-    });
-  }, { observeSuspendSerial: true, observeNotificationSequence: true });
+    resume(next);
+  }, { observeSuspendSerial: true, observeNotificationSequence: true, onReadyRecheck(confirmed) {
+    const read = pending;
+    if (!read || !current(read) || sharedPowerOperationKey(confirmed) !== read.scope) return;
+    if (read.phase === 'initial' || read.phase === 'retry') read.rechecked = true;
+    else readOnceMore(read);
+  } });
+  resume(initialScope);
   onCleanup(() => { observing = false; cancelConfirmation?.(); stop(); });
 });
 
 // This native status read walks the process inventory. Only the Updates panel uses it.
-watch(() => settingsActive.value && settingsSection.value === 'updates', async (visible, _, onCleanup) => {
-  if (!visible || uaBusy.value) return;
-  let current = true;
-  onCleanup(() => { current = false; uaReading.value = false; });
-  uaReading.value = true;
-  const next = await updateAccelGet();
-  if (current) {
-    updateAccel.value = next;
+watch(() => settingsActive.value && settingsSection.value === 'updates', (visible, _, onCleanup) => {
+  if (!visible) return;
+  let scope: ReturnType<typeof sharedPowerOperationKey>;
+  let attempts = 0;
+  let rechecked = false;
+  let read: AbortController | undefined;
+  const retire = () => {
+    const previous = read;
+    read = undefined;
     uaReading.value = false;
-  }
+    previous?.abort();
+  };
+  const refresh = () => {
+    const next = sharedPowerOperationKey(getSharedPowerLifecycle());
+    if (next !== scope) {
+      scope = next;
+      attempts = 0;
+      rechecked = false;
+      retire();
+      updateAccel.value = { ...updateAccel.value, known: false };
+    }
+    if (!next || read || uaBusy.value || (attempts !== 0 &&
+        (attempts !== 1 || !rechecked || updateAccel.value.known !== false))) return;
+    ++attempts;
+    rechecked = false;
+    const attempt = read = new AbortController();
+    uaReading.value = true;
+    void updateAccelGet(attempt.signal).then(status => {
+      if (read === attempt && next === sharedPowerOperationKey(getSharedPowerLifecycle())) {
+        updateAccel.value = status;
+        retire();
+        if (status.known === false && rechecked) refresh();
+      }
+    });
+  };
+  const stopPower = onSharedPowerLifecycle(refresh, { observeSuspendSerial: true, observeNotificationSequence: true,
+    onReadyRecheck(confirmed) {
+      if (!scope || sharedPowerOperationKey(confirmed) !== scope ||
+          sharedPowerOperationKey(getSharedPowerLifecycle()) !== scope || attempts !== 1) return;
+      rechecked = true;
+      refresh();
+    },
+  });
+  const stopBusy = watch(uaBusy, refresh);
+  onCleanup(() => { stopPower(); stopBusy(); retire(); });
+  refresh();
 });
 const fanDiagnosticLoggingEnabled = ref(getFanFeatureSettings().diagnosticLoggingEnabled === true);
 const fanLogBusy = ref(false);
@@ -472,26 +719,35 @@ async function loadDetailLogging(): Promise<void> {
     /* 保持默认 */
   }
 }
-async function toggleDetailLogging(): Promise<void> {
-  if (detailLogBusy.value) return;
+function onDetailLoggingClick(event: MouseEvent): void {
+  const epoch = settingsFeedbackEpoch;
+  void feedbackOnSwitch(event, !detailLoggingEnabled.value, () => detailLoggingEnabled.value,
+    (next, accepted) => toggleDetailLogging(next, () => { if (epoch === settingsFeedbackEpoch) accepted(); }));
+}
+async function toggleDetailLogging(next: boolean, accepted: () => void): Promise<void> {
+  if (detailLogBusy.value || detailMaintenanceBusy.value) return;
   detailLogBusy.value = true;
   errMsg.value = '';
   try {
     const r = await invoke<{ ok?: boolean; virtual?: boolean; reason?: string }>('logs.domainSetEnabled', {
       domain: 'virtual',
-      enabled: !detailLoggingEnabled.value,
+      enabled: next,
     });
     if (r.ok !== true || typeof r.virtual !== 'boolean') throw new Error(r.reason || '日志设置未能确认保存');
     detailLoggingEnabled.value = r.virtual;
+    if (r.virtual === next) accepted();
   } catch (e) {
-    // Failed changes still need to be visible; successful changes have no extra feedback.
+    // Keep failures visible without acknowledging the requested switch change.
     errMsg.value = '日志设置失败：' + (e instanceof Error ? e.message : String(e));
   } finally {
     detailLogBusy.value = false;
   }
 }
-async function exportAllLogs(): Promise<void> {
-  if (detailLogBusy.value) return;
+async function exportAllLogs(event: MouseEvent): Promise<void> {
+  if (detailLogBusy.value || detailMaintenanceBusy.value) return;
+  const origin = captureKeyFeedbackPopupActivation(event);
+  const target = event.currentTarget as HTMLElement;
+  const epoch = settingsFeedbackEpoch;
   detailLogBusy.value = true;
   detailLogStatus.value = '正在打包全部日志…';
   try {
@@ -501,7 +757,7 @@ async function exportAllLogs(): Promise<void> {
       ok?: boolean; path?: string; count?: number; reason?: string;
       exportOperation?: OrdinaryExportOperation;
       unverifiedPath?: string; lastError?: string; win32Error?: number; attempts?: number; cleanupOk?: boolean;
-      snapshotBoundaryWarnings?: number; snapshotInspectionFailures?: number;
+      snapshotBoundaryWarnings?: number; snapshotInspectionFailures?: number; snapshotWriterFlushFailures?: number;
       steamLogs?: { status?: string; copied?: number; skipped?: number; discoveryIssues?: number };
     }>(
       'logs.exportAll',
@@ -518,12 +774,13 @@ async function exportAllLogs(): Promise<void> {
       detailLogStatus.value = `导出未完成：${describeLogExportFailure(r)}`;
       return;
     }
-    if (r?.ok !== true || typeof r.path !== 'string' || !r.path) {
+    if (r?.ok !== true || typeof r.path !== 'string' || !r.path.trim()) {
       detailLogStatus.value = '导出结果未确认：未收到有效的 ZIP 路径。';
       return;
     }
     detailLogStatus.value = `日志 ZIP 已导出到桌面（本次收集 ${r.count ?? 0} 个日志文件）：${r.path}`;
-    if ((r.snapshotBoundaryWarnings ?? 0) > 0) detailLogStatus.value += `；${r.snapshotBoundaryWarnings} 个日志存在快照半条尾记录，原始内容已保留，详见 log-export-snapshot.json`;
+    if ((r.snapshotBoundaryWarnings ?? 0) > 0) detailLogStatus.value += `；${r.snapshotBoundaryWarnings} 项日志快照异常（如尾记录不完整或源日志变化），详见 log-export-snapshot.json`;
+    if ((r.snapshotWriterFlushFailures ?? 0) > 0) detailLogStatus.value += `；${r.snapshotWriterFlushFailures} 个日志刷新失败，已保留可读取的内容，详见 log-export-snapshot.json`;
     if ((r.snapshotInspectionFailures ?? 0) > 0) detailLogStatus.value += `；${r.snapshotInspectionFailures} 项快照检查未完成，详见 log-export-snapshot.json`;
     if (r.steamLogs) {
       const steam = r.steamLogs;
@@ -533,6 +790,9 @@ async function exportAllLogs(): Promise<void> {
       else if (steam.status !== 'collected') detailLogStatus.value += `（${steam.status || '状态未知'}）`;
     }
     if (r.cleanupOk === false) detailLogStatus.value += '；临时文件清理未完成';
+    if (settingsActive.value && settingsSection.value === 'diagnostics' && epoch === settingsFeedbackEpoch) {
+      sendKeyFeedback('DefaultOk', target, origin);
+    }
   } catch (e) {
     detailLogStatus.value = '导出结果未确认：' + (e instanceof Error ? e.message : String(e));
   } finally {
@@ -563,6 +823,33 @@ const appVersion = APP_VERSION;
 const updateBusy = computed(() => updateCacheState.busy || ['checking', 'downloading', 'validating', 'installing'].includes(updateSnapshot.phase));
 const updateCacheBlocked = computed(() => updateCacheState.busy || updateSnapshot.phase === 'installing' ||
   (!updateSnapshot.background && ['downloading', 'validating'].includes(updateSnapshot.phase)));
+function updateActionFeedback(event: MouseEvent, anchor?: HTMLElement | null): () => void {
+  const power = captureKeyFeedbackPopupActivation(event);
+  const origin = event.currentTarget as HTMLElement;
+  const target = anchor ?? origin;
+  const epoch = settingsFeedbackEpoch;
+  const modal = power ? topGamepadModal(document) : null;
+  let pending = !!power && (!modal || modal.contains(origin));
+  return () => {
+    if (!pending) return;
+    pending = false;
+    if (settingsActive.value && settingsSection.value === 'updates' && epoch === settingsFeedbackEpoch &&
+        target.isConnected && target.getClientRects().length && getComputedStyle(target).visibility === 'visible' &&
+        topGamepadModal(document) === modal) sendKeyFeedback('DefaultOk', target, power);
+  };
+}
+async function onCheckUpdate(event: MouseEvent) {
+  const accepted = updateActionFeedback(event);
+  if (await checkForUpdate(appVersion) === true) accepted();
+}
+async function onClearUpdateCache(event: MouseEvent) {
+  const accepted = updateActionFeedback(event);
+  if (await clearUpdateCache() === true) accepted();
+}
+function onInstallUpdate(event: MouseEvent) {
+  // The install button is removed while progress is shown; the card still owns the request.
+  return downloadAndInstall(updateActionFeedback(event, (event.currentTarget as HTMLElement).closest<HTMLElement>('.update-card')));
+}
 const updateProgressPercent = computed(() => {
   const n = Number(updateSnapshot.percent);
   return Number.isFinite(n) ? Math.max(0, Math.min(100, n)) : 0;
@@ -654,6 +941,7 @@ async function onAcProcInput(idx: number, val: string) {
 
 async function onMsiControllerShieldToggle(enabled: boolean, accepted: () => void): Promise<void> {
   if (msiShieldBusy.value) return;
+  const epoch = settingsFeedbackEpoch;
   msiShieldBusy.value = true;
   msiShieldSnapshotCurrent.value = false;
   msiShieldStatus.value = '';
@@ -678,7 +966,7 @@ async function onMsiControllerShieldToggle(enabled: boolean, accepted: () => voi
       ? ''
       : '开关未更新，请重新进入设置';
     if (next.enabled !== enabled) msiShieldSnapshotCurrent.value = false;
-    else accepted();
+    else if (epoch === settingsFeedbackEpoch) accepted();
   } catch (e) {
     msiShieldStatus.value = '设置失败，请重新进入设置';
     console.warn('[msi-controller-shield] set failed', e);
@@ -687,14 +975,30 @@ async function onMsiControllerShieldToggle(enabled: boolean, accepted: () => voi
   }
 }
 
-async function onUpdateAccelToggle() {
-  if (uaBusy.value || uaReading.value) return;
+function onUpdateAccelClick(event: MouseEvent) {
+  if (uaBusy.value || uaReading.value || !updateAccel.value.exists || updateAccel.value.known === false) return;
+  return feedbackOnSwitch(event, !updateAccel.value.running, () => updateAccel.value.running, onUpdateAccelToggle);
+}
+
+async function onUpdateAccelToggle(expected: boolean, accepted: () => void) {
+  const epoch = settingsFeedbackEpoch;
+  const origin = getSharedPowerLifecycle();
+  const scope = sharedPowerOperationKey(origin), revision = origin?.publicationRevision;
+  if (!scope || revision === undefined || origin?.scopeReadbackPending || uaBusy.value || uaReading.value) return;
+  const current = () => {
+    const live = getSharedPowerLifecycle();
+    return epoch === settingsFeedbackEpoch && !live?.scopeReadbackPending && live?.publicationRevision === revision &&
+      scope === sharedPowerOperationKey(live);
+  };
   errMsg.value = '';
   uaBusy.value = true;
   try {
     const next = await updateAccelToggle();
+    if (!current()) return;
     updateAccel.value = next;
-    if (!next.ok) {
+    if (next.ok && next.known === true && next.running === expected) {
+      accepted();
+    } else if (!next.ok) {
       if (next.known === false) { errMsg.value = '加速器状态读取失败，请重新进入页面重试'; return; }
       errMsg.value = next.running
         ? '停止加速失败'
@@ -703,7 +1007,7 @@ async function onUpdateAccelToggle() {
           : '加速器文件未找到';
     }
   } catch (e) {
-    errMsg.value = '更新加速操作失败：' + (e as Error).message;
+    if (current()) errMsg.value = '更新加速操作失败：' + (e as Error).message;
   } finally {
     uaBusy.value = false;
   }
@@ -915,36 +1219,44 @@ const feedbackGroups = [
 const feedbackLinkError = ref('');
 let feedbackLinkRequest = 0;
 
-async function openFeedbackLink(url: string, failureMessage: string) {
+async function openFeedbackLink(event: MouseEvent, url: string, failureMessage: string) {
+  const accepted = updateActionFeedback(event);
   const request = ++feedbackLinkRequest;
   feedbackLinkError.value = '';
   try {
-    if (await shell.open(url)) return;
+    if (await shell.open(url) === true) {
+      if (request === feedbackLinkRequest) accepted();
+      return;
+    }
   } catch { /* Show the failure in place without opening a dialog. */ }
   if (request === feedbackLinkRequest) feedbackLinkError.value = failureMessage;
 }
 
-function openFeedbackGroup(group: (typeof feedbackGroups)[number]) {
-  return openFeedbackLink(group.url, `无法打开 QQ 群邀请链接，可在 QQ 中搜索群号 ${group.id}。`);
+function openFeedbackGroup(event: MouseEvent, group: (typeof feedbackGroups)[number]) {
+  return openFeedbackLink(event, group.url, `无法打开 QQ 群邀请链接，可在 QQ 中搜索群号 ${group.id}。`);
 }
 
 function syncAppearanceSettings(): void {
   floatingSummonEnabled.value = getUiSetting('floatingSummonEnabled');
   fxSoundAutoRepair.value = getUiSetting('fxSoundAutoRepair');
   theme.value=getTheme();windowPlacement.value=getUiSetting('windowPlacement');
-  bgOpacity.value=Math.round(getBackgroundOpacity()*100);bgBlur.value=getBackgroundBlur();
-  if (!bgPositionEditing) bgPosition.value=getBackgroundPosition();
+  opacityTuning.sync();blurTuning.sync();
+  const saved = getBackgroundPosition();
+  if (saved.x !== bgPositionSaved.value.x || saved.y !== bgPositionSaved.value.y) bgPositionSaved.value = saved;
+  if (!bgPositionEditing) bgPosition.value = saved;
   videoBatteryPause.value=getUiSetting('videoBatteryPause');dynamicEnabled.value=getDynamicBackgroundConfig().enabled;
 }
 const maintenanceAvailable = ref(false);
 const maintenanceOpening = ref(false);
 const maintenanceError = ref('');
-async function openUninstall() {
+async function openUninstall(event: MouseEvent) {
   if (maintenanceOpening.value) return;
+  const accepted = updateActionFeedback(event);
   maintenanceOpening.value = true;
   maintenanceError.value = '';
   try {
-    if (!await invoke<boolean>('app.openUninstall')) maintenanceError.value = '无法打开卸载程序，请从 Windows「已安装的应用」重试。';
+    if (await invoke<boolean>('app.openUninstall') === true) accepted();
+    else maintenanceError.value = '无法打开卸载程序，请从 Windows「已安装的应用」重试。';
   } catch {
     maintenanceError.value = '无法打开卸载程序，请从 Windows「已安装的应用」重试。';
   } finally {
@@ -953,21 +1265,28 @@ async function openUninstall() {
 }
 onMounted(async () => {
   settingsActive.value = true;
+  const reconcileBackground = () => {
+    reconcileBackgroundTuning();
+    void reconcileDynamicSetting();
+    if (backgroundNeedsReconcile && !bgBusy.value) void loadBackgroundState();
+  };
+  stopBackgroundPower = onSharedPowerLifecycle(reconcileBackground, { observeNotificationSequence: true, observeSuspendSerial: true,
+    onReadyRecheck: reconcileBackground });
   void invoke<boolean>('app.maintenanceAvailable').then(value => { maintenanceAvailable.value = value === true; }).catch(() => {});
   const fanSettings = await initializeFanFeature();
   await initializeInputDiagnosticsUi();
   await refreshNativeInputLogFiles();
   await refreshDomainLogStates();
   fanDiagnosticLoggingEnabled.value = fanSettings.diagnosticLoggingEnabled === true;
-  await ensureUpdateManager();
   await loadUiSettings();
   floatingSummonEnabled.value = getUiSetting('floatingSummonEnabled');
   fxSoundAutoRepair.value = getUiSetting('fxSoundAutoRepair');
   videoBatteryPause.value = getUiSetting('videoBatteryPause');
   windowPlacement.value = getUiSetting('windowPlacement');
-  bgOpacity.value = Math.round(getBackgroundOpacity() * 100);
-  bgBlur.value = getBackgroundBlur();
-  bgPosition.value = getBackgroundPosition();
+  opacityTuning.sync();
+  blurTuning.sync();
+  bgPositionSaved.value = getBackgroundPosition();
+  if (!bgPositionEditing) bgPosition.value = bgPositionSaved.value;
   dynamicEnabled.value = getDynamicBackgroundConfig().enabled;
   load();
   void refreshSleepFacts();
@@ -979,8 +1298,9 @@ onMounted(async () => {
 // （2026-08-05 补充 onActivated）。
 onActivated(() => {
   settingsActive.value = true;
+  reconcileBackgroundTuning();
+  void reconcileDynamicSetting();
   syncAppearanceSettings();
-  void ensureUpdateManager();
   load();
   void refreshSleepFacts();
   void refreshNativeInputLogFiles();
@@ -988,6 +1308,11 @@ onActivated(() => {
 });
 onDeactivated(() => { settingsActive.value = false; });
 onBeforeUnmount(() => {
+  settingsActive.value = false;
+  ++settingsFeedbackEpoch;
+  ++backgroundReadRevision;
+  stopBackgroundPower?.();
+  cancelBackgroundTuning();
   window.removeEventListener('dynamic-background:progress', onDynamicProgress);
   window.removeEventListener('ui-settings:changed',syncAppearanceSettings);
 });
@@ -999,7 +1324,7 @@ const bugReportSettings = BUG_REPORTING_AVAILABLE ? defineAsyncComponent(() => i
 <SettingsSections :sections="settingsSections" :initial-section="settingsRoute.query.section === 'device' ? 'device' : undefined" label="设置" class="settings-layout settings-layout-b settings-console" @section-change="settingsSection = $event">
 <template #appearance="{ active }"><div class="appearance-flow"><div class="setting-position">
 
- <section class="card window-position-settings"><h3 class="card-title"><InlineIcon name="target" />窗口位置</h3><div class="window-placement-options" role="group" aria-label="窗口位置"><button type="button" :class="{active:windowPlacement==='left'}" :aria-pressed="windowPlacement==='left'" @click="onWindowPlacementChange('left')">左侧</button><button type="button" :class="{active:windowPlacement==='right'}" :aria-pressed="windowPlacement==='right'" @click="onWindowPlacementChange('right')">右侧</button></div><Toggle :model-value="floatingSummonEnabled" label="悬浮呼出" description="使用原呼出键；关闭后，下次呼出使用独立窗口。" color="accent" :disabled="floatingSummonBusy" data-floating-summon-toggle :commit="onFloatingSummonChange" /></section></div>
+ <section class="card window-position-settings"><h3 class="card-title"><InlineIcon name="target" />窗口位置</h3><div class="window-placement-options" role="group" aria-label="窗口位置"><button type="button" :class="{active:windowPlacement==='left'}" :aria-pressed="windowPlacement==='left'" :disabled="windowPlacementBusy" data-key-feedback-own-cue @click="onWindowPlacementChange($event,'left')">左侧</button><button type="button" :class="{active:windowPlacement==='right'}" :aria-pressed="windowPlacement==='right'" :disabled="windowPlacementBusy" data-key-feedback-own-cue @click="onWindowPlacementChange($event,'right')">右侧</button></div><Toggle :model-value="floatingSummonEnabled" label="悬浮呼出" description="使用原呼出键；关闭后，下次呼出使用独立窗口。" color="accent" :disabled="floatingSummonBusy" data-floating-summon-toggle :commit="onFloatingSummonChange" /></section></div>
  <div class="setting-color"><section class="card interface-color-settings">
       <h3 class="card-title"><InlineIcon name="star" /> 界面颜色</h3>
       <SegButton
@@ -1011,19 +1336,23 @@ const bugReportSettings = BUG_REPORTING_AVAILABLE ? defineAsyncComponent(() => i
         ]"
         color="accent"
         full
-        @update:model-value="onThemeChange"
+        :disabled="themeSaving"
+        :commit="onThemeChange"
       />
     </section></div>
  <div class="setting-wallpaper"><section class="card background-settings-card" aria-label="动态壁纸">
  <h3 class="card-title"><InlineIcon name="monitor" />动态壁纸</h3>
  <div class="wallpaper-editor-layout">
-  <div class="wallpaper-preview-column"><BackgroundEffectPreview v-if="active" :opacity="bgOpacity / 100" :blur="bgBlur" :theme="theme" :media-url="backgroundPreviewUrl" :media-kind="bgKind" :position="bgPosition" @update:position="previewPosition" @change="savePosition" /></div>
+  <div class="wallpaper-preview-column"><BackgroundEffectPreview v-if="active" :opacity="bgOpacity / 100" :blur="bgBlur" :theme="theme" :media-url="backgroundPreviewUrl" :media-kind="bgKind" :position="bgPosition" :saved-position="bgPositionSaved" :saving="bgPositionSaving" @update:position="previewPosition" @change="savePosition" @cancel-edit="cancelPositionEdit" /></div>
   <div class="wallpaper-controls-column">
    <div class="background-choice-summary"><div class="background-source-line"><div><strong>{{bgEnabled?(bgKind==='video'?'视频背景':'图片背景'):'动态效果'}}</strong><span :title="backgroundFileLabel">{{bgEnabled?backgroundFileLabel:'未选择壁纸'}}</span></div></div></div>
-   <div class="background-actions"><button type="button" class="bg-icon-btn" :disabled="bgBusy" @click="chooseBackground"><InlineIcon name="edit"/>{{bgBusy?'处理中…':bgEnabled?'更换背景':'选择背景'}}</button><button type="button" class="bg-icon-btn danger" :disabled="bgBusy || !bgEnabled" @click="clearBackground"><InlineIcon name="trash"/>清除背景</button></div>
-   <div class="background-tuning"><Slider :model-value="bgOpacity" label="背景可见度" unit="%" :min="bgOpacityMin" :max="bgOpacityMax" :step="1" :accelerate="false" :disabled="!backgroundControlEnabled" @update:model-value="previewOpacity" @commit="saveOpacity"/><Slider :model-value="bgBlur" label="背景模糊" unit="px" :min="bgBlurMin" :max="bgBlurMax" :step="1" :accelerate="false" :disabled="!backgroundControlEnabled" @update:model-value="previewBlur" @commit="saveBlur"/></div>
+   <div class="background-actions" :aria-busy="bgBusy"><button type="button" class="bg-icon-btn" data-key-feedback-own-cue @click="changeBackground($event)"><InlineIcon name="edit"/>{{bgBusy?'处理中…':bgEnabled?'更换背景':'选择背景'}}</button><button type="button" class="bg-icon-btn danger" data-key-feedback-own-cue :disabled="!bgEnabled" @click="changeBackground($event,true)"><InlineIcon name="trash"/>清除背景</button></div>
+   <div class="background-tuning" data-gp-slider-draft @gp:slider-edit-cancel="cancelBackgroundTuning">
+     <Slider :model-value="bgOpacity" label="背景可见度" unit="%" :min="bgOpacityMin" :max="bgOpacityMax" :step="1" :accelerate="false" require-edit-start :disabled="!backgroundControlEnabled || opacitySaving" @gp:slider-edit-start="opacityTuning.begin" @update:model-value="opacityTuning.preview" @commit="opacityTuning.commit" />
+     <Slider :model-value="bgBlur" label="背景模糊" unit="px" :min="bgBlurMin" :max="bgBlurMax" :step="1" :accelerate="false" require-edit-start :disabled="!backgroundControlEnabled || blurSaving" @gp:slider-edit-start="blurTuning.begin" @update:model-value="blurTuning.preview" @commit="blurTuning.commit" />
+   </div>
  </div>
- <div class="settings-option-list wallpaper-footer"><Toggle :model-value="videoBatteryPause" label="离电暂停视频" color="accent" :commit="onVideoBatteryPauseChange"/><Toggle :model-value="dynamicEnabled" label="跟随当前游戏背景" color="accent" :commit="onDynamicToggle"/></div>
+ <div class="settings-option-list wallpaper-footer"><Toggle :model-value="videoBatteryPause" label="离电暂停视频" color="accent" :disabled="videoBatteryPauseBusy" :commit="onVideoBatteryPauseChange"/><Toggle :model-value="dynamicEnabled" label="跟随当前游戏背景" color="accent" :disabled="dynamicToggleBusy" :commit="onDynamicToggle"/></div>
  <p v-if="dynamicEnabled" class="background-feedback" role="status">{{dynamicStatus}}</p>
  </div>
 </section></div></div></template>
@@ -1038,9 +1367,10 @@ const bugReportSettings = BUG_REPORTING_AVAILABLE ? defineAsyncComponent(() => i
       <Toggle :model-value="msiControllerShield.enabled" label="微星前端屏蔽" color="accent" :disabled="msiShieldBusy" data-msi-controller-shield-toggle :commit="onMsiControllerShieldToggle" />
       <p class="muted body" role="status">微星屏蔽 {{ msiControllerShield.enabled ? '开启' : '关闭' }} · {{ msiShieldExecutionStatus }}</p>
       <p class="muted body">专用键接管 {{ msiShieldShortcutStatus }} · 基础服务 {{ msiShieldServiceStatus }} · 重启 无需</p>
-      <p class="muted body">开启后关闭 MSI Center M 前端并删除 Server/Updater 启动任务；关闭屏蔽后从 XML 恢复任务，保留基础服务。运行期间保持手柄用途：打开 YMCC 时核对，LB＋RB 切换后延迟 3 秒核对并恢复；虚拟手柄启动前先恢复手柄策略，随后保留采集模式。<br />按键效果 待验证<span v-if="msiShieldExecutionStatus === '总体 OK（屏蔽已关闭）'"> · 前端未运行时可手动启动</span></p>
+      <p class="muted body">按键效果 待验证<span v-if="msiShieldExecutionStatus === '总体 OK（屏蔽已关闭）'"> · 前端未运行时可手动启动</span></p>
       <p v-if="msiShieldStatus" class="muted body" role="status">{{ msiShieldStatus }}</p>
     </section>
+ <PcieLinkSavingsSettings v-if="active" />
  <section v-if="active" class="card usbip-settings-card" aria-label="USB/IP 配套">
    <h3 class="card-title"><InlineIcon name="tools" /> USB/IP 配套</h3>
    <UsbipUpgradeStatus />
@@ -1049,9 +1379,9 @@ const bugReportSettings = BUG_REPORTING_AVAILABLE ? defineAsyncComponent(() => i
  <template #diagnostics="{ active }"><div class="diagnostics-flow"><section class="card fan-log-card" aria-label="诊断日志">
       <h3 class="card-title">诊断日志</h3>
       <div class="fan-log-actions">
-        <button class="fan-log-action" :class="{ enabled: detailLoggingEnabled }" type="button" :disabled="detailLogBusy || detailMaintenanceBusy" :aria-pressed="detailLoggingEnabled" data-key-feedback-own-cue @click="feedbackOnChange($event, 'switch', !detailLoggingEnabled, () => detailLoggingEnabled, toggleDetailLogging)">{{ detailLoggingEnabled ? '高频日志 · 开' : '高频日志 · 关' }}</button>
-        <DiagnosticLogPauseClearButton :disabled="detailLogBusy" @busy-change="value=>detailMaintenanceBusy=value" @changed="loadDetailLogging" @status="value=>detailLogStatus=value" @error="value=>errMsg=value" />
-        <button class="fan-log-action" type="button" :disabled="detailLogBusy || detailMaintenanceBusy" title="包含 Windows 电源报告查询" @click="exportAllLogs">导出日志</button>
+        <button class="fan-log-action" :class="{ enabled: detailLoggingEnabled }" type="button" :disabled="detailLogBusy || detailMaintenanceBusy" :aria-pressed="detailLoggingEnabled" data-key-feedback-own-cue @click="onDetailLoggingClick">{{ detailLoggingEnabled ? '高频日志 · 开' : '高频日志 · 关' }}</button>
+        <DiagnosticLogPauseClearButton :active="active && settingsActive" :disabled="detailLogBusy" @busy-change="value=>detailMaintenanceBusy=value" @changed="loadDetailLogging" @status="value=>detailLogStatus=value" @error="value=>errMsg=value" />
+        <button class="fan-log-action" type="button" :disabled="detailLogBusy || detailMaintenanceBusy" title="包含 Windows 电源报告查询" data-key-feedback-own-cue @click="exportAllLogs">导出日志</button>
       </div>
       <p v-if="detailLogStatus" class="muted body fan-log-status" role="status">{{ detailLogStatus }}</p>
     </section>
@@ -1074,8 +1404,10 @@ const bugReportSettings = BUG_REPORTING_AVAILABLE ? defineAsyncComponent(() => i
             class="action-btn outline update-accel-btn"
             :class="{ active: updateAccel.running }"
             :disabled="uaReading || uaBusy || !updateAccel.exists || updateAccel.known === false"
+            :aria-pressed="updateAccel.running"
             :title="updateAccel.known === false ? '加速器状态读取失败' : updateAccel.exists ? (updateAccel.running ? '关闭更新加速' : '开启更新加速') : '更新加速文件未找到'"
-            @click="onUpdateAccelToggle"
+            data-key-feedback-own-cue
+            @click="onUpdateAccelClick"
           >
             {{ updateAccel.known === false ? '状态读取失败' : updateAccel.running ? '加速已开启' : '加速未开启' }}
           </button>
@@ -1085,14 +1417,14 @@ const bugReportSettings = BUG_REPORTING_AVAILABLE ? defineAsyncComponent(() => i
       <div class="update-version-summary"><div><span>当前版本</span><strong>v{{appVersion}}</strong></div><span class="update-state-pill" :class="{ready:['latest','completed'].includes(updateSnapshot.phase)}">{{updateStatusText}}</span></div>
       <p v-if="updateSnapshot.phase === 'interrupted' && updateSnapshot.stage === 'install' && updateSnapshot.error" class="muted body upd-notes update-recovery-error" role="status">{{ updateSnapshot.error }}</p>
       <div class="update-main-row">
-        <button class="action-btn outline update-check-btn" :disabled="updateBusy" @click="checkForUpdate(appVersion)">
+        <button class="action-btn outline update-check-btn" :disabled="updateBusy" data-key-feedback-own-cue @click="onCheckUpdate">
           <InlineIcon name="refresh" /> {{ updateSnapshot.phase === 'checking' ? '检查中' : '检查更新' }}
         </button>
       </div>
       <div v-if="(['available', 'failed', 'interrupted'].includes(updateSnapshot.phase) || updateSnapshot.phase === 'downloaded') && updateInfo" class="update-available">
         <div class="update-available-head">
           <span>可更新至 <b class="ac-name">v{{ updateInfo.version }}</b></span>
-          <button class="action-btn outline update-install-btn" :disabled="updateBusy" @click="downloadAndInstall">
+          <button class="action-btn outline update-install-btn" :disabled="updateBusy" data-key-feedback-own-cue @click="onInstallUpdate">
             {{ updateSnapshot.phase === 'downloaded' ? '安装并重启' : updateSnapshot.stage === 'install' ? '重试安装' : updateSnapshot.phase === 'available' ? '下载并安装' : '继续下载' }}
           </button>
         </div>
@@ -1112,7 +1444,7 @@ const bugReportSettings = BUG_REPORTING_AVAILABLE ? defineAsyncComponent(() => i
       </div>
  <div class="update-background-option"><Toggle :model-value="updatePredownloadState.enabled" label="自动后台预下载" :disabled="updateCacheState.busy || !updatePredownloadState.available || updatePredownloadState.busy" :commit="onUpdatePredownloadChange"/><span class="update-feature-state">{{updatePredownloadState.available?(updatePredownloadState.message || (updatePredownloadState.enabled?'已启用':'未启用')):'待接入'}}</span></div>
       <div class="update-cache-maintenance">
-        <button class="action-btn outline update-cache-clear-btn" :disabled="updateCacheBlocked" @click="clearUpdateCache">
+        <button class="action-btn outline update-cache-clear-btn" :disabled="updateCacheBlocked" data-key-feedback-own-cue @click="onClearUpdateCache">
           {{ updateCacheState.busy ? '正在清理更新缓存…' : '清理更新缓存' }}
         </button>
         <span class="update-feature-state" role="status">{{ updateCacheState.message || '删除已下载的更新包和断点缓存；开启自动预下载时，约 10 分钟后再检查' }}<template v-if="updateCacheState.bytesFreed > 0">（已删除 {{ formatBytes(updateCacheState.bytesFreed) }}）</template></span>
@@ -1120,23 +1452,23 @@ const bugReportSettings = BUG_REPORTING_AVAILABLE ? defineAsyncComponent(() => i
     </section>
 <section v-if="maintenanceAvailable" class="card" aria-label="安装维护">
       <h3 class="card-title"><InlineIcon name="tools" /> 安装维护</h3>
-      <button class="action-btn outline" type="button" :disabled="maintenanceOpening" @click="openUninstall">卸载 YeManCC…</button>
+      <button class="action-btn outline" type="button" :disabled="maintenanceOpening" data-key-feedback-own-cue @click="openUninstall">卸载 YeManCC…</button>
       <p v-if="maintenanceError" class="muted body" role="status">{{ maintenanceError }}</p>
     </section>
 <section class="card support-settings-card">
       <h3 class="card-title"><InlineIcon name="globe" /> 野蛮系统支持</h3>
-      <button class="action-btn outline" type="button" @click="openFeedbackLink('https://link3.cc/yeman', '无法打开野蛮系统主页。')"><InlineIcon name="home" /> 野蛮系统主页 ↗</button>
-      <button class="action-btn outline" type="button" @click="openFeedbackLink('https://github.com/DaVeZhouMK/YeManCC', '无法打开 GitHub 项目页。')"><InlineIcon name="link" /> github免费开源地址 ↗</button>
-      <button class="action-btn outline" type="button" @click="openFeedbackLink(manualDownloadUrl, '无法打开百度网盘下载页。')"><InlineIcon name="package" /> 百度网盘手动下载 <span aria-hidden="true">↗</span></button>
+      <button class="action-btn outline" type="button" data-key-feedback-own-cue @click="openFeedbackLink($event, 'https://link3.cc/yeman', '无法打开野蛮系统主页。')"><InlineIcon name="home" /> 野蛮系统主页 ↗</button>
+      <button class="action-btn outline" type="button" data-key-feedback-own-cue @click="openFeedbackLink($event, 'https://github.com/DaVeZhouMK/YeManCC', '无法打开 GitHub 项目页。')"><InlineIcon name="link" /> github免费开源地址 ↗</button>
+      <button class="action-btn outline" type="button" data-key-feedback-own-cue @click="openFeedbackLink($event, manualDownloadUrl, '无法打开百度网盘下载页。')"><InlineIcon name="package" /> 百度网盘手动下载 <span aria-hidden="true">↗</span></button>
       <div class="feedback-link-group" role="group" aria-labelledby="feedback-qq-title">
         <h4 id="feedback-qq-title" class="feedback-link-title">问题和反馈QQ群</h4>
-        <button v-for="group in feedbackGroups" :key="group.id" class="action-btn outline feedback-qq-btn" type="button" @click="openFeedbackGroup(group)">
+        <button v-for="group in feedbackGroups" :key="group.id" class="action-btn outline feedback-qq-btn" type="button" data-key-feedback-own-cue @click="openFeedbackGroup($event, group)">
           <span>{{ group.name }}</span><span class="feedback-qq-number">{{ group.id }}</span><span aria-hidden="true">↗</span>
         </button>
       </div>
       <div class="feedback-link-group" role="group" aria-labelledby="feedback-ai-title">
         <h4 id="feedback-ai-title" class="feedback-link-title">项目AI支持[中转网址]</h4>
-        <button class="action-btn outline" type="button" @click="openFeedbackLink(projectAiUrl, '无法打开项目 AI 支持网站。')"><InlineIcon name="link" /> blameupstream.com <span aria-hidden="true">↗</span></button>
+        <button class="action-btn outline" type="button" data-key-feedback-own-cue @click="openFeedbackLink($event, projectAiUrl, '无法打开项目 AI 支持网站。')"><InlineIcon name="link" /> blameupstream.com <span aria-hidden="true">↗</span></button>
       </div>
       <p v-if="feedbackLinkError" class="muted body feedback-link-error" role="status">{{ feedbackLinkError }}</p>
     </section></div></template>

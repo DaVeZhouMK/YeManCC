@@ -10,8 +10,10 @@ const runId='a'.repeat(32),replies=[],tests=[];let reads=0,writes=0;
 const relay=new ReadOnlyMirrorRelay({read:async()=>({generation:1,ready:true,game:null,provenance:{kind:'ymcc-native',pid:123},fan:{supported:false,enabled:false,preset:'balanced',choices:[]}}),observe:()=>()=>{},reply:async(connection,message)=>{replies.push(message);return true;},execute:async()=>{writes++;throw Error('No writes in connection test');}});
 const read=relay.deps.read;relay.deps.read=()=>{reads++;return read();};
 async function check(name,fn){await fn();tests.push(name);}
+const checkSelected=check;
+const peerRejectionCase='host rejection reports bounded scalar evidence without accepting stale snapshot or write';
+const recoveryExhaustionCase='global recovery exhaustion uses the existing manual status without granting repair';
 function checkRecoveryExhaustion(){
- return check('global recovery exhaustion uses the existing manual status without granting repair',()=>{
   const ui=load(fs.readFileSync(path.join(root,'src/bridge/deckySidebar.ts'),'utf8'),{'./ipc':{invoke:async()=>{},on:()=>()=>{}}});
   const state={enabled:true,steamKnown:true,steamRunning:true,pid:0,revision:1,phase:'frontend-attached',reason:'retained-frontend-connected'};
   assert.equal(ui.deckyConnectionSummary(state).label,'正在接续服务');
@@ -25,16 +27,15 @@ function checkRecoveryExhaustion(){
   assert.equal(ui.deckyConnectionSummary(backend).tone,'warning');
   assert.equal(ui.deckySidebarCanRepair(backend),ui.deckySidebarCanRepair(state));
   assert.equal(ui.deckyConnectionSummary({...backend,enabled:false}).label,'已关闭');
- });
 }
 if(process.argv.includes('--host-peer-rejection-only')){
  relay.dispose();
- await checkHostPeerRejection();
+ await checkSelected(peerRejectionCase,checkHostPeerRejection);
  fs.writeFileSync(path.join(validation,'CONNECTION-HOST-PEER-REJECTION-SELFTEST.json'),JSON.stringify({passed:tests.length,tests,scope:'Selected actual host request admission and diagnostic only',realHardware:false},null,2),{flag:'wx'});
  console.log('Connection host peer rejection PASS '+tests.length);
 }else if(process.argv.includes('--exhaustion-only')){
  relay.dispose();
- await checkRecoveryExhaustion();
+ await checkSelected(recoveryExhaustionCase,checkRecoveryExhaustion);
  fs.writeFileSync(path.join(validation,'CONNECTION-EXHAUSTION-SELFTEST.json'),JSON.stringify({passed:tests.length,tests,scope:'Selected UI projection only; not the full connection probe',realHardware:false},null,2));
  console.log('Connection exhaustion projection PASS '+tests.length);
 }else{
@@ -142,17 +143,17 @@ await check('startup attachment returns initialization without opening business 
   host.ready();await flush();assert.equal(host.counts.attaches,2);assert.equal(host.replies.at(-1).message.snapshot.ready,true);assert.deepEqual(host.replies.at(-1).message.snapshot.provenance,{kind:'ymcc-native',pid:123});
  }finally{host.stop();}
 });
-await checkHostPeerRejection();
+await check(peerRejectionCase,checkHostPeerRejection);
 await check('proven elevated desktop refusal keeps its specific UI reason ahead of stale recovery status',()=>{
  const ui=load(fs.readFileSync(path.join(root,'src/bridge/deckySidebar.ts'),'utf8'),{'./ipc':{invoke:async()=>{},on:()=>()=>{}}});
  for(const phase of ['recovering','manual-required']){const state={enabled:true,steamKnown:true,steamRunning:true,pid:0,revision:1,phase:'failed',reason:'launch-failed',launchStage:'shell-token-elevated',error:5,recovery:{phase,attempted:true}};
   const summary=ui.deckyConnectionSummary(state);assert.equal(summary.label,'启动权限不满足');assert.match(summary.detail,/Windows 桌面也在以管理员权限运行/);assert.equal(summary.tone,'warning');assert.equal(ui.deckySidebarCanRepair(state),false);}
 });
-await checkRecoveryExhaustion();
+await check(recoveryExhaustionCase,checkRecoveryExhaustion);
 fs.writeFileSync(path.join(validation,'CONNECTION-PROBE-SELFTEST.json'),JSON.stringify({passed:tests.length,tests,realHardware:false,productionRelay:true},null,2));console.log('Connection probe PASS '+tests.length);
 }
 
-function checkHostPeerRejection(){return check('host rejection reports bounded scalar evidence without accepting stale snapshot or write',async()=>{
+async function checkHostPeerRejection(){
  const host=await createMirrorHostFixture({readHooks:{diagnostic:async args=>{if(args.event.endsWith('-host-peer-rejected'))throw Error('Inert IPC failure');}}});
  const flush=()=>new Promise(resolve=>setImmediate(resolve));
  const current={connection:'22',runId,connected:true,revision:31,connectionRevision:22};
@@ -182,4 +183,4 @@ function checkHostPeerRejection(){return check('host rejection reports bounded s
   assert.equal(receipts().length,9);assert.equal(host.replies.at(-1)?.connection,current.connection);
   assert.equal(host.replies.at(-1)?.message.snapshot.ready,true);
  }finally{host.stop();}
-});}
+}

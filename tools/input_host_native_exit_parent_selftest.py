@@ -7,7 +7,7 @@ R8 maintains this original consumer; native/product and older evidence stay read
 from __future__ import annotations
 import sys
 sys.dont_write_bytecode=True
-import argparse,datetime as dt,hashlib,importlib.util,json,re,time,uuid
+import argparse,datetime as dt,hashlib,importlib.util,json,os,re,subprocess,time,uuid
 from pathlib import Path
 ROOT=Path(__file__).resolve().parents[1]
 FIX=ROOT/'tools/fixtures/input_host_native_exit_parent'
@@ -25,6 +25,31 @@ sha=lambda data:hashlib.sha256(data).hexdigest()
 def need(value,message):
     if not value:raise RuntimeError(message)
 def save(path,value):path.write_text(json.dumps(value,ensure_ascii=False,indent=2)+'\n',encoding='utf-8',newline='\n')
+def remaining_step_seconds(cap):
+    inherited=os.environ.get('YMCC_SIM_CASE_DEADLINE_EPOCH_MS')
+    if inherited is None:
+        return cap
+    need(re.fullmatch(r'[1-9][0-9]{0,15}',inherited) is not None and
+         int(inherited)<=9007199254740991,'Invalid inherited native exit deadline')
+    remaining=(int(inherited)-time.time_ns()//1_000_000)/1000
+    need(remaining>0,'Inherited native exit deadline exhausted')
+    return min(cap,remaining)
+
+def execute_bounded(argv,cwd,env,log,timeout):
+    return helper.execute(argv,cwd,env,log,remaining_step_seconds(timeout))
+
+def isolated_compiler(deadline):
+    bridge=ROOT/'tools/ymcc_sim/global/controller-host-exit/isolate-compiler.mjs'
+    node=ROOT.parents[2]/'Environment/Toolchains/nodejs/node-v22.14.0-win-x64/node.exe'
+    def execute(argv,cwd,env,log,timeout):
+        until=min(deadline,int(time.time()*1000)+int(remaining_step_seconds(timeout)*1000))
+        request=dict(argv=list(map(str,argv)),cwd=str(cwd),env=env,deadline=until)
+        outer=max(1,(until-time.time()*1000)/1000)
+        result=subprocess.run([str(node),str(bridge)],input=json.dumps(request),capture_output=True,
+                              encoding='utf-8',timeout=outer)
+        log.write_text(result.stdout+result.stderr,encoding='utf-8')
+        return result
+    return execute
 def load_fixed_native_build(snapshot,inputs,run):
     source={name:inputs[ROOT/name] for name in FIXED_BUILD_FILES}
     module_file=snapshot/FIXED_BUILD_FILES[-1]
@@ -132,21 +157,35 @@ def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--out',type=Path,default=Path('G:/YeManCC-Work/Testing/YMCC/Evidence/VC-NativeExitParent23')/dt.datetime.now().strftime('%H%M%S-%f'))
     parser.add_argument('--expected-main-sha256',required=True)
+    parser.add_argument('--frozen-main',type=Path,help='Diagnostic only: use an explicitly pinned main.cpp from core evidence')
     parser.add_argument('--profiles',nargs='+',choices=('Release','Checked'),default=['Release','Checked'])
     parser.add_argument('--build-only',action='store_true')
     parser.add_argument('--fixed-native-build',action='store_true',help='Pin and validate actual compile/link inputs before runtime')
+    parser.add_argument('--isolated-compiler-deadline-ms',type=int)
     parser.add_argument('--managed-retained-child',type=Path,help='Explicit prepared existing managed permanent-output child; only unprotected-uncooperative')
     parser.add_argument('--managed-toolchain-root',type=Path,help='Explicit same-byte toolchain relocation used by the managed preparation; default retains the declared root')
     parser.add_argument('--scenarios',nargs='+',choices=SCENARIOS,default=list(DEFAULT_SCENARIOS))
     parser.add_argument('--exit-owner-reference',type=Path,help='Explicit frozen historical header for a bounded negative control; never changes product')
     parser.add_argument('--coordinator-observer-reference',type=Path,help='Frozen original pipe_cases.inc only for the isolated coordinator-observer-close negative; never changes product')
     args=parser.parse_args()
+    remaining_step_seconds(1)
     observerOnly=args.scenarios==['coordinator-observer-close']
     shutdownOrder=any(name in SHUTDOWN_ORDER_SCENARIOS for name in args.scenarios)
+    compilerDeadline=args.isolated_compiler_deadline_ms
+    frozen=args.frozen_main.resolve(strict=True) if args.frozen_main else None
+    if frozen:
+        evidence=(ROOT.parents[2]/'Testing/YMCC/Evidence').resolve(strict=True)
+        need(shutdownOrder and args.fixed_native_build and compilerDeadline is not None and
+             frozen.is_relative_to(evidence) and frozen.name=='main.cpp' and frozen.is_file(),
+             'Frozen main requires a core evidence main.cpp and the isolated shutdown-order route')
+    need(compilerDeadline is None or (shutdownOrder and args.fixed_native_build and
+         0<compilerDeadline-time.time()*1000<=180000),'Isolated compiler requires the bounded shutdown-order route')
     exitInflight=any(name in EXIT_INFLIGHT_SCENARIOS for name in args.scenarios)
     need(not exitInflight or (tuple(args.scenarios)==EXIT_INFLIGHT_SCENARIOS and args.fixed_native_build and
       not args.build_only and not args.exit_owner_reference and not args.coordinator_observer_reference),
       'Exit in-flight requires the exact positive/control pair on a fixed native build')
+    need(not exitInflight or sorted(args.profiles)==['Checked','Release'],
+      'Exit in-flight requires Release and Checked exactly once each')
     need(not shutdownOrder or not args.build_only and not args.exit_owner_reference and not args.coordinator_observer_reference and
       set(args.scenarios)==set((*SHUTDOWN_ORDER_SCENARIOS,'healthy-ordinary','unprotected-uncooperative')) and len(args.scenarios)==4,
       'Shutdown ordering requires the exact original/declined/late control set')
@@ -168,9 +207,13 @@ def main():
     if args.exit_owner_reference:files.append(args.exit_owner_reference.resolve())
     if args.fixed_native_build:files.extend(ROOT/name for name in FIXED_BUILD_FILES)
     inputs={p:p.read_bytes() for p in files if p.is_file()}
+    if frozen:inputs[ROOT/'native/main.cpp']=frozen.read_bytes()
     receipt={'createdAt':dt.datetime.now(dt.timezone.utc).isoformat(),'status':'PREPARING','parentStatus':'INCOMPLETE','productPass':False,'localOwnerRegressionVerified':False,
       'realHostOrSdkExecuted':False,'realMainExecuted':False,'productionModified':False,'managedToolchainRoot':str(Path(managed['program']['path']).resolve().parent) if managedFile else None,'inputs':[{'path':str(p),'sha256':sha(data)} for p,data in inputs.items()]}
     try:
+        if frozen:
+            receipt['frozenMain']={'path':str(frozen),'sha256':sha(inputs[ROOT/'native/main.cpp'])}
+            next(row for row in receipt['inputs'] if row['path']==str(ROOT/'native/main.cpp'))['path']=str(frozen)
         mainText=inputs[ROOT/'native/main.cpp'].decode('utf-8-sig');stopText=inputs[ROOT/'native/virtual_controller_stop_runtime.h'].decode('utf-8-sig')
         receipt['mainSha256']=sha(inputs[ROOT/'native/main.cpp']);need(receipt['mainSha256']==args.expected_main_sha256.lower(),'Explicit main freeze mismatch')
         source=out/'source';source.mkdir()
@@ -355,9 +398,10 @@ static void inputHostStopLocked(const char* reason){
             target=out/profile;target.mkdir();exe=target/'fixture.exe'
             argv=[compiler,'/nologo','/std:c++20','/utf-8','/EHsc','/W4','/WX','/wd4505','/permissive-',*flags,'/I'+str(source/'native'),'/I'+str(source/'deps/json'),'/I'+str(envDir),'/I'+str(source/'tools'),fixture,'/Fo'+str(target/'fixture.obj'),'/Fe'+str(exe)]
             if fixed:
-                binary=fixed.compile(helper.execute,argv,target,fixture,exe,profile,'parent',local_pins,required_local,60)
+                execute=execute_bounded if compilerDeadline is None else isolated_compiler(compilerDeadline)
+                binary=fixed.compile(execute,argv,target,fixture,exe,profile,'parent',local_pins,required_local,60)
             else:
-                save(target/'build-command.json',[str(v) for v in argv]);built=helper.execute(argv,target,envVars,target/'build.log',60)
+                save(target/'build-command.json',[str(v) for v in argv]);built=execute_bounded(argv,target,envVars,target/'build.log',60)
                 need(built.returncode==0,'Compile failed '+str(target/'build.log'))
             scenarios=[]
             if args.build_only:
@@ -370,16 +414,22 @@ static void inputHostStopLocked(const char* reason){
                     envVars.update({'YMCC_NATIVE_EXIT_MANAGED_PROGRAM':managed['program']['path'],'YMCC_NATIVE_EXIT_MANAGED_ASSEMBLY':managed['assembly']['path'],'YMCC_NATIVE_EXIT_MANAGED_PROOF':str(proof),'YMCC_NATIVE_EXIT_MANAGED_NONCE':uuid.uuid4().hex})
                     save(target/'managed-invocation.json',{'scenario':scenario,'program':managed['program'],'assembly':managed['assembly'],'proof':str(proof),'nonce':envVars['YMCC_NATIVE_EXIT_MANAGED_NONCE'],'environment':{key:envVars.get(key) for key in (*managedEnvKeys,'DOTNET_ROOT','DOTNET_ROLL_FORWARD','DOTNET_MULTILEVEL_LOOKUP')}})
                 if fixed:fixed.admit_runtime(binary)
-                ran=helper.execute([exe,scenario],target,envVars,target/(scenario+'-run.log'),30)
+                ran=execute_bounded([exe,scenario],target,envVars,target/(scenario+'-run.log'),30)
                 need(ran.stdout.strip(),'No scenario output: '+scenario)
                 result=json.loads(ran.stdout);save(target/(scenario+'-result.json'),result)
                 need(ran.returncode==0 and result['scopedLocalOwnerPass'] is True,'Actual local-owner regression failed: '+scenario+' '+str(target))
                 if exitInflight:
                     observation=result['exitInflight']
                     control=scenario==EXIT_INFLIGHT_SCENARIOS[1]
+                    counts=tuple(observation[key] for key in ('queueBeforeCompletion','queueAfterCompletion','refusals'))
                     need(result['scenario']==scenario and observation['originalEntryPolicyAccepted'] is not control and observation['expectedOmissionRejected'] is control
-                        and observation['completionAfterEntry'] is True and observation['activePrivateChildProcessesBeforeClose']==0,
+                        and observation['completionAfterEntry'] is True and type(observation['activePrivateChildProcessesBeforeClose']) is int
+                        and observation['activePrivateChildProcessesBeforeClose']==0,
                         'Exit in-flight policy and independent resource proof required: '+scenario)
+                    need(observation['fenceAtCompletion'] is not control and observation['lateWorkAdmitted'] is control
+                        and observation['dispatchExecuted'] is False and observation['kernelWire'] is False
+                        and all(type(count) is int for count in counts) and counts==((1,2,0) if control else (0,0,1)),
+                        'Exit in-flight queue observations contradict the expected policy: '+scenario)
                 if managed:
                     handoff=result.get('managedRetainedOwnerHandoff',{})
                     need(handoff.get('nativeOriginalExitOwnerExecuted') is True and handoff.get('sameOwnedProcessAndPrimary') is True and handoff.get('fixtureGateOpenedBeforeRetirement') is False and handoff.get('forcedOnce') is True and handoff.get('jobActiveProcessesBeforeClose')==0,'Actual managed-to-native owner return proof required')
@@ -388,13 +438,13 @@ static void inputHostStopLocked(const char* reason){
                 need(result['fixtureCleanup']['privateHandlesClosed'] and not result['fixtureCleanup']['childKillOrEventBackstop'],'Production must retire child/primary/pipe before fixture handle cleanup')
                 scenarios.append({'name':scenario,'exitCode':ran.returncode,'wallSeconds':time.perf_counter()-scenarioStart,'executedThisRun':True,'result':result})
             if fixed:fixed.check_tools()
-            imported=helper.execute([compiler.parent/'dumpbin.exe','/imports',exe],target,envVars,target/'imports.txt',15)
+            imported=execute_bounded([compiler.parent/'dumpbin.exe','/imports',exe],target,envVars,target/'imports.txt',15)
             need(imported.returncode==0 and not any(v in imported.stdout.lower() for v in helper.FORBIDDEN),'Unexpected device/UI/product import')
             receipt['profiles'].append({'name':profile,'binarySha256':sha(exe.read_bytes()),'scenarios':scenarios})
         if managed:
             verify_managed_inputs(managedPins);receipt['managedChild']['inputsStable']=True
         main_path=ROOT/'native/main.cpp'
-        continuity=main_fragment_continuity(inputs[main_path],main_path.read_bytes(),bindings)
+        continuity=main_fragment_continuity(inputs[main_path],(frozen or main_path).read_bytes(),bindings)
         save(out/'main-fragment-continuity.json',continuity)
         receipt['wholeMainIdentical']=continuity['wholeMainIdentical']
         receipt['boundMainFragmentsStable']=all(v['identical'] for v in continuity['bindings'].values())
@@ -412,7 +462,10 @@ static void inputHostStopLocked(const char* reason){
             receipt['scope']='Actual original fixture fullPipeChildOutcome only. Real private pre-exited process HANDLE, protected CloseHandle refusal, exact-owner retention and same-owner successful retry. Other native exit functions compiled but not executed; controller/managed/full coordinator/device release not accepted.'
         if shutdownOrder:
             receipt['status']='ACTUAL_NATIVE_EXIT_SHUTDOWN_ORDER_DIRECTED_SCOPED_PASS'
-            receipt['scope']='Explicit four-case selection. Actual Stop and visibility selector with in-memory request and CLI ports. Same-build late-retirement negative. Real private process/primary and local runtime-handle return; no peer EOF, installed Host, device or full exit acceptance.'
+            receipt['scope']='Explicit four-case selection. Actual Stop and visibility selector with in-memory request and CLI ports. Same-build late-retirement negative. Real private process/primary and local runtime-handle return; no desktop mouse session, peer EOF, installed Host, device or full exit acceptance.'
+            if frozen:
+                need(receipt['wholeMainIdentical'],'Frozen main bytes changed')
+                receipt['status']='ACTUAL_NATIVE_EXIT_SHUTDOWN_ORDER_FROZEN_DIAGNOSTIC_PASS'
         if exitInflight:
             receipt['status']='ACTUAL_NATIVE_EXIT_INFLIGHT_QUEUE_DIRECTED_SCOPED_PASS'
             receipt['scope']='Actual beginAsyncExit, lifecycle queue/fence, exit worker and private process/primary/pipe ownership. In-flight completion uses controlled pipe API leaves. The control omits the entry fence and must admit stale work before safe restoration. No managed Host, device, or whole application exit acceptance.'

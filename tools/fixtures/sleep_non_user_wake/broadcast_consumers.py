@@ -245,13 +245,16 @@ static bool steamWallpaperForegroundWake(){visit("wallpaper");return true;}
         f+='\n'+c['function']('steamWallpaperForegroundSharedPowerChanged').replace('steamWallpaperForegroundOwner()','fixtureWallpaperPublicOwner()')+r'''
 static uint64_t fixtureWallpaperOpen(){
     auto& owner=fixtureWallpaperPublicOwner();ymcc::steamwallpaperForeground::Facts facts;
-    facts.power=currentPowerGeneration();facts.suspendSerial=1;
+    ymcc::sleeppower::SharedPowerV1 power;
+    if(!ymcc::sleeppower::capturePowerObservation(&readSharedSystemPower,power))throw std::runtime_error("fixture-wallpaper-open-power-unknown");
+    facts.power=power.generation;facts.suspendSerial=power.suspendSerial;
     const auto proof=owner.observe(facts,owner.ticket());return proof.at("revision").get<uint64_t>();
 }
 static bool fixtureWallpaperDeliverSuspend(uint64_t expected){
-    ymcc::sleeppower::SharedPowerV1 power;power.generation=currentPowerGeneration();power.suspendSerial=2;
-    power.phase=static_cast<uint32_t>(g_powerLifecycle.load());power.flags=ymcc::sleeppower::kKnown;
-    return steamWallpaperForegroundSharedPowerChanged(power)&&fixtureWallpaperPublicOwner().ticket()==expected;
+    ymcc::sleeppower::SharedPowerV1 power;
+    return ymcc::sleeppower::capturePowerObservation(&readSharedSystemPower,power)&&
+        !ymcc::sleeppower::powerAdmitted(power)&&steamWallpaperForegroundSharedPowerChanged(power)&&
+        fixtureWallpaperPublicOwner().ticket()==expected;
 }
 '''
     else:
@@ -272,7 +275,29 @@ int main(int argc,char** argv){
  auto check=[&](bool ok,const char* text){++assertions;require(ok,text);};
  try{
   reset(false);platformAoAc=false;faultHit=false;fault.clear();visits.clear();
-  if(selected.rfind("common-s4-",0)==0){
+  if(selected=="display-only-no-power-transition"){
+   const auto originalGeneration=currentPowerGeneration();
+   const auto originalSerial=g_sharedPowerSuspendSerial.load();
+   const auto setting=[&](const GUID& guid,DWORD state){
+    POWERBROADCAST_SETTING data{};
+    data.PowerSetting=guid;data.DataLength=sizeof(state);
+    std::memcpy(data.Data,&state,sizeof(state));
+    at(nowTick+1000);
+    broadcast(g_hwnd,WM_POWERBROADCAST,PBT_POWERSETTINGCHANGE,reinterpret_cast<LPARAM>(&data));
+    check(g_powerLifecycle==PowerLifecycle::Ready&&currentPowerGeneration()==originalGeneration&&
+          g_sharedPowerSuspendSerial.load()==originalSerial&&g_hardwareWriteGate,
+          "display notification preserves the current shared Ready and write gate");
+    check(!suspendQueued&&!suspendLeafCalls&&!requestCount&&!resumeCount&&!fixtureWakeQueueCalls&&
+          !g_sleepPowerDispatch.hasPending()&&!g_sleepPowerDispatch.pendingSuspend(),
+          "display notification alone creates no sleep or wake work");
+   };
+   setting(YM_GUID_MONITOR_POWER_ON,0);
+   setting(YM_GUID_MONITOR_POWER_ON,1);
+   setting(ymcc::idle::sessionDisplay,0);
+   setting(ymcc::idle::sessionDisplay,0);
+   setting(ymcc::idle::sessionDisplay,2);
+   setting(ymcc::idle::sessionDisplay,1);
+  }else if(selected.rfind("common-s4-",0)==0){
    fixtureUseNativeQueue=true;fixtureCommonScope=true;keepInput=false;g_sgWorkQ.clear();
    const auto generation=currentPowerGeneration();const auto serial=g_sharedPowerSuspendSerial.load();
    const bool ownClose=selected=="common-s4-own-gate-close";
@@ -347,6 +372,83 @@ int main(int argc,char** argv){
    check(requestCount==requestsBefore&&!sgSleepRetryActive(),"diagnostic failure cannot request sleep or spend original retry allowance");
    fixtureRecordTarget="";fixtureMarkerFault=false;fault.clear();broadcast(g_hwnd,WM_POWERBROADCAST,PBT_APMRESUMECRITICAL,0);
    check(g_powerLifecycle==PowerLifecycle::Ready&&!frozen,"later original critical wake finishes shared recovery");
+  }else if(selected=="classic-fallback-stale-interactive"){
+   using Mode=ymcc::sleeprequest::Mode;
+   using Receipt=ymcc::sleeppower::Dispatch::Receipt;
+   platformAoAc=true;keepInput=false;fixtureCommonScope=true;
+   g_powerLifecycle=PowerLifecycle::Suspended;
+   g_sgModernStandbyActive=true;
+   g_sgAutomaticSleepTarget=Mode::Sleep;
+   const auto gen=currentPowerGeneration();
+   check(g_sgAutomaticSleepBudget.consume(),"classic fallback control could not seed one used request");
+   at(nowTick+1000);
+   Receipt old;
+   g_sleepPowerDispatch.callback(PBT_APMRESUMESUSPEND,nowTick,[&](Receipt receipt){old=receipt;return true;},nowFile);
+   at(nowTick+1000);
+   check(old.fileTime100ns<nowFile&&g_sgCancellationReady.bind(gen,old.fileTime100ns,0),"classic fallback control could not seed an older receipt and a bound cancellation");
+   g_sgLatestSleepEntryFileTime=nowFile;
+   broadcast(g_hwnd,kSleepPowerForwardMessage,old.type,static_cast<LPARAM>(old.sequence));
+   check(!fixtureWakeQueueCalls&&g_powerLifecycle==PowerLifecycle::Suspended,"stale receipt unexpectedly queued recovery");
+   check(g_sgAutomaticSleepTarget==Mode::Sleep&&g_sgModernStandbyActive,"stale interactive receipt discarded the pending classic fallback");
+   check(!visits["steam-close"]&&!visits["steam-interactive"],"stale classic interactive receipt notified Steam before validation");
+   check(!g_sleepPowerDispatch.hasPending(),"stale receipt must still retire its delivery");
+   at(nowTick+6000);
+   broadcast(g_hwnd,WM_POWERBROADCAST,PBT_APMRESUMESUSPEND,0);
+   check(fixtureWakeQueueCalls==1&&fixtureWakeQueueKind==static_cast<int>(SgWork::WakeSuspend),"later valid receipt did not queue the classic wake exactly once");
+   check(visits["steam-close"]==1&&visits["steam-interactive"]==1,"valid classic interactive receipt lost its Steam notifications");
+   check(g_sgAutomaticSleepTarget==Mode::None&&!g_sgModernStandbyActive&&g_sgAutomaticSleepBudget.requests()==1,
+         "valid fallback wake did not retire its marker or refilled its physical-button budget");
+  }else if(selected=="ordered-delayed-automatic-after-critical"||selected=="ordered-delayed-interactive-after-critical"||selected=="ordered-delayed-wake-new-suspend"||selected=="ordered-distinct-wakes-with-window-backlog"){
+   using Receipt=ymcc::sleeppower::Dispatch::Receipt;
+   const auto enqueue=[&](ULONG type){Receipt r;g_sleepPowerDispatch.callback(type,nowTick,[&](Receipt receipt){r=receipt;return true;},nowFile);return r;};
+   const auto deliver=[&](const Receipt& r){broadcast(g_hwnd,kSleepPowerForwardMessage,r.type,static_cast<LPARAM>(r.sequence));};
+   g_powerLifecycle=PowerLifecycle::Suspended;
+   fixtureCommonScope=true;keepInput=false;
+   const auto originalGeneration=currentPowerGeneration();
+   const auto critical=enqueue(PBT_APMRESUMECRITICAL);
+   const bool distinct=selected=="ordered-distinct-wakes-with-window-backlog";
+   at(nowTick+(distinct?6000:50));
+   const bool interactive=selected=="ordered-delayed-interactive-after-critical";
+   const auto automatic=enqueue(interactive?PBT_APMRESUMESUSPEND:PBT_APMRESUMEAUTOMATIC);
+   deliver(critical);
+   check(g_powerLifecycle==PowerLifecycle::Resuming&&fixtureWakeQueueCalls==1&&currentPowerGeneration()==originalGeneration,
+         "critical wake must start the one current recovery");
+   check(recordPowerResumeReady(originalGeneration,capturePowerResumeBoundary(),true),"seed current worker Ready receipt");
+   g_powerLifecycle=PowerLifecycle::Ready;g_hardwareWriteGate=true;
+   if(!distinct)at(nowTick+6000);
+   check(g_sleepPowerDispatch.pendingReplay().sequence==automatic.sequence,"retain delayed automatic receipt for ordered delivery");
+   if(distinct){
+    deliver(automatic);
+    check(g_powerLifecycle==PowerLifecycle::Resuming&&currentPowerGeneration()==originalGeneration+1&&fixtureWakeQueueCalls==2,
+          "window backlog cannot collapse wakes received outside the duplicate window");
+    check(!g_sleepPowerDispatch.hasPending()&&!g_sleepPowerDispatch.pendingSuspend(),"distinct wake settles its delivery receipt");
+   }else if(selected=="ordered-delayed-wake-new-suspend"){
+    const auto suspend=enqueue(PBT_APMSUSPEND);
+    deliver(automatic);
+    check(g_sleepPowerDispatch.pendingSuspend()&&fixtureWakeQueueCalls==1,"new suspend quarantines the old wake");
+    deliver(suspend);
+    check(g_powerLifecycle==PowerLifecycle::Suspending&&currentPowerGeneration()==originalGeneration+1,"new suspend advances the real lifecycle");
+    deliver(automatic);
+    check(!g_sleepPowerDispatch.hasPending()&&fixtureWakeQueueCalls==2,"new suspend permanently retires the old delayed wake");
+    at(nowTick+6000);
+    const auto currentWake=enqueue(PBT_APMRESUMECRITICAL);
+    deliver(currentWake);
+    check(g_powerLifecycle==PowerLifecycle::Resuming&&currentPowerGeneration()==originalGeneration+1&&
+          fixtureWakeQueueCalls==3&&fixtureWakeQueueGeneration==currentPowerGeneration(),
+          "a valid wake still starts recovery for the new suspend generation");
+    deliver(automatic);
+    check(!g_sleepPowerDispatch.hasPending()&&!g_sleepPowerDispatch.pendingSuspend()&&fixtureWakeQueueCalls==3,
+          "another stale delivery cannot reopen or block the new recovery");
+   }else{
+   deliver(automatic);
+   check(!g_sleepPowerDispatch.hasPending()&&!g_sleepPowerDispatch.pendingSuspend(),"automatic receipt completes without holding the power fence");
+   check(g_powerLifecycle==PowerLifecycle::Ready&&g_hardwareWriteGate&&currentPowerGeneration()==originalGeneration&&fixtureWakeQueueCalls==(interactive?2u:1u),
+         "a delayed automatic receipt from the same receive window must not start a second recovery");
+   const auto later=enqueue(PBT_APMRESUMEAUTOMATIC);
+   deliver(later);
+   check(g_powerLifecycle==PowerLifecycle::Resuming&&currentPowerGeneration()==originalGeneration+1&&fixtureWakeQueueCalls==(interactive?3u:2u),
+         "a genuinely later automatic ingress still supports a wake with no suspend broadcast");
+   }
   }else if(selected.rfind("common-",0)==0){
    fixtureUseNativeQueue=selected.rfind("common-native-queue-",0)==0;
    fixtureCommonScope=true;fixtureWakeQueueCalls=0;fixtureWakeQueueGeneration=0;fixtureWakeQueueKind=-1;
@@ -672,6 +774,14 @@ def bind_write_gate(c,p,f,h,checks):
 #include <thread>
 #include <condition_variable>
 static unsigned fixtureGateRevokes=0,fixtureGateMirrorRevokes=0,fixtureGatePosts=0,fixtureGateBatteryNotes=0;
+static unsigned fixtureSerialFeedbackRetires=0;
+static unsigned fixtureGateRecoveryBefore=0,fixtureGateMirrorBefore=0;
+static bool fixtureGateBatterySawRevocations=false;
+static void gamepadSerialRetireKeyFeedbackEpoch(bool){
+ ++fixtureSerialFeedbackRetires;
+ fixtureGateRecoveryBefore=g_recoveryPowerBoundary.revocations;
+ fixtureGateMirrorBefore=g_sharedPowerRevocations.revocations;
+}
 struct FixtureGateRevoke{unsigned* counter;void revoke()noexcept{++*counter;}};
 
 static std::atomic<ULONGLONG> g_sgStaticScanRevision{1};
@@ -688,7 +798,13 @@ using SystemPowerReader=int(__cdecl*)(ymcc::sleeppower::SharedPowerV1*,std::uint
 inline std::atomic<SystemPowerReader> systemPowerReader{nullptr};
 BATTERY_PARTS
 }
-static void fixtureGateBatteryNote(){++fixtureGateBatteryNotes;fixtureClassificationBatteryNotice();}
+static void fixtureGateBatteryNote(){
+ if(++fixtureGateBatteryNotes==1)
+  fixtureGateBatterySawRevocations=fixtureSerialFeedbackRetires==1&&
+   g_recoveryPowerBoundary.revocations==fixtureGateRecoveryBefore+1&&
+   g_sharedPowerRevocations.revocations==fixtureGateMirrorBefore+1;
+ fixtureClassificationBatteryNotice();
+}
 '''.replace('MANAGED_PARTS',managed_parts).replace('BATTERY_PARTS',battery_parts)
     native=constants+'\n'+struct('HidHideMsiMainSourceRecord')+'\n'+struct('MsiClawHidDiag')+'\n'+function('msiDinputBuildFeedbackFrame')+'\n'+function('msiDinputBuildFeedbackFrameForLength')+r'''
 static HANDLE msiDinputOpenMainGameHidOutput(const std::string&,MsiClawHidDiag&){throw std::runtime_error("unselected real HID open");}
@@ -753,8 +869,9 @@ struct FixtureGateCleanup {
    check(!escaped,"actual write gate cannot interrupt shared query delivery");
    check(currentPowerGeneration()==oldGeneration+1&&suspendQueued==1,"original query generation and pause delivered exactly once");
    check(!g_hardwareWriteGate&&g_sharedPowerSuspendSerial==oldSerial+1,"original gate closes and invalidation serial advances once");
+   check(fixtureSerialFeedbackRetires==1,"original gate retires serial feedback once");
    check(g_sgStaticScanRevision==oldScan+1&&fixtureGatePosts==1,"actual static scan cancel invalidates and posts once");
-   check(g_recoveryPowerBoundary.revocations>=1&&g_sharedPowerRevocations.revocations==g_recoveryPowerBoundary.revocations&&fixtureGateBatteryNotes>=1,"actual gate dispatches both revocations and warmed battery notifier");
+   check(fixtureGateBatterySawRevocations,"actual gate dispatches both revocations before notifying the warmed battery client");
    if(refuseEvent||refuseHandle){
     check(fixtureGateEventAliveAtClose==refuseEvent&&fixtureGateHandleAliveAtClose==refuseHandle,"real CloseHandle protection rejects only selected owned handles");
     check(fixtureGateRetainedAtClose&&fixtureGateClosesAtClose==0,"failed CloseHandle must retain original feedback lease");
@@ -781,8 +898,10 @@ struct FixtureGateCleanup {
    ymcc::batterycharge::managed::sealSystemPowerNotifications();MsiFeedbackLeaseOps::fixtureWrites=nullptr;
   }else
 '''
-    if checks.count('  if(selected.rfind("sensor-query-",0)==0){')!=1:raise RuntimeError('gate case insertion')
-    checks=checks.replace('  if(selected.rfind("sensor-query-",0)==0){',cases+'  if(selected.rfind("sensor-query-",0)==0){',1)
+    sensor_branch='if(selected.rfind("sensor-query-",0)==0){'
+    anchor='  }else '+sensor_branch
+    if checks.count(anchor)!=1:raise RuntimeError('gate case insertion')
+    checks=checks.replace(anchor,'  }else '+cases.lstrip()+sensor_branch,1)
     for marker in ['{"assertions",assertions},{"faultHit",faultHit}', '{"assertions",assertions},{"failed",e.what()}']:
         if checks.count(marker)!=1:raise RuntimeError('gate result fields')
         checks=checks.replace(marker,marker+',{"gateBatteryNotes",fixtureGateBatteryNotes},{"gateRevocations",g_recoveryPowerBoundary.revocations},{"gateMirrorRevocations",g_sharedPowerRevocations.revocations},{"gateRetainedAtClose",fixtureGateRetainedAtClose},{"gateClosesAtClose",fixtureGateClosesAtClose},{"gateEventAliveAtClose",fixtureGateEventAliveAtClose},{"gateHandleAliveAtClose",fixtureGateHandleAliveAtClose},{"gateOrphanFixtureCleanup",fixtureGateOrphanCleanup},{"gateResourceRemaining",g_msiFeedbackLease.resource()!=nullptr}')

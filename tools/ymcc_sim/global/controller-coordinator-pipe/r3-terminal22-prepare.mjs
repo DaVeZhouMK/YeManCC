@@ -113,7 +113,7 @@ function openTerminalManagedCapture(roots,contract,captureSha,requireCurrent){
  return {capturePath,receipt,layout,manifestFile};
 }
 
-async function compilePreparedManaged({layout,out,state,say,requireCurrent=false}){
+async function compilePreparedManaged({layout,out,state,say,requireTime,requireCurrent=false}){
  const {sourceRoot}=layout,imported=relative=>import(pathToFileURL(path.join(sourceRoot,relative)).href);
  const contracts=await imported(moduleRelative+'/r3-managed-input-contract.mjs');
  const authority=await imported(moduleRelative+'/r3-current-compile-batch.mjs');
@@ -122,11 +122,13 @@ async function compilePreparedManaged({layout,out,state,say,requireCurrent=false
  const actualToolFiles=[...new Set([...toolchainFiles(sourceRoot),process.execPath,...['r3-current-managed-builder.mjs','r3-current-compile-batch.mjs','r3-managed-input-contract.mjs'].map(name=>path.join(sourceRoot,moduleRelative,name))])];
  say('Opening one exact tool/source compile batch');
  const strictCurrent29=contract.sharedInputPower===true&&requireCurrent;
+ requireTime('before-compile-authority');
  const token=await authority.beginCurrentCompileBatch({layout,actualToolFiles,receiptDirectory:path.join(out,'authority'),requireCurrentSource:strictCurrent29,parallelSource:strictCurrent29});
  try{
   state.status='COMPILING_MANAGED'+contract.count;
   say('Compiling the original SDK-free managed fixture');
   const {buildManagedFixture}=await imported(moduleRelative+'/r3-current-managed-builder.mjs');
+  requireTime('before-managed-compiler');
   state.managed=buildManagedFixture(path.join(out,'managed'+contract.count),{sourceRoot,batchAuthority:token});
   const manifest=JSON.parse(fs.readFileSync(state.managed.manifestPath,'utf8'));
   const mapped=authority.verifyCurrentManagedSourceRows(manifest,sourceRoot,{batchAuthority:token});
@@ -156,7 +158,7 @@ async function terminalManagedLayout(roots,contractId,manifestSha256,bindingFile
  return {layout,layoutPath:path.join(authorizedBuildRoot,'LAYOUT-terminal'+contract.count+'.json')};
 }
 
-async function adoptFrozenTerminal29(roots,contract,options){
+async function adoptFrozenTerminal29(roots,contract,options,requireTime){
  const {sourceRoot,primaryRoot,authorizedBuildRoot}=roots;
  const manifestFile=path.join(sourceRoot,SNAPSHOT_MANIFEST),bindingFile=path.join(path.dirname(manifestFile),NODE_TOOLS_BINDING_NAME);
  const manifestSha256=options['--frozen-manifest-sha256'],nodeBindingSha256=options['--frozen-node-binding-sha256'];
@@ -186,7 +188,7 @@ async function adoptFrozenTerminal29(roots,contract,options){
  const say=message=>{console.log(message);save('w');};
  save('wx');
  try{
-  await compilePreparedManaged({layout,out:authorizedBuildRoot,state,say,requireCurrent:false});
+  await compilePreparedManaged({layout,out:authorizedBuildRoot,state,say,requireTime,requireCurrent:false});
   if(hash(layoutPath)!==state.layout.sha256||hash(bindingFile)!==nodeBindingSha256||hash(manifestFile)!==manifestSha256||
    state.batchAfter?.status!=='AUTHORITY_STABLE'||state.batchAfter.fullSourceVerificationCalls!==2||state.batchAfter.source?.snapshotIntegrityVerified!==true)throw Error('TERMINAL29_ADOPTION_COMPILE_AUTHORITY_INCOMPLETE');
   state.status=terminalManagedStageStatus('managed',contract.id);state.managedBuiltThisRun=true;
@@ -195,29 +197,36 @@ async function adoptFrozenTerminal29(roots,contract,options){
  return state;
 }
 
-async function resumeTerminalManaged(roots,contract,captureSha,stage){
+async function resumeTerminalManaged(roots,contract,captureSha,stage,requireTime){
  const requireCurrent=stage==='resume-managed';
  const {authorizedBuildRoot,primaryRoot}=roots;
  const {capturePath,receipt,layout,manifestFile}=openTerminalManagedCapture(roots,contract,captureSha,requireCurrent);
+ const parallelCurrent=contract.sharedInputPower===true&&requireCurrent;
+ const verify=parallelCurrent?verifyCapturedSourceSnapshotParallel:verifyCapturedSourceSnapshot;
+ requireTime('before-resume-capture-readback');
+ console.log('Rechecking the original capture before reserving managed continuation');
+ const started=performance.now(),proof=await verify({manifestFile,repoRoot:primaryRoot,expectedManifestSha256:layout.manifestSha256});
+ const captureReadback={wallMs:performance.now()-started,status:proof.status,created:proof.creationStatus,isCurrent:proof.isCurrent,fileCount:proof.fileCount,...(parallelCurrent?{sourceVerificationMode:'parallel-primary-and-copy'}:{})};
+ if(requireCurrent&&proof.isCurrent!==true){
+  captureReadback.sourceDiff=proof.sourceDiff;
+  captureReadback.comparisonSourceDrift=proof.comparisonSourceDrift;
+ }
+ if(!proof.snapshotIntegrityVerified||proof.creationStatus!=='PASS'||proof.fileCount!==receipt.capture.copyVerifiedFiles||(requireCurrent&&proof.isCurrent!==true)){
+  console.error('terminal managed capture readback rejected '+JSON.stringify(captureReadback));
+  throw Error(requireCurrent?'TERMINAL22_RESUME_CURRENT_CAPTURE_REQUIRED':'TERMINAL22_RESUME_INTACT_FROZEN_CAPTURE_REQUIRED');
+ }
+ requireTime('before-resume-reservation');
+ // Verify again before creating the one-shot output; the readback did not reserve it.
+ openTerminalManagedCapture(roots,contract,captureSha,requireCurrent);
  const out=path.join(authorizedBuildRoot,'managed-resume');
  fs.mkdirSync(out);
  const resultPath=path.join(out,'PREPARATION.json');
- const state={...receipt,status:'VERIFYING_CAPTURE',preparationStage:stage,sourceCaptureOnly:false,managedBuiltThisRun:false,continuedFromCapture:{path:capturePath,sha256:captureSha},sourceCopiesThisRun:0,errors:[],...(!requireCurrent?{frozenSourceOnly:true,currentPrimaryAccepted:false}:{})};
- const save=()=>fs.writeFileSync(resultPath,JSON.stringify(state,null,2)+'\n');
+ const state={...receipt,status:'CAPTURE_VERIFIED',captureReadback,preparationStage:stage,sourceCaptureOnly:false,managedBuiltThisRun:false,continuedFromCapture:{path:capturePath,sha256:captureSha},sourceCopiesThisRun:0,errors:[],...(!requireCurrent?{frozenSourceOnly:true,currentPrimaryAccepted:false}:{})};
+ const save=(flag='w')=>fs.writeFileSync(resultPath,JSON.stringify(state,null,2)+'\n',{flag});
  const say=message=>{console.log(message);save();};
+ save('wx');
  try{
-  say('Rechecking the original capture before importing captured tools');
-  const parallelCurrent=contract.sharedInputPower===true&&requireCurrent;
-  const verify=parallelCurrent?verifyCapturedSourceSnapshotParallel:verifyCapturedSourceSnapshot;
-  const started=performance.now(),proof=await verify({manifestFile,repoRoot:primaryRoot,expectedManifestSha256:layout.manifestSha256});
-  state.captureReadback={wallMs:performance.now()-started,status:proof.status,created:proof.creationStatus,isCurrent:proof.isCurrent,fileCount:proof.fileCount,...(parallelCurrent?{sourceVerificationMode:'parallel-primary-and-copy'}:{})};
-  if(requireCurrent&&proof.isCurrent!==true){
-   state.captureReadback.sourceDiff=proof.sourceDiff;
-   state.captureReadback.comparisonSourceDrift=proof.comparisonSourceDrift;
-  }
-  if(!proof.snapshotIntegrityVerified||proof.creationStatus!=='PASS'||proof.fileCount!==receipt.capture.copyVerifiedFiles)throw Error(requireCurrent?'TERMINAL22_RESUME_CURRENT_CAPTURE_REQUIRED':'TERMINAL22_RESUME_INTACT_FROZEN_CAPTURE_REQUIRED');
-  if(requireCurrent&&proof.isCurrent!==true)throw Error('TERMINAL22_RESUME_CURRENT_CAPTURE_REQUIRED');
-  await compilePreparedManaged({layout,out,state,say,requireCurrent});
+  await compilePreparedManaged({layout,out,state,say,requireTime,requireCurrent});
   if(hash(capturePath)!==captureSha||hash(receipt.layout.path)!==receipt.layout.sha256)throw Error('TERMINAL22_RESUME_INPUT_CHANGED_DURING_COMPILE');
   state.status=terminalManagedStageStatus('managed',contract.id);state.managedBuiltThisRun=true;
   say('Managed continuation completed; Native and runtime qualification remain unexecuted');
@@ -226,13 +235,18 @@ async function resumeTerminalManaged(roots,contract,captureSha,stage){
 }
 
 export async function prepareTerminal22(args=process.argv.slice(2)){
+const inheritedDeadline=process.env.YMCC_SIM_CASE_DEADLINE_EPOCH_MS;
+const deadline=inheritedDeadline===undefined?Infinity:Number(inheritedDeadline);
+if(inheritedDeadline!==undefined&&(!/^[0-9]+$/.test(inheritedDeadline)||!Number.isSafeInteger(deadline)))throw Error('TERMINAL22_INVALID_DEADLINE');
+const requireTime=phase=>{if(Date.now()>=deadline)throw Error('TERMINAL22_DEADLINE_EXHAUSTED:'+phase);};
+requireTime('admission');
 const options=parseTerminalManagedPreparationArguments(args);
 const selectedContract=requireTerminalManagedContract(options['--managed-input-contract']);
 const resume=isResumeStage(options['--stage']),adopt=options['--stage']===frozenAdoptionStage;
 const roots=resolveTerminal22PreparationLayout({primaryRoot:path.resolve(options['--repo']??defaultRepo),workspaceRoot:options['--workspace'],resume:resume||adopt});
 const {primaryRoot,workspaceRoot,sourceRoot,authorizedBuildRoot,layoutMode}=roots;
-if(adopt)return adoptFrozenTerminal29(roots,selectedContract,options);
-if(resume)return resumeTerminalManaged(roots,selectedContract,options['--capture-sha256'],options['--stage']);
+if(adopt)return adoptFrozenTerminal29(roots,selectedContract,options,requireTime);
+if(resume)return resumeTerminalManaged(roots,selectedContract,options['--capture-sha256'],options['--stage'],requireTime);
 // This stage pins managed inputs only. Native preparation has its own source profile.
 if(selectedContract.sharedInputPower&&layoutMode!=='G_CORE_WORKSPACE_OWNER')throw Error('TERMINAL29_EXACT_CORE_CAPTURE_REQUIRED');
 const expectedPreflightMain=options['--expected-preflight-main-sha256'];
@@ -255,9 +269,20 @@ const say=message=>{console.log(message);save();};
 try{
  say('Capturing a new complete v'+SNAPSHOT_POLICY.version+' source snapshot for terminal22 compile-only input');
  const guardedReadback=selectedContract.sharedInputPower===true;
+ const captureStarted=performance.now();
+ const captureTimings={};
+ const captureMilestone=name=>{
+  const elapsedMs=Math.round(performance.now()-captureStarted);
+  captureTimings[name]=elapsedMs;
+  console.log('capture timing '+JSON.stringify({phase:name,elapsedMs}));
+ };
+ let copiedFiles=0,nextCaptureProgress=captureStarted+15000;
  let nextPinCheck=expectedPreflightMain===undefined?undefined:performance.now()+PREFLIGHT_COPY_CHECK_MS;
- const capture=createCapturedSourceSnapshot({repoRoot:primaryRoot,outDir:sourceRoot,guardedReadback,onProgress:event=>{
+ const capture=createCapturedSourceSnapshot({repoRoot:primaryRoot,outDir:sourceRoot,guardedReadback,
+  reclaimOnCopyPinDrift:guardedReadback&&expectedPreflightMain!==undefined,onProgress:event=>{
+  requireTime(event.phase);
   if(event.phase==='after-capture-file'){
+   copiedFiles++;
    if(event.path==='native/main.cpp')requirePreflightSource(sourceRoot,expectedPreflightMain,'captured-main');
    if(event.path===programRelative)requireProgram(sourceRoot,'captured-program');
    if(extraPins.has(event.path))requirePreflightSource(sourceRoot,extraPins.get(event.path),'captured-source',event.path,'SOURCE');
@@ -266,6 +291,11 @@ try{
     requireProgram(primaryRoot,'copy-checkpoint');
     requireExtra('copy-checkpoint');
     nextPinCheck=performance.now()+PREFLIGHT_COPY_CHECK_MS;
+   }
+   const now=performance.now();
+   if(now>=nextCaptureProgress){
+    console.log('capture copy-progress '+JSON.stringify({copiedFiles,lastVerifiedPath:event.path,elapsedMs:Math.round(now-captureStarted)}));
+    nextCaptureProgress=now+15000;
    }
   }
   if(event.phase==='copy-complete'){
@@ -278,9 +308,15 @@ try{
    requireProgram(primaryRoot,event.phase);
    requireExtra(event.phase);
   }
-  if(['source-before','copy-complete','before-source-after'].includes(event.phase))console.log('capture '+event.phase);
+  if(['source-before','copy-complete','before-source-after'].includes(event.phase)){
+   console.log('capture '+event.phase);
+   captureMilestone(event.phase);
+  }
  }});
+ captureMilestone('capture-returned');
  state.capture={status:capture.status,manifestFile:capture.manifestFile,copyVerifiedFiles:capture.copyVerifiedFiles};
+ if(capture.partialCopyReclaim)state.capture.partialCopyReclaim=capture.partialCopyReclaim;
+ state.capture.elapsedMsByMilestone=captureTimings;
  if(guardedReadback)state.capture.readback='GUARDED_DESCRIPTOR_READBACK';
  if(capture.status!=='PASS')throw Error('TERMINAL22_SOURCE_CAPTURE_FAILED:'+capture.failure?.message);
  if(expectedPreflightMain!==undefined&&capture.main.snapshot?.sha256!==expectedPreflightMain)throw Error('TERMINAL29_PREFLIGHT_MAIN_SNAPSHOT_IDENTITY_CHANGED');
@@ -289,6 +325,7 @@ try{
   if(!capture.files.some(row=>row.path===relative&&row.sha256===expected))throw Error('TERMINAL29_PREFLIGHT_SOURCE_NOT_CAPTURED:'+relative);
  }
  requireExtra('before-node-binding');
+ requireTime('before-node-binding');
  const manifestFile=path.join(sourceRoot,SNAPSHOT_MANIFEST),manifestSha256=hash(manifestFile);
  say('Binding existing Node tools to the immutable capture; no packages are installed');
  const binding=bindSnapshotNodeTools({manifestFile,expectedSnapshotManifestSha256:manifestSha256,primaryRepo:primaryRoot,allowHistoricalSnapshot:true});
@@ -300,7 +337,8 @@ try{
   say('Source capture and exact managed membership recorded; no compile batch or compiler was started');return state;
  }
  requireExtra('before-managed-authority');
- await compilePreparedManaged({layout,out:authorizedBuildRoot,state,say,requireCurrent:selectedContract.sharedInputPower===true});
+ requireTime('before-managed-authority');
+ await compilePreparedManaged({layout,out:authorizedBuildRoot,state,say,requireTime,requireCurrent:selectedContract.sharedInputPower===true});
  state.status=terminalManagedStageStatus('managed',selectedContract.id);state.managedBuiltThisRun=true;say('Managed terminal22 build completed; full coordinator runtime remains unaccepted');
 }catch(error){state.status='INCOMPLETE';state.errors.push({message:error.message,stack:error.stack,...(error.details?{details:error.details}:{})});save();throw error;}
 

@@ -33,6 +33,25 @@ void baseCycle(bool pid,bool nonUser){
 void originalEntry(ULONGLONG original){
  sgRememberKernelSleepEntry(1,original);g_sgLastKernel506Reason=1;g_sgLastKernel506EventFileTime=original;
 }
+void queued506AcrossS4Ingress(){
+ reset();
+ const auto entry=nowFile;
+ originalEntry(entry);
+ g_sgLatestSleepEntryFileTime=entry;
+ at(nowTick+1000);
+ g_sgOriginalHibernateIngress={generation,nowFile,0,0};
+ handle506(1,entry);
+ check(!g_sgModernStandbyActive&&!g_sgLastPowerButtonSleepIntentFileTime.load()&&!requestCount,
+       "direct queued 506 armed an intent already superseded by original 107 ingress");
+ at(nowTick+1000);
+ originalEntry(nowFile);
+ g_sgLatestSleepEntryFileTime=nowFile;
+ handle506(1,nowFile);
+ check(g_sgModernStandbyActive&&g_sgLastPowerButtonSleepIntentFileTime.load()==nowFile&&!requestCount,
+       "new human 506 after original 107 did not arm its own intent");
+ g_sgOriginalHibernateIngress={};
+ passed("direct-queued-506-respects-original-107-ingress");
+}
 void fieldScenario(bool nonUser,bool pid,int order,ULONGLONG durationUs=0){
  baseCycle(pid,nonUser);const auto gen=generation,origin=nowFile;
  // Both field durations preserve original-event time separately from GUI
@@ -99,6 +118,13 @@ void manualDuringPending(){
 }
 void windowsHandoff(int superseded=0){
  baseCycle(true,false);const auto origin=nowFile;at(13000);originalEntry(origin);resumeAutomatic();drainActualWake();handle506(1,origin);
+ const auto originalDue=classificationTimerDue;
+ check(originalDue&&frozen,"handoff test requires a pending classification with an owned lease");
+ for(const auto invalidTime:{0ULL,nowFile+10000ULL}){
+  handle507Native(20,invalidTime);drainActualWake();
+  check(classificationTimerDue==originalDue&&frozen&&!resumeCount&&!requestCount,
+        "missing or future reason20 retired the original classification without an S4 handoff");
+ }
  ULONGLONG staleWake=0;
  if(superseded){
   const auto due=classificationTimerDue,gen=generation;
@@ -252,6 +278,8 @@ void win5ContinuingThenFinalExit(int control){
  check(!requestCount&&!sgSleepRetryActive(),"continuing session started wake repair");
  check(sgSleepTimeoutSuccessAfter(origin),"Win5 entered session was lost after the successor 506");
 
+ // Deliver after the original final exit, preserving its sub-millisecond timestamp.
+ at((finalExit-epoch+9999)/10000);
  sgSleepTimeoutRecordKernel(507,32,finalExit,gen);g_sgLastKernel507EventFileTime=finalExit;
  // Force the actual operation-lock admission onto the existing handoff.
  std::mutex sync;std::condition_variable cv;bool held=false,release=false;
@@ -290,6 +318,25 @@ void timeoutIndependent(){
  check(timeoutTimerDue==deadline&&sgSleepTimeoutOriginalIntent()==origin,"classification expiry retired independent240s");
  at(deadline);sgSleepTimeoutTick();check(sgSleepRetryActive()&&g_sgTask.retryKind==SgRetryKind::SleepTimeout,"original240s consumer did not admit its shared retry");
  passed("independent240s-survives-unclassified-broadcasts");
+}
+void oldResumeBeforeIndependentTimeout(bool critical,bool taskRetired=false){
+ baseCycle(!taskRetired,false);at(13000);const auto origin=nowFile;
+ originalEntry(origin);handle506(1,origin);
+ const auto due=timeoutTimerDue;
+ check(due&&sgSleepTimeoutOriginalIntent()==origin,"independent timeout did not arm");
+ g_sgLastPowerButtonSleepIntentFileTime=0;
+ g_sgRepairEligible=false;
+ if(taskRetired)g_sgTask={};
+ if(!critical)g_sgAutomaticSleepTarget=ymcc::sleeprequest::Mode::Sleep;
+ const auto resume=[&]{if(critical)resumeCritical();else resumeInteractive();};
+ at(12999);resume();drainActualWake();
+ check(timeoutTimerDue==due&&sgSleepTimeoutOriginalIntent()==origin&&frozen==!taskRetired&&!resumeCount,
+       "old resume retired the newer independent deadline or its lease");
+ at(14000);resume();drainActualWake();
+ check(!timeoutTimerDue&&!frozen&&resumeCount==(taskRetired?0:1)&&!requestCount,
+       "current resume failed to retire the timeout and release its lease");
+ passed(taskRetired?"old-critical-receipt-cannot-retire-timeout-after-game-task-retired":critical?"old-critical-receipt-cannot-retire-independent-timeout":
+        "old-classic-interactive-receipt-cannot-retire-independent-timeout");
 }
 void retiredLifetime(bool exit){
  baseCycle(true,false);const auto origin=nowFile;at(13000);originalEntry(origin);resumeAutomatic();drainActualWake();
@@ -427,29 +474,39 @@ void publicationEndpointAdmission(){
  const auto gen=generation;
  classificationPostSucceeds=classificationTimerSucceeds=false;
  publishSharedPowerLifecycle("fixture-refused-post-and-timer");
- check(classificationPublicationPosts==posts+1&&classificationTimerAttempts==timers+1&&
+ check(classificationPublicationPosts==posts+2&&classificationTimerAttempts==timers+1&&
        !g_sleepPowerRedeliveryArmed&&g_sharedPowerProjectionPending,
-       "both OS delivery endpoints must refuse while the projection remains due");
+       "initial and final posts must refuse while the projection remains due");
  classificationPostSucceeds=classificationTimerSucceeds=true;
  publishSharedPowerLifecycle("fixture-next-valid-publication");
- check(classificationPublicationPosts==posts+2&&classificationTimerAttempts==timers+1&&
+ check(classificationPublicationPosts==posts+3&&classificationTimerAttempts==timers+1&&
        g_sharedPowerPublicationRevision.load()==revision+2&&generation==gen&&g_sharedPowerProjectionPending,
        "next valid publication must retry after both OS delivery endpoints refuse");
  // An untagged timer or sensor notification may take the debt while the
  // publisher's accepted window message is still queued.
  classificationConsumePublicationPost(0);g_sharedPowerProjectionPending=false;
  publishSharedPowerLifecycle("fixture-untagged-delivery-does-not-retire-post");
- check(classificationPublicationPosts==posts+2&&g_sharedPowerProjectionPending,
+ check(classificationPublicationPosts==posts+3&&g_sharedPowerProjectionPending,
        "untagged delivery must preserve the outstanding Post receipt");
  classificationConsumePublicationPost(classificationPostReceipt);g_sharedPowerProjectionPending=false;
  const auto savedWindow=g_hwnd;g_hwnd=nullptr;
  publishSharedPowerLifecycle("fixture-window-not-yet-available");
- check(classificationPublicationPosts==posts+2&&classificationTimerAttempts==timers+1&&g_sharedPowerProjectionPending,
+ check(classificationPublicationPosts==posts+3&&classificationTimerAttempts==timers+1&&g_sharedPowerProjectionPending,
        "missing window must retain unscheduled projection debt");
  g_hwnd=savedWindow;
  publishSharedPowerLifecycle("fixture-window-now-available");
- check(classificationPublicationPosts==posts+3&&g_sharedPowerPublicationRevision.load()==revision+5&&generation==gen,
+ check(classificationPublicationPosts==posts+4&&g_sharedPowerPublicationRevision.load()==revision+5&&generation==gen,
        "first publication after the window becomes available must post current facts");
+ classificationConsumePublicationPost(classificationPostReceipt);g_sharedPowerProjectionPending=false;
+ const auto fallbackPosts=classificationPublicationPosts.load(),fallbackTimers=classificationTimerAttempts.load();
+ classificationRefuseNextPost=true;classificationTimerSucceeds=false;
+ publishSharedPowerLifecycle("fixture-final-post-accepted");
+ check(!classificationRefuseNextPost&&classificationPublicationPosts==fallbackPosts+2&&
+       classificationTimerAttempts==fallbackTimers+1&&g_sharedPowerProjectionPending&&!g_sleepPowerRedeliveryArmed,
+       "final post must schedule retained debt when the event and timer cannot");
+ publishSharedPowerLifecycle("fixture-coalesce-behind-final-post");
+ check(classificationPublicationPosts==fallbackPosts+2&&classificationTimerAttempts==fallbackTimers+1,
+       "a later publication coalesces behind the accepted final post");
  classificationConsumePublicationPost(classificationPostReceipt);g_sharedPowerProjectionPending=false;
  const auto priorPosts=classificationPublicationPosts.load(),priorTimers=classificationTimerAttempts.load();
  const auto priorRevision=g_sharedPowerPublicationRevision.load();
@@ -555,6 +612,40 @@ void criticalDuringPending(){
  check(generation==gen&&!requestCount&&sharedSleepWakeClassified(gen),"late timer changed critical final wake");
  passed("critical-resume-retires-pending-and-late-timer");
 }
+void finalResumeBeforeRetryAttempt(bool critical){
+ baseCycle(true,false);const auto origin=nowFile,gen=generation;
+ at(13000);originalEntry(origin);handle506(1,origin);
+ g_sgRetryInProgress=true;g_sgTask.retryKind=SgRetryKind::SleepTimeout;
+ g_sgInternalSleepRequest={SgRetryKind::SleepTimeout,15000,epoch+15000*10000ULL};
+ g_sgLastPowerButtonSleepIntentFileTime=0;
+ g_sgRepairEligible=false;
+ if(!critical)g_sgAutomaticSleepTarget=ymcc::sleeprequest::Mode::Sleep;
+ const auto resume=[&]{if(critical)resumeCritical();else resumeInteractive();};
+ at(14000);resume();drainActualWake();
+ check(frozen&&!resumeCount&&sgSleepRetryActive()&&generation==gen,
+       "final resume receipt predating the current attempt ended its retry or lease");
+ at(16000);resume();drainActualWake();
+ check(!frozen&&resumeCount==1&&!sgSleepRetryActive()&&!requestCount,
+       "fresh final resume receipt failed to release the current attempt");
+ passed(critical?"old-critical-receipt-does-not-end-newer-timeout-attempt":
+        "old-classic-interactive-receipt-does-not-end-newer-timeout-attempt");
+}
+void criticalRenewsCancellationReady(){
+ baseCycle(true,false);const auto gen=generation;
+ at(13000);
+ const auto boundary=g_sleepPowerDispatch.observedSleepBoundarySequence();
+ check(g_sgCancellationReady.bind(gen,nowFile,boundary),"could not seed same-generation cancellation Ready");
+ at(14000);g_sgLatestSleepEntryFileTime=nowFile;
+ g_sgCancellationReady.observeRevokingKernelEntry(nowFile);
+ check(!g_sgCancellationReady.allowsCurrent(gen,boundary),"new entry did not revoke old cancellation Ready");
+ at(13500);resumeCritical();drainActualWake();
+ check(frozen&&!resumeCount&&!requestCount,"critical receipt older than the kernel entry changed the current lease");
+ check(!g_sgCancellationReady.allowsCurrent(gen,boundary),"stale critical resume renewed cancellation Ready");
+ at(15000);resumeCritical();drainActualWake();
+ check(!frozen&&!requestCount,"critical resume must return the lease without requesting sleep");
+ check(g_sgCancellationReady.allowsCurrent(gen,boundary),"current critical resume left cancellation Ready revoked");
+ passed("current-critical-resume-renews-same-generation-cancellation-ready");
+}
 void missingKernelEvidence(bool pid){
  baseCycle(pid,false);const auto gen=generation;at(13000);
  // No original506 callback, no506 GUI and no507 at all.
@@ -625,6 +716,23 @@ static int publicFactsMain(bool firstOnly,bool retryOnly=false){
  const auto test=[&](const char* name,const auto& fn){if(retryOnly&&strcmp(name,"accepted-retry-held-interactive-remains-public")!=0)return;if(firstOnly&&!publicFactRows.empty())return;const auto n=publicFactChecks;try{fn();publicFactRows.push_back({{"name",name},{"pass",true},{"checks",publicFactChecks-n}});}catch(const std::exception& e){publicFactRows.push_back({{"name",name},{"pass",false},{"checks",publicFactChecks-n},{"reason",e.what()}});}};
  test("held-interactive-pbt-retained-and-joins-after-classification",[]{publicFactsReset();const auto first=classificationTimerDue;resumeInteractive();const auto f=ymcc::sleeppower::nativeWakeFacts.snapshot();publicFactRequire(f.interactiveResume.generation==generation&&f.interactiveResume.eventFileTime==nowFile,"held-pbt-missing-from-public-native-owner");publicFactRequire(!publicFactsAllowed()&&!sharedSleepWakeClassified(generation),"pending-evidence-granted-action");publicFactFinish();publicFactRequire(publicFactsAllowed(),"classification-complete-cannot-join-original-public-pbt");publicFactRequire(!requestCount&&nowTick==first,"classification-clock-or-action-refunded");});
  test("critical-interactive-is-native-evidence",[]{publicFactsReset();publicActualInteractiveIngress(PBT_APMRESUMECRITICAL,{21,nowTick,PBT_APMRESUMECRITICAL,false,nowFile},false);publicFactRequire(ymcc::sleeppower::nativeWakeFacts.snapshot().interactiveResume.eventFileTime==nowFile,"critical-public-receipt-missing");publicFactRequire(!publicFactsAllowed(),"critical-proof-bypassed-held-classification");});
+ test("classifier-manual-veto-refills-only-with-original-time",[]{
+  for(bool timed:{false,true}){
+   baseCycle(true,false);const auto origin=nowFile;at(13000);originalEntry(origin);
+   resumeAutomatic();drainActualWake();handle506(1,origin);
+   publicFactRequire(classificationTimerDue&&frozen&&g_sgAutomaticSleepBudget.consume(),"classifier was not holding a charged cycle");
+   at(classificationTimerDue);g_sgLastPowerButtonWakeEventFileTime=nowFile;
+   if(timed)g_sgOriginalPowerButtonWakeFileTime=nowFile;
+   sgResumeClassificationTick();drainActualWake();
+   publicFactRequire(!classificationTimerDue&&!frozen&&!requestCount,"manual veto did not recover the original lease");
+   publicFactRequire(g_sgAutomaticSleepBudget.requests()==(timed?0:1),"classifier incorrectly refilled the shared budget");
+   if(timed){
+    publicFactRequire(g_sgAutomaticSleepBudget.consume(),"could not charge after first wake consumption");
+    const auto originalWake=nowFile;at(nowTick+1);handle507Native(1,originalWake);drainActualWake();
+    publicFactRequire(g_sgAutomaticSleepBudget.requests()==1&&!requestCount,"GUI replay refunded an allowance already granted by classifier");
+   }
+  }
+ });
  test("duplicate-held-pbt-keeps-first-classification-deadline",[]{publicFactsReset();const auto due=classificationTimerDue;resumeInteractive();for(int i=0;i<10;++i){at(13001+i);resumeInteractive();}publicFactRequire(classificationTimerDue==due&&!requestCount,"duplicate-held-pbt-refunded-clock-or-sleep");publicFactRequire(ymcc::sleeppower::nativeWakeFacts.snapshot().interactiveResume.receiptTick==nowTick,"later-real-public-receipt-not-observed");publicFactFinish();publicFactRequire(publicFactsAllowed(),"last-current-interactive-fact-not-joinable");});
  test("delayed-gui-preserves-original-receipt-time",[]{publicFactsReset();const auto original=nowFile;at(14000);publicActualInteractiveIngress(PBT_APMRESUMESUSPEND,{22,13000,PBT_APMRESUMESUSPEND,true,original},true);publicFactRequire(ymcc::sleeppower::nativeWakeFacts.snapshot().interactiveResume.eventFileTime==original,"queued-pbt-rejuvenated-to-gui-time");publicFactRequire(!publicFactsAllowed(),"queued-pbt-granted-while-held");});
  test("future-interactive-receipt-refused",[]{publicFactsReset();publicActualInteractiveIngress(PBT_APMRESUMESUSPEND,{23,nowTick+1,PBT_APMRESUMESUSPEND,true,nowFile},true);publicFactRequire(!ymcc::sleeppower::nativeWakeFacts.snapshot().interactiveResume.eventFileTime,"future-pbt-receipt-granted");});
@@ -719,8 +827,8 @@ int main(int argc,char** argv){try{
   publicationEndpointAdmission();
 #endif
  }
- else if(argc==2&&strcmp(argv[1],"--classification-lifetime-only")==0){criticalDuringPending();missingKernelEvidence(true);missingKernelEvidence(false);actualSettingsCancellation();classificationCompletionObserverFaults();}
- else if(argc==2&&strcmp(argv[1],"--classification-edge-only")==0){wakeBeforeEntryGui(false);wakeBeforeEntryGui(true);for(int control:{0,1,2,3})queuedButtonWakeAcrossKernelEntry(control);for(int control:{0,1,2,3})queued507AcrossSuspendReceipt(control);for(int mode:{0,1,2})windowsHandoff(mode);for(int mode:{0,1,2,3})s4WakeSupersededBeforeClassification(mode);}
+ else if(argc==2&&strcmp(argv[1],"--classification-lifetime-only")==0){criticalDuringPending();oldResumeBeforeIndependentTimeout(true);oldResumeBeforeIndependentTimeout(false);oldResumeBeforeIndependentTimeout(true,true);finalResumeBeforeRetryAttempt(true);finalResumeBeforeRetryAttempt(false);criticalRenewsCancellationReady();missingKernelEvidence(true);missingKernelEvidence(false);actualSettingsCancellation();classificationCompletionObserverFaults();}
+ else if(argc==2&&strcmp(argv[1],"--classification-edge-only")==0){wakeBeforeEntryGui(false);wakeBeforeEntryGui(true);for(int control:{0,1,2,3})queuedButtonWakeAcrossKernelEntry(control);for(int control:{0,1,2,3})queued507AcrossSuspendReceipt(control);for(int mode:{0,1,2})windowsHandoff(mode);for(int mode:{0,1,2,3})s4WakeSupersededBeforeClassification(mode);queued506AcrossS4Ingress();}
  else
  if(argc==2&&(strcmp(argv[1],"--s3")==0||strcmp(argv[1],"--caps-unknown")==0)){
   platformAoAc=false;platformCapsKnown=strcmp(argv[1],"--caps-unknown")!=0;
@@ -732,6 +840,7 @@ int main(int argc,char** argv){try{
   noEvidence(false);noEvidence(true);displayEvidence();manualBeforeGui();manualDuringPending();
   for(int mode:{0,1,2})windowsHandoff(mode);
   for(int mode:{0,1,2,3})s4WakeSupersededBeforeClassification(mode);
+  queued506AcrossS4Ingress();
   delayedWork();newerEntry();timeoutIndependent();retiredLifetime(false);retiredLifetime(true);
   for(int control:{0,1,2,3,4,5,6,7,8,9,10,11})win5DisplayRelight(control);
   for(int control:{0,1,2,3,4,5,6})g3eDisplayRelight(control);
@@ -744,7 +853,7 @@ int main(int argc,char** argv){try{
   wakeBeforeEntryGui(false);wakeBeforeEntryGui(true);
   for(int control:{0,1,2,3})queuedButtonWakeAcrossKernelEntry(control);
   for(int control:{0,1,2,3})queued507AcrossSuspendReceipt(control);
-  criticalDuringPending();missingKernelEvidence(true);missingKernelEvidence(false);actualSettingsCancellation();classificationCompletionObserverFaults();
+  criticalDuringPending();oldResumeBeforeIndependentTimeout(true);oldResumeBeforeIndependentTimeout(false);oldResumeBeforeIndependentTimeout(true,true);finalResumeBeforeRetryAttempt(true);finalResumeBeforeRetryAttempt(false);criticalRenewsCancellationReady();missingKernelEvidence(true);missingKernelEvidence(false);actualSettingsCancellation();classificationCompletionObserverFaults();
  }
  std::cout<<"RESUME_CLASSIFICATION "<<json({{"cases",resumeCases},{"count",resumeCases.size()},{"actualCommon",true},{"actualWorkerArms",3},{"osSleep",false}}).dump()<<"\n";
  return 0;

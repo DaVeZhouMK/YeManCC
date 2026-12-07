@@ -27,6 +27,17 @@ struct Failure {
     DWORD code{}, pid{};
     ULONG64 sequence{};
 };
+template<class Json>
+void appendFailureEvidence(Json& record, const Failure& failure) {
+    if (failure.stage == FailureStage::None && !failure.code && !failure.pid && !failure.sequence) {
+        record["firstFailureDefaultsV1"] = 1;
+    } else {
+        record["firstFailureStage"] = static_cast<unsigned>(failure.stage);
+        record["firstFailureCode"] = failure.code;
+        record["firstFailurePid"] = failure.pid;
+        record["firstFailureSequence"] = std::to_string(failure.sequence);
+    }
+}
 struct Timing {
     LONGLONG qpc{};
     ULONG64 cycles{};
@@ -44,8 +55,14 @@ inline Timing readTiming() noexcept {
 struct Row {
     Failure failure{};
     Timing begin{}, end{};
+    unsigned reasonMask{};
     bool mandatory{}, basicValid{}, foreground{}, selective{}, topologyChanged{}, workingSetDue{}, available{};
 };
+constexpr unsigned flagsV1(const Row& row) noexcept {
+    return (row.mandatory ? 1u : 0u) | (row.basicValid ? 2u : 0u) | (row.foreground ? 4u : 0u) |
+        (row.selective ? 8u : 0u) | (row.topologyChanged ? 16u : 0u) | (row.workingSetDue ? 32u : 0u) |
+        (row.available ? 64u : 0u);
+}
 struct Capture {
     Row rows[2]{};
     unsigned count{}, dropped{};
@@ -445,10 +462,15 @@ inline const Memo& inventory(const RuleKey& rules, bool actualForeground, Topolo
                 (std::none_of(foregroundRows.begin(), foregroundRows.end(), [&](const auto& row) {
                     return row.workingSet >= quietThreshold;
                  }) && invalidation.load(std::memory_order_acquire) == ticket));
-#ifdef YMCC_IPC_PEAK_DIAGNOSTICS
         namespace peak = ymcc::processInventory::ipcPeak;
+        auto* const capture = fallbackEvidence::current;
+#ifdef YMCC_IPC_PEAK_DIAGNOSTICS
         auto* const peakCounts = peak::current;
-        const unsigned peakReasons = peakCounts ?
+        const bool collectReasons = capture || peakCounts;
+#else
+        const bool collectReasons = capture != nullptr;
+#endif
+        const unsigned peakReasons = collectReasons ?
             (!memo.ready ? peak::Cold : 0u) | (!(memo.rules == rules) ? peak::Rules : 0u) |
             (memo.invalidationTicket != ticket ? peak::Invalidated : 0u) | (becameForeground ? peak::ForegroundEntry : 0u) |
             ((memo.topologyFilter != topologyFilter || memo.workingSetReader != workingSetReader ||
@@ -456,7 +478,6 @@ inline const Memo& inventory(const RuleKey& rules, bool actualForeground, Topolo
             (!basicValid ? peak::BasicUnavailable : 0u) | (memo.ready && !memo.available ? peak::PreviousUnavailable : 0u) |
             (foregroundEligible && !foregroundRefresh ? peak::ForegroundRefreshFailed : 0u) |
             (periodicWorkingSetRefresh ? peak::WorkingSetDue : 0u) | (topologyWorkingSetRefresh ? peak::TopologyChanged : 0u) : 0u;
-#endif
         memo.resetProgress = mandatory;
         memo.ready = true; memo.available = false; memo.fullAt = now;
         memo.invalidationTicket = ticket; memo.rules = rules;
@@ -472,7 +493,6 @@ inline const Memo& inventory(const RuleKey& rules, bool actualForeground, Topolo
         const bool selective = workingSetReader && !mandatory && !actualForeground &&
             manualDepth == 0 && basicValid &&
             ((periodicWorkingSetRefresh && unchanged) || topologyWorkingSetRefresh);
-        auto* const capture = fallbackEvidence::current;
         fallbackEvidence::Row evidence;
         const bool refreshed = [&] {
             if (foregroundRefresh || !selective) return false;
@@ -494,10 +514,11 @@ inline const Memo& inventory(const RuleKey& rules, bool actualForeground, Topolo
             memo.fullAt = (std::min)(now, basic->observedAt);
             memo.available = true;
         } else {
+        const unsigned fullReasonMask = peakReasons | (selective ? peak::SelectiveFailed : 0u);
 #ifdef YMCC_IPC_PEAK_DIAGNOSTICS
         if (peakCounts) {
             ++peakCounts->fullSnapshots;
-            peakCounts->fullReasonMask |= peakReasons | (selective ? peak::SelectiveFailed : 0u);
+            peakCounts->fullReasonMask |= fullReasonMask;
         }
 #endif
         if (capture) evidence.begin = fallbackEvidence::readTiming();
@@ -516,6 +537,7 @@ inline const Memo& inventory(const RuleKey& rules, bool actualForeground, Topolo
         }
         if (capture) {
             evidence.end = fallbackEvidence::readTiming();
+            evidence.reasonMask = fullReasonMask;
             evidence.mandatory = mandatory;
             evidence.basicValid = basicValid;
             evidence.foreground = actualForeground;

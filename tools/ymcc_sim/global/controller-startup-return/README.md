@@ -1,5 +1,13 @@
 # Cold OFF startup return consumer audit
 
+## Running a targeted follow-up
+
+The registered public selection is `Run.ps1 -Domain global -Mode run -Tests controller.startup-return -BudgetSeconds 380 -ExtraArgs @('-SingleCase')`. `-SingleCase` is run-only; omit it for a plan. This verifies only the startup-return adapter, not public PC Ready, formal Host exit, or the full product lifecycle.
+
+For the two record-IO Checked semantic negatives only, append `--selection checked-negatives` to the standalone `tools/msi_crash_record_io_selftest.mjs --out <fresh permitted output>` command. That selection writes `scoped-result.json`; it neither supplies `result.json` nor replaces the adapter's full six-combination record-IO check. Keep original failed receipts intact.
+
+The 2026-12-03 UTC public single-case run took 103.22 s at the outer entry (97.72 s for the adapter; record-IO child 33.97 s, already included) and left 535,074,065 logical output bytes. The standalone two-combination follow-up took 9.83 s. These are different execution scopes, not a like-for-like speedup claim. The 512 MiB startup preflight is a floor, not reserved space; leave at least 1 GiB of working room for a complete single-case run. Do not repeat a matching successful run merely to register evidence.
+
 Export `getControllerStartupReturnAdapters(repo = REPO)` from adapter.mjs; case `controller.startup-return`. Registration is left to the parent; extra-adapters and production strategies are not changed.
 
 Current tool selection uses `toolchain.mjs` and the `fixed-startup-return-x64-v1` descriptor. Its 417 current tool/header/library pins and two compiler binary/resource directory inventories are checked before execution and at closing. The x64 MSVC/SDK paths, include/library search paths and language are explicit; the recipe does not discover a default SDK or execute VS extension scripts. The old 446-member descriptor and its missing/changed files remain historical evidence. Source admission, original capture/freeze, rejection controls and real command-path resolution are verified; the current full default business matrix has not been rerun for this metadata change. Existing assertions, semantic negatives, case counts, member limit and runtime budgets remain unchanged.

@@ -108,10 +108,14 @@ inline bool pendingShortcut(const Json &target) {
     const auto file=fs::path(wide(exe));return file.is_absolute()&&normalized(utf8(file.extension().wstring()))==".exe";
   }catch(...){return false;}
 }
+inline bool pendingLocalConsole(const Json& target){
+  return stringField(target,"catalogSource")=="local-console"&&stringField(target,"steamAccount").empty()&&
+      stringField(target,"shortcutAppId").empty()&&localConsoleOffer(target);
+}
 inline std::string targetKey(const Json &target) {
   const auto id = target.value("appId", int64_t{0});
   return id > 0 && id <= 2147483647 ? "steam-" + std::to_string(id)
-      :target.value("identityPending",false)&&pendingShortcut(target)?"file-"+digestKey(normalized(stringField(target,"executable"))):std::string{};
+      :target.value("identityPending",false)&&(pendingShortcut(target)||pendingLocalConsole(target))?"file-"+digestKey(normalized(stringField(target,"executable"))):std::string{};
 }
 inline bool unavailableResult(const std::string& reason){return reason=="no-dynamic-video"||reason=="store-unavailable"||reason=="not-game-or-no-video";}
 inline constexpr std::array<const char*,2> mediaSlots{"static","dynamic"};
@@ -132,6 +136,7 @@ inline bool complete(const Json &e, int64_t time,const std::array<bool,2>* obser
 // A user request is a bounded run, independent from the automatic switch.
 // Only CPU/game soft gates may be bypassed; power/startup/storage stay intact.
 inline bool manualRun(const Json& j){const auto until=j.value("manualUntil",int64_t{0});return until>now()&&until<=now()+int64_t(sessionMs);}
+inline bool currentManualInventory(const Json& j,const std::string& id){return manualRun(j)&&stringField(j,"inventoryRequestId")==id&&stringField(j,"inventoryReadyId")!=id;}
 inline bool policyBlocked(const Json& j){if(powerPolicy::blocked())return true;const auto pause=stringField(j,"pauseReason");return !pause.empty()&&!(manualRun(j)&&pause=="game-running");}
 inline bool downloadsEnabled(const Json& j){return j.value("enabled",true)||manualRun(j);}
 inline bool runnable(const Json &job, int64_t time) {
@@ -140,6 +145,13 @@ inline bool runnable(const Json &job, int64_t time) {
          job.value("retryAt", int64_t{0}) <= time;
 }
 inline bool scopedManual(const Json& j){return manualRun(j)&&j.contains("manualTargets")&&j["manualTargets"].is_array()&&!j["manualTargets"].empty();}
+inline int permittedDownloadLanes(const Json& j,const std::string& token){
+  // An automatic session must stay serial even on a checkpoint written by a parallel worker.
+  const auto request=stringField(j,"manualRequestId");
+  if(token.empty()||!manualRun(j)||request.empty()||stringField(j,"manualSession")!=token||stringField(j,"manualSessionRequest")!=request)return 1;
+  const auto configured=(std::clamp)(j.value("maxParallel",maximumParallel),1,maximumParallel);
+  return scopedManual(j)?static_cast<int>((std::min)(size_t(configured),j["manualTargets"].size())):configured;
+}
 inline bool manualTarget(const Json& j,const std::string& key){return !scopedManual(j)||std::find(j["manualTargets"].begin(),j["manualTargets"].end(),key)!=j["manualTargets"].end();}
 inline std::string nextKey(const Json &jobs, int64_t time, const Json *active = nullptr,const Json *scope = nullptr,const std::string& preferred = {}) {
   std::string best;
@@ -264,7 +276,7 @@ inline void preserve(const fs::path& path) {
   auto backup=path;backup+=L".corrupt."+wide(randomId());
   if(!CopyFileW(disk.c_str(),custom_steam_library::ioPath(backup).c_str(),TRUE))throw std::runtime_error("media-cache-checkpoint-preserve-failed");
 }
-inline void write(const fs::path& path,const Json& j) {
+inline void write(const fs::path& path,const Json& j,const std::function<bool()>& current={}) {
   fs::create_directories(custom_steam_library::ioPath(path.parent_path()));auto tmp=path;tmp+=L".tmp."+wide(randomId());
   const auto temporary=custom_steam_library::ioPath(tmp),disk=custom_steam_library::ioPath(path);
   HANDLE h=CreateFileW(temporary.c_str(),GENERIC_WRITE,0,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr);
@@ -273,6 +285,7 @@ inline void write(const fs::path& path,const Json& j) {
     const auto text=j.dump(2);DWORD count=0;
     if(text.size()>MAXDWORD||!WriteFile(h,text.data(),static_cast<DWORD>(text.size()),&count,nullptr)||count!=text.size()||!FlushFileBuffers(h))throw std::runtime_error("media-cache-checkpoint-write-failed");
     CloseHandle(h);h=INVALID_HANDLE_VALUE;
+    if(current&&!current())throw std::runtime_error("media-power-transition");
     if(!MoveFileExW(temporary.c_str(),disk.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH))throw std::runtime_error("media-cache-checkpoint-replace-failed");
   } catch(...) {if(h!=INVALID_HANDLE_VALUE)CloseHandle(h);std::error_code ec;fs::remove(temporary,ec);throw;}
 }
@@ -521,7 +534,7 @@ class Queue {
     if(status.empty()||stringField(status,"session")!=stringField(durable,"session")||
       status.value("statusRevision",uint64_t{0})<durable.value("statusRevision",uint64_t{0})||
       (status.contains("queueRevision")&&status["queueRevision"]!=durable.value("statusRevision",uint64_t{0})))return false;
-    for(const auto* key:{"enabled","pauseReason","resourcePauseReason","cpuThreshold","startupProtectionUntil","workerPid","workerBirth","manualUntil","ownerProtocolSession"})
+    for(const auto* key:{"enabled","pauseReason","resourcePauseReason","cpuThreshold","startupProtectionUntil","workerPid","workerBirth","manualUntil","manualRequestId","ownerProtocolSession"})
       if(status.value(key,Json{})!=durable.value(key,Json{}))return false;
     const auto active=durable.value("active",Json::object()),progress=status.value("active",Json::object());
     if(active.size()!=progress.size())return false;
@@ -655,7 +668,8 @@ class Queue {
   }
   void save(Json &j, bool wakeOwner = true,
             const Json *validatedPrevious = nullptr,
-            checkpoint::QueueValidation* durableProof = nullptr, const Json* unchangedDurable = nullptr) const {
+            checkpoint::QueueValidation* durableProof = nullptr, const Json* unchangedDurable = nullptr,
+            const std::function<bool()>& current = {}) const {
     // The optional status was validated under this same root lock. Resource
     // publication does not yield or invoke callbacks before this save; guards
     // still validate both files immediately before their atomic replacements.
@@ -714,7 +728,8 @@ class Queue {
     j["schemaVersion"] = 1;
     const auto path=root_/L"config"/L"game-media-downloads.json";
     checkpoint::guardQueue(path,durableProof);checkpoint::guardQueue(statusPath(),&statusProof);
-    checkpoint::write(path,j);
+    if(current&&!current())throw std::runtime_error("media-power-transition");
+    checkpoint::write(path,j,current);
     auto status=summary(j);status["queueRevision"]=j["statusRevision"];writeStatus(status,&statusProof);
     notify(root_, wakeOwner);
   }
@@ -780,14 +795,14 @@ public:
     Lock lock(root_);
     return load();
   }
-  bool recheck() {
+  bool recheck(const std::function<bool()>& current={}) {
     Lock lock(root_);const auto stored=storedQueue();auto j=normalizedDocument(stored);
     // Only a proved-exited PID/birth lease may be reclaimed. No live worker,
     // completed job, retry deadline or saved user setting is changed.
     const bool reclaimed=reclaimExited(j);
     const auto status=readStatus();
     if(!reclaimed&&j==stored&&statusMatches(status,j)&&currentSummaryPolicy(status))return false;
-    save(j);return true;
+    save(j,true,nullptr,nullptr,nullptr,current);return true;
   }
   bool configureWallpaperPower(bool enabled){
     const bool changed=powerPolicy::own(enabled);
@@ -796,7 +811,7 @@ public:
     j["wallpaperPauseOnBattery"]=enabled;save(j);return true;
   }
   void configure(bool enabled, const std::string &pause,
-                 int cpuThreshold = 15) {
+                 int cpuThreshold = 15,const std::function<bool()>& current={}) {
     Lock lock(root_);
     checkpoint::QueueValidation durableProof;
     const auto stored=storedQueue(nullptr,&durableProof);
@@ -815,7 +830,7 @@ public:
     j["cpuThreshold"] = (std::clamp)(cpuThreshold, 5, 90);
     j["pauseReason"] = pause;
     recordAdmission(j);
-    save(j,true,nullptr,&durableProof,canReuse?&stored:nullptr);
+    save(j,true,nullptr,&durableProof,canReuse?&stored:nullptr,current);
   }
   bool resource(const std::string &reason, std::optional<double> cpu = {},
                 int64_t startupUntil = 0, const std::string &requiredSession = {},
@@ -863,6 +878,16 @@ public:
       try{return shortcutIsCurrent(job);}catch(...){return false;}
     };
     Store store(root_);
+    const auto localOwnerCurrent=[&](const Json& job){
+      try{
+        if(!store.consoleOwnerCurrent(job))return false;
+        const auto entry=store.resolve({{"executable",stringField(job,"executable")}});
+        return !entry.value("deleted",false)&&!entry.value("dynamicReady",false)&&
+               !entry.value("manualSlots",Json::object()).value("dynamic",false)&&
+               !entry.value("deletedSlots",Json::object()).value("dynamic",false)&&
+               entry.value("selectedVideo",Json::object()).empty()&&!pendingMediaRefresh(entry,"dynamic");
+      }catch(...){return false;}
+    };
     const auto exactIdentity=[&](const Json& job){
       if(job.value("identityPending",false)||!job.value("verified",false))return false;
       const auto id=job.value("appId",int64_t{0});
@@ -879,7 +904,34 @@ public:
     std::vector<std::pair<std::string,Json>> candidates;
     for(auto it=before["jobs"].begin();it!=before["jobs"].end();++it) {
       const auto& job=it.value();
-      if(!pendingShortcut(job)||!itemStopped(job))continue;
+      if(!itemStopped(job))continue;
+      if(job.value("identityPending",false)&&stringField(job,"lastError")=="media-console-download-failed"){
+        const bool local=pendingLocalConsole(job),shortcut=pendingShortcut(job);
+        if(!local&&!shortcut)continue;
+        const auto* offer=localConsoleOffer(job);
+        const auto observed=job.find("lastIdentityObservation");
+        if(observed==job.end()||!observed->is_object())continue;
+        const auto stage=stringField(*observed,"consoleFallbackStage");
+        const auto oldStamp=stringField(job,"identityPrerequisiteStamp");
+        if(!offer||oldStamp.empty()||stringField(*observed,"consoleOfferId")!=offer->id||
+           (stage!="transferring"&&stage!="transfer-helper-failed"&&stage!="transfer-output-unavailable"&&stage!="transfer-size-mismatch"))continue;
+        const auto proof=identityPrerequisites(helper,stringField(job,"executable"));
+        if(proof.ready&&proof.stamp!=oldStamp&&localOwnerCurrent(job)&&(!shortcut||currentMembership(job)))
+          candidates.emplace_back(it.key(),Json{{"before",job},{"localOwner",true},{"stamp",proof.stamp},{"membershipRestored",shortcut}});
+        continue;
+      }
+      if(pendingLocalConsole(job)){
+        if(!job.value("identityPending",false)||!recoverableIdentityFailure(stringField(job,"lastError"))||!localOwnerCurrent(job))continue;
+        const auto cachedAppId=currentCachedAppId(job);
+        if(cachedAppId>0)candidates.emplace_back(it.key(),Json{{"before",job},{"localOwner",true},{"cachedAppId",cachedAppId}});
+        else{
+          const auto proof=identityPrerequisites(helper,stringField(job,"executable"));
+          if(proof.ready&&proof.stamp!=stringField(job,"identityPrerequisiteStamp"))
+            candidates.emplace_back(it.key(),Json{{"before",job},{"localOwner",true},{"stamp",proof.stamp}});
+        }
+        continue;
+      }
+      if(!pendingShortcut(job))continue;
       // Returning to the original account/shortcut is a real prerequisite
       // repair even when the helper and EXE themselves have not changed.
       // A removed/foreign/unreadable shortcut supplies no recovery authority.
@@ -928,6 +980,7 @@ public:
     size_t recovered=0;
     for(const auto& [key,proof]:candidates) {
       if(!j["jobs"].contains(key)||j["jobs"][key]!=proof["before"]||j["active"].contains(key))continue;
+      if(proof.value("localOwner",false)&&!localOwnerCurrent(j["jobs"][key]))continue;
       if(proof.value("membershipRestored",false)&&!currentMembership(j["jobs"][key]))continue;
       if(proof.value("verifiedMembership",false)&&!exactIdentity(j["jobs"][key]))continue;
       if(proof.contains("cachedAppId")&&currentCachedAppId(j["jobs"][key])!=proof.value("cachedAppId",int64_t{0}))continue;
@@ -943,27 +996,31 @@ public:
     if(recovered)save(j);
     return recovered;
   }
-  void requestSupplement(bool manual=false,const std::string& onlyKey={}){
-    {Lock lock(root_);auto j=load();
+  // Only a newly saved bulk manual request returns a receipt ID.
+  std::string requestSupplement(bool manual=false,const std::string& onlyKey={},const std::function<bool()>& current={}){
+    std::string requestId;
+    const auto requireCurrent=[&]{if(current&&!current())throw std::runtime_error("media-power-transition");};
+    {Lock lock(root_);requireCurrent();auto j=load();
       if(!onlyKey.empty()&&(!manual||!j["jobs"].contains(onlyKey)||excludedQueueTool(j["jobs"][onlyKey])))throw std::runtime_error("media-download-target-unavailable");
       if(manual){
         if(manualRun(j)){
-          if(onlyKey.empty())return;
+          if(onlyKey.empty())return {};
           if(scopedManual(j)&&std::find(j["manualTargets"].begin(),j["manualTargets"].end(),onlyKey)==j["manualTargets"].end()){
             if(j["manualTargets"].size()>=24)throw std::runtime_error("media-download-selection-limit");j["manualTargets"].push_back(onlyKey);
           }
           const auto revision=j["jobs"][onlyKey].value("requestBindingRevision",uint64_t{0});
           if(!j.contains("manualTargetRevisions")||!j["manualTargetRevisions"].is_object())j["manualTargetRevisions"]=Json::object();
-          if(j["manualTargetRevisions"].contains(onlyKey)&&j["manualTargetRevisions"][onlyKey]==revision)return;
+          if(j["manualTargetRevisions"].contains(onlyKey)&&j["manualTargetRevisions"][onlyKey]==revision)return {};
           j["manualTargetRevisions"][onlyKey]=revision;j["manualRequestId"]=randomId();
-          j["manualPriorityKey"]=onlyKey;resetAutomaticBudget(j["jobs"][onlyKey]);save(j);return;
+          j["manualPriorityKey"]=onlyKey;resetAutomaticBudget(j["jobs"][onlyKey]);save(j,true,nullptr,nullptr,nullptr,current);return {};
         }
         j["manualUntil"]=now()+sessionMs;j["manualRequestId"]=randomId();j["manualState"]="requested";j["reason"]="";
         j.erase("manualTargets");j.erase("manualPriorityKey");j.erase("manualTargetRevisions");
         if(j.value("workerPid",DWORD{0})>0){j["manualSession"]=j.value("session",std::string{});j["manualSessionRequest"]=j["manualRequestId"];}
         if(!onlyKey.empty()){
-          j["manualTargets"]=Json::array({onlyKey});j["manualTargetRevisions"]={{onlyKey,j["jobs"][onlyKey].value("requestBindingRevision",uint64_t{0})}};j["manualPriorityKey"]=onlyKey;j["inventoryAwaitUntil"]=0;resetAutomaticBudget(j["jobs"][onlyKey]);save(j);return;
+          j["manualTargets"]=Json::array({onlyKey});j["manualTargetRevisions"]={{onlyKey,j["jobs"][onlyKey].value("requestBindingRevision",uint64_t{0})}};j["manualPriorityKey"]=onlyKey;j["inventoryAwaitUntil"]=0;resetAutomaticBudget(j["jobs"][onlyKey]);save(j,true,nullptr,nullptr,nullptr,current);return {};
         }
+        requestId=stringField(j,"manualRequestId");
         j["inventoryAwaitUntil"]=now()+10000;
         if(j.value("catalogPending",false))j["catalogRetryAt"]=0;
         // One explicit bulk retry; scoped choices never reset unrelated backoff.
@@ -984,19 +1041,34 @@ public:
         }
       }
 
-      j["inventoryRequestId"]=randomId();j["inventoryRequestedAt"]=now();save(j);
+      j["inventoryRequestId"]=randomId();j["inventoryRequestedAt"]=now();save(j,true,nullptr,nullptr,nullptr,current);
     }
     signalInventoryChanged(root_);
+    return requestId;
   }
-  void inventoryReady(const std::string& id){if(id.empty())return;Lock lock(root_);auto j=load();if(j.value("inventoryRequestId",std::string{})!=id||j.value("inventoryReadyId",std::string{})==id)return;j["inventoryReadyId"]=id;save(j);}
-  void cancelManual(){Lock lock(root_);auto j=load();if(!j.value("manualUntil",int64_t{0}))return;j["manualUntil"]=0;j["manualState"]="cancelled";save(j);}
-  void rejectManualUpgrade(const std::string& token,const std::string& reason="download-manual-worker-upgrade-required"){update(token,[&](Json& j){j["manualUntil"]=0;j["manualState"]="component-upgrade-required";j["reason"]=reason;});}
+  void inventoryReady(const std::string& id,const std::function<bool()>& current={}){
+    if(id.empty())return;
+    Lock lock(root_);auto j=load();
+    if(!currentManualInventory(j,id))return;
+    j["inventoryReadyId"]=id;save(j,true,nullptr,nullptr,nullptr,current);
+  }
+  std::string cancelManual(const std::optional<std::string>& expectedRequestId=std::nullopt){
+    Lock lock(root_);auto j=load();
+    const auto until=j.value("manualUntil",int64_t{0});
+    if(!until)return {};
+    const auto requestId=stringField(j,"manualRequestId");
+    if(expectedRequestId&&(until<0||expectedRequestId->empty()||*expectedRequestId!=requestId))return {};
+    j["manualUntil"]=0;j["manualState"]="cancelled";save(j);
+    return until>0?requestId:std::string{};
+  }
+  void rejectManualUpgrade(const std::string& token,const std::string& reason="download-manual-worker-upgrade-required",const std::function<bool()>& current={}){update(token,[&](Json& j){j["manualUntil"]=0;j["manualState"]="component-upgrade-required";j["reason"]=reason;},current);}
   // Compatibility entry points for older UIs. Popular discovery is retired.
   void requestCatalog() {}
   bool catalogDue(const std::string&) const {return false;}
   void catalogResult(const std::string&,bool,const std::string& = {},size_t = 0) {}
   void enqueueCatalog(const Json&) {}
-  void enqueue(const Json &targets,const std::string& requiredSession={},const Json& demand=Json::object(),const Json& replacementClaim=Json::object(),Json* unchangedSnapshot=nullptr) {
+  void enqueue(const Json &targets,const std::string& requiredSession={},const Json& demand=Json::object(),const Json& replacementClaim=Json::object(),Json* unchangedSnapshot=nullptr,
+               const std::function<bool()>& current={}) {
 #ifdef YMCC_IPC_PEAK_DIAGNOSTICS
     auto* const peak=custom_steam_library::identity_cache::ipcPeak::current;
     if(peak)peak->enqueueReached=true;
@@ -1047,10 +1119,11 @@ public:
       if (!exe.empty()) {
         auto identity = pendingShortcut(target)?store.shortcutWallpaperIdentity(exe,nullptr,nullptr,&admissionScan):store.identity(exe);
         if (!identity.value("verified", false)) {
-          if(!pendingShortcut(target))continue;
+          if(!pendingShortcut(target)&&!pendingLocalConsole(target))continue;
           target["appId"]=0;target["verified"]=false;target["identityPending"]=true;
         } else {
           target["appId"] = identity.value("appId", int64_t{0});target["verified"] = true;target.erase("identityPending");
+          if(pendingLocalConsole(target))target["catalogSource"]="ymcc-confirmed";
         }
       }
       const auto key=targetKey(target);
@@ -1073,6 +1146,8 @@ public:
     bool invalidated=false;
     const bool replyFromRead=unchangedSnapshot&&reuseForStatus;
     auto j=normalizedDocument(std::move(stored),replyFromRead?&invalidated:nullptr);
+    const auto inventoryId=stringField(demand,"inventoryRequestId",stringField(demand,"inventoryBatchId"));
+    if(!inventoryId.empty()&&!currentManualInventory(j,inventoryId))return;
     const auto replyIfUnchanged=[&] {
       if(!replyFromRead)return;
       try{
@@ -1103,6 +1178,29 @@ public:
         if(!identity.value("verified",false)||identity.value("appId",int64_t{0})!=target.value("appId",int64_t{0}))continue;
       }
       auto key = targetKey(target);
+      const bool localConsole=target.value("identityPending",false)&&pendingLocalConsole(target);
+      if(localConsole&&j["jobs"].contains(key)&&pendingShortcut(j["jobs"][key]))continue;
+      if(localConsole||(target.value("identityPending",false)&&j["jobs"].contains(key)&&
+         stringField(j["jobs"][key],"lastError")=="console-video-installed")){
+        const auto& local=lookup(*currentEntries,"exe-"+digestKey(normalized(executable)));
+        if(local.value("deleted",false)||
+           local.value("manualSlots",Json::object()).value("dynamic",false)||
+           local.value("deletedSlots",Json::object()).value("dynamic",false)||
+           (localConsole&&(!local.value("selectedVideo",Json::object()).empty()||pendingMediaRefresh(local,"dynamic"))))continue;
+        if(local.value("dynamicReady",false)){
+          const auto assets=local.find("assets");
+          if(assets==local.end()||!assets->contains("dynamic"))continue;
+          // A cached Ready flag cannot prove the bytes survived external cleanup.
+          // Only confirmed absence admits repair, not a temporary access error.
+          try{
+            std::error_code ec;
+            const auto disk=custom_steam_library::ioPath(store.assetPath((*assets)["dynamic"]));
+            const auto status=fs::status(disk,ec);
+            if(status.type()!=fs::file_type::not_found||(ec&&ec!=std::errc::no_such_file_or_directory))continue;
+          }catch(...){continue;}
+        }
+      }
+      if(localConsole&&!store.consoleOwnerCurrent(target))continue;
       const auto& current=lookup(*currentEntries,key);
       if(current.value("bindingRevision",uint64_t{0})!=prepared.revision){
         if(current.empty())continue; // A retired binding cannot be recreated.
@@ -1162,8 +1260,20 @@ public:
               const bool differs=std::string_view(field)=="executable"?normalized(incoming)!=normalized(old):incoming!=old;
               if(differs){job[field]=incoming;resetAutomaticBudget(job);ownerChanged=true;itemChanged=true;}
             }
+            // Retire stale claims when inventory supplies a different directory,
+            // but keep retry debt for the same shortcut and executable.
+            if(pendingShortcut(target)&&target.contains("gameDirectory")&&
+                normalized(stringField(target,"gameDirectory"))!=normalized(stringField(job,"gameDirectory"))){
+              job["gameDirectory"]=stringField(target,"gameDirectory");ownerChanged=true;itemChanged=true;
+            }
             if(ownerChanged){const auto revision=job.value("provenanceRevision",uint64_t{0});if(revision>=INT64_MAX)throw std::runtime_error("media-provenance-revision-exhausted");job["provenanceRevision"]=revision+1;}
           }
+        }
+        if(pendingLocalConsole(target)&&pendingLocalConsole(job)&&
+           normalized(stringField(target,"gameDirectory"))!=normalized(stringField(job,"gameDirectory"))){
+          const auto revision=job.value("provenanceRevision",uint64_t{0});
+          if(revision>=INT64_MAX)throw std::runtime_error("media-provenance-revision-exhausted");
+          job["gameDirectory"]=target["gameDirectory"];job["provenanceRevision"]=revision+1;itemChanged=true;
         }
         const auto played =
             (std::max)(int64_t{0}, target.value("lastPlayed", int64_t{0}));
@@ -1189,14 +1299,14 @@ public:
       if(itemChanged){if(admissionRevision>INT64_MAX)throw std::runtime_error("media-admission-revision-exhausted");j["jobs"][key]["admissionRevision"]=admissionRevision;changed=true;}
     }
     if (changed) {
-      if(!steamDemand::allowed(demand))return;
+      if(!steamDemand::allowed(demand)||(!inventoryId.empty()&&!currentManualInventory(j,inventoryId)))return;
       if(reuseForStatus){
         auto previous=readStatus();
         if(j.contains("wallpaperPauseOnBattery")&&j["wallpaperPauseOnBattery"].is_boolean())
           powerPolicy::consume(j["wallpaperPauseOnBattery"].get<bool>());
         if(!statusMatches(previous,j))previous=Json::object();
-        save(j,true,&previous);
-      }else save(j);
+        save(j,true,&previous,nullptr,nullptr,current);
+      }else save(j,true,nullptr,nullptr,nullptr,current);
 #ifdef YMCC_IPC_PEAK_DIAGNOSTICS
       if(peak)peak->enqueueSaved=true;
 #endif
@@ -1275,10 +1385,11 @@ public:
     }
     if(changed) storeTemporaryRecords(files);
   }
-  std::string start() {
+  std::string start(const std::function<bool()>& current={}) {
     if(powerPolicy::blocked())return {};
     cleanupTemporary();
     Lock lock(root_);
+    if(current&&!current())return {};
     Json j;try{j=load();}catch(const checkpoint::UpgradeRequired&){return {};}
     const auto pid=j.value("workerPid",DWORD{0});
     if (pid&&!leaseOwnerGone({{"leasePid",pid},{"leaseBirth",j.value("workerBirth",std::string{})}})) return {};
@@ -1306,19 +1417,19 @@ public:
     j["bytes"] = 0;
     j["totalBytes"] = 0;
     j["heartbeatAt"] = now();
-    save(j, false);
+    save(j,false,nullptr,nullptr,nullptr,current);
     return token;
   }
   bool markSharedSleep(const std::string& token){return update(token,[&](Json& state){markSleepActive(state,token,now());});}
-  bool beginWorkerSession(const std::string& token,uint64_t budget){return update(token,[&](Json& state){const auto time=now();const auto prior=state.value("sharedSleepSession",Json::object());const auto issued=prior.value("sessionIssuedAt",int64_t{0}),deadline=prior.value("sessionDeadlineAt",int64_t{0});const bool same=prior.value("version",0)==1&&prior.value("manualRequestId",std::string{})==state.value("manualRequestId",std::string{})&&prior.value("manualUntil",int64_t{0})==state.value("manualUntil",int64_t{0});if(same&&issued>0&&time>=issued&&deadline>time&&deadline-issued<=int64_t(sessionMs)){state["sessionIssuedAt"]=issued;state["sessionDeadlineAt"]=deadline;}else{state["sessionIssuedAt"]=time;state["sessionDeadlineAt"]=time+static_cast<int64_t>((std::min)(budget,sessionMs));}state.erase("sharedSleepSession");});}
+  bool beginWorkerSession(const std::string& token,uint64_t budget,const std::function<bool()>& current={}){return update(token,[&](Json& state){const auto time=now();const auto prior=state.value("sharedSleepSession",Json::object());const auto issued=prior.value("sessionIssuedAt",int64_t{0}),deadline=prior.value("sessionDeadlineAt",int64_t{0});const bool same=prior.value("version",0)==1&&prior.value("manualRequestId",std::string{})==state.value("manualRequestId",std::string{})&&prior.value("manualUntil",int64_t{0})==state.value("manualUntil",int64_t{0});if(same&&issued>0&&time>=issued&&deadline>time&&deadline-issued<=int64_t(sessionMs)){state["sessionIssuedAt"]=issued;state["sessionDeadlineAt"]=deadline;}else{state["sessionIssuedAt"]=time;state["sessionDeadlineAt"]=time+static_cast<int64_t>((std::min)(budget,sessionMs));}state.erase("sharedSleepSession");},current);}
   bool update(const std::string &token,
-              const std::function<void(Json &)> &edit) {
+              const std::function<void(Json &)> &edit,const std::function<bool()>& current={}) {
     Lock lock(root_);
     auto j = load();
     if (token.empty() || j.value("session", std::string{}) != token)
       return false;
     edit(j);
-    save(j, false);
+    save(j,false,nullptr,nullptr,nullptr,current);
     return true;
   }
   static bool terminalReceipt(const Json &state, const std::string &token) {
@@ -1359,6 +1470,17 @@ public:
   }
   bool allowed(const std::string &token) const {
     return allowed(snapshot(), token);
+  }
+  bool currentIdentityClaim(const std::string& token,const Json& target) const {
+    Lock guard(root_);
+    const auto state=load();const auto key=stringField(target,"key");
+    if(!allowed(state,token)||state.value("workerPid",DWORD{})!=GetCurrentProcessId()||
+       !state["jobs"].contains(key)||!state["active"].contains(key))return false;
+    const auto& job=state["jobs"][key];const auto& active=state["active"][key];
+    const auto revision=target.value("provenanceRevision",uint64_t{});
+    return stringField(job,"state")=="running"&&job.value("identityPending",false)&&active.value("identityPending",false)&&
+        stringField(active,"session")==token&&active.value("taskStartedAt",int64_t{})==target.value("taskStartedAt",int64_t{})&&
+        job.value("provenanceRevision",uint64_t{})==revision&&active.value("provenanceRevision",uint64_t{})==revision;
   }
   // Every owned publication advances the same request, not its retry allowance.
   // Only its current owned Store receipt may update this claimed queue binding.
@@ -1430,7 +1552,7 @@ public:
   Json claim(const std::string &token) {
     Lock lock(root_);auto j=load();
     if (!policyAllowed(j,token) || !j.value("resourcePauseReason",std::string{}).empty() ||
-        j["active"].size()>=size_t(j.value("maxParallel",maximumParallel))) return nullptr;
+        j["active"].size()>=size_t(permittedDownloadLanes(j,token))) return nullptr;
     const auto time=now();
     const auto key=nextQueueKey(j,time,&j["active"]);if (key.empty()) return nullptr;
     auto& queued=j["jobs"][key];
@@ -1543,7 +1665,7 @@ public:
       job.erase("lastIdentityObservation");
       if(current.value("identityPending",false)&&identityObservation.is_object()&&!identityObservation.empty()){
         Json detail={{"provenanceRevision",job.value("provenanceRevision",uint64_t{0})}};
-        for(const auto* field:{"observedAt","helperExitCode","successfulResponses","retryableFailures","nonRetryableResponses","examinedEntries","manifestCandidates"}){
+        for(const auto* field:{"observedAt","helperExitCode","successfulResponses","retryableFailures","nonRetryableResponses","steamSearchCacheHits","steamSearchStaleHits","examinedEntries","manifestCandidates"}){
           const auto it=identityObservation.find(field);
           if(it!=identityObservation.end()&&it->is_number_integer()&&(!it->is_number_unsigned()||it->get<uint64_t>()<=INT64_MAX)&&it->get<int64_t>()>=0&&
               (std::string_view(field)=="observedAt"||it->get<uint64_t>()<=UINT32_MAX)&&
@@ -1553,9 +1675,20 @@ public:
           if(stringField(identityObservation,"receiptStatus")==value)detail["receiptStatus"]=value;
         for(const auto* value:{"network-unavailable","unrecognized","manual-id-rejected"})
           if(stringField(identityObservation,"failureKind")==value)detail["failureKind"]=value;
-        if(stringField(detail,"receiptStatus")=="matching-target"&&stringField(detail,"failureKind")=="unrecognized")
+        if(stringField(detail,"receiptStatus")=="matching-target"&&stringField(detail,"failureKind")=="unrecognized"){
           custom_steam_library::identity_cache::copySteamLookupStage(identityObservation,detail);
+          const auto stage=stringField(detail,"steamLookupStage");
+          if((stage=="no-parsed-candidate"||stage=="no-verification-candidate")&&
+             identityObservation.contains("steamFreshSearchNoVerificationCandidates")&&identityObservation["steamFreshSearchNoVerificationCandidates"]==true)
+            detail["steamFreshSearchNoVerificationCandidates"]=true;
+        }
         if(identityObservation.contains("retryWhenNetworkReturns")&&identityObservation["retryWhenNetworkReturns"].is_boolean())detail["retryWhenNetworkReturns"]=identityObservation["retryWhenNetworkReturns"];
+        const auto* offer=custom_steam_library::console_video::byId(stringField(identityObservation,"consoleOfferId"));
+        const auto consoleStage=stringField(identityObservation,"consoleFallbackStage");
+        for(const auto* allowed:{"steam-search-not-conclusive","checking-owner","owner-not-current","steam-identity-found",
+            "slot-protected","slot-not-acquired","starting-transfer","transferring","transfer-helper-failed",
+            "transfer-output-unavailable","transfer-size-mismatch","validating","publishing","installed"})
+          if(offer&&consoleStage==allowed){detail["consoleOfferId"]=offer->id;detail["consoleFallbackStage"]=consoleStage;break;}
         job["lastIdentityObservation"]=std::move(detail);
       }
       if(reason!=sharedSleepPause)job.erase("sharedSleepWindow");
@@ -1621,8 +1754,8 @@ public:
       if(j["jobs"][key].value("identityPending",false)&&j["jobs"][key].value("provenanceRevision",uint64_t{0})==revision){j["jobs"].erase(key);j["active"].erase(key);j["current"]=Json::object();j["heartbeatAt"]=now();promoted=true;}
     });return applied&&promoted;
   }
-  void deferUnsupportedQuality(const std::string& token){update(token,[](Json& j){for(auto& job:j["jobs"])if(job.value("qualityUpgradeRevision",uint64_t{0})>0){job["retryAt"]=now()+3600000;job["lastError"]="download-quality-worker-upgrade-required";}});}
-  void deferUnsupportedIdentities(const std::string& token){update(token,[](Json& j){for(auto& job:j["jobs"])if(job.value("identityPending",false)){job["retryAt"]=now()+3600000;job["lastError"]="download-identity-worker-upgrade-required";}});}
+  void deferUnsupportedQuality(const std::string& token,const std::function<bool()>& current={}){update(token,[](Json& j){for(auto& job:j["jobs"])if(job.value("qualityUpgradeRevision",uint64_t{0})>0){job["retryAt"]=now()+3600000;job["lastError"]="download-quality-worker-upgrade-required";}},current);}
+  void deferUnsupportedIdentities(const std::string& token,const std::function<bool()>& current={}){update(token,[](Json& j){for(auto& job:j["jobs"])if(job.value("identityPending",false)){job["retryAt"]=now()+3600000;job["lastError"]="download-identity-worker-upgrade-required";}},current);}
   void end(const std::string &token, std::string phase,
            std::string reason = {}, bool invalidatePowerSession = false,
            HANDLE workerCancellation = nullptr) {

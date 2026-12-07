@@ -43,7 +43,7 @@ export function createMemoryHost(bundle, policy = {}, outer = null) {
     for (const listener of nativeListeners) listener({ data: error === undefined ? { id, result } : { id, error } });
   };
   let publicationRevision=1,notificationSequence=1;
-  let powerSnapshot={phase:'ready',generation,known:true,inputReady:true,hardwareWritesAllowed:true,publicationRevision,observedNotificationSequence:notificationSequence,notificationPending:false};
+  let powerSnapshot={phase:'ready',generation,known:true,inputReady:true,hardwareWritesAllowed:true,publicationRevision,observedNotificationSequence:notificationSequence,suspendSerial:0,notificationPending:false};
   const emitRaw = (event, data = {}) => { record('native.event', { event, data }); for (const listener of nativeListeners) listener({ data: { event, data } }); };
   const publishPowerSnapshot=(value,{store=true}={})=>{
     const snapshot=structuredClone(value);
@@ -54,7 +54,7 @@ export function createMemoryHost(bundle, policy = {}, outer = null) {
     const phases={'power.pending':'suspending','power.suspending':'suspending','power.resuming':'resuming','power.resumed':'ready'};
     if(phases[event]){
       const phase=phases[event],currentGeneration=Number.isSafeInteger(data.generation)&&data.generation>0?data.generation:generation;
-      publishPowerSnapshot({phase,generation:currentGeneration,known:true,inputReady:phase==='ready',hardwareWritesAllowed:phase==='ready',publicationRevision:++publicationRevision,observedNotificationSequence:++notificationSequence,notificationPending:false});
+      publishPowerSnapshot({phase,generation:currentGeneration,known:true,inputReady:phase==='ready',hardwareWritesAllowed:phase==='ready',publicationRevision:++publicationRevision,observedNotificationSequence:++notificationSequence,suspendSerial:powerSnapshot.suspendSerial??0,notificationPending:false});
     }
     emitRaw(event,data);
   };
@@ -192,7 +192,7 @@ export function createMemoryHost(bundle, policy = {}, outer = null) {
     return { windows: windows.size, timers: clock.timers.size, domSubscriptions, nativeOperations: operations.size,
       moduleLifetimeWebViewMessageListeners: nativeListeners.size, host: structuredClone(host.inspect()) };
   }
-  return { host, api, clock, trace, windows, operations, policy, preferences, feedback, emit, snapshot, health,publishPowerSnapshot,
+  return { host, api, clock, trace, windows, operations, policy, preferences, feedback, emit, emitRaw, snapshot, health,publishPowerSnapshot,
     ...(outer ? { outerResources } : {}),
     async ready() { host.ready(preferences); await clock.flush(); },
     stop() { if (stoppedAt === null) stoppedAt = clock.now; record('host.stop'); host.stop(); offPeer?.(); },

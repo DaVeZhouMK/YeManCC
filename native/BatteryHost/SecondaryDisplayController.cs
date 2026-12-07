@@ -204,6 +204,7 @@ internal sealed class SecondaryDisplayController
         }
     }
     public SecondaryDisplaySnapshot Release(){lock(gate){Invalidate();return State(true,null,"released-no-restore","","release");}}
+    internal void InvalidatePowerFence(){lock(gate)Invalidate();}
     public void Suspend(){suspended=true;lock(gate)Invalidate();}
     public void Resume(){lock(gate){Invalidate();suspended=false;}}
     public void Shutdown(){stopped=true;lock(gate)Invalidate();}

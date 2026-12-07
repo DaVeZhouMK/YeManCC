@@ -177,6 +177,87 @@ export async function runInputReceiptCases({test,out,runtimeBundle}){
    return {retiredCommit:true,oldScopeRejected:true,earlyCurrentScopeRecovered:true,duplicateWrites:0};
   }finally{release?.();stop();}
  });
+ await test('input receipt does not cross a confirmed suspend at the same scope',async()=>{
+  const a=await runtimeBundle(out),q=a.ports;await start(a,'global');
+  const stop=a.boot.observeBootModeRuntimeReceipts();
+  const publish=async value=>{q.state.powerLifecycle=value;await q.emitMemoryIpc('power.lifecycleChanged',value);await settle();};
+  try{
+   await settle();
+   const ready={...q.defaultReceiptPower,generation:3,suspendSerial:1,observedNotificationSequence:2,publicationRevision:5};
+   await publish({...ready,phase:'resuming',hardwareWritesAllowed:false,notificationPending:true,publicationRevision:3});
+   const old={...evidence(a,{powerGeneration:'3',outputSequence:'22'}),inputReceiptPowerScope:[3,1,2]};
+   await emit(a,old);
+   assert.equal(result(q).modules.input.state,'saved');
+   await publish({...ready,phase:'suspended',hardwareWritesAllowed:false,publicationRevision:4});
+   await emit(a,old);
+   const count=writes(q);
+   await publish(ready);
+   assert.equal(result(q).modules.input.state,'saved','Ready may not use a proof invalidated by confirmed suspend');
+   assert.equal(writes(q),count);
+   await emit(a,{...evidence(a,{powerGeneration:'3',outputSequence:'23'}),inputReceiptPowerScope:[3,1,2]});
+   assert.equal(result(q).modules.input.proof.outputSequence,'23');
+   return {retiredProofDidNotCommit:true,freshProofCommitted:true};
+  }finally{stop();}
+ });
+ await test('input receipt survives a rejected old commit after public Ready',async()=>{
+  const a=await runtimeBundle(out),q=a.ports;await start(a,'global');
+  const stop=a.boot.observeBootModeRuntimeReceipts();
+  let release;
+  try{
+   await settle();
+   let entered;
+   const atCommit=new Promise(resolve=>entered=resolve);
+   const hold=new Promise(resolve=>release=resolve);
+   let attempts=0;
+   q.hooks.inputReceiptCommit=async()=>{
+    if(++attempts!==1)return;
+    entered();await hold;throw Error('old commit response lost');
+   };
+   await emit(a,evidence(a));await atCommit;
+   const ready={...q.defaultReceiptPower,generation:3,suspendSerial:1,observedNotificationSequence:2,publicationRevision:3};
+   for(const value of [{...ready,phase:'suspending',hardwareWritesAllowed:false,notificationPending:true,publicationRevision:2},ready]){
+    q.state.powerLifecycle=value;await q.emitMemoryIpc('power.lifecycleChanged',value);await settle();
+   }
+   const fresh={...evidence(a,{powerGeneration:'3',outputSequence:'22'}),inputReceiptPowerScope:[3,1,2]};
+   await emit(a,fresh);
+   assert.equal(result(q).modules.input.state,'saved');
+   release();await settle();
+   assert.equal(result(q).modules.input.state,'active','new Ready proof must survive the rejected old commit');
+   assert.equal(result(q).modules.input.proof.outputSequence,'22');
+   await emit(a,fresh);assert.equal(attempts,2);
+   return {oldCommitRejected:true,currentProofSaved:true,duplicateWrites:0};
+  }finally{release?.();stop();}
+ });
+ await test('performance receipt survives a rejected old commit after public Ready',async()=>{
+  const a=await runtimeBundle(out),q=a.ports;q.state.performanceOwnership='none';
+  const startup=await start(a,'global');
+  assert.equal(startup.modules.performance.state,'waiting');
+  const stop=a.boot.observeBootModeRuntimeReceipts();
+  let release;
+  try{
+   await settle();
+   let entered,attempts=0;
+   const atCommit=new Promise(resolve=>entered=resolve),hold=new Promise(resolve=>release=resolve);
+   q.hooks.settingsWrite=async()=>{if(++attempts===1){entered();await hold;throw Error('old performance commit response lost');}};
+   const schedule=q.settings.performanceSchedule;
+   const receipt=side=>({signature:q.performanceConsumptionSignature(['global',true,true],'',side,q.settings.rtss.frameRates[side].fps,schedule.controls[side],schedule.powerSchemes[side]),
+    context:{generation:q.getSettingsGeneration(),boot:startup.boot,mode:startup.mode,sourceRevision:startup.sourceRevision,revision:startup.revision,writeId:q.settings.extensions.bootModesClaimWriteId??null}});
+   const event=q.emitMemoryIpc('performance.applied',receipt('ac'));
+   await event;await settle();assert.equal(attempts,1,'old completion must enter the save port');await atCommit;
+   const ready={...q.defaultReceiptPower,generation:3,suspendSerial:1,observedNotificationSequence:2,publicationRevision:3};
+   for(const value of [{...ready,phase:'suspending',hardwareWritesAllowed:false,notificationPending:true,publicationRevision:2},ready]){
+    q.state.powerLifecycle=value;await q.emitMemoryIpc('power.lifecycleChanged',value);
+    if(value.phase==='suspending')await q.emitMemoryIpc('performance.invalidated',{});
+    await settle();
+   }
+   await q.emitMemoryIpc('performance.applied',receipt('dc'));await settle();
+   assert.equal(result(q).modules.performance.state,'waiting');
+   release();await settle();
+   assert.equal(result(q).modules.performance.state,'active','new performance completion must survive the rejected old commit');
+   await q.emitMemoryIpc('performance.applied',receipt('dc'));await settle();assert.equal(attempts,2);
+   return {oldCommitRejected:true,currentProofSaved:true,duplicateWrites:0};
+  }finally{release?.();stop();}
+ });
  for(const oldRead of [false,true]) await test(oldRead?'input receipt recovers after an older public Ready readback':'input receipt recovers when the new public Ready publication is lost',async()=>{
   const a=await runtimeBundle(out),q=a.ports;await start(a,'global');
   const stop=a.boot.observeBootModeRuntimeReceipts();

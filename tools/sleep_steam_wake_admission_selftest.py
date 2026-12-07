@@ -206,8 +206,14 @@ check('kernel subscriber passes parsed original UTC event time, not fallback col
       callback.index('const auto sourceGeneration=replay?callbackGeneration:currentPowerGeneration();') < witness.start())
 
 wake_posts=list(re.finditer(r'sgPostKernelWake\([^;]+\bWM_SG_(?:S0|S4)_WAKE\b[^;]+\);',callback))
-check('public kernel witness is recorded before both shared wake messages are posted',
-      len(wake_posts)==2 and all(witness.end()<post.start() for post in wake_posts))
+retained_posts=[post for post in wake_posts if re.search(r',\s*true,\s*true\);$',post.group())]
+new_posts=[post for post in wake_posts if post not in retained_posts]
+check('public kernel witness is recorded before both new shared wake messages are posted',
+      len(new_posts)==2 and all(witness.end()<post.start() for post in new_posts))
+check('only duplicate live ingress can prompt the exact retained wake before recording a new witness',
+      len(retained_posts)==1 and callback.index('!sgAcceptKernelPowerIngress(')<retained_posts[0].start()<witness.start() and
+      bool(re.match(r'\s*return ERROR_SUCCESS;',callback[retained_posts[0].end():])) and
+      'if(!replay)' in callback[callback.index('!sgAcceptKernelPowerIngress('):retained_posts[0].start()])
 
 record=auto[auto.index('static void recordKernelWake('):auto.index('static void arm(')]
 wake_owner=(root/'native/sleep_wake_admission.h').read_text('utf-8-sig')
@@ -295,7 +301,7 @@ fixture=(root/'tools/sleep_steam_only_selftest.py').read_text('utf-8-sig')
 check('Steam foreground harness consumes the actual shared production name normalizer','#include "monitor_identity.h"' in fixture and 'return nativeIdentityNormalizeName(s);' in fixture and 'return nativeIdentityNormalizeName(path);' in main)
 check('Steam receives entering506 and final S0/S4 notifications after public fact recording',
       witness.end()<callback.index('if (entering || s0Exit || hibernateWake) observe("steam-wake"')<
-      callback.index('sleepRecoveryAutoRecordKernelWake(')<wake_posts[0].start())
+      callback.index('sleepRecoveryAutoRecordKernelWake(')<new_posts[0].start())
 check('final admission refuses expired proof and any exit before newer true entry',all(x in auto for x in ['proofMaximumAgeMs','proofFresh','kernelSleepEntry.eventFileTime','proofNow-kernelWake.eventFileTime<=ymcc::sleepsteam::kWakeObserveLimitMs']))
 check('read worker cannot act on a proof superseded by later actual entry','!proofSupersededLocked()' in auto and 'steam-new-entry-after-action-no-replay' in auto)
 check('entry callback never refunds reservations; tick may surrender only proof-only zero dispatches','!state.listAttempted&&!state.inputAttempted&&state.inputDispatches==0' in auto and 'seenBeforeAdmission' in auto)
@@ -309,10 +315,10 @@ check('Steam-only fallback rejects multiple games or incomplete tracker instead 
 check('capture diagnostics separate preferred MSI candidate from selected game and prohibit later retarget','preferredPid' in capture and 'selectedPid' in capture and 'postWakeRetargetAllowed' in capture and 'targetSelection' in recovery)
 check('fallback uses a known shared rule snapshot and never changes shared game target',
       all(x in capture for x in ['!g_gameRulesSnapshot||!g_gameRulesSnapshot->known',
-          'rules.excludes=g_gameRulesSnapshot->excludes','rules.whitelist=g_gameRulesSnapshot->whitelist',
-          'sgNameExcludedBy(name,rules.whitelist)','nativeMonitorExcluded(name)','sgNameExcludedBy(name,rules.excludes)']) and
+          'return {g_gameRulesSnapshot,g_gameRulesEpoch.load(std::memory_order_acquire)}',
+          'sgNameExcludedBy(name,rules.snapshot->whitelist)','nativeMonitorExcluded(name)','sgNameExcludedBy(name,rules.snapshot->excludes)']) and
       'nativeValveCommit' not in capture)
-check('both preferred and reverse joins use the existing production one-PID YMCC detector', 'nativeScanGameOnePid(game.pid,L"",rules.excludes,rules.whitelist,rules.configured,&detected)' in capture and 'ymccValidated(preferred,validation)' in capture and 'ymccValidated(game,checked)' in capture)
+check('both preferred and reverse joins use the existing production one-PID YMCC detector', 'nativeScanGameOnePid(game.pid,L"",rules.snapshot->excludes,rules.snapshot->whitelist,rules.snapshot->configured,&detected)' in capture and 'ymccValidated(preferred,validation)' in capture and 'ymccValidated(game,checked)' in capture)
 check('read-only join never elects/publishes or pauses the shared target', all(x not in capture for x in ['nativeValvePublish(', 'nativeDetectGame(', 'nativeValveAcquire', 'nativeValveCommit', 'sgPausePid(']))
 check('a joined binding compares exact detector PID/birth/path and stable shared rule epoch', 'sameGameIdentity(game,identity)' in capture and 'g_gameRulesEpoch.load(std::memory_order_acquire)!=rules.epoch' in capture)
 check('diagnostics distinguish directional validation from equality of the current shared candidate', all(x in capture for x in ['jointBindingVerified','sharedCandidateMatched','different-instance','ymccPidValidation','ymccSteamJoin']))
@@ -402,7 +408,7 @@ primaryRead=recovery[recovery.index('static NativePrimaryRead nativePrimaryFromS
 check('native primary read wrapper does not clip later primary updates or removals by line count',
       all(x in primaryRead for x in ['nativePrimaryProcessInventoryText(*source->observation.bytes,localSecond(client.created),localSecond(boundary))',
           'flag(result.log,"truncated")','!source->complete','SteamLogReadPolicy::Raw']) and '20000' not in primaryRead)
-check('malformed, removed, nonlocal and incomplete native primary evidence cannot authorize the original', all(x in recovery for x in ['!tracker.complete||!primary.inventory.complete','if(row.removed)','if(!row.local)','row.pid==pid&&originalTracked']))
+check('malformed, removed, nonlocal and incomplete native primary evidence cannot authorize the original', all(x in recovery for x in ['!trackerComplete||!primary.complete','if(row.removed)','if(!row.local)','row.pid==pid&&originalTracked']))
 check('unobserved primary fallback requires one exact tracker member and is not called verified', all(x in recovery for x in ['members==1&&originalTracked','unique-tracker-native-primary-unobserved','nativePrimaryVerified",false']))
 check('pre-sleep preferred and reverse joins require native primary allowance before YMCC one-PID validation', all(x in recovery for x in ['flag(preferredPrimary,"originalAllowed")','if(!flag(rowPrimary,"originalAllowed"))','nativePrimaryRejectedCandidates','!nativePrimaryAllowsOriginal(client,chosen,binding.appid,']))
 check('R34 uses one cumulative1000ms active capture budget with separate rule/read/parse diagnostics and unchanged original boundary authority', all(x in recovery for x in ['captureReadBudgetMs=1000','maximumMs",captureReadBudgetMs','elapsed100ns>captureReadBudgetMs*10000ULL','QueryUnbiasedInterruptTime(&now)','ymcc-rules-snapshot','tracker-read','tracker-parse','stageElapsedMs','candidate-identity-and-ymcc-validation','postWakeRetargetAllowed",false']))

@@ -94,10 +94,15 @@ check('power callbacks queue and never call the engine',()=>{
 });
 check('wake only runs after the existing power Ready commit',()=>{
   assert.match(body(runtime,'steamOriginalRecoveryPowerReady'),/PowerLifecycle::Ready/);
-  const commit=body(main,'commitPowerResume'),ready=commit.indexOf('g_powerLifecycle.store(PowerLifecycle::Ready, std::memory_order_release);'),notify=commit.indexOf('sleepRecoveryAutoPowerReady(generation);',ready+1);
-  assert.ok(ready>=0&&notify>ready,'Ready commit before recovery notification');
-  assert.match(commit,/if \(phase == PowerLifecycle::Ready\) \{\s*sleepRecoveryAutoPowerReady\(generation\);/,'already committed Ready stays idempotent');
-  const relay=body(auto,'sleepRecoveryAutoPowerReady');assert.ok(relay.indexOf('SleepRecoveryAuto::powerReady(generation)')>=0&&relay.indexOf('SleepRecoveryAuto::powerReady(generation)')<relay.indexOf('steamOriginalRecoveryPowerReady(generation)'),'shared recovery relay before original Running consumer');
+  const gate=body(main,'commitPowerResumeGate'),commit=body(main,'commitPowerResume');
+  assert.match(gate,/compare_exchange_strong\(expected,PowerLifecycle::Ready/);
+  assert.match(commit,/if\(!commitPowerResumeGate\([^;]+\)\)return false;[\s\S]*publishSharedPowerLifecycle\("native-ready-commit"\);/);
+  assert.match(commit,/if \(phase == PowerLifecycle::Ready\) \{[\s\S]*?captureSharedPowerLifecycle\(ready\)[\s\S]*?publishSharedPowerLifecycle\("native-ready-current"\);/);
+  assert.doesNotMatch(commit,/(?:sleepRecoveryAutoPowerReady|steamOriginalRecoveryPowerReady)\(/);
+  const projection=body(main,'projectSharedPowerLifecycle');
+  assert.match(projection,/const bool admitted=powerKnown&&ymcc::sleeppower::powerAdmitted\(power\);/);
+  assert.match(projection,/if\(!admitted\|\|!sharedSleepWakeClassified\(power\.generation\)\|\|sgSleepRetryActive\(\)\)return current\(\);[\s\S]*wakeDeliveryAlreadyCurrent\([\s\S]*?consume\(\);/);
+  assert.match(projection,/recoveryDispatch\("sleep-recovery"[\s\S]*?SleepRecoveryAuto::powerReady\(power\.generation\)[\s\S]*?recoveryDispatch\("steam-original-recovery"[\s\S]*?steamOriginalRecoveryPowerReady\(power\.generation\)/);
   assert.match(auto,/sleepRecoveryAutoArm\(unsigned long long generation\).*steamOriginalRecoveryWake\(generation\)/);
 });
 check('new sleep and unique identity/rules changes revoke dispatch',()=>{
@@ -120,7 +125,7 @@ check('UI exit cancels recovery before launching cleanup, without a blocking joi
   assert.ok(b.indexOf('steamOriginalRecoveryRequestStop()')<b.indexOf('tryStartExitCleanupWorker('));
   assert.ok(b.indexOf('g_exitRequested.compare_exchange_strong')<b.indexOf('steamOriginalRecoveryRequestStop()'));
   const cancel=body(runtime,'steamOriginalRecoveryRequestStop');
-  assert.match(cancel,/c->stop=true;c->pending.clear\(\)/);
+  assert.match(cancel,/c->stop=true;(?:c->pending\.clear\(\)|abandoned\.swap\(c->pending\))/);
   assert.match(cancel,/SetEvent/);
   assert.doesNotMatch(cancel,/\.join\(|saveJson|publish\(|EngineHandle|WaitFor/);
 });
@@ -156,7 +161,8 @@ check('failed exit-ready post clears the coalescing bit',()=>{
 });
 check('exit message wakes use a nonblocking peek before waiting on the cleanup HANDLE again',()=>{
   const start=main.indexOf('auto ready=ymcc::exitLifecycle::waitForCleanupOrMessages(cleanup)');
-  const end=main.indexOf('const auto messageResult=GetMessageW',start);
+  const end=main.indexOf('int messageResult;',start);
+  assert.ok(start>=0&&end>start);
   const b=main.slice(start,end);assert.match(b,/PeekMessageW\(&msg,nullptr,0,0,PM_REMOVE\)/);
   assert.doesNotMatch(b,/\bGetMessageW\(/);
 });

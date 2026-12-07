@@ -1,14 +1,32 @@
 # 可再生的 controller coordinator prerequisite 工序
 
+Terminal29 的正式角色记录分别绑定 `buildReceipt`（原 `NATIVE-PREPARATION.json`，与观察器的准备回执一致）和 `compileReceipt`（原 `native/COMPILE-ONLY.json`）。同一角色的准备回执内嵌编译结果须与后者完全一致；`compilerLedger` 同时匹配准备回执、源码清单与实际编译脚本。单角色准备回执及批量暂存回执均只提供编译证据，仍须分别满足真实原观察、当前源码和原时限才可注册。
+
+`deriveTerminal29QualifiedRole` 从上述两份编译原件和同一捕获的观察回执生成单角色记录，并调用正式入口共用的资格校验。管道直接读取观察器的 `rawReport`，生命周期反例从 `qualificationSteps` 取得对应模式和原始结果。该函数只返回记录，不写 profile 或授予执行上下文；发布完整 profile 前仍须核收同源八角色及完整编译闭包。
+
+`stageTerminal29QualifiedProfile` 在已授权构建根下的独占目录生成八份角色记录，要求同一份 Managed 编译产物，并对所有角色执行正式入口的完整校验。`profile-candidate.json` 仅用于验收；全部通过后才出现 `profile-verified.json`。暂存不会改仓库的 `EXTERNAL` 声明，也不会登记执行上下文。
+
 ## 从已捕获的 G 盘源码续编托管夹具
 
+### 五角色统一准备
+
+当前版完整验收需要重建整批时，先取得同一份当前 Managed29 `PREPARATION.json`，再用 `r3-terminal22-native-prepare.mjs --role lifecycle-batch --native-optimization O2 --runtime-reuse-policy owned-lifecycle-child-v1`，配原 `--preparation`、已核验 `--toolchain-manifest` 和构建根下新的短路径 `--out`。现有入口分两波准备五个角色，共用一次编译批次的前后完整源码校验；工具链声明在每波重新校验。批次结果失败就保留 `NATIVE-BATCH.json` 及原角色回执，不混用旧正例来补齐。批次准备不执行手柄场景，原正式入口另行验收。
+
 原 `r3-terminal22-prepare.mjs --stage capture` 可先固定源码。若同一主线仍与捕获一致，使用同一 `--workspace`、原合同和原 `PREPARATION.json` 的 SHA256，改用 `--stage resume-managed --capture-sha256 SHA256`。续编只从 `Testing/YMCC/Workspace` 下的原归属目录接续；不复制源码，不重写原准备回执，不重试同一归属下已有的编译。旧来源、失败捕获、身份漂移、目录重定向或已存在的编译输出均拒绝。
+
+续编先只读验证捕获；身份不合格时由外层守卫收集拒绝日志，不创建 `managed-resume`。只有捕获通过读回且原归属仍可用时才占用续编目录；此后的失败仍写入本次续编回执。
 
 续编输出为原 `Build/Validation/CurrentCoordinatorTerminal22/managed-resume/PREPARATION.json`，可直接传给原 `r3-terminal22-native-prepare.mjs --preparation`。它只证明托管构建，原 Native 角色、正负资格、公开入口和实机不自动通过。
 
 只需回收固定历史来源时，可显式选 `--stage resume-frozen-managed`。仍须原捕获完整通过、原回执 SHA256、同一 G 盘独占根、原源码和工具校验、原 managed 构建；允许主线在捕获后改变。回执标记 `frozenSourceOnly: true`，不提供当前主线验收。两个续编阶段占用同一个 `managed-resume`，不会在同一捕获上重复构建；默认和 `resume-managed` 的当前来源门不变。
 
 Terminal29 的严格当前 Native 生命周期准备在编译前后用 `parallel-primary-and-copy`：首遍主线与副本核验并行，均结束后完整重读主线。两次全量核验、漂移拒绝、工具和输出边界不变。原 Native 准备回执的 `open-compile-authority`、`finish-compile-authority` 分列可用于比较成本。Managed、历史冻结及旧合同仍串行；不新增默认用例或发布门。
+
+严格当前 Terminal29 可以在原 `--toolchain-manifest` 的顶层显式声明 `offlineX64: { vcRoot, sdkRoot, sdkVersion }`。两个目录必须是工作区内的绝对真实路径；`vcRoot` 直接包含 `bin/Hostx64/x64`、`include`、`lib/x64`，`sdkRoot` 包含按版本分组的 `Include`、`Lib`。原 `files` / `tools` 路径和 SHA-256 校验仍适用：清单须包含实际用到的外部头文件、所选工具和库，以及 `cmd.exe`、同目录的 `where.exe` 与 `chcp.com`。此模式不继承 `PATH`、`INCLUDE` 或 `LIB` 的查找目录，`cl.exe` / `link.exe` 仍必须与明确的工具钉扎匹配。不声明 `offlineX64` 时继续走原已安装工具链。
+
+多人写入主线时，先与写入方约定稳定窗口，范围包括捕获清单内的源码和实际编译工具。窗口要覆盖 `capture`、`resume-managed`、单个 Native `positive` 的收尾身份检查，而不只是复制阶段；不要求全体任务停止只读工作。各步仍使用既有 Job 守卫、明确上限和清理预留。捕获根据 `capture copy-progress` 与阶段回执评估预算；同一身份的成功产物可接续使用，不重跑已通过阶段。
+
+先检查 `PREPARATION.json`、快照清单及守卫回执，再启动下一阶段。任一步超时或漂移就停止派发，保留差异和原回执；不把 `CREATING` 或仅副本一致视为成功，不把 `resume-frozen-managed` 结果改称当前来源。单个正例仅用于确认编译工序与身份闭合，五角色正式准入仍需现行完整声明和原选组，不能拼接不同批次回执。
 
 本文件描述可复用代码接口。本批固定源、D 编译目录和 SHA 只存在于各批生成的 JSON/账本；它们不是下批测试代码的永久依赖。无需安装版、掌机或外部节点。使用选定完整固定源码及其已验证的 input bindings，在新的 owned 目录重建。
 

@@ -866,7 +866,7 @@
         },
         {
           "source": "FanLab/real-host/Program.cs",
-          "sha256": "32ea389608a0ced467ec3ae4bdff6cf77950f8a2f8ad81502794a0a00657be9f",
+          "sha256": "5b304fb2cdf9f48ab096f998d29a65a1b4a4654e31c71bfb0ae134d317f9b91f",
           "guardedOriginalHarness": false
         },
         {
@@ -948,11 +948,11 @@
         },
         {
           "source": "FanLab/real-host/FanRemotePowerIntake.cs",
-          "sha256": "4bcdbdf7733f240a812b488beabbe35199e1015984c555d578b3fe83f09bf10e"
+          "sha256": "0853494df2d581903aa38c3f91ccd4efcae02544b05b1c90f9c77ec588f75ac6"
         },
         {
           "source": "FanLab/real-host/FanRemotePowerScope.cs",
-          "sha256": "bbfee67bcc884e3ee93434fba9b4d9dbca53b3f3f8dcf05decfc9dced0876286"
+          "sha256": "90b74b96c5d37a633f37a70e0bf346bb0e98ad3c4a6ab77a6a24b38065c21a9f"
         },
         {
           "source": "FanLab/real-host/FanRemotePowerSettlement.cs",
@@ -988,7 +988,7 @@
         },
         {
           "source": "native/SharedSleepPower/RemoteNativePowerClient.cs",
-          "sha256": "ac38b92351519583c0446baf606e3e3db4b50d63d78e8a3ee0873ce2dfbb5d64"
+          "sha256": "98292e1473efe5a595a1e79742f20730e7bc851cea4667771c6ff58d16690a39"
         }
       ],
       "references": [

@@ -1,5 +1,24 @@
 import { evaluateInputCas, evaluateInputCasWrite, normalizeSettings, type InputSettingsSnapshot } from '../src/bridge/settingsRepository';
 
+// Absent preferences use the new default. Damaged saved backends follow Native's fallback.
+for (const [gamepad, mode, backend] of [
+  [{}, 'auto', 'ymcc'],
+  [{ mouseMode: 'off', mouseBackend: 'joyxoff' }, 'off', 'joyxoff'],
+  [{ mouseMode: 'on', mouseBackend: 'gamebar' }, 'on', 'gamebar'],
+  [{ mouseMode: 'auto', mouseBackend: 'steam' }, 'auto', 'steam'],
+  [{ mouseBackend: null }, 'auto', 'joyxoff'],
+  [{ mouseBackend: false }, 'auto', 'joyxoff'],
+  [{ mouseBackend: 1 }, 'auto', 'joyxoff'],
+  [{ mouseBackend: [] }, 'auto', 'joyxoff'],
+  [{ mouseMode: null, mouseBackend: {} }, 'off', 'joyxoff'],
+] as const) {
+  const normalized = normalizeSettings({ gamepad }).gamepad;
+  if (normalized.mouseMode !== mode || normalized.mouseBackend !== backend)
+    throw new Error(`mouse preference normalization disagrees with startup: ${JSON.stringify(gamepad)}`);
+}
+
+console.log('settings mouse preferences: PASS (9 cases)');
+
 // Missing/invalid timeout choices default on; explicit false survives normalization and partial merges.
 for (const value of [undefined, false, true, null, 'true', 1]) {
   const sleep = { pauseGameOnSleep: false, retryOnEntryFailure: false, retryOnNonUserWake: true, ...(value === undefined ? {} : { retryOnSleepTimeout: value }) };
@@ -178,7 +197,13 @@ for (const path of scalarPaths) {
     document.futureExtension = { nested: [1, 'keep', { flag: true }] };
     const repaired = normalizeSettings(document);
     const actual = path.reduce((value: any, key) => value[key], repaired);
-    if (actual !== expected) throw new Error(`wrong scalar type did not use default: ${path.join('.')} ${String(wrong)} => ${String(actual)}`);
+    const field = path.join('.');
+    // Malformed saved preferences and provenance have their own recovery rules.
+    let repairedValue = expected;
+    if (field === 'gamepad.mouseMode') repairedValue = 'off';
+    if (field === 'gamepad.mouseBackend') repairedValue = 'joyxoff';
+    if (field === 'performanceSchedule.templateDefaults') repairedValue = false;
+    if (actual !== repairedValue) throw new Error(`wrong scalar repair: ${field} ${String(wrong)} => ${String(actual)}`);
     if (JSON.stringify(repaired.futureExtension) !== JSON.stringify(document.futureExtension)) throw new Error('storm erased unknown extension');
     scalarChecks++;
   }

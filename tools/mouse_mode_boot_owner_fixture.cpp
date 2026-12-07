@@ -17,7 +17,6 @@ struct SettingsFileGuard { std::lock_guard<std::mutex> lock{fixtureSettingsMx}; 
 static std::string ymSettingsReadRaw(const std::wstring&){++fixtureSettingsReads;if(fixtureReadFailure)throw std::runtime_error("owned settings read failure");return fixtureDocument.dump();}
 static bool ymSettingsWriteDocumentUnlocked(const std::string& content,long long*,const json*,json* committed,bool,long long,bool*,bool*,bool){fixtureDocument=json::parse(content);if(committed)*committed=fixtureDocument;savedGamepad=fixtureDocument.value("gamepad",json::object());++saves;return true;}
 static ymcc::mousePolicy::Runtime g_mousePolicy;
-static std::atomic<std::uint64_t> g_desktopMouseFocusEpoch{1};
 // ORIGINAL_GUARD
 // ORIGINAL_PROVIDER
 static void registerBootMouseHandlers(){

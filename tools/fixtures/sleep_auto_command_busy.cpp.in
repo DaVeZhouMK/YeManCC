@@ -30,6 +30,12 @@ static bool sgModernStandbyRepairSupported(){return true;}
 static std::wstring SG_DIR=L"controlled-parent-memory";static json saved;
 static std::string W2U(const std::wstring& s){return std::string(s.begin(),s.end());}
 static bool sgEnsureMarkerDir(const std::wstring&){return true;}static bool sgWriteFileAtomic(const std::wstring&,const std::string& s){saved=json::parse(s);return true;}
+static bool sgWriteFileAtomicFlags(const std::wstring& path,const std::string& text,bool,
+    const std::function<void()>& prepare,const std::function<bool()>& current){
+    if(current&&!current())return false;
+    if(prepare)prepare();
+    return (!current||current())&&sgWriteFileAtomic(path,text);
+}
 static bool fixtureArmFactThrows=false,fixtureArmStatusThrows=false;
 static unsigned fixtureArmDiagnosticFaults=0,fixtureWorkSignals=0,fixtureWakeRelays=0;
 static void sgNotifyWork(){++fixtureWorkSignals;}

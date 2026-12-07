@@ -337,22 +337,38 @@ function Select-TrainerSafeAliases([string[]]$Names, $Rows, $SelectedRows) {
     $wanted=@{};foreach($name in $Names){$wanted[(Get-TrainerNameKey $name)]=$true}
     $blocked=@{}
     foreach($row in $Rows){
-        $scope=[string](Get-TrainerProperty $row 'steam_id' '')+'|'+(Get-TrainerNameKey ([string](Get-TrainerProperty $row 'en_US' '')))
+        $en=[string](Get-TrainerProperty $row 'en_US' '')
+        $enKey=Get-TrainerNameKey $en
+        $scope=[string](Get-TrainerProperty $row 'steam_id' '')+'|'+$enKey
         if($selected.ContainsKey($scope)){continue}
-        foreach($language in @('en_US','zh_CN','zh_TW')){
-            $key=Get-TrainerNameKey ([string](Get-TrainerProperty $row $language ''))
+        if($enKey -and $wanted.ContainsKey($enKey)){$blocked[$enKey]=$true}
+        $cn=[string](Get-TrainerProperty $row 'zh_CN' '')
+        $tw=[string](Get-TrainerProperty $row 'zh_TW' '')
+        if($cn -and -not [string]::Equals($cn,$en,[StringComparison]::Ordinal)){
+            $key=Get-TrainerNameKey $cn
+            if($key -and $wanted.ContainsKey($key)){$blocked[$key]=$true}
+        }
+        if($tw -and -not [string]::Equals($tw,$en,[StringComparison]::Ordinal) -and -not [string]::Equals($tw,$cn,[StringComparison]::Ordinal)){
+            $key=Get-TrainerNameKey $tw
             if($key -and $wanted.ContainsKey($key)){$blocked[$key]=$true}
         }
     }
     return @($Names|Where-Object{$_ -and -not $blocked.ContainsKey((Get-TrainerNameKey $_))}|Select-Object -Unique)
 }
+function Find-TrainerTitleRows([object[]]$Rows,[string]$Key) {
+    $languages='en_US','zh_CN','zh_TW'
+    foreach($row in $Rows){
+        $match=$false
+        foreach($language in $languages){
+            if((Get-TrainerNameKey ([string](Get-TrainerProperty $row $language ''))) -eq $Key){$match=$true}
+        }
+        if($match){$row}
+    }
+}
 function Resolve-TrainerAliases([string]$GameName, [string]$DatabasePath) {
     $key=Get-TrainerNameKey $GameName
     $rows=@(Get-GcmCatalogRows $DatabasePath 'translations.json')
-    $matched=@($rows|Where-Object{
-        $row=$_
-        @('en_US','zh_CN','zh_TW'|Where-Object{(Get-TrainerNameKey ([string](Get-TrainerProperty $row $_ ''))) -eq $key}).Count -gt 0
-    })
+    $matched=@(Find-TrainerTitleRows $rows $key)
     if(-not $matched.Count){return @($GameName)}
     $ids=@($matched|ForEach-Object{[string](Get-TrainerProperty $_ 'steam_id' '')}|Where-Object{$_}|Select-Object -Unique)
     $canonical=@($matched|ForEach-Object{Get-TrainerNameKey ([string](Get-TrainerProperty $_ 'en_US' ''))}|Select-Object -Unique)
@@ -490,9 +506,47 @@ function Expand-TrainerZip([string]$Archive, [string]$Destination, $Context) {
         }
     } finally { $zip.Dispose() }
 }
+function Get-TrainerLocalResourceName([string]$DatabasePath, [string]$ResourceId, $Catalog) {
+    if (-not $Catalog.ContainsKey('rows') -and -not $Catalog.ContainsKey('index')) {
+        $Catalog.rows = @(foreach ($kind in 'fling_main.json','fling_archive.json','gcm_trainers.json') {
+            Get-GcmCatalogRows $DatabasePath $kind
+        })
+    }
+    if (-not $Catalog.ContainsKey('firstId')) {
+        # A single folder lookup does not need to build an index.
+        $names = @($Catalog.rows | Where-Object { [string](Get-TrainerProperty $_ 'gcm_url' '') -ceq $ResourceId } |
+            ForEach-Object { [string](Get-TrainerProperty $_ 'game_name' '') })
+    } elseif ($Catalog.firstId -ceq $ResourceId) {
+        return $Catalog.firstName
+    } else {
+        if (-not $Catalog.ContainsKey('index')) {
+            $index = [Collections.Generic.Dictionary[string,Collections.Generic.List[string]]]::new([StringComparer]::InvariantCulture)
+            foreach ($row in $Catalog.rows) {
+                $id = [string](Get-TrainerProperty $row 'gcm_url' '')
+                if (-not $id) { continue }
+                $group = $null
+                if (-not $index.TryGetValue($id, [ref]$group)) {
+                    $group = [Collections.Generic.List[string]]::new()
+                    $index.Add($id, $group)
+                }
+                $group.Add([string](Get-TrainerProperty $row 'game_name' ''))
+            }
+            $Catalog.index = $index
+            $Catalog.Remove('rows')
+        }
+        $names = $null
+        if (-not $Catalog.index.TryGetValue($ResourceId, [ref]$names)) { return '' }
+    }
+    $keys = @($names | ForEach-Object { Get-TrainerNameKey $_ } | Select-Object -Unique)
+    $name = if ($keys.Count -eq 1) { $names[0] } else { '' }
+    if (-not $Catalog.ContainsKey('firstId')) { $Catalog.firstId = $ResourceId; $Catalog.firstName = $name }
+    return $name
+}
+
 function Find-LocalTrainer([string[]]$Roots, [string[]]$Aliases, [string]$DatabasePath = '') {
     $keys = @($Aliases | ForEach-Object { Get-TrainerNameKey $_ })
     $matches = @()
+    $resourceCatalog = @{}
     foreach ($root in ($Roots | Select-Object -Unique)) {
         if (-not $root -or -not [IO.Directory]::Exists($root)) { continue }
         if ([IO.Path]::GetPathRoot($root).TrimEnd('\') -eq $root.TrimEnd('\')) { continue }
@@ -511,14 +565,9 @@ function Find-LocalTrainer([string[]]$Roots, [string[]]$Aliases, [string]$Databa
             }
             $resourceId=[string](Get-TrainerProperty $metadata 'gcm_url' '')
             if($DatabasePath -and $resourceId){
-                $resourceRows=@(foreach($kind in @('fling_main.json','fling_archive.json','gcm_trainers.json')){
-                    Get-GcmCatalogRows $DatabasePath $kind|Where-Object{[string](Get-TrainerProperty $_ 'gcm_url' '') -ceq $resourceId}
-                })
-                $resourceNames=@($resourceRows|ForEach-Object{Get-TrainerNameKey ([string](Get-TrainerProperty $_ 'game_name' ''))}|Select-Object -Unique)
-                if($resourceNames.Count -ne 1){continue}
                 # GCM's stable resource ID survives a user's renamed display label.
                 # A known ID for another game must not fall back to the misleading label.
-                if($resourceNames.Count -eq 1){$name=[string](Get-TrainerProperty $resourceRows[0] 'game_name' '')}
+                $name = Get-TrainerLocalResourceName $DatabasePath $resourceId $resourceCatalog
             }
             if (-not $name -or (Get-TrainerNameKey $name) -notin $keys) { continue }
             $launch = Get-TrainerLaunchFile $folder.FullName
@@ -664,27 +713,56 @@ function Reserve-TrainerDownload($Record, [string]$RecordPath, $Context, [string
     $Context.MaxDownloadBytes = $reserved
     return @{ allowed = $true }
 }
-function Register-GcmTrainer($Record, $Local, [string]$DatabasePath, [string[]]$Aliases, [string]$ExecutablePath) {
-    $metadata = Read-TrainerJson (Join-Path $Local.folder 'gcm_info.json') 65536
-    $resource = @{ gameName = $Local.gameName; origin = $Local.origin; trainerPath = $Local.path; trainerFolder = $Local.folder; gcmInfoPath = (Join-Path $Local.folder 'gcm_info.json'); gcmResourceId = [string](Get-TrainerProperty $metadata 'gcm_url' ''); steamAppId = ''; sha256 = $Local.sha256; lastSeenAt = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() }
+function Get-TrainerInventoryCatalogId([string]$Path, [string]$NameField, [string]$IdField, [string]$NameKey, $CatalogIndex) {
+    if ($null -eq $CatalogIndex -or -not $CatalogIndex.ContainsKey($Path)) {
+        $rows = Read-TrainerJson $Path
+        if ($null -eq $rows) { return '' }
+        $matches = @($rows | Where-Object { (Get-TrainerNameKey ([string](Get-TrainerProperty $_ $NameField ''))) -eq $NameKey })
+        if ($null -ne $CatalogIndex) { $CatalogIndex[$Path] = @{ rows = $rows; ids = $null } }
+        if ($matches.Count -eq 1) { return [string](Get-TrainerProperty $matches[0] $IdField '') }
+        return ''
+    }
+    $snapshot = $CatalogIndex[$Path]
+    if ($null -eq $snapshot.ids) {
+        # A single lookup does not pay to build a dictionary.
+        $ids = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]::InvariantCultureIgnoreCase)
+        foreach ($row in $snapshot.rows) {
+            $key = Get-TrainerNameKey ([string](Get-TrainerProperty $row $NameField ''))
+            if ($ids.ContainsKey($key)) { $ids[$key] = '' }
+            else { $ids.Add($key, [string](Get-TrainerProperty $row $IdField '')) }
+        }
+        $snapshot.ids = $ids
+        $snapshot.rows = $null
+    }
+    $id = ''
+    if ($snapshot.ids.TryGetValue($NameKey, [ref]$id)) { return $id }
+    return ''
+}
+
+function Register-GcmTrainer($Record, $Local, [string]$DatabasePath, [string[]]$Aliases, [string]$ExecutablePath, $InventoryMetadata, $InventoryCatalogIndex, [string]$ExpectedExecutableSha256) {
+    $metadataPath = Join-Path $Local.folder 'gcm_info.json'
+    $metadata = if ($PSBoundParameters.ContainsKey('InventoryMetadata')) { $InventoryMetadata } else { Read-TrainerJson $metadataPath 65536 }
+    $resource = @{ gameName = $Local.gameName; origin = $Local.origin; trainerPath = $Local.path; trainerFolder = $Local.folder; gcmInfoPath = $metadataPath; gcmResourceId = [string](Get-TrainerProperty $metadata 'gcm_url' ''); steamAppId = ''; sha256 = $Local.sha256; lastSeenAt = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() }
     try {
+        $nameKey = Get-TrainerNameKey $Local.gameName
         $catalogName = switch ($Local.origin) { 'fling_main' { 'fling_main.json' }; 'fling_archive' { 'fling_archive.json' }; 'ct_other' { 'gcm_trainers.json' }; 'gcm' { 'gcm_trainers.json' }; 'other' { 'gcm_trainers.json' }; default { '' } }
         if ($catalogName -and -not $resource.gcmResourceId) {
-            $rows = @(Read-TrainerJson (Join-Path $DatabasePath $catalogName) | Where-Object { (Get-TrainerNameKey ([string](Get-TrainerProperty $_ 'game_name' ''))) -eq (Get-TrainerNameKey $Local.gameName) })
-            if ($rows.Count -eq 1) { $resource.gcmResourceId = [string](Get-TrainerProperty $rows[0] 'gcm_url' '') }
+            $resource.gcmResourceId = Get-TrainerInventoryCatalogId (Join-Path $DatabasePath $catalogName) 'game_name' 'gcm_url' $nameKey $InventoryCatalogIndex
         }
-        $translation = @(Read-TrainerJson (Join-Path $DatabasePath 'translations.json') | Where-Object { (Get-TrainerNameKey ([string](Get-TrainerProperty $_ 'en_US' ''))) -eq (Get-TrainerNameKey $Local.gameName) })
-        if ($translation.Count -eq 1) { $resource.steamAppId = [string](Get-TrainerProperty $translation[0] 'steam_id' '') }
+        $resource.steamAppId = Get-TrainerInventoryCatalogId (Join-Path $DatabasePath 'translations.json') 'en_US' 'steam_id' $nameKey $InventoryCatalogIndex
     } catch { # Optional source IDs must not be guessed when the local catalog is unavailable.
     }
     $resourceKey = Get-TrainerHash ($Local.origin + ':' + $Local.gameName + ':' + $resource.gcmResourceId)
-    $Record.trainers[$resourceKey] = $resource
     if ($ExecutablePath) {
         $exe = [IO.Path]::GetFullPath($ExecutablePath)
         $exeKey = Get-TrainerHash $exe.ToLowerInvariant()
-        $exeHash = if ([IO.File]::Exists($exe)) { (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant() } else { '' }
+        # Compare the same fresh digest that will be saved in the library binding.
+        if (-not $ExpectedExecutableSha256 -or -not [IO.File]::Exists($exe)) { throw '准备期间游戏 EXE 已改变，文件已保留，请重新识别游戏' }
+        $exeHash = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($exeHash -ine $ExpectedExecutableSha256) { throw '准备期间游戏 EXE 已改变，文件已保留，请重新识别游戏' }
         $Record.games[$exeKey] = @{ executableSha256 = $exeHash; executablePath = $exe; gameName = $Local.gameName; aliases = $Aliases; resourceKey = $resourceKey; lastSeenAt = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() }
     }
+    $Record.trainers[$resourceKey] = $resource
 }
 
 function Invoke-TrainerPrepare {
@@ -840,7 +918,6 @@ function Invoke-TrainerPrepare {
             $beforeAliases=@($identity.aliases|ForEach-Object{Get-TrainerNameKey $_}|Sort-Object -Unique)
             $afterAliases=@($confirmed.aliases|ForEach-Object{Get-TrainerNameKey $_}|Sort-Object -Unique)
             if($confirmed.method -ne $identity.method -or [string](Get-TrainerProperty $confirmed 'steamAppId' '') -ne [string](Get-TrainerProperty $identity 'steamAppId' '') -or ($beforeAliases -join '|') -cne ($afterAliases -join '|')){throw '准备完成时游戏身份已改变，文件已保留但未标为就绪'}
-            if((Get-FileHash -LiteralPath $GameExecutablePath -Algorithm SHA256).Hash -ine $gameSha256){throw '准备期间游戏 EXE 已改变，文件已保留，请重新识别游戏'}
             if($GameProcessId -gt 0 -or $GameProcessCreated){Assert-TrainerSharedGameTarget $GameExecutablePath $GameProcessId $GameProcessCreated|Out-Null}
             $identity.executableSha256=$gameSha256
             if($GameProcessId -gt 0 -or $GameProcessCreated){
@@ -855,6 +932,8 @@ function Invoke-TrainerPrepare {
         $ready = @{ identity = $identity; libraryRoot = $libraryRoot; storageVersion = 2; state = 'ready'; gameName = $GameName; trainerGameName = $local.gameName; gcmResourceId = [string](Get-TrainerProperty (Read-TrainerJson (Join-Path $local.folder 'gcm_info.json') 65536) 'gcm_url' ''); trainerPath = $local.path; trainerFolder = $local.folder; origin = $local.origin; sha256 = $hash; downloaded = $downloadedNew; downloadOutcome = $(if($downloadedNew){'downloaded'}else{'reused-local'}); bytesDownloaded = [long]$context.DownloadBytes; checkedAt = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() }
         # GCM remains the source of truth: rebuild inventory from its metadata.
         $record.trainers = @{}
+        # Only unrelated inventory rows share optional catalog IDs for this rebuild.
+        $inventoryCatalogIndex = @{}
         foreach ($folder in (Get-ChildItem -LiteralPath $libraryRoot -Directory -ErrorAction SilentlyContinue | Select-Object -First 2000)) {
             try {
                 # Register the selected entry once below with its resolved GCM resource name.
@@ -866,14 +945,14 @@ function Invoke-TrainerPrepare {
                 $path = Get-TrainerLaunchFile $folder.FullName
                 if (-not $path -or -not (Test-TrainerLocalLaunchFile $path)) { continue }
                 $item = @{gameName=$name;folder=$folder.FullName;path=$path;origin=[string](Get-TrainerProperty $info 'origin' 'local');sha256=(Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()}
-                Register-GcmTrainer $record $item $database @() ''
+                Register-GcmTrainer $record $item $database @() '' -InventoryMetadata $info -InventoryCatalogIndex $inventoryCatalogIndex
             } catch { # An unrelated incomplete manager entry must not block this game.
             }
         }
         Assert-TrainerActive $context
         if($GameProcessId -gt 0 -or $GameProcessCreated){Assert-TrainerSharedGameTarget $GameExecutablePath $GameProcessId $GameProcessCreated|Out-Null}
         $local.sha256 = $hash
-        Register-GcmTrainer $record $local $database $aliases $GameExecutablePath
+        Register-GcmTrainer $record $local $database $aliases $GameExecutablePath -ExpectedExecutableSha256 $gameSha256
         if ($GameExecutablePath) {
             $bindingKey = Get-TrainerHash ([IO.Path]::GetFullPath($GameExecutablePath).ToLowerInvariant())
             $record.games[$bindingKey].identity = $identity

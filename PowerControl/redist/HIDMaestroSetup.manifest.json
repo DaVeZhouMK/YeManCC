@@ -4,19 +4,19 @@
     "source":  [
                    {
                        "name":  "Program.cs",
-                       "sha256":  "4205CD97A62231838F0AEA0190AB3BB844B9A09DDA0E7E5599B9A8AC48638A84"
+                       "sha256":  "DDAE0066F80A9B045CAFF24D4204640060EF2E8AE867F790976B73C78E33D376"
                    },
                    {
                        "name":  "AutoSetup.cs",
-                       "sha256":  "31F8599AF05DC52263F23A73C2B2F4EEAB0056D70254224B6A796DB7B98000D8"
+                       "sha256":  "128E6A800C1A96A8B0E4BEEA7CE217F7FAEBE309204A5C1E6302FB9656723832"
                    },
                    {
                        "name":  "ModulePayloadBootstrap.cs",
-                       "sha256":  "CD0D8F7AB989D9549595B4C69B20D402AE7B510320ABE631DD3CDF503BE74B58"
+                       "sha256":  "68A7156E01DE4D8CB8A2008469A7D45DD6FA45864E3D7DC97B07F38452F18171"
                    },
                    {
                        "name":  "HidMaestroPackagePreparation.cs",
-                       "sha256":  "88911E335B2413735C4B9D1444052265EED3D04C4277FC22D50A16B122984033"
+                       "sha256":  "A98608931ABAE564AEC9672D66C60CB36438116922532FFF6C2D55AA043F80C6"
                    },
                    {
                        "name":  "UsbipUpgrade.cs",
@@ -36,7 +36,7 @@
                    },
                    {
                        "name":  "native/UsbipMaintenanceState.cs",
-                       "sha256":  "2EB8220784E478217349E174772D24125855FBF50C3A6978029E2125F260F1C3"
+                       "sha256":  "6FA1749C8D18174211801528459EAB9D44318CB48156A50FEC40BAFDE7E4EEB8"
                    },
                    {
                        "name":  "native/ModuleMaintenanceGate.cs",
@@ -47,12 +47,12 @@
                   {
                       "name":  "HIDMaestroSetup.exe",
                       "bytes":  162304,
-                      "sha256":  "697F3160D5329F40DFB02D6B83F397E91AB343008641218411E8D508FFE97AF0"
+                      "sha256":  "0AD34A5B4E3C528B0B4F59B1E04B98A51067B62151F805BCC8E475306CF55C96"
                   },
                   {
                       "name":  "HIDMaestroSetup.dll",
-                      "bytes":  294400,
-                      "sha256":  "5631AAF8A13797C2E6207E5EA7CCF3C979206412CAAE46A50869333F3BDA687D"
+                      "bytes":  365056,
+                      "sha256":  "B06F7C7D553FAF0B224D85A30E6F5689690E4DDDEA2B5D5823EBF3D582D01E5A"
                   },
                   {
                       "name":  "HIDMaestroSetup.deps.json",

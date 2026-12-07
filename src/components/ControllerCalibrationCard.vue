@@ -4,7 +4,10 @@ import Slider from '@/components/Slider.vue';
 import Toggle from '@/components/Toggle.vue';
 import Dropdown from '@/components/Dropdown.vue';
 import { focusGamepadElement } from '@/gamepad/focus';
+import { isControlAvailable, topGamepadModal } from '@/gamepad/controlScope';
 import { onUiVisibilityChange } from '@/bridge/uiLifecycle';
+import { captureKeyFeedbackActivationPower, sendKeyFeedback } from '@/bridge/keyFeedback';
+import { getSharedPowerLifecycle, isUiPowerReady, onSharedPowerLifecycle, sharedPowerOperationKey } from '@/bridge/powerLifecycleState';
 import { useStickPresentation } from '@/bridge/stickPresentation';
 import { EDIT_REPEAT_BASE_MS } from '@/gamepad/sliderRepeat';
 import { CalibrationEditor, calibrationApplyAvailable, createControllerCalibrationPort, type CalibrationEditorState, type ControllerCalibrationPort } from '@/bridge/controllerCalibration';
@@ -87,14 +90,31 @@ const triggerStatus = computed(() => rawTrigger.value === null ? '等待扳机�
 const routeAxes = (target: 'virtual' | 'local') => state.value.available ? axes.value?.[target] || null : null;
 function updateGate(edit: (config: AxisCalibrationConfig) => void) { if (childrenLocked.value) return; editor.cancelCenter(); editor.update(edit); }
 function setMaster(enabled: boolean) { if (gateLocked.value) return; retireEdits(true); editor.setEnabled(enabled); }
-function selectStick(value: string | number) { if (!childrenLocked.value && (value === 'left' || value === 'right')) stickSide.value = value; }
-function selectTrigger(value: string | number) { if (!childrenLocked.value && (value === 'lt' || value === 'rt')) triggerSide.value = value; }
-function updateShape(value: string | number) { if (!stickParametersLocked.value) editor.update(config => { config.sticks[stickSide.value].outputShape = value as StickOutputShape; }); }
+function selectStick(value: string | number, accepted: () => void) {
+  if (childrenLocked.value || value === stickSide.value || (value !== 'left' && value !== 'right')) return;
+  retireSlider(true);
+  editor.cancelCenter();
+  stickSide.value = value;
+  accepted();
+}
+function selectTrigger(value: string | number, accepted: () => void) {
+  if (childrenLocked.value || value === triggerSide.value || (value !== 'lt' && value !== 'rt')) return;
+  retireSlider(true);
+  triggerSide.value = value;
+  accepted();
+}
+function updateShape(value: string | number, accepted: () => void) {
+  if (stickParametersLocked.value || !shapeOptions.some(o => o.value === value) || value === (stick.value.outputShape || 'original')) return;
+  retireSlider(true);
+  const side = stickSide.value;
+  editor.update(config => { config.sticks[side].outputShape = value as StickOutputShape; });
+  if (stick.value.outputShape === value) accepted();
+}
 function updateStick(key: 'innerDeadzonePct' | 'outerDeadzonePct' | 'antiDeadzonePct', value: number) {
-  if (!stickParametersLocked.value) editor.update(config => { config.sticks[stickSide.value][key] = value; });
+  if (sliderDraft && !stickParametersLocked.value) editor.update(config => { config.sticks[stickSide.value][key] = value; });
 }
 function triggerChange(key: 'fullScalePct' | 'startDeadzonePct', value: number) {
-  if (triggerParametersLocked.value) return;
+  if (!sliderDraft || triggerParametersLocked.value) return;
   editor.update(config => {
     const trigger = config.triggers[triggerSide.value]; trigger[key] = value;
     if (key === 'fullScalePct') trigger.startDeadzonePct = Math.min(trigger.startDeadzonePct, value - 1);
@@ -109,51 +129,94 @@ function beginDraft(event: Event) {
   sliderInput = event.target instanceof HTMLInputElement ? event.target : null;
   sliderDraft = structuredClone(state.value.draft);
 }
-function cancelDraft() { const draft = sliderDraft; retireEdits(); if (draft && !childrenLocked.value) editor.restoreDraft(draft); }
+function cancelDraft() { retireSlider(true); }
 function commitDraft() { sliderDraft = null; sliderInput = null; }
-function retireEdits(restore = false, focusMaster = false) {
+function retireSlider(restore = false, force = false) {
   const draft = sliderDraft, oldInput = sliderInput; sliderDraft = null; sliderInput = null;
   if (restore && draft && state.value.draft.enabled) editor.restoreDraft(draft);
   const panel = root.value;
-  const ownedFocus = !!panel?.contains(document.activeElement) || !!panel?.querySelector('.dd-open');
   // The shared owner resets native cadence and every local range through its existing event.
-  if (panel) {
+  if (panel && (oldInput || force)) {
     // KeepAlive can detach the panel before blur/deactivated; its retirement must still reach the existing owner.
     const target = panel.isConnected ? panel : window;
     target.dispatchEvent(new CustomEvent('gp:slider-edit-invalidated', { bubbles: true, detail: { panel, input: oldInput } }));
   }
+}
+function retireEdits(restore = false, focusMaster = false) {
+  const panel = root.value;
+  const ownedFocus = !!panel?.contains(document.activeElement) || !!panel?.querySelector('.dd-open');
+  retireSlider(restore, true);
   stickSelect.value?.closeMenu(); triggerSelect.value?.closeMenu(); shapeSelect.value?.closeMenu();
   if (focusMaster && ownedFocus) void nextTick(() => {
     if (!state.value.draft.enabled && root.value?.isConnected) focusGamepadElement(root.value.querySelector<HTMLElement>('.calibration-master [role="switch"]'));
   });
 }
+let feedbackEpoch = 0;
+function retireContext(restore = false) { ++feedbackEpoch; retireEdits(restore); }
+function ownsAction(target: HTMLElement) {
+  const panel = root.value;
+  if (!panel?.contains(target) || props.disabled || !isControlAvailable(panel)) return false;
+  const modal = topGamepadModal(document);
+  return !modal || modal.contains(target);
+}
+async function runAction(event: MouseEvent, action: () => boolean | Promise<boolean>) {
+  const target = event.currentTarget as HTMLButtonElement;
+  if (target.disabled || !ownsAction(target)) return;
+  const power = captureKeyFeedbackActivationPower(event), epoch = feedbackEpoch;
+  retireSlider(true);
+  if (await action() && power && epoch === feedbackEpoch && ownsAction(target)) sendKeyFeedback('DefaultOk', target, power);
+}
+function apply(event: MouseEvent) { return runAction(event, () => canApply.value && editor.apply()); }
+function reset(event: MouseEvent) { return runAction(event, () => !childrenLocked.value && editor.reset()); }
+function calibrate(event: MouseEvent) { return runAction(event, () => !gateLocked.value && editor.startCenter(stickSide.value)); }
 let stopVisibility: (() => void) | null = null;
+let stopPower: (() => void) | null = null;
 let nativeBlurSubscribed = false;
-function onNativeBlur() { editor.tracePage('native-blur-local-edit'); retireEdits(true); }
+function onNativeBlur() { editor.tracePage('native-blur-local-edit'); retireContext(true); }
 function mount(reason = 'mount') {
   if (!nativeBlurSubscribed) {
     window.addEventListener('ipc:window.blur', onNativeBlur);
     nativeBlurSubscribed = true;
   }
-  if (!stopVisibility) stopVisibility = onUiVisibilityChange(value => editor.setObservationVisible(value.visible));
+  if (!stopVisibility) stopVisibility = onUiVisibilityChange(value => {
+    if (!value.visible) retireContext(true);
+    editor.setObservationVisible(value.visible);
+  });
+  if (!stopPower) {
+    const scope = (value = getSharedPowerLifecycle()) => isUiPowerReady(value) ? sharedPowerOperationKey(value) : undefined;
+    let current = scope();
+    stopPower = onSharedPowerLifecycle(value => {
+      const next = scope(value);
+      if (current !== next) {
+        current = next;
+        retireContext(true);
+        if (state.value.sampling) editor.cancelCenter();
+        if (next) editor.recheckObservation(() => next === scope());
+      }
+    }, {observeNotificationSequence: true, observeSuspendSerial: true, onReadyRecheck: value => {
+      const confirmed = scope(value);
+      if (confirmed) editor.recheckObservation(() => confirmed === scope());
+    }});
+  }
   void editor.mount(reason);
 }
 function dispose(reason = 'dispose') {
-  retireEdits();
+  retireContext();
   if (nativeBlurSubscribed) {
     window.removeEventListener('ipc:window.blur', onNativeBlur);
     nativeBlurSubscribed = false;
   }
-  stopVisibility?.(); stopVisibility = null; editor.dispose(reason);
+  stopVisibility?.(); stopVisibility = null;
+  stopPower?.(); stopPower = null;
+  editor.dispose(reason);
 }
-watch(stickSide, () => { sliderDraft = null; editor.cancelCenter(); });
-watch(triggerSide, () => { sliderDraft = null; });
-watch(() => props.disabled, disabled => { if (disabled) { retireEdits(); editor.cancelCenter(); } });
+watch(() => props.disabled, disabled => { if (disabled) { retireContext(true); editor.cancelCenter(); } }, {flush: 'sync'});
 watch(() => state.value.draft.enabled, enabled => { if (!enabled) retireEdits(false, true); }, { flush: 'sync' });
 watch(() => state.value.snapshot?.source, (current, previous) => {
-  if (!(current == null && previous == null) && !sameSource(current || null, previous || null)) retireEdits();
+  if (!(current == null && previous == null) && !sameSource(current || null, previous || null)) retireContext();
 }, { flush: 'sync' });
 watch(gateLocked, unavailable => { if (unavailable) retireEdits(); }, { flush: 'sync' });
+watch(() => state.value.available, available => { if (!available) ++feedbackEpoch; }, {flush: 'sync'});
 watch(() => state.value.applying, (applying, previous) => {
   if (previous && !applying && !state.value.draft.enabled) void nextTick(() => {
     if (root.value?.isConnected && !gateLocked.value) focusGamepadElement(root.value.querySelector<HTMLElement>('.calibration-master [role="switch"]'));
@@ -171,7 +234,7 @@ onMounted(() => mount('mounted')); onActivated(() => mount('activated')); onDeac
   </section>
   <div class="calibration-workbench">
    <section class="axis-column calibration-stick" aria-label="摇杆修正">
-    <div class="axis-heading"><Dropdown ref="stickSelect" :model-value="stickSide" :options="stickOptions" aria-label="选择摇杆" :gp-row="1" :gp-col="0" :disabled="childrenLocked" @update:model-value="selectStick" /><Toggle :model-value="state.draft.sticksEnabled" aria-label="启用摇杆修正" :gp-row="1" :gp-col="1" :disabled="childrenLocked" @update:model-value="v => updateGate(c => { c.sticksEnabled = v; })" /></div>
+    <div class="axis-heading"><Dropdown ref="stickSelect" :model-value="stickSide" :options="stickOptions" aria-label="选择摇杆" :gp-row="1" :gp-col="0" :disabled="childrenLocked" :commit="selectStick" /><Toggle :model-value="state.draft.sticksEnabled" aria-label="启用摇杆修正" :gp-row="1" :gp-col="1" :disabled="childrenLocked" @update:model-value="v => updateGate(c => { c.sticksEnabled = v; })" /></div>
     <div class="visual-well"><svg class="stick-visual" :data-sample-x="rawStick?.x" :data-sample-y="rawStick?.y" :data-preview-x="previewStick?.x" :data-preview-y="previewStick?.y" viewBox="0 0 220 178" role="img" aria-label="摇杆实时输入与修正预览">
             <defs>
               <radialGradient id="stick-recess"><stop stop-color="#182638" /><stop offset=".76" stop-color="#111b29" /><stop offset="1" stop-color="#293a50" /></radialGradient>
@@ -203,14 +266,14 @@ onMounted(() => mount('mounted')); onActivated(() => mount('activated')); onDeac
     <div class="signal-pair"><span><i class="raw-dot" />输入 <b data-stick-input>{{ magnitude(rawStick) }}</b></span><span><i class="out-dot" />预览 <b data-stick-preview>{{ magnitude(previewStick) }}</b></span></div>
     <div class="axis-status" :class="{zero: previewStick && previewStick.x === 0 && previewStick.y === 0 && correctionSelected}">{{ stickStatus }}</div>
     <div class="axis-controls calibration-stick-controls">
-     <div data-gp-slider-draft @gp:slider-edit-start="beginDraft" @gp:slider-edit-cancel="cancelDraft"><Slider :key="stickSide+'inner'" :model-value="stick.innerDeadzonePct" label="内圈死区" :min="0" :max="25" unit="%" :repeat-interval-ms="EDIT_REPEAT_BASE_MS" :disabled="stickParametersLocked" :gp-row="2" :gp-col="0" @update:model-value="v => updateStick('innerDeadzonePct',v)" @commit="commitDraft" /></div>
-     <div data-gp-slider-draft @gp:slider-edit-start="beginDraft" @gp:slider-edit-cancel="cancelDraft"><Slider :key="stickSide+'outer'" :model-value="stick.outerDeadzonePct" label="外圈死区" :min="0" :max="25" unit="%" :repeat-interval-ms="EDIT_REPEAT_BASE_MS" :disabled="stickParametersLocked" :gp-row="3" :gp-col="0" @update:model-value="v => updateStick('outerDeadzonePct',v)" @commit="commitDraft" /></div>
-     <div data-gp-slider-draft @gp:slider-edit-start="beginDraft" @gp:slider-edit-cancel="cancelDraft"><Slider :key="stickSide+'anti'" :model-value="stick.antiDeadzonePct" label="反死区" :min="0" :max="25" unit="%" :repeat-interval-ms="EDIT_REPEAT_BASE_MS" :disabled="stickParametersLocked" :gp-row="4" :gp-col="0" @update:model-value="v => updateStick('antiDeadzonePct',v)" @commit="commitDraft" /></div>
-     <div class="shape-control"><span>输出形状</span><Dropdown ref="shapeSelect" :model-value="stick.outputShape || 'original'" :options="shapeOptions" aria-label="摇杆输出形状" :disabled="stickParametersLocked" :gp-row="5" :gp-col="0" @update:model-value="updateShape" /></div>
+     <div data-gp-slider-draft @gp:slider-edit-start="beginDraft" @gp:slider-edit-cancel="cancelDraft"><Slider :key="stickSide+'inner'" :model-value="stick.innerDeadzonePct" require-edit-start label="内圈死区" :min="0" :max="25" unit="%" :repeat-interval-ms="EDIT_REPEAT_BASE_MS" :disabled="stickParametersLocked" :gp-row="2" :gp-col="0" @update:model-value="v => updateStick('innerDeadzonePct',v)" @commit="commitDraft" /></div>
+     <div data-gp-slider-draft @gp:slider-edit-start="beginDraft" @gp:slider-edit-cancel="cancelDraft"><Slider :key="stickSide+'outer'" :model-value="stick.outerDeadzonePct" require-edit-start label="外圈死区" :min="0" :max="25" unit="%" :repeat-interval-ms="EDIT_REPEAT_BASE_MS" :disabled="stickParametersLocked" :gp-row="3" :gp-col="0" @update:model-value="v => updateStick('outerDeadzonePct',v)" @commit="commitDraft" /></div>
+     <div data-gp-slider-draft @gp:slider-edit-start="beginDraft" @gp:slider-edit-cancel="cancelDraft"><Slider :key="stickSide+'anti'" :model-value="stick.antiDeadzonePct" require-edit-start label="反死区" :min="0" :max="25" unit="%" :repeat-interval-ms="EDIT_REPEAT_BASE_MS" :disabled="stickParametersLocked" :gp-row="4" :gp-col="0" @update:model-value="v => updateStick('antiDeadzonePct',v)" @commit="commitDraft" /></div>
+     <div class="shape-control"><span>输出形状</span><Dropdown ref="shapeSelect" :model-value="stick.outputShape || 'original'" :options="shapeOptions" aria-label="摇杆输出形状" :disabled="stickParametersLocked" :gp-row="5" :gp-col="0" :commit="updateShape" /></div>
     </div>
    </section>
    <section class="axis-column calibration-trigger" aria-label="扳机修正">
-    <div class="axis-heading"><Dropdown ref="triggerSelect" :model-value="triggerSide" :options="triggerOptions" aria-label="选择扳机" :gp-row="1" :gp-col="2" :disabled="childrenLocked" @update:model-value="selectTrigger" /><Toggle :model-value="state.draft.triggersEnabled" aria-label="启用扳机修正" :gp-row="1" :gp-col="3" :disabled="childrenLocked" @update:model-value="v => updateGate(c => { c.triggersEnabled = v; })" /></div>
+    <div class="axis-heading"><Dropdown ref="triggerSelect" :model-value="triggerSide" :options="triggerOptions" aria-label="选择扳机" :gp-row="1" :gp-col="2" :disabled="childrenLocked" :commit="selectTrigger" /><Toggle :model-value="state.draft.triggersEnabled" aria-label="启用扳机修正" :gp-row="1" :gp-col="3" :disabled="childrenLocked" @update:model-value="v => updateGate(c => { c.triggersEnabled = v; })" /></div>
     <div class="visual-well"><svg class="trigger-visual" viewBox="0 0 220 178" role="img" aria-label="扳机实时输入与修正预览">
             <defs><linearGradient id="trigger-body" x2=".5" y2="1"><stop stop-color="#3b5069" /><stop offset="1" stop-color="#172538" /></linearGradient><linearGradient id="trigger-lever" x2=".2" y2="1"><stop stop-color="#657c95" /><stop offset=".4" stop-color="#405670" /><stop offset="1" stop-color="#23354b" /></linearGradient></defs>
             <!-- Original silhouette: installed Steam / GenericTriggerIcon (32 × 32). -->
@@ -238,14 +301,14 @@ onMounted(() => mount('mounted')); onActivated(() => mount('activated')); onDeac
     <div class="signal-pair"><span><i class="raw-dot" />输入 <b data-trigger-input>{{ percent(rawTrigger) }}</b></span><span><i class="out-dot" />预览 <b data-trigger-preview>{{ percent(previewTrigger) }}</b></span></div>
     <div class="axis-status" :class="{zero: previewTrigger === 0 && correctionSelected}">{{ triggerStatus }}</div>
     <div class="axis-controls calibration-trigger-controls">
-     <div data-gp-slider-draft @gp:slider-edit-start="beginDraft" @gp:slider-edit-cancel="cancelDraft"><Slider :key="triggerSide+'start'" :model-value="trigger.startDeadzonePct" label="起始死区" :min="0" :max="99" unit="%" :repeat-interval-ms="EDIT_REPEAT_BASE_MS" :disabled="triggerParametersLocked" :gp-row="2" :gp-col="2" @update:model-value="v => triggerChange('startDeadzonePct',v)" @commit="commitDraft" /></div>
-     <div data-gp-slider-draft @gp:slider-edit-start="beginDraft" @gp:slider-edit-cancel="cancelDraft"><Slider :key="triggerSide+'max'" :model-value="trigger.fullScalePct" label="满输出行程" :min="1" :max="100" unit="%" :repeat-interval-ms="EDIT_REPEAT_BASE_MS" :disabled="triggerParametersLocked" :gp-row="3" :gp-col="2" @update:model-value="v => triggerChange('fullScalePct',v)" @commit="commitDraft" /></div>
+     <div data-gp-slider-draft @gp:slider-edit-start="beginDraft" @gp:slider-edit-cancel="cancelDraft"><Slider :key="triggerSide+'start'" :model-value="trigger.startDeadzonePct" require-edit-start label="起始死区" :min="0" :max="99" unit="%" :repeat-interval-ms="EDIT_REPEAT_BASE_MS" :disabled="triggerParametersLocked" :gp-row="2" :gp-col="2" @update:model-value="v => triggerChange('startDeadzonePct',v)" @commit="commitDraft" /></div>
+     <div data-gp-slider-draft @gp:slider-edit-start="beginDraft" @gp:slider-edit-cancel="cancelDraft"><Slider :key="triggerSide+'max'" :model-value="trigger.fullScalePct" require-edit-start label="满输出行程" :min="1" :max="100" unit="%" :repeat-interval-ms="EDIT_REPEAT_BASE_MS" :disabled="triggerParametersLocked" :gp-row="3" :gp-col="2" @update:model-value="v => triggerChange('fullScalePct',v)" @commit="commitDraft" /></div>
      <div class="route-readouts" aria-label="设备实际输出"><h4>设备实际输出 <small>摇杆 / {{ triggerSide.toUpperCase() }}</small></h4><div v-for="target in (['virtual','local'] as const)" :key="target" :data-calibration-route="target"><span>{{ target==='virtual'?'虚拟':'本机' }}</span><b>{{ magnitude(routeAxes(target)?.[stickSide] || null) }} / {{ percent(routeAxes(target)?.[triggerSide] ?? null) }}</b><small>{{ routeText(target) }}</small></div></div>
     </div>
    </section>
   </div>
-  <div class="calibration-center"><div class="center-title"><span>{{ state.sampling ? '正在采样轴心' : centerMeasured ? '轴心已采样' : centered ? '轴心已调整' : '自动校准轴心' }}</span><small>X {{ signed(stick.centerX) }} · Y {{ signed(stick.centerY) }}</small></div><Toggle :key="stickSide+'enabled'" :model-value="stick.enabled" label="此摇杆" compact :gp-row="6" :gp-col="0" :disabled="childrenLocked" @update:model-value="v => updateGate(c => { c.sticks[stickSide].enabled = v; })" /><button type="button" class="btn" data-calibrate :data-gp-row="6" :data-gp-col="2" :disabled="gateLocked || !state.draft.enabled || !state.draft.sticksEnabled || !stick.enabled || !sticksSupported || !state.snapshot?.source" @click="editor.startCenter(stickSide)">{{ state.sampling ? '取消校准' : centered || centerMeasured ? '重新校准' : '开始校准' }}</button></div>
-  <div class="calibration-bottom"><p role="status" aria-live="polite">{{state.feedback}}</p><div class="calibration-bottom-actions"><button type="button" class="btn" :data-gp-row="7" :data-gp-col="0" :disabled="childrenLocked" @click="editor.reset()">恢复默认</button><button type="button" class="btn" data-calibration-apply :class="{active:state.dirty}" :data-gp-row="7" :data-gp-col="2" :disabled="!canApply" @click="editor.apply()">应用</button></div></div>
+  <div class="calibration-center"><div class="center-title"><span>{{ state.sampling ? '正在采样轴心' : centerMeasured ? '轴心已采样' : centered ? '轴心已调整' : '自动校准轴心' }}</span><small>X {{ signed(stick.centerX) }} · Y {{ signed(stick.centerY) }}</small></div><Toggle :key="stickSide+'enabled'" :model-value="stick.enabled" label="此摇杆" compact :gp-row="6" :gp-col="0" :disabled="childrenLocked" @update:model-value="v => updateGate(c => { c.sticks[stickSide].enabled = v; })" /><button type="button" class="btn" data-calibrate data-key-feedback-own-cue :data-gp-row="6" :data-gp-col="2" :disabled="gateLocked || !state.draft.enabled || !state.draft.sticksEnabled || !stick.enabled || !sticksSupported || !state.snapshot?.source" @click="calibrate">{{ state.sampling ? '取消校准' : centered || centerMeasured ? '重新校准' : '开始校准' }}</button></div>
+  <div class="calibration-bottom"><p role="status" aria-live="polite">{{state.feedback}}</p><div class="calibration-bottom-actions"><button type="button" class="btn" data-key-feedback-own-cue :data-gp-row="7" :data-gp-col="0" :disabled="childrenLocked" @click="reset">恢复默认</button><button type="button" class="btn" data-calibration-apply data-key-feedback-own-cue :class="{active:state.dirty}" :data-gp-row="7" :data-gp-col="2" :disabled="!canApply" @click="apply">应用</button></div></div>
  </div>
 </template>
 

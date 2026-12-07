@@ -63,6 +63,7 @@ public:
     bool retired() const {return retired_;}
     unsigned activationWithdrawals()const{return activationWithdrawals_;}
     bool terminalReleased()const{return !window_&&input_.terminalReleased();}
+    void hide() noexcept {if(window_&&IsWindowVisible(window_))ShowWindow(window_,SW_HIDE);}
     bool attach(HWND display,webview::CompositionHost& host){
         close();retired_=false;display_=display;host_=&host;activationWithdrawals_=0;
         return synchronize();

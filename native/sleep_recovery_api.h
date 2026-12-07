@@ -255,6 +255,7 @@ static json exportFeedback(const json& a) {
     const auto data=yemancc_data_dir();
     std::vector<std::pair<std::wstring,std::wstring>> logs={{L"sleep-facts.log",SG_FACT_LOG},{L"sleep-facts.log.previous",SG_FACT_LOG+L".previous"},{L"sleep-facts.log.1",SG_FACT_LOG+L".1"},
         {L"native-lifecycle.log",data+L"\\native-lifecycle.log"},{L"virtual-gamepad.log",data+L"\\virtual-gamepad.log"},
+        {L"virtual-gamepad-samples.log",data+L"\\virtual-gamepad-samples.log"},
         {L"input-host-xbox-sdk.log",data+L"\\input-host-xbox-sdk.log"},{L"focus-trace.log",data+L"\\focus-trace.log"}};
     // Installation metadata remains readable when Steam has no running process.
     const auto identity=g_steamSettingsObserver.identityReadView().identitySnapshot();

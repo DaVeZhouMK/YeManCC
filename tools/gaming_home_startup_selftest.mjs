@@ -12,6 +12,7 @@ const vue = require('vue');
 const { parse, compileScript } = require('vue/compiler-sfc');
 const { transformSync } = require('esbuild');
 const backupMode = process.argv.includes('--backup-storm');
+const powerOnly = process.argv.includes('--power-only');
 const backupOut = backupMode ? path.resolve(process.env.YMCC_OS_BACKUP_OUT) : null;
 const backupSourceRoot = process.env.YMCC_OS_BACKUP_SOURCE_ROOT || root;
 const backupReceipts = [], backupPins = [], backupOwned = [];
@@ -28,6 +29,8 @@ const selectedOriginalBackups = new Set([
   'actual bridge reads create no backups, scheduled task calls or registry writes',
   'actual bridge backs up and retires old task without altering an existing correct configuration',
   'failed legacy task export never deletes the task and reports partial completion',
+  'actual bridge does not confirm Xbox startup when legacy task state is unknown',
+  'actual bridge refuses to delete an Xbox task replaced after the batch validation',
   'actual bridge serializes explicit enable/disable, keeps home and backs up both changes',
 ]);
 if (backupMode) fs.mkdirSync(backupOut, { recursive: false });
@@ -36,6 +39,7 @@ const backupInputs = backupMode ? ['src/bridge/yeman.ts', 'PowerControl/Repair-G
   .map(p => ({ path: p, sha256: digest(fs.readFileSync(p)) })) : [];
 const cases = [];
 async function check(name, fn) {
+  if (powerOnly && !/^(actual bridge|failed legacy task export|revoked full-screen startup)/.test(name)) return;
   if (backupMode && !selectedOriginalBackups.has(name) && !name.startsWith('backup storm:')) return;
   if (!backupMode) { await fn(); cases.push(name); console.log('PASS:', name); return; }
   if (process.env.YMCC_OS_BACKUP_CASE && process.env.YMCC_OS_BACKUP_CASE !== name) return;
@@ -168,7 +172,7 @@ const renderer=vue.createRenderer({createElement:element,createText:text=>elemen
   remove(n){if(n.parent)n.parent.children.splice(n.parent.children.indexOf(n),1);n.parent=null;},patchProp(n,k,p,v){n.props[k]=v;}});
 const descendants=n=>[n,...n.children.flatMap(descendants)];
 async function flush(){for(let i=0;i<60;i++){await Promise.resolve();await vue.nextTick();}}
-const inputPolicy=backupMode ? null : evaluate(fs.readFileSync(path.join(root,'src/bridge/inputStartupPolicy.ts'),'utf8'));
+const inputPolicy=backupMode || powerOnly ? null : evaluate(fs.readFileSync(path.join(root,'src/bridge/inputStartupPolicy.ts'),'utf8'));
 async function pageFixture(registryFixture=fixture({device:46,startup:1}), trayOptions={}){
   const actions=[], refreshKey=vue.ref(0), visible=vue.ref(true);let readFailure=false;
   const yeman=new Proxy({BOOT_CONTROL_CENTER_TASK:'boot',BOOT_MIRROR_CHANGED_EVENT:'boot-changed',
@@ -253,29 +257,48 @@ await check('rollback failure is reported explicitly with the backup retained',a
 });
 function bridgeFixture(registryFixture=fixture(),legacy=false){
   const canonical='野蛮优化整合系统\\Xbox大屏游戏模式',tasks=new Set(legacy?[canonical]:[]),directories=new Set(),files=new Map(),calls=[];
-  let exportFails=false, onTaskRead;const scopedCalls=[];
+  let exportFails=false, onTaskRead, taskQueryDenied=false, powerEpoch=0;
+  let taskXml='<Task>original physpanel definition</Task>';const scopedCalls=[];
   const api={registry:registryFixture.port,fs:{
-    async exists(p){const prefix='C:\\Windows\\System32\\Tasks\\';return p.startsWith(prefix)?tasks.has(p.slice(prefix.length)):directories.has(p)||files.has(p);},
+    async exists(p){const prefix='C:\\Windows\\System32\\Tasks\\';return p.startsWith(prefix)?!taskQueryDenied&&tasks.has(p.slice(prefix.length)):directories.has(p)||files.has(p);},
     async mkdir(p){directories.add(p);return true;},async writeTextFileAtomic(p,c,_timeout,expected){if(expected?.expectedContent===null&&files.has(p))throw Error('backup already exists');files.set(p,c);},
     async readTextFile(p){if(!files.has(p))throw Error('backup missing');return files.get(p);},
     async readDir(){return[{isFile:true,name:'Xbox大屏游戏模式.xml'}];},
   },shell:{async run(program,args){
     calls.push([program,...args]);const task=args[args.indexOf('/TN')+1];
+    if(program==='powershell.exe'){
+      const path=legacyTaskQueryPath(args);
+      await onTaskRead?.(args,path);
+      return {exitCode:taskQueryDenied?1:0,stdout:String(tasks.has(path)),stderr:''};
+    }
     if(program!=='schtasks')throw Error('Unexpected program '+program);
-    if(args.includes('/Query')){await onTaskRead?.(args,task);return{exitCode:tasks.has(task)&&!(args.includes('/XML')&&exportFails)?0:1,stdout:args.includes('/XML')?'<Task>original physpanel definition</Task>':'task',stderr:''};}
+    if(args.includes('/Query')){await onTaskRead?.(args,task);return{exitCode:!taskQueryDenied&&tasks.has(task)&&!(args.includes('/XML')&&exportFails)?0:1,stdout:args.includes('/XML')?taskXml:'task',stderr:''};}
     if(args.includes('/Delete')){tasks.delete(task);return{exitCode:0,stdout:'',stderr:''};}
     throw Error('Unexpected scheduled task mutation '+args.join(' '));
   }}};
   const imports={'./api':api,'./ipc':{invoke:async(name,a)=>{
-    if(name.startsWith('bootMode.gamingHome.')){
-      assert(a.bootContext);scopedCalls.push({name,args:structuredClone(a)});
-      if(name==='bootMode.gamingHome.write')return registryFixture.port.write(a.root,a.path,a.name,a.value);
-      assert.equal(name,'bootMode.gamingHome.delete');return registryFixture.port.remove(a.root,a.path,a.name);
+    if(/^(?:bootMode\.)?gamingHome\.(?:write|delete)$/.test(name)){
+      assert.equal(Boolean(a.bootContext),name.startsWith('bootMode.'));
+      assert.equal(JSON.stringify(a.powerScope),'[4,7,11]');assert.equal(a.powerPublicationRevision,8);
+      scopedCalls.push({name,args:structuredClone(a)});
+      return name.endsWith('.write') ? registryFixture.port.write(a.root,a.path,a.name,a.value) : registryFixture.port.remove(a.root,a.path,a.name);
     }
     assert.equal(name,'registry.delete');assert(a.name);return registryFixture.port.remove(a.root,a.path,a.name);
   }},'./gamingHomePolicy':policy,'./frameRateModel':frameRateModel,'./tdpRuntimeState':tdpRuntimeState,'./rtssOverlay':{},'./settingsRepository':{},'./tdpCircuitBreaker':{},'./controllerShortcutRules':{OEM_EMPTY_SNAPSHOT:{}}};
-  const bridge=backupMode ? backupBridge(api, (name,a)=>imports['./ipc'].invoke(name,a), 'C:\\owned-memory') : evaluate(fs.readFileSync(path.join(root,'src/bridge/yeman.ts'),'utf8'),imports,{window:{addEventListener(){},removeEventListener(){}}});
-  return{bridge,tasks,files,calls,registryFixture,scopedCalls,set exportFails(v){exportFails=v;},set onTaskRead(v){onTaskRead=v;}};
+  const power={known:true,phase:'ready',hardwareWritesAllowed:true,generation:4,suspendSerial:7,observedNotificationSequence:11,publicationRevision:8};
+  const projection={getSharedPowerLifecycle:()=>power,sharedPowerWriteScope:()=>[4,7,11],sharedPowerOperationKey:()=> '4:7:11:'+powerEpoch,
+    beginSharedPowerLifecycleReadback:()=>()=>{},isSharedPowerLifecycleAdmitted:value=>value?.hardwareWritesAllowed===true};
+  imports['./powerLifecycleState']=projection;
+  const invoke=imports['./ipc'].invoke;
+  imports['./ipc'].invoke=(name,a)=>name==='power.lifecycle'?power:invoke(name,a);
+  const bridge=backupBridge(api, imports['./ipc'].invoke, 'G:\\owned-memory', projection);
+  return{bridge,tasks,files,calls,registryFixture,scopedCalls,revokePower(){++powerEpoch;},set exportFails(v){exportFails=v;},set onTaskRead(v){onTaskRead=v;},set taskQueryDenied(v){taskQueryDenied=v;},set taskXml(v){taskXml=v;}};
+}
+function legacyTaskQueryPath(args){
+  const match=/^\$p='(.*?)'; \$n='Xbox大屏游戏模式';/.exec(args.at(-1));
+  assert.ok(match,'Expected exact legacy Xbox task query');
+  assert.ok(['\\','\\野蛮优化整合系统\\'].includes(match[1]),'Unexpected task folder');
+  return match[1].slice(1)+'Xbox大屏游戏模式';
 }
 await check('actual bridge reads create no backups, scheduled task calls or registry writes',async()=>{
   const f=bridgeFixture(fixture({device:46,startup:1}));assert((await f.bridge.readGamingHomeConfiguration()).startupEnabled);
@@ -291,12 +314,36 @@ await check('failed legacy task export never deletes the task and reports partia
   const f=bridgeFixture(fixture({device:46,startup:1}),true);f.exportFails=true;
   await assert.rejects(f.bridge.writeGamingHomeStartup(true),/未删除/);assert.equal(f.tasks.size,1);assert(!f.calls.some(a=>a.includes('/Delete')));
 });
+await check('actual bridge does not confirm Xbox startup when legacy task state is unknown',async()=>{
+  for(const phase of ['before-export','after-backup','after-delete']){
+    const f=bridgeFixture(fixture({device:46,startup:1}),true);
+    if(phase==='before-export')f.taskQueryDenied=true;
+    else f.onTaskRead=()=>{
+      if(phase==='after-backup' ? [...f.files.keys()].some(p=>p.endsWith('.task.xml')) : f.tasks.size===0)f.taskQueryDenied=true;
+    };
+    await assert.rejects(f.bridge.writeGamingHomeStartup(true),/无法确认旧版 Xbox 开机任务状态/);
+    assert.equal(f.tasks.size,phase==='after-delete'?0:1);
+    assert.equal(f.calls.filter(a=>a.includes('/Delete')).length,phase==='after-delete'?1:0);
+    assert.equal([...f.files.keys()].some(p=>p.endsWith('.task.xml')),phase!=='before-export');
+    assert.equal(f.registryFixture.writes.length,0);
+  }
+});
+await check('actual bridge refuses to delete an Xbox task replaced after the batch validation',async()=>{
+  const f=bridgeFixture(fixture({device:46,startup:1}),true);
+  let presenceChecks=0;
+  f.onTaskRead=(args,task)=>{if(!args.includes('/XML')&&f.tasks.has(task)&&++presenceChecks===3)f.taskXml='<Task>external replacement</Task>';};
+  await assert.rejects(f.bridge.writeGamingHomeStartup(true),/备份后发生变化/);
+  assert.equal(presenceChecks,3);
+  assert.equal(f.tasks.size,1);
+  assert(!f.calls.some(a=>a.includes('/Delete')));
+  assert([...f.files].some(([p,xml])=>p.endsWith('.task.xml')&&xml==='<Task>original physpanel definition</Task>'));
+});
 await check('actual bridge serializes explicit enable/disable, keeps home and backs up both changes',async()=>{
   const f=bridgeFixture(fixture({device:3,manufacturer:'LENOVO',product:'Legion Go'}));
   await Promise.all([f.bridge.writeGamingHomeStartup(true),f.bridge.writeGamingHomeStartup(false)]);
   assert.equal(await f.registryFixture.get('HKLM',OEM,'DeviceForm'),46);assert.equal(await f.registryFixture.get('HKCU',CFG,'StartupToGamingHome'),0);
   assert.equal([...f.files.keys()].filter(p=>p.endsWith('.json')).length,2);assert(!f.calls.some(a=>a.includes('/Create')));
-  assert.deepEqual(f.scopedCalls,[]);
+  assert(f.scopedCalls.length>0&&f.scopedCalls.every(row=>row.name==='gamingHome.write'&&!row.args.bootContext));
   const bootContext={input:{revision:1},extensions:{bootModes:{schema:1}}};
   const scoped=bridgeFixture(fixture({device:null,startup:0,home:'Original.Home!App'}));
   scoped.registryFixture.writeHook=(_root,_path,name)=>name==='StartupToGamingHome'?false:undefined;
@@ -305,9 +352,18 @@ await check('actual bridge serializes explicit enable/disable, keeps home and ba
   assert(scoped.scopedCalls.some(row=>row.name==='bootMode.gamingHome.write'&&row.args.name==='GamingHomeApp'&&row.args.value==='Original.Home!App'));
   assert(scoped.scopedCalls.every(row=>JSON.stringify(row.args.bootContext)===JSON.stringify(bootContext)));
   const legacy=bridgeFixture(fixture({device:46,startup:1}),true);let reads=0, expired=false;
-  legacy.onTaskRead=async(args,task)=>{if(args.includes('/FO')&&legacy.tasks.has(task)&&++reads===3)expired=true;};
+  legacy.onTaskRead=async(args,task)=>{if(!args.includes('/XML')&&legacy.tasks.has(task)&&++reads===3)expired=true;};
   await assert.rejects(legacy.bridge.writeGamingHomeStartup(true,true,'xbox',async()=>{if(expired)throw Error('fixture owner expired');return bootContext;}),/owner expired/);
   assert(legacy.tasks.size===1&&!legacy.calls.some(call=>call.includes('/Delete')));
+});
+await check('revoked full-screen startup preserves backup and does not issue rollback or task deletion',async()=>{
+  const f=bridgeFixture(fixture({device:3,startup:0}),true);
+  f.registryFixture.writeHook=()=>{f.revokePower();};
+  await assert.rejects(f.bridge.writeGamingHomeStartup(true),/电源状态已变化/);
+  assert.equal(f.scopedCalls.length,1);
+  assert.equal(await f.registryFixture.get('HKLM',OEM,'DeviceForm'),46);
+  assert.equal(await f.registryFixture.get('HKCU',CFG,'StartupToGamingHome'),0);
+  assert.equal(f.files.size,1);assert.equal(f.tasks.size,1);
 });
 
 
@@ -347,7 +403,7 @@ function backupBridge(api, invoke, ownedRoot, globals = {}) {
   const ts = require('typescript');
   const sourcePath = product('src/bridge/yeman.ts'), source = fs.readFileSync(sourcePath, 'utf8');
   const tree = ts.createSourceFile(sourcePath, source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
-  const names = new Set(['PC_DIR','join','TASK_FOLDER','BOOT_CONTROL_CENTER_TASK','BOOT_RTSS_TASK','TASKS','getTaskDef','TASK_FILE_ROOT','taskPath','taskPathCandidates','taskFilePath','taskDefinedAtPath','deleteTask','gamingBackupSequence','gamingBackupPath','gamingHomeRegistry','readGamingHomeConfiguration','readGamingHomeStartup','retireLegacyGamingTask','gamingHomeWriteTail','writeGamingHomeStartup','restoreAllYemanTasks']);
+  const names = new Set(['PC_DIR','join','TASK_FOLDER','BOOT_CONTROL_CENTER_TASK','DESKTOP_MODE_BOOT_TASK','BOOT_RTSS_TASK','TASKS','getTaskDef','TASK_FILE_ROOT','taskPath','taskPathCandidates','taskFilePath','readExactTaskDefinition','taskDefinedAtPath','deleteTask','gamingBackupSequence','gamingBackupPath','gamingHomeRegistry','saveGamingRegistryBackup','readGamingHomeConfiguration','readGamingHomeStartup','retireLegacyGamingTask','gamingHomeWriteTail','writeGamingHomeStartup','restoreAllYemanTasks','captureTaskBatchPower','taskShellAdmission']);
   const actual = [];
   for (const node of tree.statements) {
     const declared = ts.isVariableStatement(node) ? node.declarationList.declarations.map(d => d.name.getText(tree)) : [node.name?.getText(tree)];
@@ -358,10 +414,13 @@ function backupBridge(api, invoke, ownedRoot, globals = {}) {
     }
   }
   const emitted = actual.join('\n') + '\nPC_DIR=__ownedRoot;\nexport { gamingHomeRegistry, retireLegacyGamingTask };';
-  fs.writeFileSync(path.join(backupOut, 'actual-bridge-selection.ts'), emitted);
-  return evaluate(emitted, {}, {fs:api.fs, shell:api.shell, registry:api.registry, invoke,
+  if (backupOut) fs.writeFileSync(path.join(backupOut, 'actual-bridge-selection.ts'), emitted);
+  const power={known:true,phase:'ready',hardwareWritesAllowed:true,generation:4,suspendSerial:7,observedNotificationSequence:11,publicationRevision:8};
+  return evaluate(emitted, {}, {fs:api.fs, shell:api.shell, registry:api.registry, invoke:(name,a)=>name==='power.lifecycle'?power:invoke(name,a),
+    getSharedPowerLifecycle:()=>power,sharedPowerWriteScope:()=>[4,7,11],sharedPowerOperationKey:()=> '4:7:11',
+    beginSharedPowerLifecycleReadback:()=>()=>{},isSharedPowerLifecycleAdmitted:value=>value?.hardwareWritesAllowed===true,
     readGamingHomeState:policy.readGamingHomeState, setGamingHomeStartup:policy.setGamingHomeStartup,
-    __ownedRoot:ownedRoot, TextEncoder, ...globals});
+    __ownedRoot:ownedRoot, TextEncoder, getSettingsGeneration:()=>1, ...globals});
 }
 function ownedBackupFixture({legacy=false,device=3,startup=0,fault=null,xml=undefined}={}) {
   const ownedRoot = path.join(backupOut,'owned','case-'+(backupOwned.length+1));
@@ -395,12 +454,17 @@ function ownedBackupFixture({legacy=false,device=3,startup=0,fault=null,xml=unde
     }
   };
   const registry={async read(_r,_k,n){assert(n in state);return state[n];},async write(_r,_k,n,v){assert(n in state);events.push({op:'fake-registry',name:n});state[n]=v;return true;}};
-  const shell={async run(program,args){assert.equal(program,'schtasks');const task=args[args.indexOf('/TN')+1];events.push({op:'fake-task',args});
+  const shell={async run(program,args){events.push({op:'fake-task',args});
+    if(program==='powershell.exe')return {exitCode:0,stdout:String(tasks.has(legacyTaskQueryPath(args))),stderr:''};
+    assert.equal(program,'schtasks');const task=args[args.indexOf('/TN')+1];
     if(args.includes('/Query'))return {exitCode:tasks.has(task)?0:1,stdout:args.includes('/XML')?taskXml:'task',stderr:''};
     if(args.includes('/Delete')){tasks.delete(task);return {exitCode:0,stdout:'',stderr:''};}throw Error('unapproved task port');
   }};
   class FixedDate extends Date {constructor(...args){super(...(args.length?args:['2026-11-01T00:00:00.000Z']));}}
-  const bridge=backupBridge({fs:filePort,registry,shell},async(n,a)=>{assert.equal(n,'registry.delete');state[a.name]=null;return true;},ownedRoot,{Date:FixedDate});
+  const bridge=backupBridge({fs:filePort,registry,shell},async(n,a)=>{
+    if(n==='gamingHome.write')return registry.write(a.root,a.path,a.name,a.value);
+    assert.equal(n,'gamingHome.delete');state[a.name]=null;return true;
+  },ownedRoot,{Date:FixedDate});
   const entry={ownedRoot,events};backupOwned.push(entry);
   return {bridge,ownedRoot,guard,state,initial,tasks,canonical,events,set fault(value){mode=value;},get xml(){return taskXml;}};
 }
@@ -457,7 +521,9 @@ async function runBackupStorm() {
     else {const actual=JSON.parse(fs.readFileSync(resultPath,'utf8').replace(/^\uFEFF/,''));for(const item of actual.cases)if(!process.env.YMCC_OS_BACKUP_CASE||item.name===process.env.YMCC_OS_BACKUP_CASE)backupReceipts.push(item);}
   }
   const files=ownedBackupFiles(backupOut);
-  const identities=[...new Set([...Object.values(require.cache).map(m=>m.filename),require.resolve('@esbuild/win32-x64/esbuild.exe')])].filter(p=>fs.existsSync(p)).map(p=>({path:p,sha256:digest(fs.readFileSync(p))}));
+  const esbuildRequire=createRequire(require.resolve('esbuild'));
+  const esbuildBinary=process.env.ESBUILD_BINARY_PATH||esbuildRequire.resolve('@esbuild/win32-x64/esbuild.exe');
+  const identities=[...new Set([...Object.values(require.cache).map(m=>m.filename),esbuildBinary])].filter(p=>fs.existsSync(p)).map(p=>({path:p,sha256:digest(fs.readFileSync(p))}));
   const inputsAfter=backupInputs.map(pin=>({path:pin.path,sha256:digest(fs.readFileSync(pin.path))}));
   const receipt={selection:'original gaming_home_startup_selftest --backup-storm',cases:backupReceipts.length,passed:backupReceipts.filter(x=>x.pass).length,failed:backupReceipts.filter(x=>!x.pass).length,
     pass:backupReceipts.every(x=>x.pass)&&JSON.stringify(backupInputs)===JSON.stringify(inputsAfter),receipts:backupReceipts,inputsBefore:backupInputs,inputsAfter,sourceDrift:JSON.stringify(backupInputs)!==JSON.stringify(inputsAfter),functionPins:backupPins,ownedCases:backupOwned,

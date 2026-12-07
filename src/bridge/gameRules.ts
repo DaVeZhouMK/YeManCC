@@ -7,6 +7,8 @@ export interface GameRulesSnapshot {
 
 export type GameRuleList = 'blacklist' | 'whitelist';
 
+type GameRuleEditResult = { status: 'changed' | 'unchanged' | 'conflict'; snapshot: GameRulesSnapshot };
+
 const LITERAL_RULE_PREFIX = '@exe:';
 function validLiteralRuleName(value: string): boolean {
   return value.endsWith('.exe.exe') && value.length >= 8 &&
@@ -28,7 +30,7 @@ export function gameRuleNameFromPath(path: string): string {
 
 function normalizeSnapshot(raw: Partial<GameRulesSnapshot> | null | undefined): GameRulesSnapshot {
   const list = (value: unknown): string[] => {
-    if (!Array.isArray(value)) return [];
+    if (!Array.isArray(value) || value.some(item => typeof item !== 'string')) throw new Error('名单状态尚未确认');
     const out: string[] = [];
     for (const item of value) {
       const normalized = gameRuleNameFromPath(String(item));
@@ -46,14 +48,24 @@ export async function getGameRules(): Promise<GameRulesSnapshot> {
   return normalizeSnapshot(await invoke<Partial<GameRulesSnapshot>>('game.rules.get'));
 }
 
-export async function setGameRuleList(
+export async function editGameRule(
   kind: GameRuleList,
-  values: string[],
-): Promise<GameRulesSnapshot> {
-  const result = await invoke<Partial<GameRulesSnapshot> & { ok?: boolean; error?: string }>(
+  rule: string,
+  present: boolean,
+  baseline: GameRulesSnapshot,
+): Promise<GameRuleEditResult> {
+  const expected = { blacklist: baseline.blacklist.includes(rule), whitelist: baseline.whitelist.includes(rule) };
+  const result = await invoke<Partial<GameRulesSnapshot> & { ok?: boolean; changed?: boolean; conflict?: boolean; error?: string }>(
     'game.rules.set',
-    { [kind]: values.map(gameRuleNameFromPath).filter(Boolean) },
+    { edit: { kind, rule, present, expected } },
   );
-  if (result?.ok === false) throw new Error(String(result.error || '名单保存失败'));
-  return normalizeSnapshot(result);
+  if (result?.ok === false && result.conflict === true) return { status: 'conflict', snapshot: normalizeSnapshot(result) };
+  if (result?.ok !== true || result.conflict === true || typeof result.changed !== 'boolean') {
+    throw new Error(result?.error || '名单保存未确认');
+  }
+  const snapshot = normalizeSnapshot(result);
+  const other = kind === 'blacklist' ? 'whitelist' : 'blacklist';
+  if (result.changed && (expected[kind] === present || snapshot[kind].includes(rule) !== present ||
+      snapshot[other].includes(rule) !== (!present && expected[other]))) throw new Error('名单回执与本次操作不一致');
+  return { status: result.changed ? 'changed' : 'unchanged', snapshot };
 }

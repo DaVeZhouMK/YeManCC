@@ -110,7 +110,9 @@ def prepare_command_ready_registration(args, extract):
   value,start,end=extract(text,pattern or r'^static\s+[^;{}]*?\b'+name+r'\s*\([^;{}]*\)\s*(?:noexcept\s*)?\{',semi)
   save(out/(name+'.inc'),value);fragments.append({'name':name,'source':str(runtime),'startLine':text.count('\n',0,start)+1,'endLine':text.count('\n',0,end)+1,'bytes':len(value.encode()),'sha256':hashlib.sha256(value.encode()).hexdigest()});return value
  def typ(name,kind='struct'):return take(name,r'\b'+kind+r'\s+'+name+r'\b[^;{}]*\{',True)
- types='\n'.join(['using RecoveryRoute=ymcc::steamOriginal::RecoveryRoute;using Identity=ymcc::steamOriginal::Identity;using Scope=ymcc::steamOriginal::Scope;',
+ gap=typ('StartupLogGap') if 'struct StartupLogGap {' in text else ''
+ gapFields='std::optional<StartupLogGap> startupLogGap;std::uint64_t gameLogRevision=0;std::atomic<bool> enabled{false};' if gap else ''
+ types='\n'.join(['using RecoveryRoute=ymcc::steamOriginal::RecoveryRoute;using Identity=ymcc::steamOriginal::Identity;using Scope=ymcc::steamOriginal::Scope;',gap,
  'struct Control;struct StartupFreshRequest;struct StartupFreshWait;struct StartupCommandWait;',typ('Pending'),typ('StartupFreshRequest'),typ('StartupFreshPhase','enum class'),typ('StartupFreshWait'),typ('StartupCommandSignal'),typ('StartupCommandPhase','enum class'),typ('StartupCommandWait'),typ('CommandRetirement'),typ('GroupRequestTarget','enum class'),typ('ActiveGroupRequest'),r'''
 // Storage only. No worker/runOne/engine/identity implementation is imitated.
 struct Control {
@@ -125,7 +127,7 @@ struct Control {
  Identity boundGame,boundSteam;std::atomic<bool> active{false};bool bindingQualified=false;U64 bindingSerial=0;
  std::string boundGameId;std::uint32_t boundAppId=0;std::shared_ptr<void> boundSleepRequest;
 };
-'''])
+'''.replace('std::shared_ptr<void> observationEvent;', 'std::shared_ptr<void> observationEvent;'+gapFields, 1)])
  notify=take('StartupCommandSignal_notify',r'^inline\s+void\s+StartupCommandSignal::notify\(\)noexcept\s*\{')
  predicate=take('startupCommandNotifiedLocked');old='    return c->startupCommandWait&&c->startupCommandWait->signal->notified.load(std::memory_order_acquire);';new='    const bool observed=c->startupCommandWait&&c->startupCommandWait->signal->notified.load(std::memory_order_acquire);\n    fixtureCommandPredicate(c.get(),observed);return observed;'
  if predicate.count(old)!=1:raise ValueError('exact false-read predicate instrumentation anchor')
@@ -154,7 +156,7 @@ static bool startupFreshCurrent(const std::shared_ptr<Control>& c,const std::sha
 '''
  functions='\n'.join([notify,take('retireStartupCommandLocked'),leaf,take('startupCommandCurrent'),instrumented,take('takeReadyStartupCommand')])
  parts={'COMMAND_READY':'1','COMMAND_PRELUDE':prelude,'COMMAND_TYPES':types,'COMMAND_FUNCTIONS':functions,'SIGNAL_LOCKS_CONTROL':'1' if 'lock(held->mx)' in notify else '0',
- 'PHASE':'','PENDING':'','CANCEL_GROUP':take('cancelGroupRequestLocked'),'CANCEL_FRESH':take('cancelStartupFreshLocked'),'ENQUEUE':take('enqueue'),'TAKE':take('takeNext'),'STOP':take('steamOriginalRecoveryRequestStop'),'TRACKER':take('steamOriginalRecoveryTrackerObserved'),'TRACKER_HAS_ABSENCE':'1' if 'bool definitivelyAbsent' in text else '0','HAS_DEADLINE':'true','NATIVE_COMMAND_CLOSURE':'0'}
+ 'PHASE':'','PENDING':'','LOG_GAP_FIELDS':'','CANCEL_GROUP':take('cancelGroupRequestLocked'),'CANCEL_FRESH':take('cancelStartupFreshLocked'),'ENQUEUE':take('enqueue'),'TAKE':take('takeNext'),'STOP':take('steamOriginalRecoveryRequestStop'),'TRACKER':take('steamOriginalRecoveryTrackerObserved'),'TRACKER_HAS_ABSENCE':'1' if 'bool definitivelyAbsent' in text else '0','HAS_DEADLINE':'true','NATIVE_COMMAND_CLOSURE':'0'}
  for k,v in parts.items():
   token='@@'+k+'@@'
   if cpp.count(token)!=1:raise ValueError('command-ready token missing/nonunique:'+token)
@@ -294,6 +296,12 @@ def prepare_ordinary_notification_inputs(args,extract):
   commandParts,dependencyInputs,actualClosure=_ordinary_current_command_closure(repo,runtime,text,out,extract)
   parts.update(commandParts)
   cpp=cpp.replace('#include "steam_original_recovery_policy.h"','#include "include/steam_original_recovery_policy.h"',1)
+ parts['LOG_GAP_FIELDS']=''
+ if 'struct StartupLogGap {' in text:
+  gap=take('StartupLogGap',r'\bstruct\s+StartupLogGap\s*\{',True)
+  if not actualClosure:parts['PENDING']='using Scope=ymcc::steamOriginal::Scope;\n'+parts['PENDING']
+  parts['PENDING']+='\n'+gap
+  parts['LOG_GAP_FIELDS']='std::optional<StartupLogGap> startupLogGap;std::uint64_t gameLogRevision=0;std::atomic<bool> enabled{false};'
  for key,value in parts.items():
   token='@@'+key+'@@'
   if cpp.count(token)!=1:raise ValueError('fixture token missing/nonunique:'+token)

@@ -312,6 +312,34 @@ Assert ($pipeline.physical.buttons -eq 4096 -and $pipeline.publication.physical.
 
 Assert ($pipeline.sdk.scope -like '*not USB or Steam consumption*' -and $pipeline.sdk.reports -eq 10) 'cumulative counters remain raw and are not promoted to input receipt'
 
+Assert ($null -eq $pipeline.physical.lx -and -not $pipeline.physical.Contains('analogEncoding')) 'unmarked absent analog fields stay unknown'
+
+$originalNativeDetail=$script:streamFixtures['native-detail.log']
+$xinput=@(
+    '{"event":"gamepad-xinput-input","pid":100,"source":"xinput","connected":true,"admittedMask":1,"buttonMask":4096,"xinputDefaultSlotContextV2":1,"xinputAnalogZeroMaskV1":57,"rightTrigger":17,"leftX":-13}',
+    '{"event":"different-event","annotation":"gamepad-xinput-input","pid":456}'
+)
+$script:streamFixtures['native-detail.log']=$xinput -join "`n"
+$physical=(Get-BootPipelineEvidence).physical
+Assert ($physical.pid -eq 100 -and $physical.slot -eq 0 -and $physical.slotEncoding -ceq 'restored') 'default slot is restored from exact V2 evidence; similarly named payload text does not select another event'
+Assert ($physical.analogEncoding -ceq 'restored' -and $physical.lx -eq -13 -and $physical.rt -eq 17 -and $physical.ly -eq 0 -and $physical.rx -eq 0 -and $physical.ry -eq 0 -and $physical.lt -eq 0) 'restores only marked axes without changing inline nonzero values'
+
+$script:streamFixtures['native-detail.log']='{"event":"gamepad-xinput-input","source":"none","connected":false,"admittedMask":0,"inputSlotPolicy":"single-lowest-connected-slot","xinputDefaultSlotContextV1":1,"xinputAnalogZeroMaskV1":63}'
+$physical=(Get-BootPipelineEvidence).physical
+Assert ($physical.slot -eq 0 -and $physical.slotEncoding -ceq 'restored' -and $physical.analogEncoding -ceq 'restored' -and $physical.lt -eq 0 -and -not $physical.connected) 'retained V1 disconnected context decodes without a new connection claim'
+
+$script:streamFixtures['native-detail.log']='{"event":"gamepad-xinput-input","source":"xinput","connected":true,"admittedMask":1,"xinputDefaultSlotContextV2":true,"xinputAnalogZeroMaskV1":63,"leftX":7}'
+$physical=(Get-BootPipelineEvidence).physical
+Assert ($null -eq $physical.slot -and $physical.slotEncoding -ceq 'invalid-or-conflicting' -and $physical.analogEncoding -ceq 'invalid-or-conflicting' -and $null -eq $physical.lt -and $physical.lx -eq 7) 'invalid or conflicting encodings cannot synthesize missing fields'
+foreach($connected in @($true,$false)){
+    $physical=Get-BootXInputEvidence ([pscustomobject]@{connected=$connected;xinputDefaultSlotContextV3=1})
+    $expectedSource=if($connected){'xinput'}else{'none'}
+    Assert ($physical.slotEncoding -ceq 'restored' -and $physical.source -ceq $expectedSource -and $physical.admittedMask -eq [int]$connected -and $physical.slot -eq 0) 'V3 rebuilds exact slot, source and admitted mask'
+}
+$physical=Get-BootXInputEvidence ('{"connected":true,"source":null,"xinputDefaultSlotContextV3":1}' | ConvertFrom-Json)
+Assert ($physical.slotEncoding -ceq 'invalid-or-conflicting' -and $null -eq $physical.admittedMask -and $null -eq $physical.slot) 'V3 refuses an inline source conflict'
+$script:streamFixtures['native-detail.log']=$originalNativeDetail
+
 # The actual startup dispatches Steam before diagnostic observation, even if an old observation hook waits.
 
 function New-StartupPorts([bool]$SteamRunning) {

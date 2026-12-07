@@ -19,5 +19,6 @@
     <Compile Include="../../../../native/BatteryHostTests/SuperXChargeLifecycleFixture.cs" Link="OriginalSuperXChargeLifecycleFixture.cs" />
     <Compile Include="../../../../native/BatteryHostTests/SuperXChargeIdentityFixture.cs" Link="OriginalSuperXChargeIdentityFixture.cs" />
     <Compile Include="../../../../native/BatteryHostTests/OneXFieldFeedbackFixture.cs" Link="OriginalOneXFieldFeedbackFixture.cs" />
+    <Compile Include="../../../../native/BatteryHostTests/GpdChargeFixture.cs" Link="OriginalGpdChargeFixture.cs" />
   </ItemGroup>
 </Project>

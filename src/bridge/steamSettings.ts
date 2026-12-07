@@ -1,17 +1,24 @@
 import { invoke } from './ipc';
 import { captureBootPreferenceWrite, type BootPreferenceWrite } from './bootModeGlobalPreferences';
+import { getSharedPowerLifecycle, sharedPowerWriteScope, type SharedPowerWriteScope } from './powerLifecycleState';
 export interface SteamMonitorValues { position:number;detail:number;scale:number;saturation:number;opacity:number; }
 export interface SteamMonitorState extends SteamMonitorValues {ok:boolean;available:boolean;pending:boolean;restartRequired?:boolean;reason?:string;via?:string;liveConfirmed?:boolean;applicationConfirmed?:boolean;}
+function monitorWriteScope(): SharedPowerWriteScope {
+  const power=getSharedPowerLifecycle();
+  const scope=power?.scopeReadbackPending ? null : sharedPowerWriteScope(power);
+  if(!scope)throw Error('STEAM_MONITOR_POWER_EXPIRED');
+  return scope;
+}
 // One native entry for monitor + desktop mouse; the sleep Overlay-off strategy is retired. Native owns
 // serialization/account binding and never edits Steam files while it is live.
 export const steamSettings = {
   get<T>(scope:'monitor'|'mouse'):Promise<T>{return invoke<T>('steam.settings.get',{scope});},
-  set<T>(patch:{monitor?:Partial<SteamMonitorValues>;mousePercent?:number}):Promise<T>{return invoke<T>('steam.settings.set',patch);},
+  set<T>(patch:{monitor:Partial<SteamMonitorValues>}):Promise<T>{return invoke<T>('steam.settings.set',{...patch,powerScope:monitorWriteScope()});},
   // Only explicit output switching waits on the existing native settings lane.
   // Native transport remains bounded even when the main WebView is backgrounded.
   applyMonitor<T>(monitor:Partial<SteamMonitorValues>,options:BootPreferenceWrite={}):Promise<T>{
     const submitted=captureBootPreferenceWrite(options);
-    return invoke<T>('steam.settings.set',{monitor,awaitApplied:true,...(submitted.bootContext?{origin:submitted.origin,bootContext:submitted.bootContext}:{})},{timeoutMs:25000});
+    return invoke<T>('steam.settings.set',{monitor,awaitApplied:true,powerScope:monitorWriteScope(),...(submitted.bootContext?{origin:submitted.origin,bootContext:submitted.bootContext}:{})},{timeoutMs:25000});
   },
 };
 export const STEAM_MONITOR_POSITIONS = [
@@ -28,6 +35,7 @@ export function steamMonitorMessage(state:Partial<SteamMonitorState>):string {
   if(state.ok && state.via==='live')return '已通过 Steam 实时应用。';
   if(state.ok && state.via==='file')return '已保存 Steam 设置，下次启动 Steam 生效。';
   switch(state.reason){
+    case 'steam-monitor-power-expired':return '电源状态已改变，未确认本次 Steam 设置。';
     case 'localconfig-not-found':return '未找到可读取的 Steam 账号配置。';
     case 'steam-account-changed':return 'Steam 账号已改变，未将上一个账号的设置写入当前账号。';
     case 'localconfig-changed':return 'Steam 配置已被其它操作修改，未覆盖；请重试。';

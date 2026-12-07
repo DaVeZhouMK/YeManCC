@@ -141,6 +141,31 @@ int main(int argc,char**argv){
  check("legacy SM2 reader keeps the old temperature unit",legacyVersion.cpuTempValid&&legacyVersion.tempC==122&&legacyVersion.gpuTempC==122);
  const auto wrongType=temperatureV2(2,"?","\xe2\x84\x89",2);
  check("a UTF-8 degree unit cannot turn a different reading type into a temperature",!wrongType.cpuTempValid&&wrongType.gpuTempC<0);
+ {
+  auto rows=targetBuffer("PresentMon [Cyberpunk2077.exe]");
+  constexpr std::size_t readStart=48+12*268,stride=316;
+  auto addTemp=[&](std::uint32_t i,std::uint32_t slot,const char* name,double value){
+   rows.resize(readStart+std::size_t(i+1)*stride);targetPut(rows,40u,i+1);
+   const auto at=readStart+i*stride;targetPut(rows,at,1u);targetPut(rows,at+4,slot);
+   memcpy(rows.data()+at+12,name,strlen(name));rows[at+268]='C';targetPut(rows,at+284,value);
+  };
+  addTemp(3,0,"CPU \xab\xca\xb8\xcb\xb7\xc5\xab\xd7",66.);
+  addTemp(4,1,"GPU \xae\xd6\xa4\xdf\xb7\xc5\xab\xd7",52.);
+  ymcc::monitorparse::Reuse<NativeMonitorHw> tempReuse;tempReuse.begin(1);tempReuse.bindSource(0);
+  const auto cold=parse(rows,&tempReuse),warm=parse(rows,&tempReuse);
+  check("localized temperature validity survives a real warm parse cache",tempReuse.hasPacket()&&cold.cpuTempValid&&warm.cpuTempValid&&warm.tempC==66&&warm.gpuTempC==52);
+  targetPut(rows,readStart+3*stride+4,12u);targetPut(rows,readStart+4*stride+4,UINT32_MAX);
+  const auto invalid=parse(rows,&tempReuse);
+  check("out-of-table typed temperature slots cannot republish cached values even in the same poll",!invalid.cpuTempValid&&invalid.gpuTempC<0&&invalid.fps==cold.fps);
+  NativeMonitorHw diagnostic;bool unstable=false;
+  const bool parsed=monitorParseHWiNFOView(rows.data(),rows.size(),diagnostic,unstable,true,&tempReuse);
+  const auto detail=diagnostic.cpuTemperatureCandidates.record(true,parsed,diagnostic.cpuTempValid,true);
+  check("fresh diagnostic mode counts rejected slots without storing their labels",parsed&&!unstable&&detail["invalidTypedTemperatureSlots"]==2&&
+    detail["missingTemperatureOriginalLabels"]["cpu"]["rows"].empty()&&detail["missingTemperatureOriginalLabels"]["gpu"]["rows"].empty());
+  targetPut(rows,readStart+3*stride+4,0u);targetPut(rows,readStart+4*stride+4,1u);
+  const auto restored=parse(rows,&tempReuse);
+  check("restored slots recover both temperatures without resetting FPS",restored.cpuTempValid&&restored.tempC==66&&restored.gpuTempC==52&&restored.fps==cold.fps);
+ }
  ymcc::monitorgpu::Device malformedGpu;malformedGpu.key.name[0]=static_cast<char>(0xff);malformedGpu.memory.used=43;
  ymcc::monitorgpu::Readings blankReadings;bool safeDetail=false;
  try{const auto detail=json::parse(ymcc::monitordetail::gpuMemoryEvidence(&malformedGpu,true,blankReadings).dump());safeDetail=detail["sensorName"].is_null()&&detail["rawUsedMb"]==43;}catch(...){}

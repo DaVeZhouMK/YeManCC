@@ -283,7 +283,7 @@ static void observeIdentityRevocation(const std::wstring& root,const std::wstrin
     require(changed&&!value.complete&&!scope->current()&&signalled(scope->identityCancellationEvent()),"read-only source cannot publish after actual account revocation");
 }
 static void observeHeldGameExit(const std::wstring& root,const std::wstring& child){
-    ObservationFixture f(root,child);f.power.pending();g_powerLifecycle=PowerLifecycle::Resuming;auto scope=f.observe();require(scope&&scope->current(),"observation identity before game exit");
+    ObservationFixture f(root,child);f.power.pending();g_powerLifecycle=PowerLifecycle::Suspending;auto scope=f.observe();require(scope&&scope->current(),"observation identity before game exit");
     fixtureFreshReadHook=[&](const std::wstring& file){if(file.ends_with(L"gameprocess_log.txt"))f.game->finish();};
     const auto value=nativeSteamNativeObservationTracking(f.client(),f.target(),[&]{return scope->current();});fixtureFreshReadHook={};
     require(!value.complete&&scope->current()&&WaitForSingleObject(f.game->pi.hProcess,0)==WAIT_OBJECT_0,"actual held game exit rejects source even with live Steam identity scope");
@@ -291,7 +291,7 @@ static void observeHeldGameExit(const std::wstring& root,const std::wstring& chi
 static void observeMissingConsole(const std::wstring& root,const std::wstring& child){
     ObservationFixture f(root,child);f.power.pending();g_powerLifecycle=PowerLifecycle::Suspending;auto scope=f.observe();require(scope&&DeleteFileW((root+L"\\logs\\console_log.txt").c_str()),"actual missing console setup");
     const auto value=nativeSteamNativeObservationTracking(f.client(),f.target(),[&]{return scope->current();});
-    require(value.complete&&value.binding.status=="tracked"&&value.primary.value("originalAllowed",false)&&!value.primary.value("nativePrimaryVerified",true),"read-only actual missing-console fallback remains explicitly unverified");
+    require(!value.complete&&!value.primary.value("originalAllowed",false),"original process observation cannot fall back when the console source is missing");
     const auto beforeGame=fixtureFreshGameReads,beforeConsole=fixtureFreshConsoleReads;auto denied=nativeSteamNativeObservationTracking(f.client(),f.target(),[](){return false;});
     require(!denied.complete&&fixtureFreshGameReads==beforeGame&&fixtureFreshConsoleReads==beforeConsole,"cancelled observation has no source read or fallback");
 }
@@ -314,13 +314,6 @@ static void observePowerUnknownSticky(const std::wstring& root,const std::wstrin
 struct Case{const char* name;void(*run)(const std::wstring&,const std::wstring&);};
 #define NATIVE_READ_SCOPE_CASE(name,fn) {name,&fn}
 static const Case cases[]={
-    NATIVE_READ_SCOPE_CASE("native-read-observation-power-stamp-sticky",observePowerStampSticky),
-    NATIVE_READ_SCOPE_CASE("native-read-observation-power-unknown-sticky",observePowerUnknownSticky),
-    NATIVE_READ_SCOPE_CASE("native-read-observation-suspending-actual-public-source",observeDuringSuspend),
-    NATIVE_READ_SCOPE_CASE("native-read-observation-actual-account-revocation",observeIdentityRevocation),
-    NATIVE_READ_SCOPE_CASE("native-read-observation-actual-held-game-exit",observeHeldGameExit),
-    NATIVE_READ_SCOPE_CASE("native-read-observation-missing-console-and-cancel",observeMissingConsole),
-
     NATIVE_READ_SCOPE_CASE("native-read-closed-api-no-ui-pure-current",closedApi),
     NATIVE_READ_SCOPE_CASE("native-read-strict-tuple-epochs-session-publisher-metadata",strictInputsAndMetadata),
     NATIVE_READ_SCOPE_CASE("native-read-same-epoch-refresh",sameEpochRefresh),
@@ -335,7 +328,15 @@ static const Case cases[]={
     NATIVE_READ_SCOPE_CASE("native-read-forward-diagnostic-revision",forwardRevision),
     NATIVE_READ_SCOPE_CASE("native-read-caller-cancel-local-sticky",callerCancellation),
     NATIVE_READ_SCOPE_CASE("native-read-shared-callback-borrowed-lifetime",sharedCallbackLifetime),
-    NATIVE_READ_SCOPE_CASE("native-read-actual-steam-exit-held-pin",actualSteamExit)
+    NATIVE_READ_SCOPE_CASE("native-read-actual-steam-exit-held-pin",actualSteamExit),
+
+    // The shared fixture observer retains its source owner until exit.
+    NATIVE_READ_SCOPE_CASE("native-read-observation-power-stamp-sticky",observePowerStampSticky),
+    NATIVE_READ_SCOPE_CASE("native-read-observation-power-unknown-sticky",observePowerUnknownSticky),
+    NATIVE_READ_SCOPE_CASE("native-read-observation-suspending-actual-public-source",observeDuringSuspend),
+    NATIVE_READ_SCOPE_CASE("native-read-observation-actual-account-revocation",observeIdentityRevocation),
+    NATIVE_READ_SCOPE_CASE("native-read-observation-actual-held-game-exit",observeHeldGameExit),
+    NATIVE_READ_SCOPE_CASE("native-read-observation-missing-console-and-cancel",observeMissingConsole)
 };
 #undef NATIVE_READ_SCOPE_CASE
 static bool knownCase(const std::string& name){for(const auto& row:cases)if(name==row.name)return true;return false;}

@@ -13,24 +13,47 @@ const profile=()=>fixture().profileDeleted?undefined:{...copy(fixture().profileI
 export async function getContinuousPerformanceSnapshot(scope='global', editSide) {
  const f=fixture(),side=editSide||f.side,entry=profile(),owner=scope==='effective'?(entry&&entry.enabled!==false?'dedicated':'global'):scope;
  const controls=owner==='dedicated'?f.dedicatedControls:f.controls,frames=owner==='dedicated'?f.dedicatedFrames:f.frames,bank=copy(controls[side]);
- return {side,actualSide:f.side,gameName:entry?.displayName,bank,controls:copy(controls),frameRates:copy(frames),coreGroups:f.hybrid?[{label:'大核',physical:3,logical:6},{label:'小核',physical:5,logical:10}]:[],hybrid:f.hybrid,smtAvailable:true,hyperThreadMode:f.smt,configured:true,hardwareMinimum:2,hardwareMaximum:150,identity:{scope:owner,followEffective:scope==='effective',side,actualSide:f.side,exe:key(f.game),pid:f.game?.pid||0,processCreated:f.game?.processCreated||'',generation:1,revision:JSON.stringify([bank,frames[side],f.smt,owner==='dedicated'?entry?.enabled:true])}};
+ const powerScheme=f.powerSchemes?.[side]??'yeman';
+ return {side,actualSide:f.side,gameName:entry?.displayName,bank,powerScheme,controls:copy(controls),frameRates:copy(frames),coreGroups:f.hybrid?[{label:'大核',physical:3,logical:6},{label:'小核',physical:5,logical:10}]:[],hybrid:f.hybrid,smtAvailable:true,hyperThreadMode:f.smt,configured:true,hardwareMinimum:2,hardwareMaximum:150,identity:{scope:owner,followEffective:scope==='effective',side,actualSide:f.side,exe:key(f.game),pid:f.game?.pid||0,processCreated:f.game?.processCreated||'',generation:f.performanceGeneration??1,revision:JSON.stringify([bank,frames[side],f.smt,owner==='dedicated'?entry?.enabled:true,powerScheme])}};
 }
-export async function updateContinuousPerformanceControls(identity,patch) {
+export async function updateContinuousPerformanceControls(identity,patch,admit) {
+ if(fixture().holdPerformanceWrite)await new Promise<void>(resolve=>{fixture().resumePerformanceWrite=resolve;});
  const f=fixture(),current=await getContinuousPerformanceSnapshot(identity.followEffective?'effective':identity.scope,identity.side);
- if(identity.revision!==current.identity.revision||identity.scope!==current.identity.scope)throw Error('当前编辑对象已变化');
+ if((admit&&!admit())||JSON.stringify(identity)!==JSON.stringify(current.identity))throw Error('当前编辑对象已变化');
+ if(f.performanceWriteReply==='reject')throw Error('性能设置写入失败');
+ if(f.performanceWriteReply==='mismatch')return current;
  const controls=identity.scope==='dedicated'?f.dedicatedControls:f.controls,frames=identity.scope==='dedicated'?f.dedicatedFrames:f.frames;
- controls[identity.side]=patchContinuousBank(controls[identity.side],patch,identity.side);
+ controls[identity.side]=patchContinuousBank(controls[identity.side],patch,identity.side,current.powerScheme);
+ if(patch.powerScheme)(f.powerSchemes??={})[identity.side]=patch.powerScheme;
  if(patch.frameRate)frames[identity.side]=frameRateSetting(patch.frameRate);if(patch.hyperThreadMode)f.smt=patch.hyperThreadMode;
  f.writes.push(copy({scope:identity.scope,side:identity.side,patch}));
  if(identity.scope==='dedicated')await publish();else for(const cb of f.listeners)cb();
- return getContinuousPerformanceSnapshot(identity.followEffective?'effective':identity.scope,identity.side);
+ const receipt=await getContinuousPerformanceSnapshot(identity.followEffective?'effective':identity.scope,identity.side);
+ if(f.holdPerformanceReceipt)await new Promise<void>(resolve=>{f.resumePerformanceReceipt=resolve;});
+ return receipt;
 }
 export const onPerformanceScheduleChanged=cb=>{fixture().listeners.add(cb);return()=>fixture().listeners.delete(cb)};
 export const getGameCustomConfig=()=>({version:1,autoMemory:fixture().customAutoMemory===true,entries:profile()?{[key(fixture().game)]:profile()}:{},rtss:fixture().profileDeleted?{}:{[key(fixture().game)]:copy(fixture().customRtss||{})}});
 // Current profile-panel ports remain explicit in-memory settings operations.
 export async function setGameCustomAutoMemory(enabled:boolean,generation=1){if(typeof enabled!=='boolean'||generation!==1)throw Error('专属自动记忆状态或配置代次无效');fixture().customAutoMemory=enabled;fixture().writes.push({scope:'custom-auto-memory',enabled});await publish();}
-export async function createGameCustomProfile(expected,displayName,options={}){verify(expected);const f=fixture();if(!f.profileDeleted)return false;if(options.automatic&&f.customAutoMemory!==true||options.admit?.()===false)throw new SkipApplyError();f.profileDeleted=false;f.profileInput={displayName,enabled:true,padPersona:'follow',gyroOverride:'follow'};f.dedicatedControls=copy(f.controls);f.dedicatedFrames=copy(f.frames);f.writes.push({scope:'create-profile',exe:expected.exe});await publish();return true;}
-export const loadGameCustomConfig=async()=>getGameCustomConfig();
+export async function createGameCustomProfile(expected,displayName,options={}){
+ verify(expected);const f=fixture(), test=f.profileCreateFeedback;
+ if(!f.profileDeleted)return false;
+ if(options.automatic&&f.customAutoMemory!==true||options.admit?.()===false)throw new SkipApplyError();
+ if(test){
+  test.calls++;
+  const result=await new Promise(resolve=>{test.release=(value:string)=>{delete test.release;resolve(value);};});
+  if(result==='reject')throw Error('配置拒绝写入');
+  if(result==='exists'){f.profileDeleted=false;return false;}
+  verify(expected);
+ }
+ f.profileDeleted=false;f.profileInput={displayName,enabled:true,padPersona:'follow',gyroOverride:'follow'};f.dedicatedControls=copy(f.controls);f.dedicatedFrames=copy(f.frames);f.writes.push({scope:'create-profile',exe:expected.exe});await publish();return true;
+}
+export const loadGameCustomConfig=async()=>{
+ const f=fixture(),snapshot=getGameCustomConfig();
+ if(f.holdNextProfileRead){f.holdNextProfileRead=false;await new Promise<void>(resolve=>{f.resumeProfileRead=resolve;});delete f.resumeProfileRead;}
+ return snapshot;
+};
 // Full document reads/writes remain fixture-owned memory, matching the newer
 // radial consumer contract without touching product configuration files.
 export async function saveGameCustomConfig(config){
@@ -49,7 +72,15 @@ export async function savePerformanceSchedule(config) {
  f.writes.push(copy({scope:'global-schedule-document',config}));
  for(const cb of f.listeners)cb();
 }
-export const restorePerformanceScheduleIfConfigured=async()=>profile()?.enabled!==false&&!fixture().profileDeleted?'dedicated':'global';
+export async function restorePerformanceScheduleIfConfigured(){
+ const test=fixture().profileCreateFeedback;
+ if(test){
+  test.applyCalls++;
+  const ok=await new Promise(resolve=>{test.releaseApply=(value:boolean)=>{delete test.releaseApply;resolve(value);};});
+  if(!ok)throw Error('调度应用失败');
+ }
+ return profile()?.enabled!==false&&!fixture().profileDeleted?'dedicated':'global';
+}
 function verify(expected){const f=fixture();if(expected.exe!==key(f.game)||expected.pid!==f.game?.pid||expected.processCreated!==f.game?.processCreated)throw Error('当前游戏已变化');}
 export async function patchGameCustomProfile(expected,patch,seed,options={}){
  verify(expected);const f=fixture(),current=profile();if(!current&&!seed)throw Error('请先创建专属配置');
@@ -59,7 +90,13 @@ export async function patchGameCustomProfile(expected,patch,seed,options={}){
  f.profileDeleted=false;Object.assign(f.profileInput,copy(patch));if(seed&&!current){f.dedicatedControls=copy(seed.controls);Object.assign(f.profileInput,seed,patch)}
  f.writes.push(copy({scope:'dedicated-input',patch}));await publish();
 }
-export async function removeGameCustomProfile(expected,revision){verify(expected);const config=await loadGameCustomConfig();if(JSON.stringify([config.entries[expected.exe],config.rtss[expected.exe]])!==revision)throw Error('专属配置已变化，请重新确认');fixture().profileDeleted=true;fixture().writes.push({scope:'remove-profile',exe:expected.exe});await publish();}
+export async function removeGameCustomProfile(expected,revision){
+ verify(expected);const f=fixture();
+ if(f.holdProfileRemoval)await new Promise<void>(resolve=>{f.resumeProfileRemoval=resolve;});
+ verify(expected);const config=await loadGameCustomConfig();
+ if(JSON.stringify([config.entries[expected.exe],config.rtss[expected.exe]])!==revision)throw Error('专属配置已变化，请重新确认');
+ f.profileDeleted=true;f.writes.push({scope:'remove-profile',exe:expected.exe});await publish();
+}
 export const clearGameInputRestoreSnapshot=async()=>{};
 
 // Memory-only ports newly imported by the real boot/simulation UI. Windows power writes remain outside this harness.

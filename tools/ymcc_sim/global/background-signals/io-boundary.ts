@@ -7,3 +7,9 @@ export function getUiSetting(key:string){return control().settings[key];}
 export function getUiSettings(){return {...control().settings};}
 export function uiSettingsLoaded(){return true;}
 export async function setUiSettings(patch:unknown){await control().writeSettings(patch);}
+export async function setUiWallpaperTuning(channel:'opacity'|'blur',expected:number,value:number,current:()=>boolean,power:unknown){
+  if(!current())return;
+  return control().writeTuning(channel,expected,value,current,power);
+}
+export async function refreshUiWallpaperTuning(){throw Error('BACKGROUND_FIXTURE_UNEXPECTED_TUNING_REFRESH');}
+export async function setUiWallpaperPosition(){throw Error('BACKGROUND_FIXTURE_UNEXPECTED_POSITION_WRITE');}

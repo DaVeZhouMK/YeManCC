@@ -4,12 +4,19 @@ import ControllerKeyboardSequence from '@/components/ControllerKeyboardSequence.
 import { keyboardSequenceFor, type KeyboardOutputKey } from '@/bridge/controllerKeyboardSequence';
 import ControllerOutputKeyboard from '@/components/ControllerOutputKeyboard.vue';
 import { focusGamepadElement } from '@/gamepad/focus';
+import { isControlAvailable, topGamepadModal } from '@/gamepad/controlScope';
 import InlineIcon from '@/components/InlineIcon.vue';
 import { CONTROLLER_SHORTCUT_ACTIONS, actionById, type ControllerShortcutRule } from '@/bridge/controllerShortcutRules';
+import { captureKeyFeedbackAction, captureKeyFeedbackGamepadPower, captureKeyFeedbackPopupActivation, feedbackOnGamepadReturn, sendKeyFeedback, type KeyFeedbackScope } from '@/bridge/keyFeedback';
 const props=defineProps<{variant:'tiles'|'steps'|'library';rule:ControllerShortcutRule;disabled:boolean;unselected?:boolean;summaryLabel?:string}>();
 const root=ref<HTMLElement|null>(null);
-const emit=defineEmits<{(event:'open',value:boolean):void;(event:'action',id:string):void;(event:'key',actionId:string,code:string):void;(event:'combo',keys:KeyboardOutputKey[]):void;(event:'sequence',value:string):void}>();
+const picker=ref<HTMLElement|null>(null);
+const emit=defineEmits<{(event:'open',value:boolean):void;(event:'action',id:string,accepted:()=>void):void;(event:'keyboard',id:string,keys:KeyboardOutputKey[],kind:'single'|'combo',accept:(changed:boolean)=>void):void;(event:'sequence',id:string,value:string,accept:(changed:boolean)=>void):void}>();
 const keyboardOpen=ref(false);
+let keyboardFeedback:KeyFeedbackScope|null=null;
+let keyboardEntry: { ruleId: string; opener: HTMLElement; closingFrom?: Element | null } | null = null;
+let pickerClosedByKeyboard = false;
+let pickerBack:{power:KeyFeedbackScope|null; from:Element|null}|null=null;
 const opened=ref(false),group=ref('系统动作'),step=ref(0);
 const groups=['系统动作','键盘按键','输入功能'];
 
@@ -17,38 +24,167 @@ const available=CONTROLLER_SHORTCUT_ACTIONS.filter(a=>a.available);
 const current=computed(()=>actionById(props.rule.actionId));
 const isKeyboard=computed(()=>props.rule.actionId.startsWith('keyboard.'));
 const keyboardKeys=computed(()=>{if(!isKeyboard.value)return [];const step=keyboardSequenceFor(props.rule).steps.find(s=>'keys' in s);return step&&'keys' in step?step.keys:[]});
+const keyboardPrimary = computed(() => keyboardKeys.value[keyboardKeys.value.length - 1]);
 const currentKey=computed(()=>current.value?.parameters?.find(p=>p.id==='key')?.options?.find(o=>o.value===props.rule.params.key)?.label||String(props.rule.params.key||''));
 const summary=computed(()=>props.unselected?'选择要执行的动作':props.summaryLabel?props.summaryLabel:isKeyboard.value?`键盘 · ${currentKey.value}`:current.value?.label||'选择输出动作');
+const summaryDetail=computed(()=>!props.unselected && !current.value?.parameters?.length && current.value?.description || '选择功能或键盘按键');
 const iconFor=(id:string)=>id.startsWith('keyboard.')?'keyboard':id.startsWith('input.')||id.startsWith('mouse.')?'gamepad':id.startsWith('display.')?'monitor':id.startsWith('power.')?'bolt':id.startsWith('window.')?'monitor':'settings';
 const shown=computed(()=>available.filter(a=>group.value==='输入功能'?a.category==='输入':a.category!=='输入'&&!a.id.startsWith('keyboard.')));
+const focusUnclaimed=(from:Element|null)=>document.activeElement===from||document.activeElement===document.body;
+function ownsControl(target: HTMLElement | null): target is HTMLElement {
+  if (!target?.isConnected || !root.value?.contains(target) || !isControlAvailable(target)) return false;
+  const modal = topGamepadModal(target.getRootNode() as Document | ShadowRoot);
+  return !modal || modal.contains(target);
+}
+function canActivate(event: MouseEvent): boolean {
+  return !props.disabled && !keyboardOpen.value && event.currentTarget instanceof HTMLElement && ownsControl(event.currentTarget);
+}
 
-watch(keyboardOpen,value=>{emit('open',value||opened.value);if(!value)void nextTick(()=>focusGamepadElement(root.value?.querySelector<HTMLElement>(opened.value?'.output-categories button[aria-pressed=true], .output-types button':'.output-summary')||null))});
-watch(opened,value=>{emit('open',value||keyboardOpen.value);void nextTick(()=>{const target=value?root.value?.querySelector<HTMLElement>('.output-types button, .output-categories button[aria-pressed=true], .output-choice'):root.value?.querySelector<HTMLElement>('.output-summary');focusGamepadElement(target || null)})});
+watch(keyboardOpen,value=>{
+  const entry = keyboardEntry;
+  emit('open',value||opened.value);
+  if (value || !entry) return;
+  keyboardEntry = null;
+  const from = entry.closingFrom;
+  if (from === undefined) return;
+  const panel = from?.closest('[data-gp-modal="keyboard-output"]');
+  void nextTick(() => {
+    if (keyboardOpen.value || props.rule.id !== entry.ruleId || props.disabled) return;
+    if (!focusUnclaimed(from) && document.activeElement !== entry.opener && !panel?.contains(document.activeElement)) return;
+    const target = opened.value && ownsControl(entry.opener) ? entry.opener : root.value?.querySelector<HTMLElement>('.output-summary') ?? null;
+    if (ownsControl(target)) focusGamepadElement(target);
+  });
+});
+watch(opened,value=>{
+  const keyboardOwnsReturn = pickerClosedByKeyboard;
+  pickerClosedByKeyboard = false;
+  const returning=pickerBack, ruleId=props.rule.id, from=document.activeElement;
+  pickerBack=null;
+  emit('open',value||keyboardOpen.value);
+  if (keyboardOwnsReturn) return;
+  void nextTick(()=>{
+    if(opened.value!==value||keyboardOpen.value||props.rule.id!==ruleId)return;
+    const target=root.value?.querySelector<HTMLElement>(value?'.output-types button, .output-categories button[aria-pressed=true], .output-choice':'.output-summary')??null;
+    if (!ownsControl(target) || !focusUnclaimed(returning ? returning.from : from)) return;
+    if(!value&&returning)feedbackOnGamepadReturn(target,focusGamepadElement,returning.power);
+    else focusGamepadElement(target);
+  });
+});
 onMounted(()=>window.addEventListener('ipc:gamepad-back',back));
 onBeforeUnmount(()=>window.removeEventListener('ipc:gamepad-back',back));
 watch(()=>props.rule.id,()=>{opened.value=false;keyboardOpen.value=false;step.value=0});
-function toggle(){if(props.disabled)return;if(isKeyboard.value&&!props.unselected){keyboardOpen.value=true;return}opened.value=!opened.value;group.value=isKeyboard.value?'键盘按键':current.value?.category==='输入'?'输入功能':'系统动作';step.value=0;}
-function chooseGroup(value:string){if(value==='键盘按键'){keyboardOpen.value=true;return}group.value=value;step.value=1;}
-function pick(id:string){emit('action',id);opened.value=false;step.value=0;}
-function pickKey(actionId:string,code:string){emit('key',actionId,code);keyboardOpen.value=false;opened.value=false;step.value=0;}
-function pickCombo(keys:KeyboardOutputKey[]){emit('combo',keys);keyboardOpen.value=false;opened.value=false;step.value=0;}
-function escapeOutput(event:KeyboardEvent){if(opened.value){event.preventDefault();event.stopPropagation();opened.value=false}}
-function back(event:Event){if(keyboardOpen.value)return;if(!opened.value||!root.value?.getClientRects().length)return;event.preventDefault();event.stopImmediatePropagation();if(props.variant==='steps'&&step.value){step.value=0;return}opened.value=false;}
+function openKeyboard(event:MouseEvent){
+  keyboardEntry = { ruleId: props.rule.id, opener: event.currentTarget as HTMLElement };
+  keyboardFeedback = captureKeyFeedbackPopupActivation(event);
+  keyboardOpen.value = true;
+}
+function changePicker(event: MouseEvent, typesOnly = false) {
+  if (!canActivate(event)) return;
+  if (!typesOnly && isKeyboard.value && !props.unselected) { openKeyboard(event); return; }
+  const confirm = captureKeyFeedbackAction(event);
+  opened.value = !opened.value;
+  group.value = !typesOnly && current.value?.category === '输入' ? '输入功能' : '系统动作';
+  step.value = 0;
+  confirm?.();
+}
+function chooseGroup(value:string,event:MouseEvent){
+  if (!opened.value || !canActivate(event)) return;
+  if(value==='键盘按键'){openKeyboard(event);return}
+  const enterList=props.variant==='steps'&&step.value===0;
+  if (!enterList && group.value === value) return;
+  const confirm = captureKeyFeedbackAction(event);
+  group.value=value;step.value=1;
+  if(enterList){
+    const ruleId=props.rule.id, from=document.activeElement;
+    void nextTick(()=>{
+      if(!opened.value||keyboardOpen.value||step.value!==1||group.value!==value||props.rule.id!==ruleId||!focusUnclaimed(from))return;
+      const current=root.value?.querySelector<HTMLElement>('.output-choice[aria-pressed=true]');
+      const target=current??root.value?.querySelector<HTMLElement>('.output-choice')??null;
+      if (ownsControl(target)) focusGamepadElement(target);
+    });
+  }
+  confirm?.();
+}
+function returnToTypes(power?:KeyFeedbackScope|null){
+  const ruleId=props.rule.id, category=group.value, from=document.activeElement;
+  step.value=0;
+  void nextTick(()=>{
+    if(!opened.value||keyboardOpen.value||step.value!==0||props.rule.id!==ruleId||!focusUnclaimed(from))return;
+    const types=root.value?.querySelectorAll<HTMLButtonElement>('.output-types button');
+    const target=Array.from(types??[]).find(button=>button.dataset.outputGroup===category)??null;
+    if (!ownsControl(target)) return;
+    if(power!==undefined)feedbackOnGamepadReturn(target,focusGamepadElement,power);
+    else focusGamepadElement(target);
+  });
+}
+function returnToTypesFromClick(event: MouseEvent) {
+  if (!opened.value || !step.value || !canActivate(event)) return;
+  const confirm = captureKeyFeedbackAction(event);
+  returnToTypes();
+  confirm?.();
+}
+function cancelPicker(event: MouseEvent) {
+  if (!opened.value || !canActivate(event)) return;
+  const confirm = captureKeyFeedbackAction(event);
+  opened.value = false;
+  confirm?.();
+}
+function pick(id: string, event: MouseEvent) {
+  if (!opened.value || !canActivate(event) || !shown.value.some(action => action.id === id)) return;
+  if (!props.unselected && props.rule.actionId === id) { opened.value = false; return; }
+  const confirm = captureKeyFeedbackAction(event);
+  let accepted = false;
+  emit('action', id, () => { accepted = true; });
+  if (!accepted) return;
+  opened.value = false;
+  step.value = 0;
+  confirm?.();
+}
+function closeKeyboard(closePicker = false) {
+  if (!keyboardEntry || !keyboardOpen.value) return;
+  keyboardEntry.closingFrom = document.activeElement;
+  keyboardOpen.value = false;
+  if (closePicker && opened.value) {
+    pickerClosedByKeyboard = true;
+    opened.value = false;
+    step.value = 0;
+  }
+}
+function pickKeyboard(keys: KeyboardOutputKey[], power: KeyFeedbackScope | null, target: HTMLElement, kind: 'single' | 'combo') {
+  const entry = keyboardEntry;
+  if (!keyboardOpen.value || !entry || entry.ruleId !== props.rule.id || props.disabled) return;
+  let changed: boolean | undefined;
+  emit('keyboard', entry.ruleId, keys, kind, accepted => { changed = accepted; });
+  if (changed === undefined) return;
+  if (changed && power) sendKeyFeedback('DefaultOk', target, power);
+  closeKeyboard(true);
+}
+function escapeOutput(event:KeyboardEvent){if(opened.value && !keyboardOpen.value && ownsControl(picker.value)){event.preventDefault();event.stopPropagation();if(!props.disabled)opened.value=false}}
+function back(event:Event){
+  const owner=root.value;
+  if(event.defaultPrevented||keyboardOpen.value||!opened.value||!owner||!ownsControl(picker.value))return;
+  event.preventDefault();event.stopImmediatePropagation();
+  if (props.disabled) return;
+  const from=document.activeElement;
+  const power=owner.contains(from)?captureKeyFeedbackGamepadPower():null;
+  if(props.variant==='steps'&&step.value){returnToTypes(power);return}
+  pickerBack={power,from};opened.value=false;
+}
 </script>
 <template>
  <section ref="root" class="output-action-editor" :data-output-variant="variant" @keydown.esc="escapeOutput" @ipc:gamepad-back="back">
-  <div class="output-heading"><strong>输出动作</strong><button v-if="isKeyboard" class="output-type-change" type="button" :disabled="disabled" @click="opened=!opened;step=0;group='系统动作'">更换输出类型</button><span v-else>执行什么</span></div>
-  <button type="button" class="output-summary" :disabled="disabled" :aria-expanded="opened||keyboardOpen" aria-haspopup="dialog" @click="toggle"><InlineIcon :name="iconFor(rule.actionId)"/><span class="output-summary-copy"><b>{{summary}}</b><small>选择功能或键盘按键</small></span><span class="output-change">点击更换动作</span></button>
-  <div v-if="opened&&!keyboardOpen" class="output-picker" :class="{'output-library-overlay':variant==='library'}" :data-gp-modal="variant==='library'?'output-actions':undefined" role="dialog" aria-label="选择输出动作">
-   <div class="picker-head"><strong>{{variant==='steps'&&step===0?'先选输出类型':'选择输出动作'}}</strong><button type="button" @click="opened=false">取消</button></div>
-   <template v-if="variant==='steps'&&step===0"><div class="output-types"><button v-for="g in groups" :key="g" type="button" @click="chooseGroup(g)"><InlineIcon :name="g==='键盘按键'?'keyboard':g==='输入功能'?'gamepad':'settings'"/><span>{{g}}</span><span aria-hidden="true">›</span></button></div></template>
+  <div class="output-heading"><strong>输出动作</strong><button v-if="isKeyboard" class="output-type-change" type="button" :disabled="disabled" data-key-feedback-own-cue @click="changePicker($event,true)">更换输出类型</button><span v-else>执行什么</span></div>
+  <button type="button" class="output-summary" :disabled="disabled" :aria-expanded="opened||keyboardOpen" data-key-feedback-own-cue aria-haspopup="dialog" @click="changePicker($event)"><InlineIcon :name="iconFor(rule.actionId)"/><span class="output-summary-copy"><b>{{summary}}</b><small>{{summaryDetail}}</small></span><span class="output-change">点击更换动作</span></button>
+  <div v-if="opened&&!keyboardOpen" ref="picker" class="output-picker" :class="{'output-library-overlay':variant==='library'}" :data-gp-modal="variant==='library'?'output-actions':undefined" role="dialog" aria-label="选择输出动作">
+   <div class="picker-head"><strong>{{variant==='steps'&&step===0?'先选输出类型':'选择输出动作'}}</strong><button type="button" :disabled="disabled" data-key-feedback-own-cue @click="cancelPicker">取消</button></div>
+   <template v-if="variant==='steps'&&step===0"><div class="output-types"><button v-for="g in groups" :key="g" type="button" :disabled="disabled" :data-output-group="g" data-key-feedback-own-cue @click="chooseGroup(g,$event)"><InlineIcon :name="g==='键盘按键'?'keyboard':g==='输入功能'?'gamepad':'settings'"/><span>{{g}}</span><span aria-hidden="true">›</span></button></div></template>
    <template v-else>
-    <div class="output-categories"><button v-if="variant==='steps'" type="button" @click="step=0">‹ 类型</button><button v-for="g in (variant==='steps'?[group]:groups)" :key="g" type="button" :aria-pressed="group===g" @click="chooseGroup(g)">{{g}}</button></div>
-    <div class="output-action-grid"><button v-for="action in shown" :key="action.id" type="button" class="output-choice" :aria-pressed="rule.actionId===action.id" @click="pick(action.id)"><InlineIcon :name="iconFor(action.id)"/><span>{{action.label}}</span></button></div>
+    <div class="output-categories"><button v-if="variant==='steps'" type="button" :disabled="disabled" data-key-feedback-own-cue @click="returnToTypesFromClick">‹ 类型</button><button v-for="g in (variant==='steps'?[group]:groups)" :key="g" type="button" :disabled="disabled" :aria-pressed="group===g" data-key-feedback-own-cue @click="chooseGroup(g,$event)">{{g}}</button></div>
+    <div class="output-action-grid"><button v-for="action in shown" :key="action.id" type="button" :disabled="disabled" class="output-choice" :aria-pressed="!unselected&&rule.actionId===action.id" data-key-feedback-own-cue @click="pick(action.id,$event)"><InlineIcon :name="iconFor(action.id)"/><span>{{action.label}}</span></button></div>
    </template>
   </div>
   <slot v-if="!opened||variant==='library'"/>
-  <ControllerKeyboardSequence v-if="isKeyboard&&!unselected" :key="rule.id" :rule="rule" :disabled="disabled" @update="emit('sequence',$event)" @open="emit('open',$event)"/><ControllerOutputKeyboard v-if="keyboardOpen" :action-id="rule.actionId" :code="String(rule.params.key||'')" :initial-keys="keyboardKeys" @combo="pickCombo" @select="pickKey" @close="keyboardOpen=false"/>
+  <ControllerKeyboardSequence v-if="isKeyboard&&!unselected" :key="rule.id" :rule="rule" :disabled="disabled" @update="(id,value,accept)=>emit('sequence',id,value,accept)" @open="emit('open',$event)"/><ControllerOutputKeyboard v-if="keyboardOpen" :action-id="keyboardPrimary?.actionId ?? rule.actionId" :code="keyboardPrimary?.code ?? ''" :initial-keys="keyboardKeys" :open-feedback="keyboardFeedback" :commit-selection="pickKeyboard" @close="closeKeyboard()"/>
  </section>
 </template>
 <style scoped>

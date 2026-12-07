@@ -52,10 +52,37 @@ static void timeoutObservationSource(const std::string& kind){
  else if(kind=="render-failed"){timeoutSourceEvents={timeoutXml(506,1,origin)};timeoutSourceRenderAllowed=false;}
  else if(kind=="query-failed")timeoutSourceQueryAllowed=false;
  else if(kind=="pool-busy")timeoutSourcePoolAllowed=false;
+ if(kind=="unknown"||kind=="query-failed"||kind=="render-failed"){
+  const auto read=sgReadOriginalKernelWake(origin,0,[]{return true;},sgKernelPowerEventDataInt);
+  const auto expected=kind=="unknown"?ERROR_SUCCESS:kind=="query-failed"?ERROR_ACCESS_DENIED:ERROR_INVALID_DATA;
+  check(read.error==expected&&!read.fact.at&&read.xml.empty()&&timeoutSourceHandles.empty(),
+        "original wake reader distinguishes empty history from transport failure and returns every handle");
+  timeoutSourceQueries=0;
+ }
  at(deadline);sgSleepTimeoutTick();drainTimeoutSource();sgSleepTimeoutTick();
  check(!requestCount&&!sgSleepRetryActive()&&!g_sgSleepTimeoutWindow.active()&&!timeoutTimerDue&&!g_sgSleepTimeoutObservation.waiting&&timeoutSourceHandles.empty(),"unconfirmed/vetoed source dispatched or retained timer/handles");
  check(timeoutSourceQueries<=1,"unconfirmed timeout source repeated discovery");
  passed("timeout-source-rejects-"+kind);
+}
+static void timeoutObservationSystemWake(bool stale){
+ baseCycle(false,false);
+ const auto observed=nowFile,entry=observed-200000ULL;
+ const auto systemWake=stale?entry-10000ULL:entry+10000ULL;
+ // Reverse record order can show a wake from the prior cycle first. In the
+ // control the wake still predates the public observation, but follows 506.
+ timeoutSourceEvents={timeoutXml(107,0,systemWake),timeoutXml(506,1,entry)};
+ at(timeoutTimerDue);sgSleepTimeoutTick();drainTimeoutSource();sgSleepTimeoutTick();
+ if(stale){
+  check(sgSleepRetryActive()&&g_sgSleepTimeoutWindow.origin==entry,
+        "prior system wake hid current original 506");
+  dispatch();
+  check(requestCount==1&&g_sgAutomaticSleepBudget.requests()==1,"current original 506 did not reach exactly one send");
+ }else{
+  check(!requestCount&&!timeoutTimerDue&&!sgSleepRetryActive()&&!g_sgSleepTimeoutWindow.active(),
+        "system wake following 506 but before PBT did not veto retry");
+ }
+ check(timeoutSourceQueries==1&&timeoutSourceHandles.empty(),"system wake case changed the bounded one-shot read");
+ passed(stale?"timeout-source-prior-107-keeps-current-506":"timeout-source-current-107-vetoes-current-506");
 }
 static void timeoutObservationDuplicate(){
  baseCycle(false,false);const auto origin=nowFile,deadline=timeoutTimerDue;
@@ -65,6 +92,34 @@ static void timeoutObservationDuplicate(){
  sgSleepTimeoutStop("explicit-cancel");sgSleepTimeoutObserveSuspend();
  check(!timeoutTimerDue&&!g_sgSleepTimeoutObservation.waiting,"same canceled observation was revived");
  passed("timeout-pending-duplicate-early-and-retired-original");
+}
+static void timeoutObservationUnclassifiedWake(){
+ for(const bool stale:{false,true})for(const bool entryFirst:{false,true})for(const int eventId:{507,107}){
+  baseCycle(false,false);
+  const auto entry=nowFile-200000ULL;
+  timeoutSourceEvents={timeoutXml(eventId,-1,stale?entry-1:entry),timeoutXml(506,1,entry)};
+  if(entryFirst)std::swap(timeoutSourceEvents[0],timeoutSourceEvents[1]);
+  at(timeoutTimerDue);sgSleepTimeoutTick();drainTimeoutSource();sgSleepTimeoutTick();
+  if(timerDue)dispatch();
+  check(requestCount==(stale?1u:0u)&&g_sgAutomaticSleepBudget.requests()==requestCount,
+        "timeout readback must veto only the unknown exit at or after original 506");
+  check(timeoutSourceQueries==1&&timeoutSourceHandles.empty(),"unknown exit changed one-shot read ownership");
+ }
+ baseCycle(false,false);
+ const auto older=nowFile-200000ULL;
+ timeoutSourceEvents={timeoutXml(506,1,older),timeoutXml(506,3,older+1)};
+ at(timeoutTimerDue);sgSleepTimeoutTick();drainTimeoutSource();sgSleepTimeoutTick();
+ if(timerDue)dispatch();
+ check(!requestCount&&!sgSleepRetryActive(),"older button entry hid a newer non-button 506");
+ baseCycle(false,false);const auto entry=nowFile;
+ timeoutSourceEvents={timeoutXml(506,1,entry)};
+ at(timeoutTimerDue);sgSleepTimeoutTick();drainTimeoutSource();sgSleepTimeoutTick();
+ check(sgSleepRetryActive()&&timerDue,"timeout did not reach final sender");
+ sgSleepTimeoutRecordKernel(507,-1,nowFile,generation);
+ dispatch();
+ check(!requestCount&&!g_sgAutomaticSleepBudget.requests()&&!sgSleepRetryActive(),
+       "live unknown exit after readback still allowed timeout request");
+ passed("timeout-current-unclassified-exit-veto");
 }
 static void timeoutObservationAction(int action){
  baseCycle(false,false);sgSleepTimeoutStop("case-initial-observation");g_sgSleepTimeoutObservation={};

@@ -44,12 +44,15 @@ static DWORD sessionForTarget=7;
 static ULONGLONG actualCreation=0;
 static NativeDetectedGame targetIdentity;
 namespace fakeOs {
+ static unsigned nameChecks=0,workingSetQueries=0;
+ static SIZE_T workingSetBytes=0;
+ static bool sgNameExcludedBy(const std::wstring& name,const std::vector<std::wstring>& patterns){++nameChecks;return ::sgNameExcludedBy(name,patterns);}
  struct PROCESS_MEMORY_COUNTERS { SIZE_T cb; SIZE_T WorkingSetSize; };
  using PROCESS_MEMORY_COUNTERS_EX=PROCESS_MEMORY_COUNTERS;
  DWORD GetCurrentProcessId(){return 77;}
  BOOL ProcessIdToSessionId(DWORD pid,DWORD* out){*out=pid==77?7:sessionForTarget;return TRUE;}
- HANDLE OpenProcess(DWORD,BOOL,DWORD){assert(false && "unexpected working-set query");return nullptr;}
- BOOL GetProcessMemoryInfo(HANDLE,PROCESS_MEMORY_COUNTERS*,DWORD){return FALSE;}
+ HANDLE OpenProcess(DWORD,BOOL,DWORD){++workingSetQueries;return reinterpret_cast<HANDLE>(1);}
+ BOOL GetProcessMemoryInfo(HANDLE,PROCESS_MEMORY_COUNTERS* memory,DWORD){memory->WorkingSetSize=workingSetBytes;return TRUE;}
  BOOL CloseHandle(HANDLE){return TRUE;}
  static bool focusQueryProcessIdentity(DWORD pid,std::wstring* p,ULONGLONG* created){if(pid!=targetIdentity.pid)return false;*p=targetIdentity.path;*created=actualCreation;return true;}
  ${bodies.slice(5).map(b=>b.code).join('\n')}
@@ -87,6 +90,15 @@ static json storePauseAdmissions(){
  sessionForTarget=7;
  playerRules="xboxpcapp-adventure";
  check("existing player exclusion still applies",!fakeOs::nativeValveReadCurrentTarget());
+ g_gameValveTarget.game.whitelisted=true;
+ fakeOs::nameChecks=0;
+ const bool whitelisted=fakeOs::nativeValveTargetStillValid(g_gameValveTarget,{}, {L"xboxpcapp-*"}, {});
+ check("retained whitelist is matched once without reading the working set",whitelisted&&fakeOs::nameChecks==1&&fakeOs::workingSetQueries==0);
+ fakeOs::nameChecks=0;fakeOs::workingSetBytes=SG_MIN_WS-1;
+ const bool below=fakeOs::nativeValveTargetStillValid(g_gameValveTarget,{}, {}, {});
+ check("removed whitelist still checks working set without rescanning the list",!below&&fakeOs::nameChecks==2&&fakeOs::workingSetQueries==1);
+ fakeOs::workingSetBytes=SG_MIN_WS;
+ check("removed whitelist keeps the exact ordinary working-set threshold",fakeOs::nativeValveTargetStillValid(g_gameValveTarget,{}, {}, {})&&fakeOs::workingSetQueries==2);
  return result;
 }`;
 const code=`#include <algorithm>\n#include <string>\n#include <vector>\n#include <iostream>\n#include <cassert>\n#include <fstream>\n#include "${root.replaceAll('\\','/')}/deps/json/json.hpp"\nusing json=nlohmann::json;\n#include "${root.replaceAll('\\','/')}/native/monitor_frame_output.h"\n#include "${root.replaceAll('\\','/')}/native/game_rule_literal.h"\n${matcher}\n${excludes}\n${builtin}\n${rulesCpp}\nint main(int argc,char**argv){assert(argc==2);json checks=json::array();
@@ -120,5 +132,5 @@ const run=cp.spawnSync(process.env.ComSpec||'cmd.exe',['/d','/c',path.join(out,'
 const report=JSON.parse(fs.readFileSync(path.join(out,'PROCESS-EXCLUSIONS-RESULT.json'),'utf8'));assert(report.ok);for(const [file,hash] of Object.entries(policyPins))assert.equal(crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex'),hash,`Policy input changed during compile: ${file}`);
 assert.deepEqual(fs.readFileSync(literalRuleFile),literalRuleBytes,'Literal rule dependency changed during native compile/consumer');
 fs.writeFileSync(path.join(out,'PROCESS-EXCLUSIONS-PIN.json'),JSON.stringify({generatedAt:new Date().toISOString(),source:'native/main.cpp',policyPins,pauseReaderSources:[...bodies,...structs].map(({symbol,sha256})=>({symbol,sha256})),matcherSha256:crypto.createHash('sha256').update(matcher).digest('hex'),literalRuleHeader:{path:literalRuleFile,sha256:crypto.createHash('sha256').update(literalRuleBytes).digest('hex')},exclusionsSha256:crypto.createHash('sha256').update(builtin).digest('hex')},null,2));
-console.log('Shared game exclusions PASS:',report.checks.length,'cases');
+console.log('Shared game exclusions PASS:',report.checks.length,'original cases and',report.sleepTargetAdmission.length,'target admission cases');
 

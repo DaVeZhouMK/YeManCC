@@ -76,6 +76,8 @@ inline bool startupHandoffOwnerCurrent(const std::shared_ptr<const steamgamefact
     const std::function<bool()>& ownerCurrent)noexcept {return !evidence&&!ownerCurrent;}
 inline bool historicalStartupHandoffMatches(const std::shared_ptr<const steamgamefacts::HistoricalStartupHandoffEvidence>&,
     const StartupHandoffTarget&)noexcept {return false;}
+inline bool equivalentStartupHandoffs(const std::shared_ptr<const steamgamefacts::StartupHandoffEvidence>&,
+    const std::shared_ptr<const steamgamefacts::HistoricalStartupHandoffEvidence>&)noexcept {return false;}
 inline bool historicalStartupHandoffOwnerCurrent(const std::shared_ptr<const steamgamefacts::HistoricalStartupHandoffEvidence>& evidence,
     const std::function<bool()>& ownerCurrent)noexcept {return !evidence&&!ownerCurrent;}
 }

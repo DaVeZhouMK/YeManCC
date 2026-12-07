@@ -10,7 +10,7 @@ const durableOwner=row=>owner({...row,hostPid:row.host?.pid,hostBirth:row.host?.
  parentPid:row.parent?.pid,parentBirth:row.parent?.creationTime});
 const positiveId=n=>Number.isSafeInteger(n)&&n>0;
 const timeIdentity=value=>typeof value==='string'&&/^[1-9]\d+$/.test(value);
-const validOwner=row=>positiveId(row.epoch)&&positiveId(row.hostPid)&&positiveId(row.parentPid)&&
+const validOwner=row=>positiveId(row.epoch)&&positiveId(row.hostPid)&&positiveId(row.parentPid)&&row.hostPid!==row.parentPid&&
  timeIdentity(row.hostBirth)&&timeIdentity(row.parentBirth)&&
  ['runId','transactionId','persona','targetId'].every(key=>typeof row[key]==='string'&&row[key].length>0);
 
@@ -65,17 +65,17 @@ function inspectWakeCompletion(row,replacement,direct){
  const events=row.nativeEvents.flatMap((item,index)=>item.event==='input-host-wake-execution'&&item.detail?
   [{index,detail:item.detail}]:[]);
  const forRequest=events.filter(x=>x.detail.requestId===row.onRequestId);
- const directArms=direct?forRequest.filter(x=>x.detail.stage==='armed'):[];
- const directArm=directArms.length===1?directArms[0].detail:null;
+ const requestArms=forRequest.filter(x=>x.detail.stage==='armed');
+ const directArm=direct&&requestArms.length===1?requestArms[0].detail:null;
  const expected={powerGeneration:direct?directArm?.powerGeneration:power?.ready?.generation,wakeSerial:direct?directArm?.wakeSerial:power?.wakeSerial,
   armedAt:direct?directArm?.armedAt:power?.rescanArm,requestId:row.onRequestId};
  const valid=Object.values(expected).every(positiveId);
  const sameWake=item=>Object.entries(expected).every(([key,value])=>item.detail[key]===value);
  const armed=valid?events.filter(item=>item.detail.stage==='armed'&&sameWake(item)):[];
  const completed=valid?events.filter(item=>item.detail.stage==='complete'&&sameWake(item)):[];
- return {completionIndex:completed.length===1?completed[0].index:null,
+ return {armIndex:armed.length===1?armed[0].index:null,completionIndex:completed.length===1?completed[0].index:null,
   expected,arms:armed.length,completions:completed.length,replacementEpoch:replacement?.epoch??null,
-  observedCompletionEpochs:completed.map(item=>item.detail.hostEpoch),passed:Boolean(replacement&&armed.length===1&&
+  observedCompletionEpochs:completed.map(item=>item.detail.hostEpoch),passed:Boolean(replacement&&requestArms.length===1&&armed.length===1&&
    completed.length===1&&forRequest.filter(x=>x.detail.stage==='complete').length===1&&
    completed[0].index>armed[0].index&&completed[0].detail.hostEpoch===replacement.epoch)};
 }
@@ -90,13 +90,14 @@ function inspectOff(row,replacement,reserveIndex,settlementIndex,completionIndex
   return found;
  };
  const offIndex=oneIndex(({event,detail:d})=>event==='virtual-start-protection'&&d?.action==='accepted'&&
-  d.persona==='disabled'&&positiveId(d.requestId)&&d.requestId!==row.onRequestId);
+  d.persona==='disabled'&&positiveId(d.requestId)&&positiveId(row.onRequestId)&&d.requestId>row.onRequestId);
  const stopIndex=replacement?oneIndex(({event,detail:d})=>event==='input-host-stop-request'&&
   d?.stopReason==='virtual-target-disabled'&&d.epoch===replacement.epoch&&d.runId===replacement.runId&&d.hostPid===replacement.hostPid):null;
  const indices=[reserveIndex,completionIndex,offIndex,stopIndex,settlementIndex];
  const ordered=indices.every((index,i)=>Number.isSafeInteger(index)&&(!i||index>indices[i-1]));
  const afterOff=offIndex===null?[]:row.nativeEvents.slice(offIndex+1);
  const lateStarts=afterOff.filter(({event,detail:d})=>event==='input-host-started'||
+  (event==='input-host-primary-thread-retirement'&&d?.phase==='created')||
   (event==='input-host-target-return-record'&&d?.phase==='target-reserved')||
   (event==='input-host-wake-execution'&&['armed','start-attempt','recreate-attempt','complete'].includes(d?.stage)));
  return {ordered,noRestart:offIndex!==null&&lateStarts.length===0,
@@ -140,11 +141,13 @@ export function inspectPcReturn(raw,terminal,recordPath,{direct=false}={}){
    const prior=settled(old,first.disk.revision,second.disk.revision);
    const reservation=(frame,who)=>exact('target-reserved',who).filter(event=>event.revision===frame.disk.revision&&event.origins===1);
    const before=reservation(first,old),after=reservation(second,now);
-   const reservationsBound=before.length===1&&after.length===1;
-   result.priorSettlement=prior.length===1&&prior[0].origins===0&&reservationsBound&&
+   const reservationsBound=before.length===1&&after.length===1&&
+    exact('target-reserved',old).length===1&&exact('target-reserved',now).length===1;
+   result.priorSettlement=prior.length===1&&exact('target-settled',old).length===1&&prior[0].origins===0&&reservationsBound&&
     before[0].index<prior[0].index&&prior[0].index<after[0].index;
    const finish=settled(now,second.disk.revision,Infinity);
-   result.replacementSettlement=finish.length===1&&finish[0].origins===0&&finish[0].revision===terminal?.revision;
+   result.replacementSettlement=finish.length===1&&exact('target-settled',now).length===1&&
+    finish[0].origins===0&&finish[0].revision===terminal?.revision;
    if(after.length===1)reserveIndex=after[0].index;
    if(result.replacementSettlement)settlementIndex=finish[0].index;
    if(direct){
@@ -154,7 +157,7 @@ export function inspectPcReturn(raw,terminal,recordPath,{direct=false}={}){
   }
  }
  checks.oldSettledBeforeReplacement=result.priorSettlement;
- const {completionIndex,...wakeCompletion}=inspectWakeCompletion(row,result.newOwner,direct);
+ const {armIndex,completionIndex,...wakeCompletion}=inspectWakeCompletion(row,result.newOwner,direct);
  result.wakeCompletion=wakeCompletion;
  checks.exactCurrentWakeCompletion=result.wakeCompletion.passed&&
   result.wakeCompletion.expected.powerGeneration===prepares?.[1].request.powerGeneration;
@@ -164,7 +167,7 @@ export function inspectPcReturn(raw,terminal,recordPath,{direct=false}={}){
   positiveId(terminal.revision)&&Array.isArray(terminal.obligations));
  if(checks.finalRecordReadable){
   result.remainingAtOff=terminal.obligations.length;
-  if(result.oldOwner)result.oldAtOff=terminal.obligations.some(item=>isDeepStrictEqual(durableOwner(item.origin??{}),result.oldOwner));
+  if(result.oldOwner)result.oldAtOff=terminal.obligations.some(item=>isDeepStrictEqual(durableOwner(item?.origin??{}),result.oldOwner));
  }
  checks.privateStoreEmptyAtOff=checks.finalRecordReadable&&result.remainingAtOff===0;
  checks.replacementSettledAtOff=result.replacementSettlement;
@@ -174,8 +177,21 @@ export function inspectPcReturn(raw,terminal,recordPath,{direct=false}={}){
   checks.directOffOrder=result.directOff.ordered;
   checks.noDirectRestartAfterOff=result.directOff.noRestart;
  }else{
+  checks.publicNativeAssertionsPassed=raw.status==='PASS'&&Array.isArray(raw.failures)&&raw.failures.length===0;
+  checks.publicAssertionTraceComplete=positiveId(raw.checks)&&Array.isArray(raw.assertionTrace)&&
+   raw.assertionTrace.length===raw.checks&&raw.assertionTrace.every((entry,index)=>entry?.checkIndex===index+1&&
+    entry.case===row.name&&entry.passed===true&&typeof entry.assertion==='string'&&entry.assertion.length>0);
+  checks.publicSimulationIsolated=raw.forbiddenIo===0&&raw.normalProductMainExecuted===false&&raw.realDeviceIo===false;
+  const unknownChecks=Array.isArray(raw.assertionTrace)?raw.assertionTrace.filter(entry=>
+   entry?.assertion==='actual unknown endpoint topology keeps old return debt and forbids replacement Host'):[];
+  checks.publicUnknownTopologyAssertion=unknownChecks.length===1&&unknownChecks[0].passed===true&&unknownChecks[0].case===row.name;
+  const deadlineChecks=Array.isArray(raw.assertionTrace)?raw.assertionTrace.filter(entry=>
+   entry?.assertion==='public PC unknown topology preserves the original return request and wake deadline'):[];
+  checks.publicOriginalWakeDeadlineAssertion=deadlineChecks.length===1&&deadlineChecks[0].passed===true&&deadlineChecks[0].case===row.name;
+  checks.publicWakeArmedBeforeReplacement=Number.isSafeInteger(armIndex)&&Number.isSafeInteger(reserveIndex)&&armIndex<reserveIndex;
   result.publicOff=off;
   checks.publicOffOrder=off.ordered;
+  checks.noPublicRestartAfterOff=off.noRestart;
  }
  return {...result,passed:Object.values(checks).every(Boolean)};
 }

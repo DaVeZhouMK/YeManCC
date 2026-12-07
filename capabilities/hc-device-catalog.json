@@ -17785,10 +17785,10 @@
     "battery": {
       "schemaVersion": 1,
       "ruleDocument": "native/BatteryHost/battery-routes.json",
-      "ruleDocumentSha256": "11c0709b6b5c5100fc2b3e9430f8bfaf9867d64919ae691567775e6de291994e",
-      "registeredRules": 43,
-      "frozenModelRules": 34,
-      "reviewedExtensionRules": 9,
+      "ruleDocumentSha256": "a94b922143e00db1a9ec598a54e8b4d4bd2d0e62342a5d4b7b85474716df7219",
+      "registeredRules": 49,
+      "frozenModelRules": 36,
+      "reviewedExtensionRules": 13,
       "providerRoutes": [
         "asus-ally-acpi",
         "lenovo-go-conservation",
@@ -17802,7 +17802,8 @@
         "oxp3-wmi-ec",
         "valve-deck-firmware",
         "gpd-win-mini-2025",
-        "oxp-superx-dual-ec"
+        "oxp-superx-dual-ec",
+        "gpd-tool-charge-ec"
       ],
       "disabledSourceModels": [
         {
@@ -18965,6 +18966,188 @@
           },
           "min": 75,
           "kind": "firmware-percent"
+        },
+        {
+          "index": 43,
+          "ruleId": "battery.rule.gpd-tool-charge-ec.GPDWin5",
+          "deviceId": "hc.device.GPDWin5",
+          "deviceClass": "GPDWin5",
+          "origin": "frozen-HC-identity",
+          "sourceDeclaredBattery": false,
+          "provider": "gpd-tool-charge-ec",
+          "identity": {
+            "manufacturers": [
+              "GPD"
+            ],
+            "field": "boardProduct",
+            "values": [
+              "G1618-05"
+            ],
+            "deviceClass": "GPDWin5"
+          },
+          "firmwareGate": {
+            "kind": "provider-probe-required"
+          },
+          "min": 70,
+          "kind": "firmware-percent",
+          "choices": [
+            70,
+            80,
+            90,
+            100
+          ]
+        },
+        {
+          "index": 44,
+          "ruleId": "battery.rule.gpd-tool-charge-ec.GPDWinMax3",
+          "deviceId": "ymcc.device.GPDWinMax3",
+          "deviceClass": "GPDWinMax3",
+          "origin": "reviewed-native-extension",
+          "sourceDeclaredBattery": false,
+          "provider": "gpd-tool-charge-ec",
+          "identity": {
+            "manufacturers": [
+              "GPD"
+            ],
+            "field": "boardProduct",
+            "values": [
+              "G1638-01"
+            ],
+            "deviceClass": "GPDWinMax3"
+          },
+          "firmwareGate": {
+            "kind": "provider-probe-required"
+          },
+          "min": 70,
+          "kind": "firmware-percent",
+          "choices": [
+            70,
+            80,
+            90,
+            100
+          ]
+        },
+        {
+          "index": 45,
+          "ruleId": "battery.rule.gpd-tool-charge-ec.GPDWinMiniUltra",
+          "deviceId": "ymcc.device.GPDWinMiniUltra",
+          "deviceClass": "GPDWinMiniUltra",
+          "origin": "reviewed-native-extension",
+          "sourceDeclaredBattery": false,
+          "provider": "gpd-tool-charge-ec",
+          "identity": {
+            "manufacturers": [
+              "GPD"
+            ],
+            "field": "boardProduct",
+            "values": [
+              "G1688-09"
+            ],
+            "deviceClass": "GPDWinMiniUltra"
+          },
+          "firmwareGate": {
+            "kind": "provider-probe-required"
+          },
+          "min": 70,
+          "kind": "firmware-percent",
+          "choices": [
+            70,
+            80,
+            90,
+            100
+          ]
+        },
+        {
+          "index": 46,
+          "ruleId": "battery.rule.gpd-tool-charge-ec.GPDPocket4",
+          "deviceId": "ymcc.device.GPDPocket4",
+          "deviceClass": "GPDPocket4",
+          "origin": "reviewed-native-extension",
+          "sourceDeclaredBattery": false,
+          "provider": "gpd-tool-charge-ec",
+          "identity": {
+            "manufacturers": [
+              "GPD"
+            ],
+            "field": "boardProduct",
+            "values": [
+              "G1628-04",
+              "G1628-04-L"
+            ],
+            "deviceClass": "GPDPocket4"
+          },
+          "firmwareGate": {
+            "kind": "provider-probe-required"
+          },
+          "min": 70,
+          "kind": "firmware-percent",
+          "choices": [
+            70,
+            80,
+            90,
+            100
+          ]
+        },
+        {
+          "index": 47,
+          "ruleId": "battery.rule.gpd-tool-charge-ec.GPDWinMini_HX370",
+          "deviceId": "hc.device.GPDWinMini_HX370",
+          "deviceClass": "GPDWinMini_HX370",
+          "origin": "frozen-HC-identity",
+          "sourceDeclaredBattery": false,
+          "provider": "gpd-tool-charge-ec",
+          "identity": {
+            "manufacturers": [
+              "GPD"
+            ],
+            "field": "boardProduct",
+            "values": [
+              "G1617-02-L"
+            ],
+            "deviceClass": "GPDWinMini_HX370"
+          },
+          "firmwareGate": {
+            "kind": "provider-probe-required"
+          },
+          "min": 70,
+          "kind": "firmware-percent",
+          "choices": [
+            70,
+            80,
+            90,
+            100
+          ]
+        },
+        {
+          "index": 48,
+          "ruleId": "battery.rule.gpd-tool-charge-ec.GPDDuo",
+          "deviceId": "ymcc.device.GPDDuo",
+          "deviceClass": "GPDDuo",
+          "origin": "reviewed-native-extension",
+          "sourceDeclaredBattery": false,
+          "provider": "gpd-tool-charge-ec",
+          "identity": {
+            "manufacturers": [
+              "GPD"
+            ],
+            "field": "boardProduct",
+            "values": [
+              "G1622-01",
+              "G1622-01-L"
+            ],
+            "deviceClass": "GPDDuo"
+          },
+          "firmwareGate": {
+            "kind": "provider-probe-required"
+          },
+          "min": 70,
+          "kind": "firmware-percent",
+          "choices": [
+            70,
+            80,
+            90,
+            100
+          ]
         }
       ],
       "sourceCoverage": [
@@ -19464,8 +19647,10 @@
           "deviceClass": "GPDWin5",
           "factory": true,
           "declared": [],
-          "registeredRules": [],
-          "status": "no-source-declaration",
+          "registeredRules": [
+            "battery.rule.gpd-tool-charge-ec.GPDWin5"
+          ],
+          "status": "registered-exact-identity",
           "reason": null
         },
         {
@@ -19573,7 +19758,8 @@
           "factory": true,
           "declared": [],
           "registeredRules": [
-            "battery.rule.gpd-win-mini-2025.GPDWinMini_HX370"
+            "battery.rule.gpd-win-mini-2025.GPDWinMini_HX370",
+            "battery.rule.gpd-tool-charge-ec.GPDWinMini_HX370"
           ],
           "status": "registered-exact-identity",
           "reason": null
@@ -20005,20 +20191,24 @@
           "sha256": "9e67e2fae0d48ac5966d30d9d24707c1c37697888223d24f8d6a050d24894c5f"
         },
         {
+          "file": "capabilities/gpdtool-1.70-charge.source-facts.json",
+          "sha256": "3e89240d79d403008981f9d9edda6792774183966462d2d32d853626665d7a60"
+        },
+        {
           "file": "tools/battery-charge-generate-routes.mjs",
           "sha256": "31099bf1c4e0a3ab78f2a28fbce9e42b20120d8147ab784c4d7dee0937bdd602"
         },
         {
           "file": "native/BatteryHost/Policy.cs",
-          "sha256": "9c1f2987bb0144788224b8fd75933b440ab24d34946e5cb43f39a8d72f9e5a7d"
+          "sha256": "f8bc49499fb012e2b48a22393c2b8ad52d495a71bd22501afff9399f5175bcce"
         },
         {
           "file": "native/BatteryHost/Controller.cs",
-          "sha256": "548be59435bb189da9c75e3548c0f4ceea2db9d006bdeeb86f576ca00fec63fe"
+          "sha256": "c7a777ce0a84574a8421570906ad2fe9b0124e7068e73545f47536a91c03beb7"
         },
         {
           "file": "native/BatteryHost/Providers.cs",
-          "sha256": "05bfdbd79a8790ab1d514467afc32717774fe1187b3ec68b60b9b223c70c429a"
+          "sha256": "f78b8d231605c963499e06ea614d790c448f4dfc4ef13893ec9c36cff59b6b18"
         },
         {
           "file": "native/BatteryHost/MsiWmi.cs",
@@ -20030,7 +20220,7 @@
         },
         {
           "file": "capabilities/hc-battery-policy.json",
-          "sha256": "9795d136da4c127ea40bd1a83d29ff30370705847282b6f040b6486b25c9017a"
+          "sha256": "2d408d2e015d4fb8a1dafa42a8db24394ca778091fcf07e03cd34ba5e1152570"
         },
         {
           "file": "capabilities/upstream/xmax-6d728795/SuperXCharge.source-facts.json",
@@ -20046,7 +20236,7 @@
         },
         {
           "file": "tools/lib/hc_battery_catalog.mjs",
-          "sha256": "84316887c7aa56dd9d9605ef2c0697903f51a5a793e234b416180099fb6e6f6e"
+          "sha256": "44698a3a640f54e6aeb9412d68b84fb2150c0d58973909a4e38bf549d385c024"
         },
         {
           "file": "native/BatteryHost/SuperXUmaChargeReader.cs",
@@ -20054,11 +20244,15 @@
         },
         {
           "file": "native/BatteryHost/SuperXCheckedEcWriter.cs",
-          "sha256": "28f53daf3f686c79d47cfe87433ecf15dfaa1d99d596104a04ee205d7e78f1de"
+          "sha256": "078103927652e633953bcbd4042fc8925a2712a39f0e1699927306b804297558"
         },
         {
           "file": "native/BatteryHost/SuperXChargeProvider.cs",
           "sha256": "d43745de2fd7b8bbf4f47b6ad693cbd45892b0a02d93e1592a4c1640afa8876f"
+        },
+        {
+          "file": "native/BatteryHost/GpdChargeProvider.cs",
+          "sha256": "f61027b229ab128d117eb788043251601194140cbdc0bcea608b2c0ed422a060"
         },
         {
           "file": "native/BatteryHost/Oxp3WmiProvider.cs",
@@ -20070,15 +20264,15 @@
         },
         {
           "file": "native/BatteryHost/InProcessEntry.cs",
-          "sha256": "398c055a037113f336b253b27b6e018edd5e52cb65ce5e412f6d4b3510164c8d"
+          "sha256": "cb2f292545699cc0f94840a51b3fd3990015d6dfa962fed18b7118b358691415"
         },
         {
           "file": "native/BatteryHost/HostDomainRouter.cs",
-          "sha256": "a1960a0e02623c4383489bb4e14862feca3ea373b48b62affe66a43ddeda1d9a"
+          "sha256": "a9a1834d70660dbaeef64503a57a1774d4334b93ed14542d0b8316235f84c81c"
         },
         {
           "file": "native/BatteryHost/SecondaryDisplayController.cs",
-          "sha256": "51085b4ae0103107d3f014c72a3f275a3f0764c51aa1b808759aae39c23a4b79"
+          "sha256": "6a4af7ba4298c51b87ee32ca893cf59116d445c0f8f96a7b2215d5bcc6aa0a2c"
         },
         {
           "file": "capabilities/upstream/f2e58468/OneXPlayer3.cs",
@@ -20089,7 +20283,7 @@
           "sha256": "5c0f9ae26f1b01233d0ffee78dc7831df2bf2447dacbbea7145f8a321617371a"
         }
       ],
-      "catalogSha256": "4a6bc0c3f52702a5cdd92f96f7f7301caae0d6609e52b7bc15dada447c73f18a"
+      "catalogSha256": "ef7ab6fde1442ff8c316200242e9ce29a534bb59809f7b822b9b8c81e141318e"
     },
     "motion": {
       "schemaVersion": 1,
@@ -20110,7 +20304,7 @@
           "kind": "Default",
           "file": "native/hc_default_motion_catalog.h",
           "count": 4,
-          "sha256": "d9aa7affb86090781ae7dc0461a117b56071890e7fb5d86ec04413a464c91e15"
+          "sha256": "7df6f6b4ae1da374ded2f9cf1cecbccceca118b203f03a6ea534995259e28445"
         },
         {
           "kind": "Generic",
@@ -21549,10 +21743,10 @@
           "deviceId": "ymcc.device.GPDWinMax3",
           "origin": "reviewed-native-extension",
           "deviceClass": "YeManCC.SourceDevices.GPDWinMax3",
-          "selectorId": "ymcc:observed-default:GPDWinMax3",
-          "gyroMatrixId": "hc-a250b19a:generic-DefaultDevice:gyro:x-z-y",
-          "accelMatrixId": "hc-a250b19a:generic-DefaultDevice:accel:x-z-y",
-          "sourceSha256": "c5c539950e9bc737bff519b4bfd6879669f5e3d952e4dd2fdc7ee9f78528ccd7",
+          "selectorId": "ymcc:winrt-axis-v2:GPDWinMax3",
+          "gyroMatrixId": "ymcc:GPDWinMax3:winrt-v2:gyro:y-neg-x-z",
+          "accelMatrixId": "ymcc:GPDWinMax3:winrt-v2:accel:y-neg-x-z",
+          "sourceSha256": "a7da4bf9616b817e76453e103327ad81edd86c184144b4fc54878cd5183bf28f",
           "controllerPreferred": false,
           "windowsAdmitted": true,
           "primaryKind": "Default"
@@ -21690,7 +21884,7 @@
         "controller-source-qualified recipe/submit/calibration binding"
       ],
       "availability": "registration-is-not-provider-admission-or-physical-acceptance",
-      "catalogSha256": "be1eaa2eac23c6269d909ab350ba258d91a1d824b074d70d9cab57ed7356c97a"
+      "catalogSha256": "501eff012c4294c7f826d2cd942ebdd9be419cafda0a896539c0c085c72d51f6"
     },
     "controller": {
       "schemaVersion": 1,

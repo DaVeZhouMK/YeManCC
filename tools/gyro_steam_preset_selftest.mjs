@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const require = createRequire(path.join(root, 'package.json'));
 const vue = require('vue');
-const { parse, compileScript, compileTemplate } = require('@vue/compiler-sfc');
+const { parse, compileScript, compileTemplate } = require('vue/compiler-sfc');
 const { transformSync } = require('esbuild');
 const { renderToString } = createRequire(require.resolve('vue'))('@vue/server-renderer');
 const plain = value => JSON.parse(JSON.stringify(value));
@@ -138,9 +138,13 @@ function fixture(input, { power = readyPower(), cached } = {}) {
       throw Error('Unexpected IPC ' + method);
     } },
     '@/bridge/uiLifecycle': { isUiVisible: () => true, onUiVisibilityChange: () => () => {} },
+    '@/bridge/keyFeedback': { captureKeyFeedbackAction: () => undefined, captureKeyFeedbackPopupActivation: () => null,
+      feedbackOnSwitch: (_event, value, _read, commit) => commit(value, () => {}), sendKeyFeedback() {} },
+    '@/bridge/settingsBaseline': { equalSettingsDocuments: (left, right) => JSON.stringify(left) === JSON.stringify(right) },
     '@/bridge/performanceSchedule': { loadGameCustomConfig() { throw Error('Unexpected game IO'); }, removeGameCustomProfile() { throw Error('Unexpected game IO'); }, restorePerformanceScheduleIfConfigured() { throw Error('Unexpected game IO'); } },
     '@/bridge/quickActionLock': { tryAcquireQuickAction: () => null },
     '@/gamepad/focus': { focusGamepadElement() {} },
+    '@/gamepad/controlScope': { isControlAvailable: () => false, topGamepadModal: () => null },
   };
   for (const name of componentNames) imports['@/components/' + name + '.vue'] = { default: components[name] };
   const component = evaluate(script.content, imports, { window }).default;

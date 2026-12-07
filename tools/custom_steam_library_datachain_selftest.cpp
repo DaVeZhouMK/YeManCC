@@ -71,6 +71,7 @@ static unsigned factsIpcAllowedProcessReads=0;
 #endif
 static bool identityCallerActive=false;
 static unsigned identityCallerNetwork=0,identityCallerProcesses=0;
+static bool allowOwnedPowerRead=false;
 static std::function<void(const std::wstring&)> identityCallerReadHook;
 static std::mutex identityCallerReadMx;
 static std::vector<std::wstring> identityCallerReads;
@@ -79,6 +80,8 @@ static BOOL WINAPI identityCallerRead(HANDLE handle,LPVOID data,DWORD count,LPDW
  const auto ok=ReadFile(handle,data,count,read,over);if(ok&&identityCallerActive){wchar_t path[32768]{};const auto n=GetFinalPathNameByHandleW(handle,path,32768,FILE_NAME_NORMALIZED);if(n&&n<32768){const auto file=identityCallerPath(path);{std::lock_guard<std::mutex> guard(identityCallerReadMx);identityCallerReads.push_back(file);}if(identityCallerReadHook)identityCallerReadHook(file);}}return ok;
 }
 static HANDLE WINAPI identityCallerOpenProcess(DWORD access,BOOL inherit,DWORD pid){
+    if(allowOwnedPowerRead&&access==(SYNCHRONIZE|PROCESS_QUERY_LIMITED_INFORMATION)&&!inherit&&pid==GetCurrentProcessId())
+        return OpenProcess(access,inherit,pid);
 #ifdef YMCC_LIBRARY_FACTS_IPC
     if(identityCallerActive&&factsIpcRealClient&&(pid==GetCurrentProcessId()||pid==factsIpcOwnedProviderPid)){++factsIpcAllowedProcessReads;return nativeObserveOpenProcess(access,inherit,pid);}
 #endif
@@ -134,7 +137,16 @@ static DWORD WINAPI planPublicationWait(HANDLE handle,DWORD timeout){
     return WaitForSingleObject(handle,timeout);
 }
 #define WaitForSingleObject planPublicationWait
+static std::wstring shortcutLifetimeFixtureModule;
+static DWORD WINAPI shortcutLifetimeModuleName(HMODULE module, LPWSTR buffer, DWORD size) {
+    if (module || shortcutLifetimeFixtureModule.empty()) return GetModuleFileNameW(module, buffer, size);
+    if (shortcutLifetimeFixtureModule.size() >= size) return size;
+    std::copy_n(shortcutLifetimeFixtureModule.c_str(), shortcutLifetimeFixtureModule.size()+1, buffer);
+    return static_cast<DWORD>(shortcutLifetimeFixtureModule.size());
+}
+#define GetModuleFileNameW shortcutLifetimeModuleName
 #include "custom_steam_library_test_runtime.h"
+#undef GetModuleFileNameW
 #include "../native/shared_game_media.h"
 #undef GetProcessInformation
 #undef SetProcessInformation
@@ -207,6 +219,11 @@ struct Fixture {
             {"items",json::array({{{"status","ready-to-add"},{"formalName","Data chain fixture"},{"storedAppId",stored},{"shortAppId",std::to_string(id)},
               {"longAppId",std::to_string((static_cast<uint64_t>(id)<<32)|0x02000000ull)},
               {"quotedExecutable",quotedSteamPath(root/L"Game"/L"Game.exe")},{"quotedStartDirectory",quotedSteamPath(root/L"Game")}}})}};
+    }
+    void prepareDirectLaunch() {
+        const auto exe = root / L"Game" / L"Game.exe";
+        textFile(exe, "fixture only, not an executable");
+        plan["items"][0]["primaryExecutable"] = toUtf8(exe.wstring());
     }
     json commit() { return commitPreparedSteamAddPlan(data,target,planFile,true,plan); }
 };
@@ -358,6 +375,88 @@ static json fixtureRefresh(Fixture& f) {
     const auto cover=f.root/L"new-cover.png";writeRepairArtwork(cover);
     writeJsonAtomic(f.data/L"config"/L"manual-overrides.json",{{"items",{{canonicalPathKey(f.root/L"Game"/L"Game.exe"),{{"cover",{{"file",toUtf8(cover.wstring())}}}}}}}});
     return refreshExistingSteamArtwork(f.data,fixtureScanState(f),f.target,f.data/L"state"/L"refresh.json",true,{canonicalPathKey(f.root/L"Game")});
+}
+
+namespace {
+    using namespace custom_steam_library::workspacePower;
+    struct WorkerPowerFixture {
+        bool previousOwnedPowerRead=allowOwnedPowerRead;
+        std::atomic<std::uint64_t> revision{0};
+        HANDLE handle=nullptr;
+        Snapshot* view=nullptr;
+        RecoveryBoundaryMirror owner;
+        std::shared_ptr<const CommandPermit> permit;
+        fs::path image;
+
+        ~WorkerPowerFixture(){
+            selftestMoveFault={};g_workspaceWritePower.reset();
+            allowOwnedPowerRead=previousOwnedPowerRead;
+            if(view){owner.detach(&view->boundary);UnmapViewOfFile(view);}
+            if(handle)CloseHandle(handle);
+        }
+        void attach();
+    };
+}
+
+void WorkerPowerFixture::attach() {
+    allowOwnedPowerRead=true;
+    const auto pid=GetCurrentProcessId();
+    const auto name=L"Local\\YeManCC.RecoveryState."+std::to_wstring(pid);
+    handle=CreateFileMappingW(INVALID_HANDLE_VALUE,nullptr,PAGE_READWRITE,0,sizeof(Snapshot),name.c_str());
+    check(handle&&GetLastError()!=ERROR_ALREADY_EXISTS,"Could not create owned power mapping");
+    view=static_cast<Snapshot*>(MapViewOfFile(handle,FILE_MAP_WRITE,0,0,sizeof(Snapshot)));
+    FILETIME birth{},exit{},kernel{},user{};
+    check(view&&GetProcessTimes(GetCurrentProcess(),&birth,&exit,&kernel,&user),"Could not bind fixture identity");
+    view->magic=snapshotMagic;view->version=1;view->sequence=2;view->pid=pid;
+    view->birth=(std::uint64_t{birth.dwHighDateTime}<<32)|birth.dwLowDateTime;
+    view->heartbeat=GetTickCount64();view->projection={};
+    view->projection.power.generation=7;view->projection.power.flags=kKnown|kHardwareAllowed;
+    check(owner.attach(&view->boundary,&view->publication,&revision),"Could not attach fixture boundary");
+    view->boundary.publicationStamp=owner.sample();
+    wchar_t module[32768]{};
+    const auto length=GetModuleFileNameW(nullptr,module,static_cast<DWORD>(std::size(module)));
+    check(length&&length<std::size(module),"Could not resolve the fixture image");
+    image=fs::path(std::wstring_view(module,length));
+    permit=capture(pid,image.parent_path());
+    check(permit&&permit->current(),"Run this fixture as YeManCC.exe from a private directory");
+}
+
+static void fixtureSteamArtworkPower(const fs::path& path, std::string_view variant) {
+    ArtworkRepairFixture f(path);
+    const auto grid=f.target.path.parent_path()/L"grid", replacement=grid/L"3221225473p.png";
+    const auto original=grid/(variant=="replace-retry"?L"3221225473p.png":L"3221225473p.jpg");
+    const auto cover=path/L"new-cover.png", output=f.data/L"state"/L"refresh.json";
+    textFile(original,"previous portrait");
+    const auto card=readBinaryFile(f.target.path), previous=readBinaryFile(original);
+    const auto scan=fixtureScanState(f);
+    writeRepairArtwork(cover);
+    writeJsonAtomic(f.data/L"config"/L"manual-overrides.json",{{"items",{{canonicalPathKey(path/L"Game"/L"Game.exe"),{{"cover",{{"file",toUtf8(cover.wstring())}}}}}}}});
+    WorkerPowerFixture mapping;mapping.attach();
+    bindWorkspaceWritePower(mapping.permit->publicationKey(),mapping.image.parent_path());
+
+    bool hit=false, removedBeforeReplacement=false;
+    selftestMoveFault=[&](const auto& from,const auto& to)->DWORD{
+        if(hit)return 0;
+        if(variant=="before-delete"&&!to.ends_with(L"transaction.pending.json"))return 0;
+        if(variant!="before-delete"&&(!to.ends_with(replacement.filename().wstring())||from.find(L".yeman-stage-")==std::wstring::npos))return 0;
+        if(variant!="before-delete")removedBeforeReplacement=!fs::exists(original);
+        hit=true;mapping.owner.revoke();
+        if(variant=="replace-retry")return ERROR_SHARING_VIOLATION;
+        return variant=="rollback-after-delete"?ERROR_WRITE_FAULT:0;
+    };
+    json result;bool revoked=false,failed=false;
+    try {result=refreshExistingSteamArtwork(f.data,scan,f.target,output,true,{canonicalPathKey(path/L"Game")});}
+    catch(const WorkspaceWritePowerRevoked&){revoked=true;}
+    catch(const std::runtime_error&){failed=true;}
+    check(hit&&!mapping.permit->current()&&readBinaryFile(f.target.path)==card&&pendingJournals(f.data).empty()&&!hasStages(path),
+        "Did not reach the power boundary or left unrelated writes or debt");
+    if(variant=="complete-after-delete")
+        check(removedBeforeReplacement&&!failed&&!revoked&&result.value("committed",false)&&fs::exists(output)&&
+            !fs::exists(original)&&readBinaryFile(replacement)==readBinaryFile(cover),"Committed repair did not survive withdrawal after deletion");
+    else
+        check(!fs::exists(output)&&readBinaryFile(original)==previous&&(original==replacement||!fs::exists(replacement))&&
+            (variant=="rollback-after-delete"?removedBeforeReplacement&&failed&&!revoked:revoked&&!failed),
+            "Uncommitted repair changed original bytes or reported the wrong result");
 }
 
 static void fixtureSteamArtworkPreimage(const fs::path& path, std::string_view variant) {
@@ -1120,8 +1219,48 @@ static void bootstrapPeIdentityBoundary(const fs::path& p) {
     check(passed,"EXACT_UNREAL_BOOTSTRAP_CLASSIFIED_AS_MAIN_GAME");
 }
 
+// Read a real card through the same planner as the transaction, without any
+// transaction, fixture-root setup or write-capable ports.
+static int inspectShortcutLifetimePlan(int argc, wchar_t** argv) {
+    if (argc != 9) throw std::runtime_error("Expected VDF, account, short ID, GameID, original EXE, launcher and launcher SHA-256");
+    const auto parseId = [](std::wstring_view text) {
+        if (text.empty() || !std::all_of(text.begin(), text.end(), [](wchar_t c) { return c >= L'0' && c <= L'9'; }))
+            throw std::runtime_error("Invalid decimal Steam ID");
+        return std::stoull(std::wstring(text));
+    };
+    const auto shortId = parseId(argv[4]);
+    if (shortId > UINT32_MAX) throw std::runtime_error("Steam short ID overflows");
+    const auto gameId = parseId(argv[5]);
+    const auto plan = prepareSteamShortcutLifetimePlan({fs::path(argv[2]), toUtf8(argv[3])},
+        static_cast<uint32_t>(shortId), gameId, fs::path(argv[6]), fs::path(argv[7]), toUtf8(argv[8]));
+    const auto before = readBinaryFile(plan.target.path, 16u << 20);
+    check(sha256(before) == plan.beforeSha256, "VDF changed since planning");
+    auto doc = BinaryVdfDocument::parse(before);
+    PreparedShortcutLaunch replacement{};
+    replacement.target = plan.wrapped.exe;
+    replacement.startField = plan.wrapped.startIn;
+    replacement.options = plan.wrapped.options;
+    setShortcutLaunchFields(existingShortcutLaunchRow(doc, plan.appid), replacement);
+    const auto projectedBytes = doc.serialize();
+    auto reread = BinaryVdfDocument::parse(projectedBytes);
+    auto& row = existingShortcutLaunchRow(reread, plan.appid);
+    check(existingShortcutLaunchText(row) == plan.wrapped, "Projected card did not round-trip");
+    uniqueLaunchVdfField(row, "exe", 1).stringValue = plan.ordinary.exe;
+    uniqueLaunchVdfField(row, "launchoptions", 1).stringValue = plan.ordinary.options;
+    check(reread.serialize() == before, "Projection changed other Steam bytes");
+    check(transactionFileState(plan.target.path, 16u << 20) == plan.beforeSha256, "Source VDF changed during inspection");
+    requireShortcutLifetimeLauncher(plan.launcher, plan.launcherSha256);
+    std::cout << json{{"readOnly",true}, {"appId",plan.appid}, {"gameId",std::to_string(gameId)},
+        {"sourceSha256",plan.beforeSha256}, {"projectedSha256",sha256(projectedBytes)},
+        {"launcherSha256",plan.launcherSha256}, {"originalOptionsBytes",plan.ordinary.options.size()},
+        {"changedFields",json::array({"Exe","LaunchOptions"})}, {"inverseExactlyEqual",true}}.dump(2) << '\n';
+    return 0;
+}
+
 int wmain(int argc,wchar_t** argv) {
     try {
+        if (argc > 1 && std::wstring_view(argv[1]) == L"--inspect-shortcut-lifetime-read-only")
+            return inspectShortcutLifetimePlan(argc, argv);
 #ifdef YMCC_LIBRARY_HOST_CHAIN
         if(argc>1 && (std::wstring(argv[1])==L"--plan-add-library-to-steam" || std::wstring(argv[1])==L"--commit-add-library-to-steam"))return LibraryFactsIpc::chainCli(argc,argv);
 #endif
@@ -1129,7 +1268,7 @@ int wmain(int argc,wchar_t** argv) {
         return LibraryFactsIpc::entry(argc,argv);
 #endif
         const bool factsOnly=argc==4&&std::wstring(argv[2])==L"--steam-facts";
-        const std::vector<std::string> factsNames={"steamfacts-owned-installation-nesting","steamfacts-legacy-bool-and-owned-installation","steamfacts-absent-commits-real-files","steamfacts-unknown-first-preserves-original","steamfacts-final-unknown-preserves-original","steamfacts-final-running-preserves-original","steamfacts-hook-exception-is-unavailable","steamfacts-missing-whitelist-recovery","delete-success-keeps-backup-receipt","rollback-first-shortcut-restores-absence","rollback-existing-shortcuts-restores-bytes","real-target-guard-does-not-trust-plan-flag"};
+        const std::vector<std::string> factsNames={"steamfacts-owned-installation-nesting","steamfacts-legacy-bool-and-owned-installation","steamfacts-absent-commits-real-files","steamfacts-unknown-first-preserves-original","steamfacts-final-unknown-preserves-original","steamfacts-final-running-preserves-original","steamfacts-hook-exception-is-unavailable","steamfacts-missing-whitelist-recovery","delete-success-keeps-backup-receipt","rollback-first-shortcut-restores-absence","rollback-existing-shortcuts-restores-bytes","real-target-guard-does-not-trust-plan-flag","steamfacts-launch-text-transaction","steamfacts-lifetime-worker-command"};
         std::string factsSelected;
         if(factsOnly){factsSelected=toUtf8(argv[3]);if(factsSelected.empty()||std::find(factsNames.begin(),factsNames.end(),factsSelected)==factsNames.end())return 2;}
         const bool artworkGridRace=argc==4 && std::wstring_view(argv[2])==L"--artwork-repair" && std::wstring_view(argv[3])==L"alias-grid-race";
@@ -1148,7 +1287,8 @@ int wmain(int argc,wchar_t** argv) {
         const bool artworkPreimageCase=argc==4 && std::wstring_view(argv[2])==L"--artwork-repair" && std::wstring_view(argv[3])==L"preimage-case";
         const bool artworkPreimageIsolation=argc==4 && std::wstring_view(argv[2])==L"--artwork-repair" && std::wstring_view(argv[3])==L"preimage-isolation";
         const bool artworkPreimage=artworkPreimageCase||artworkPreimageIsolation||(argc==4 && std::wstring_view(argv[2])==L"--artwork-repair" && std::wstring_view(argv[3])==L"preimage");
-        const bool artworkRepair=artworkAlias||artworkHorizontalSuffix||artworkManualAlias||artworkManualWrite||artworkCapturedPrimary||artworkDamagedCard||artworkManualCache||artworkManualScrape||artworkSlotRace||artworkSlotVariants||artworkPreimage||(argc==3 && std::wstring_view(argv[2])==L"--artwork-repair");
+        const bool artworkPower=argc==4&&std::wstring_view(argv[2])==L"--artwork-repair"&&std::wstring_view(argv[3])==L"power";
+        const bool artworkRepair=artworkPower||artworkAlias||artworkHorizontalSuffix||artworkManualAlias||artworkManualWrite||artworkCapturedPrimary||artworkDamagedCard||artworkManualCache||artworkManualScrape||artworkSlotRace||artworkSlotVariants||artworkPreimage||(argc==3 && std::wstring_view(argv[2])==L"--artwork-repair");
         const bool scriptCardUpdate=argc==4 && std::wstring_view(argv[2])==L"--script-card-identity" && std::wstring_view(argv[3])==L"update";
         const bool scriptCardRoundtrip=argc==4 && std::wstring_view(argv[2])==L"--script-card-identity" && std::wstring_view(argv[3])==L"roundtrip";
         const bool scriptBindingRepair=argc==4 && std::wstring_view(argv[2])==L"--script-card-identity" && std::wstring_view(argv[3])==L"binding-repair";
@@ -1204,6 +1344,7 @@ int wmain(int argc,wchar_t** argv) {
             if(artworkPreimage&&!label.starts_with("refresh-artwork-preimage-"))return;
             if(artworkPreimageCase&&!label.starts_with("refresh-artwork-preimage-case-"))return;
             if(artworkPreimageIsolation&&!label.starts_with("refresh-artwork-preimage-isolation-"))return;
+            if(artworkPower!=label.starts_with("refresh-artwork-power-"))return;
             if(artworkRepair&&!label.starts_with("refresh-")&&!label.starts_with("automatic-icon-")&&!label.starts_with("artwork-slot-")&&!label.starts_with("artwork-add-")&&
                 label!="failure-before-journal-cleans-localconfig-stage"&&label!="partial-artwork-staging-cleans-earlier-files"&&label!="three-manual-artwork-slots-stage-independently")return;
             if(factsOnly&&label!=factsSelected)return;
@@ -1233,6 +1374,228 @@ int wmain(int argc,wchar_t** argv) {
             selftestMoveFault={};ruleTextAfterMove={}; selftestSteamRunning=false;configIoMode=0;configIoTarget.clear();configIoPartial=false;
         };
         if(factsOnly){
+            run("steamfacts-launch-text-transaction",[](const fs::path& p){
+                constexpr uint32_t id = 0xc0000001u;
+                constexpr uint32_t otherId = 0xc0000002u;
+                constexpr uint64_t gameId = (uint64_t{id} << 32) | 0x02000000ull;
+                for (const std::string_view mode : {"commit-and-inverse", "steam-reopened", "completion-fault", "stale-preimage", "launcher-replaced-while-staged"}) {
+                    Fixture f(p/toWide(std::string(mode)));
+                    const auto originalExe = f.root/L"Game"/L"Game.exe";
+                    const auto launcherExe = f.root/L"Runner"/L"Launcher.exe";
+                    textFile(originalExe,"isolated original");
+                    textFile(launcherExe,"isolated launcher");
+                    textFile(f.local,"unrelated localconfig sentinel");
+                    const auto grid = f.target.path.parent_path()/L"grid"/L"unchanged.png";
+                    textFile(grid,"unrelated grid sentinel");
+                    const SteamShortcutLaunchText ordinary{quotedSteamPath(originalExe),quotedSteamPath(originalExe.parent_path()),"--name \"first second\" --save \"C:\\Save Space\\\\\" --keep \xe6\xb8\xb8\xe6\x88\x8f %TEMP%"};
+                    auto doc = BinaryVdfDocument::emptySteamShortcuts();
+                    auto& rows = uniqueLaunchVdfField(doc.root(),"shortcuts",0).objectValue;
+                    rows.emplace_back("0",steamShortcutNode(static_cast<int32_t>(id),"Original",ordinary.exe,ordinary.startIn,21,{"tag"},ordinary.options));
+                    rows.emplace_back("1",steamShortcutNode(static_cast<int32_t>(otherId),"Other",ordinary.exe,ordinary.startIn,99));
+                    const auto before = doc.serialize();
+                    writeAtomic(f.target.path,before);
+                    const auto launcherHash = sha256(readBinaryFile(launcherExe));
+                    const auto plan = prepareSteamShortcutLifetimePlan(f.target,id,gameId,originalExe,launcherExe,launcherHash);
+                    const auto& wrapped = plan.wrapped;
+                    check(plan.ordinary==ordinary && plan.beforeSha256==sha256(before) &&
+                        wrapped.exe==quotedSteamPath(launcherExe) && wrapped.startIn==ordinary.startIn,
+                        "Launch plan did not bind the original card and launcher");
+                    const auto commit = [&]{return commitSteamShortcutLaunchText(f.data,plan,true,ShortcutLifetimeEdit::Apply,plan.beforeSha256);};
+                    const bool success = mode=="commit-and-inverse";
+                    const bool stale = mode=="stale-preimage";
+                    bool reached = false;
+                    selftestMoveFault = [&](const auto&,const auto& to)->DWORD {
+                        if (to.ends_with(L"transaction.pending.json")) {
+                            if (mode=="steam-reopened") { selftestSteamRunning = true; reached = true; }
+                            if (mode=="launcher-replaced-while-staged") { textFile(launcherExe,"replaced after plan"); reached = true; }
+                        }
+                        if (mode=="completion-fault" && to.ends_with(L"transaction.complete.json")) {
+                            reached = true; return ERROR_WRITE_FAULT;
+                        }
+                        return ERROR_SUCCESS;
+                    };
+                    if(success) {
+                        mustThrow([&]{prepareSteamShortcutLifetimePlan(f.target,id,gameId+1,originalExe,launcherExe,launcherHash);});
+                        mustThrow([&]{prepareSteamShortcutLifetimePlan({f.target.path,"19628"},id,gameId,originalExe,launcherExe,launcherHash);});
+                        mustThrow([&]{prepareSteamShortcutLifetimePlan(f.target,id,gameId,launcherExe,launcherExe,launcherHash);});
+                        mustThrow([&]{prepareSteamShortcutLifetimePlan(f.target,id,gameId,originalExe,launcherExe,std::string(64,'0'));});
+                        auto unsafe = BinaryVdfDocument::parse(before);
+                        uniqueLaunchVdfField(existingShortcutLaunchRow(unsafe,id),"launchoptions",1).stringValue = "%COMMAND%";
+                        writeAtomic(f.target.path,unsafe.serialize());
+                        mustThrow([&]{prepareSteamShortcutLifetimePlan(f.target,id,gameId,originalExe,launcherExe,launcherHash);});
+                        writeAtomic(f.target.path,before);
+                        const auto result = commit();
+                        const auto after = readBinaryFile(f.target.path);
+                        check(result["committed"] == true && result["afterSha256"] == sha256(after) &&
+                            readBinaryFile(fs::path(toWide(result["backup"].get<std::string>()))) == before &&
+                            fs::is_regular_file(fs::path(toWide(result["receipt"].get<std::string>()))), "Missing launch-only durable receipt");
+                        const auto tx = toWide(transactionText(result,"transactionId"));
+                        const auto restore = [&](const std::string& hash) {
+                            const auto inverse = readSteamShortcutLifetimeInverse(f.data,f.target,id,gameId,tx);
+                            return commitSteamShortcutLaunchText(f.data,inverse,true,ShortcutLifetimeEdit::Restore,hash);
+                        };
+                        mustThrow([&]{readSteamShortcutLifetimeInverse(f.data,f.target,otherId,shortcutLifetimeGameId(otherId),tx);});
+                        mustThrow([&]{readSteamShortcutLifetimeInverse(f.data,f.target,id,gameId,L"..\\other");});
+                        auto wrongTarget = f.target;
+                        wrongTarget.path = f.root/L"OtherSteam"/L"userdata"/L"19627"/L"config"/L"shortcuts.vdf";
+                        mustThrow([&]{readSteamShortcutLifetimeInverse(f.data,wrongTarget,id,gameId,tx);});
+                        const auto backupPath = fs::path(toWide(transactionText(result,"backup")));
+                        writeAtomic(backupPath,after);
+                        mustThrow([&]{readSteamShortcutLifetimeInverse(f.data,f.target,id,gameId,tx);});
+                        writeAtomic(backupPath,before);
+                        const auto receiptPath = fs::path(toWide(transactionText(result,"receipt")));
+                        const auto complete = readLibraryTransactionDocument(receiptPath);
+                        auto wrongProjection = complete;
+                        wrongProjection["targetAfterSha256"] = std::string(64,'0');
+                        writeJsonAtomic(receiptPath,wrongProjection);
+                        mustThrow([&]{readSteamShortcutLifetimeInverse(f.data,f.target,id,gameId,tx);});
+                        writeJsonAtomic(receiptPath,complete);
+                        check(readBinaryFile(f.target.path)==after,"Rejected restore record touched live VDF");
+                        auto saved = BinaryVdfDocument::parse(after);
+                        auto& target = existingShortcutLaunchRow(saved,id);
+                        check(existingShortcutLaunchText(target)==wrapped,"Launch fields did not activate");
+                        // Independently overwrite only the two texts before checking bytes.
+                        uniqueLaunchVdfField(target,"exe",1).stringValue = ordinary.exe;
+                        uniqueLaunchVdfField(target,"launchoptions",1).stringValue = ordinary.options;
+                        check(saved.serialize()==before,"Launch-only transaction touched unrelated VDF bytes");
+                        auto later = BinaryVdfDocument::parse(after);
+                        uniqueLaunchVdfField(existingShortcutLaunchRow(later,id),"lastplaytime",2).u32Value = 70;
+                        uniqueLaunchVdfField(existingShortcutLaunchRow(later,otherId),"appname",1).stringValue = "Updated other";
+                        const auto laterBytes = later.serialize();
+                        writeAtomic(f.target.path,laterBytes);
+                        mustThrow([&]{restore(sha256(after));});
+                        check(readBinaryFile(f.target.path)==laterBytes,"Stale inverse overwrote new Steam bits");
+                        uniqueLaunchVdfField(existingShortcutLaunchRow(later,id),"launchoptions",1).stringValue = "new manual launch";
+                        const auto conflicting = later.serialize();
+                        writeAtomic(f.target.path,conflicting);
+                        mustThrow([&]{restore(sha256(conflicting));});
+                        check(readBinaryFile(f.target.path)==conflicting,"Inverse overwrote newer launch fields");
+                        writeAtomic(f.target.path,laterBytes);
+                        check(fs::remove(launcherExe),"Fixture did not remove its own launcher");
+                        const auto inverse = restore(sha256(laterBytes));
+                        uniqueLaunchVdfField(existingShortcutLaunchRow(saved,id),"lastplaytime",2).u32Value = 70;
+                        uniqueLaunchVdfField(existingShortcutLaunchRow(saved,otherId),"appname",1).stringValue = "Updated other";
+                        check(inverse["committed"]==true && readBinaryFile(f.target.path)==saved.serialize(),"Inverse destroyed later Steam edits");
+                    } else {
+                        auto expected = before;
+                        if (stale) {
+                            uniqueLaunchVdfField(existingShortcutLaunchRow(doc,otherId),"appname",1).stringValue = "Fresh unrelated edit";
+                            expected = doc.serialize();
+                            writeAtomic(f.target.path,expected);
+                        }
+                        mustThrow(commit);
+                        check((stale || reached) && readBinaryFile(f.target.path)==expected,"Refusal or rollback did not preserve current VDF");
+                    }
+                    selftestMoveFault = {};
+                    selftestSteamRunning = false;
+                    check(pendingJournals(f.root).empty() && !hasStages(f.root),"Failed or completed transaction left unnecessary debt");
+                    check(fileText(grid)=="unrelated grid sentinel" && fileText(f.local)=="unrelated localconfig sentinel",
+                        "Launch-only transaction touched a Steam sidecar");
+                    std::cout << "PASS launch-text-" << mode << "\n";
+                }
+            });
+            run("steamfacts-lifetime-worker-command",[](const fs::path& p){
+                struct ScopedPorts {
+                    bool producer = std::exchange(discoveryProducerPorts,true);
+                    bool identities = std::exchange(identityCallerActive,true);
+                    ~ScopedPorts() { discoveryProducerPorts=producer; identityCallerActive=identities; shortcutLifetimeFixtureModule.clear(); }
+                } ports;
+                DiscoveryProducerFixture f(p);
+                shortcutLifetimeFixtureModule = (f.lab/L"bin"/L"SteamArtworkLab.exe").native();
+                const auto launcher = f.lab/L"bin"/L"YeManSteamShortcut.exe";
+                textFile(launcher,"owned fixture launcher; never executed");
+                const auto file = f.steam/L"userdata"/L"19627"/L"config"/L"shortcuts.vdf";
+                constexpr uint32_t id = 0xc0800123u;
+                const auto longId = std::to_wstring(shortcutLifetimeGameId(id));
+                auto before = BinaryVdfDocument::emptySteamShortcuts();
+                uniqueLaunchVdfField(before.root(),"shortcuts",0).objectValue.emplace_back("0",steamShortcutNode(
+                    static_cast<int32_t>(id),"Not a known game",quotedSteamPath(f.exe),quotedSteamPath(f.exe.parent_path()),3,{},"--literal param"));
+                writeAtomic(file,before.serialize());
+                const auto hash = toWide(sha256(readBinaryFile(launcher)));
+                const std::vector<std::wstring> autoPreview{L"--plan-restore-steam-shortcut-lifetime",L"19627",std::to_wstring(id),longId};
+                check(f.call(autoPreview)!=0 && readBinaryFile(file)==before.serialize(),"Restore lookup inferred a backup for an ordinary card");
+                if (f.call({L"--plan-steam-shortcut-lifetime",L"19627",std::to_wstring(id),longId,f.exe.native(),hash}) != 0)
+                    throw std::runtime_error("Cannot preview exact fixture card: "+f.error);
+                const auto planned = json::parse(f.output);
+                check(planned.at("committed")==false && readBinaryFile(file)==before.serialize(),"Preview wrote to fixture VDF");
+                const auto beforeHash = toWide(transactionText(planned,"beforeSha256"));
+                const std::vector<std::wstring> apply{L"--apply-steam-shortcut-lifetime",L"19627",std::to_wstring(id),longId,
+                    f.exe.native(),hash,beforeHash,L"--confirm-steam-closed",L"--expected-shortcuts-vdf",file.native()};
+                auto otherTarget = apply;
+                otherTarget.back() = (file.parent_path()/L"foreign-shortcuts.vdf").native();
+                check(f.call(otherTarget)!=0 && f.error.find("does not match the selected card account")!=std::string::npos &&
+                    readBinaryFile(file)==before.serialize(),"A different shortcut file was allowed to authorize an apply");
+                selftestSteamRunning = true;
+                check(f.call(apply)!=0 && readBinaryFile(file)==before.serialize(),"Running Steam did not block worker apply");
+                selftestSteamRunning = false;
+                if (f.call(apply) != 0) throw std::runtime_error("Cannot apply exact fixture card: "+f.error);
+                const auto applied = json::parse(f.output);
+                check(applied.at("shortcutsVdf")==toUtf8(file.native()),"Apply receipt lost exact target identity");
+                auto later = BinaryVdfDocument::parse(readBinaryFile(file));
+                auto& row = existingShortcutLaunchRow(later,id);
+                check(existingShortcutLaunchText(row).exe==quotedSteamPath(launcher),"Applied command did not change expected card");
+                const auto card = findMatchingShortcut(f.exe,file);
+                check(shortcutIds(card).longId==shortcutLifetimeGameId(id),"Effective executable did not keep the original GameID");
+                const auto projected = analyzeShortcutTarget(card);
+                check(projected.at("targetPath")==toUtf8(f.exe.native()) && projected.at("launchOptions")=="--literal param",
+                    "Worker analyzed the wrapper rather than the original command");
+                auto wrong = card;
+                wrong.startDir = quotedSteamPath(f.lab);
+                check(shortcutGameExecutable(wrong).empty(),"Mismatched working directory was accepted");
+                wrong = card;
+                wrong.exe = quotedSteamPath(f.root/L"Elsewhere"/launcher.filename());
+                check(shortcutGameExecutable(wrong).empty(),"Same wrapper basename outside the worker directory was accepted");
+                uniqueLaunchVdfField(row,"lastplaytime",2).u32Value = 42;
+                const auto laterBytes = later.serialize();
+                writeAtomic(file,laterBytes);
+                check(fs::remove(launcher),"Fixture launcher was not removed");
+                const auto transaction = toWide(transactionText(applied,"transactionId"));
+                const std::vector<std::wstring> preview{L"--plan-restore-steam-shortcut-lifetime",L"19627",std::to_wstring(id),longId,transaction};
+                selftestSteamRunning = true;
+                if (f.call(preview) != 0) throw std::runtime_error("Cannot read-only preview exact fixture restore: "+f.error);
+                const auto restoration = json::parse(f.output);
+                const auto restoreHash = toWide(transactionText(restoration,"currentSha256"));
+                check(restoration.at("committed")==false && restoration.at("appid")==id &&
+                    restoration.at("accountId")=="19627" && restoration.at("gameid")==toUtf8(longId) &&
+                    restoration.at("transactionId")==toUtf8(transaction) && restoreHash==toWide(sha256(laterBytes)) &&
+                    readBinaryFile(file)==laterBytes,"Restore preview changed or misidentified the fixture");
+                if (f.call(autoPreview) != 0) throw std::runtime_error("Cannot find completed fixture restore: "+f.error);
+                check(json::parse(f.output)==restoration && readBinaryFile(file)==laterBytes,"Automatic restore lookup differs from exact preview");
+                selftestSteamRunning = false;
+                auto conflicted = later;
+                auto& changed = existingShortcutLaunchRow(conflicted,id);
+                uniqueLaunchVdfField(changed,"launchoptions",1).stringValue = "--changed-after-test";
+                const auto conflictedBytes = conflicted.serialize();
+                writeAtomic(file,conflictedBytes);
+                check(f.call(preview)!=0 && readBinaryFile(file)==conflictedBytes,"Restore preview accepted changed launch options");
+                const std::vector<std::wstring> restore{L"--restore-steam-shortcut-lifetime",L"19627",std::to_wstring(id),longId,
+                    transaction,restoreHash,L"--confirm-steam-closed"};
+                check(f.call(restore)!=0 && readBinaryFile(file)==conflictedBytes,"Restore took an expired preview fingerprint");
+                writeAtomic(file,laterBytes);
+                if (f.call(restore) != 0)
+                    throw std::runtime_error("Cannot restore exact fixture card with missing launcher: "+f.error);
+                uniqueLaunchVdfField(existingShortcutLaunchRow(before,id),"lastplaytime",2).u32Value = 42;
+                check(readBinaryFile(file)==before.serialize(),"Worker restore altered something other than launch fields");
+
+                // Both histories produce the exact same wrapper, but differ in the original on-disk EXE field.
+                auto alternate=before;
+                uniqueLaunchVdfField(existingShortcutLaunchRow(alternate,id),"exe",1).stringValue=toUtf8(f.exe.native());
+                const auto alternateBytes=alternate.serialize();
+                writeAtomic(file,alternateBytes);
+                textFile(launcher,"owned fixture launcher; never executed");
+                auto applyAlternate=apply;
+                const auto fingerprint=std::find(applyAlternate.begin(),applyAlternate.end(),beforeHash);
+                check(fingerprint!=applyAlternate.end(),"Fixture apply lost its preview fingerprint");
+                *fingerprint=toWide(sha256(alternateBytes));
+                if (f.call(applyAlternate) != 0) throw std::runtime_error("Cannot apply alternate fixture history: "+f.error);
+                const auto alternateTransaction=toWide(transactionText(json::parse(f.output),"transactionId"));
+                const auto wrappedAlternate=readBinaryFile(file);
+                check(f.call(autoPreview)!=0 && f.error.find("different original settings")!=std::string::npos &&
+                    readBinaryFile(file)==wrappedAlternate,"Automatic restore chose an ambiguous original field");
+                auto previewAlternate=preview;previewAlternate[4]=alternateTransaction;
+                check(f.call(previewAlternate)==0 && transactionText(json::parse(f.output),"transactionId")==toUtf8(alternateTransaction),
+                    "The exact transaction could not resolve the ambiguous history");
+            });
             run("steamfacts-owned-installation-nesting",[](const fs::path& p){
                 const auto previous=selftestSteamInstallationRoot;const bool previousPorts=discoveryProducerPorts;discoveryProducerPorts=true;
                 try{
@@ -1256,7 +1619,7 @@ int wmain(int argc,wchar_t** argv) {
                 writeJsonAtomic(p/L"facts-observed.json",{{"factsReads",selftestSteamFactsReads},{"presenceReads",selftestSteamPresenceReads},{"ownedRoot",toUtf8(transactionFixtureSteamRoot)},{"liveProviderUsed",false}});
             });
             run("steamfacts-absent-commits-real-files",[](const fs::path& p){
-                Fixture f(p,true);const auto before=readBinaryFile(f.target.path);textFile(f.local,validLocal);const auto localBefore=readBinaryFile(f.local);
+                Fixture f(p,true);f.prepareDirectLaunch();const auto before=readBinaryFile(f.target.path);textFile(f.local,validLocal);const auto localBefore=readBinaryFile(f.local);
                 const auto result=f.commit();check(result.value("committed",false)&&readShortcuts(f.target.path,f.target.accountId).size()==1,"Absent test facts did not allow original real-file transaction");
                 const auto localAfter=readBinaryFile(f.local);
                 const bool keptUnrelated=fileText(f.local).find("\"KeepThisSetting\" \"original\"")!=std::string::npos;
@@ -1268,7 +1631,7 @@ int wmain(int argc,wchar_t** argv) {
                 check(fs::is_regular_file(fs::path(toWide(result.at("transactionReceipt").get<std::string>()))),"Actual complete transaction receipt missing");
             });
             const auto refusal=[&](const fs::path& p,const std::string& mode){
-                Fixture f(p,true);textFile(f.local,validLocal);const auto before=readBinaryFile(f.target.path),localBefore=readBinaryFile(f.local);bool staged=false;
+                Fixture f(p,true);f.prepareDirectLaunch();textFile(f.local,validLocal);const auto before=readBinaryFile(f.target.path),localBefore=readBinaryFile(f.local);bool staged=false;
                 if(mode=="first")selftestSteamFactsAvailable=false;
                 if(mode=="exception")selftestSteamFactsBeforeRead=[](std::uint32_t){throw std::runtime_error("controlled facts callback exception");};
                 selftestMoveFault=[&](const std::wstring&,const std::wstring& to)->DWORD{
@@ -1350,12 +1713,19 @@ int wmain(int argc,wchar_t** argv) {
                 }
             });
         }
-        run("rollback-first-shortcut-restores-absence",[](const fs::path& p){Fixture f(p);textFile(f.local,validLocal);
-            selftestMoveFault=[](const auto& from,const auto& to){return to.ends_with(L"localconfig.vdf")&&from.find(L".yeman-stage-")!=std::wstring::npos?ERROR_WRITE_FAULT:0;};
-            mustThrow([&]{f.commit();}); check(!fs::exists(f.target.path),"Failed first import left an empty shortcuts.vdf");check(fileText(f.local)==validLocal,"Existing config changed");check(!hasStages(p),"Staged files leaked");});
-        run("rollback-existing-shortcuts-restores-bytes",[](const fs::path& p){Fixture f(p,true);const auto original=readBinaryFile(f.target.path);textFile(f.local,validLocal);
-            selftestMoveFault=[](const auto& from,const auto& to){return to.ends_with(L"localconfig.vdf")&&from.find(L".yeman-stage-")!=std::wstring::npos?ERROR_WRITE_FAULT:0;};
-            mustThrow([&]{f.commit();});check(readBinaryFile(f.target.path)==original,"Original shortcut bytes not restored");check(pendingJournals(p).empty(),"Successful rollback left pending journal");});
+        const auto refuseLocalConfigActivation = [](bool& reached) {
+            return [&reached](const std::wstring& from,const std::wstring& to)->DWORD {
+                if (!to.ends_with(L"localconfig.vdf") || from.find(L".yeman-stage-")==std::wstring::npos) return ERROR_SUCCESS;
+                reached = true;
+                return ERROR_WRITE_FAULT;
+            };
+        };
+        run("rollback-first-shortcut-restores-absence",[&](const fs::path& p){Fixture f(p);f.prepareDirectLaunch();textFile(f.local,validLocal);
+            bool reached=false;selftestMoveFault=refuseLocalConfigActivation(reached);
+            mustThrow([&]{f.commit();});check(reached,"First-import fault did not reach localconfig activation");check(!fs::exists(f.target.path),"Failed first import left an empty shortcuts.vdf");check(fileText(f.local)==validLocal,"Existing config changed");check(!hasStages(p),"Staged files leaked");});
+        run("rollback-existing-shortcuts-restores-bytes",[&](const fs::path& p){Fixture f(p,true);f.prepareDirectLaunch();const auto original=readBinaryFile(f.target.path);textFile(f.local,validLocal);
+            bool reached=false;selftestMoveFault=refuseLocalConfigActivation(reached);
+            mustThrow([&]{f.commit();});check(reached,"Existing-import fault did not reach localconfig activation");check(readBinaryFile(f.target.path)==original,"Original shortcut bytes not restored");check(fileText(f.local)==validLocal,"Existing config changed");check(pendingJournals(p).empty(),"Successful rollback left pending journal");});
         run("failed-rollback-retains-recovery-journal",[](const fs::path& p){Fixture f(p,true);const auto original=readBinaryFile(f.target.path);textFile(f.local,validLocal);
             selftestMoveFault=[](const auto& from,const auto& to){return (to.ends_with(L"localconfig.vdf")&&from.find(L".yeman-stage-")!=std::wstring::npos)||(to.ends_with(L"shortcuts.vdf")&&from.find(L".yeman-stage-")==std::wstring::npos)?ERROR_WRITE_FAULT:0;};
             mustThrow([&]{f.commit();});check(!pendingJournals(p).empty(),"Rollback failure discarded the only recovery journal");selftestMoveFault={};cleanupInterruptedSteamTransactions(f.data);check(readBinaryFile(f.target.path)==original,"Next-open recovery failed");check(pendingJournals(p).empty(),"Recovered journal not consumed");});
@@ -1961,6 +2331,8 @@ int wmain(int argc,wchar_t** argv) {
             run((std::string("refresh-artwork-alias-")+variant).c_str(),[variant](const fs::path& p){fixtureSteamArtworkAliasRecovery(p,variant);});
         for (const auto* variant : {"replace","rollback","recover","above-backup-limit","oversize-new-source","case-replace","case-rollback","case-recover"})
             run((std::string("refresh-artwork-preimage-")+variant).c_str(),[variant](const fs::path& p){fixtureSteamArtworkPreimage(p,variant);});
+        for (const auto* variant : {"before-delete","replace-retry","complete-after-delete","rollback-after-delete"})
+            run((std::string("refresh-artwork-power-")+variant).c_str(),[variant](const fs::path& p){fixtureSteamArtworkPower(p,variant);});
         for (const auto* variant : {"portrait-with-hero", "linked-horizontal", "zero-writes"})
             run((std::string("refresh-artwork-preimage-isolation-")+variant).c_str(),[variant](const fs::path& p){
                 ArtworkRepairFixture f(p);
@@ -2044,7 +2416,7 @@ int wmain(int argc,wchar_t** argv) {
             const auto grid=f.target.path.parent_path()/L"grid";
             check(readBinaryFile(grid/L"3221225473p.png")==readBinaryFile(manual)&&!fs::exists(grid/L"3221225473p.jpg"),"A single Steam slot has competing extensions");
         });
-        run("delete-success-keeps-backup-receipt",[](const fs::path& p){Fixture f(p);f.commit();const auto original=readBinaryFile(f.target.path);const auto result=fixtureDelete(f);check(result.value("committed",false)&&readShortcuts(f.target.path,f.target.accountId).empty(),"Deletion did not commit");const auto backup=fs::path(toWide(result.value("backup",std::string{})));check(readBinaryFile(backup)==original&&fs::is_regular_file(backup.parent_path()/L"transaction.complete.json"),"Deletion receipt missing");});
+        run("delete-success-keeps-backup-receipt",[](const fs::path& p){Fixture f(p);f.prepareDirectLaunch();check(f.commit().value("committed",false),"Delete fixture add did not commit");const auto original=readBinaryFile(f.target.path);const auto result=fixtureDelete(f);check(result.value("committed",false)&&readShortcuts(f.target.path,f.target.accountId).empty(),"Deletion did not commit");const auto backup=fs::path(toWide(result.value("backup",std::string{})));check(readBinaryFile(backup)==original&&fs::is_regular_file(backup.parent_path()/L"transaction.complete.json"),"Deletion receipt missing");});
         run("recovery-does-not-touch-steam-while-running",[](const fs::path& p){Fixture f(p,true);textFile(f.local,validLocal);selftestMoveFault=[](const auto& from,const auto& to){return (to.ends_with(L"localconfig.vdf")&&from.find(L".yeman-stage-")!=std::wstring::npos)||(to.ends_with(L"shortcuts.vdf")&&from.find(L".yeman-stage-")==std::wstring::npos)?ERROR_WRITE_FAULT:0;};mustThrow([&]{f.commit();});selftestMoveFault={};selftestSteamRunning=true;const auto before=readBinaryFile(f.target.path);cleanupInterruptedSteamTransactions(f.data);check(readBinaryFile(f.target.path)==before&&!pendingJournals(f.data).empty(),"Recovery bypassed Steam guard");});
         run("sequential-account-failure-preserves-first-commit",[](const fs::path& p){Fixture first(p/L"a"),second(p/L"b");first.commit();const auto before=readBinaryFile(first.target.path);selftestMoveFault=[&](const auto& from,const auto& to){return to==second.target.path.wstring()&&from.find(L".yeman-stage-")!=std::wstring::npos?ERROR_WRITE_FAULT:0;};mustThrow([&]{second.commit();});check(readBinaryFile(first.target.path)==before,"Failed account rewrote successful account");check(!fs::exists(second.target.path),"Failed account left shortcut file");});
 
@@ -3687,6 +4059,92 @@ int wmain(int argc,wchar_t** argv) {
             auto prior=f.catalog();prior["games"][0]["gameDirectory"]=toUtf8(collection.wstring());prior["games"][0]["primaryExecutable"]=toUtf8(ae.wstring());const std::string k=kind;if(k=="future")prior["schemaVersion"]=99;if(k=="bad-type")prior["games"][0]["nativeSteamAppId"]="invalid";std::string bytes=prior.dump();if(k=="duplicate")bytes.insert(1,"\"schemaVersion\":99,");textFile(f.scan,bytes);
             auto report=scanLibraryRoots({f.games},{f.trainers},4,config);writeJsonAtomic(p/L"consumed.json",report);check(report["games"].size()==2&&!report["collectionContainers"].empty(),"Owned collection fixture did not reach actual split consumer");bool alias=false;for(const auto& game:report["games"])for(const auto& a:game.value("alternateGameDirectories",json::array()))if(a==toUtf8(collection.wstring()))alias=true;check(alias==(k=="current"),"Raw invalid scan granted legacy container ownership alias");check(fileText(f.scan)==bytes,"Collection reader changed scan original");
         });
+        for(const auto* kind:{"stale-ingress","retry-revoked","committed-revoked"})
+            run((std::string("discovery-producer-remove-power-")+kind).c_str(),[kind](const fs::path& p){
+                DiscoveryProducerFixture f(p);
+                const auto directory=f.exe.parent_path().parent_path();
+                const auto config=f.data/L"config"/L"library-config.json";
+                const auto metadata=f.data/L"games"/toWide(gameDataId(directory))/L"meta.json";
+                writeJsonAtomic(f.scan,f.catalog());textFile(metadata,"owned metadata");
+                const auto oldScan=readBinaryFile(f.scan),oldConfig=readBinaryFile(config);
+                const std::string_view mode(kind);
+                WorkerPowerFixture power;power.attach();
+                const auto key=power.permit->publicationKey();
+                unsigned moves=0;
+                if(mode=="stale-ingress")power.owner.revoke();
+                selftestMoveFault=[&](const auto&,const auto& to)->DWORD{
+                    if(!to.ends_with(L"library-scan.json"))return 0;
+                    ++moves;power.owner.revoke();
+                    return mode=="retry-revoked"?ERROR_SHARING_VIOLATION:0;
+                };
+                std::vector<std::wstring> args={power.image.wstring(),L"--remove-library-game",L"--game-dir",directory.wstring(),
+                    L"--expected-primary",f.exe.wstring(),L"--workspace-plan-power",toWide(key)};
+                std::vector<wchar_t*> argv;for(auto& arg:args)argv.push_back(arg.data());
+                std::ostringstream out,err;
+                auto* oldOut=std::cout.rdbuf(out.rdbuf());auto* oldErr=std::cerr.rdbuf(err.rdbuf());
+                const auto code=workerMainNotUsedBySelftest(static_cast<int>(argv.size()),argv.data());
+                std::cout.rdbuf(oldOut);std::cerr.rdbuf(oldErr);
+                g_workspaceWritePower.reset();selftestMoveFault={};
+                writeJsonAtomic(p/L"removal-observed.json",{{"exitCode",code},{"moves",moves},{"stdout",out.str()},{"stderr",err.str()}});
+                check(!power.permit->current()&&fs::is_regular_file(f.exe)&&!hasStages(p),"Removal did not withdraw its permit or left intermediate files");
+                if(mode=="committed-revoked") {
+                    check(code==0&&moves==1&&out.str().find("LIBRARY_GAME_REMOVAL_JSON:")!=std::string::npos&&
+                        loadJsonDocument(f.scan)["games"].empty()&&!fs::exists(metadata)&&
+                        configuredDirectory(loadLibraryConfig(config)["excludedGameDirectories"],directory)&&
+                        fs::is_regular_file(latestDeletedGameRecoveryPackage(f.data,directory)/L"recovery-manifest.json"),
+                        "Committed removal did not finish its recovery, cleanup and receipt after withdrawal");
+                } else {
+                    check(code==ERROR_CANCELLED&&moves==(mode=="stale-ingress"?0u:1u)&&err.str().find("WORKSPACE_POWER_REVOKED")!=std::string::npos&&
+                        out.str().find("LIBRARY_GAME_REMOVAL_JSON:")==std::string::npos&&
+                        readBinaryFile(f.scan)==oldScan&&readBinaryFile(config)==oldConfig&&fs::is_regular_file(metadata),
+                        "Uncommitted removal changed the inventory, cleanup or receipt");
+                }
+            });
+        for(const auto* kind:{"stale-ingress","current"})
+            run((std::string("discovery-producer-bucket-power-")+kind).c_str(),[kind](const fs::path& p){
+                DiscoveryProducerFixture f(p);
+                const auto directory=f.exe.parent_path().parent_path();
+                const auto config=f.data/L"config"/L"library-config.json";
+                const auto original=readBinaryFile(config);
+                const std::string_view mode(kind);
+                WorkerPowerFixture power;power.attach();
+                const auto key=power.permit->publicationKey();
+                unsigned moves=0;
+                if(mode=="stale-ingress")power.owner.revoke();
+                selftestMoveFault=[&](const auto&,const auto& to)->DWORD{
+                    if(identityCallerPath(to)!=identityCallerPath(config.wstring()))return 0;
+                    ++moves;
+                    return 0;
+                };
+                std::vector<std::wstring> args={power.image.wstring(),L"--set-library-bucket",L"--game-dir",directory.wstring(),
+                    L"--bucket",L"non-game",L"--workspace-plan-power",toWide(key)};
+                std::vector<wchar_t*> argv;for(auto& arg:args)argv.push_back(arg.data());
+                std::ostringstream out,err;
+                const auto code=[&]{
+                    struct RestoreStreams {
+                        std::streambuf *out,*err;
+                        ~RestoreStreams(){std::cout.rdbuf(out);std::cerr.rdbuf(err);}
+                    } restore{std::cout.rdbuf(out.rdbuf()),std::cerr.rdbuf(err.rdbuf())};
+                    return workerMainNotUsedBySelftest(static_cast<int>(argv.size()),argv.data());
+                }();
+                g_workspaceWritePower.reset();selftestMoveFault={};
+                const auto receipt=out.str().find("LIBRARY_BUCKET: non-game")!=std::string::npos;
+                const auto after=loadJsonDocument(config);
+                writeJsonAtomic(p/L"bucket-observed.json",{{"exitCode",code},{"moves",moves},{"receipt",receipt},
+                    {"permitCurrent",power.permit->current()},{"stdout",out.str()},{"stderr",err.str()}});
+                check(!hasStages(p)&&power.permit->current()==(mode=="current"),"Unexpected permit or leftover bucket stages");
+                check(identityCallerNetwork==0&&identityCallerProcesses==0&&discoveryProducerPriorityWrites==0&&
+                    discoveryProducerDriveDiscovery==0,"Bucket producer escaped inert ports");
+                if(mode=="stale-ingress"){
+                    check(code==ERROR_CANCELLED&&moves==0&&!receipt&&
+                        err.str().find("WORKSPACE_POWER_REVOKED")!=std::string::npos&&readBinaryFile(config)==original,
+                        "Revoked bucket changed its config or produced a success receipt");
+                }else{
+                    check(code==0&&moves==1&&receipt&&after.at("userProducerNote")=="keep"&&
+                        after.at("manualBuckets").at(canonicalPathKey(directory)).at("bucket")=="non-game",
+                        "Confirmed bucket lost its receipt, selection or unrelated config");
+                }
+            });
         for(const auto* kind:{"future","schema-type","truncated","duplicate","container","utf8","missing","locked","write-failure","readback-change"})run((std::string("discovery-producer-audit-remove-protect-")+kind).c_str(),[&,kind](const fs::path& p){
             DiscoveryProducerFixture f(p);const std::string k=kind;const auto directory=f.exe.parent_path().parent_path();
             auto doc=f.catalog();const auto other=f.root/L"Other"/L"Other.exe";textFile(other,"unrelated install");
@@ -3720,11 +4178,11 @@ int wmain(int argc,wchar_t** argv) {
             if(k=="missing")check(f.call({L"--restore-library-game",L"--game-dir",directory.wstring()})==0&&f.output.find("LIBRARY_GAME_RESTORED_FOR_DISCOVERY:")!=std::string::npos,"Explicit restore no longer clears original removal tombstone");
         });
         for(const auto* kind:{"lock","directory"})run((std::string("discovery-producer-audit-remove-io-")+kind).c_str(),[&,kind](const fs::path& p){
-            DiscoveryProducerFixture f(p);const std::string k=kind;HANDLE held=INVALID_HANDLE_VALUE;if(k=="directory")fs::create_directories(f.scan);else{writeJsonAtomic(f.scan,f.catalog());held=CreateFileW(f.scan.c_str(),GENERIC_READ,0,nullptr,OPEN_EXISTING,0,nullptr);check(held!=INVALID_HANDLE_VALUE,"Owned scan lock failed");}const auto config=f.data/L"config"/L"library-config.json";const auto saved=fileText(config);const int code=f.call({L"--remove-library-game",L"--game-dir",f.exe.parent_path().parent_path().wstring()});if(held!=INVALID_HANDLE_VALUE)CloseHandle(held);check(code==0&&f.output.find("LIBRARY_GAME_REMOVED:")==std::string::npos&&fileText(config)==saved,"Scan IO fault became successful removal");if(k=="directory")fs::remove(f.scan);writeJsonAtomic(f.scan,f.catalog());check(f.call({L"--remove-library-game",L"--game-dir",f.exe.parent_path().parent_path().wstring()})==0&&f.output.find("LIBRARY_GAME_REMOVED:")!=std::string::npos,"Released scan IO did not retry");
+            DiscoveryProducerFixture f(p);const std::string k=kind;HANDLE held=INVALID_HANDLE_VALUE;if(k=="directory")fs::create_directories(f.scan);else{writeJsonAtomic(f.scan,f.catalog());held=CreateFileW(f.scan.c_str(),GENERIC_READ,0,nullptr,OPEN_EXISTING,0,nullptr);check(held!=INVALID_HANDLE_VALUE,"Owned scan lock failed");}const auto config=f.data/L"config"/L"library-config.json";const auto saved=fileText(config);const int code=f.call({L"--remove-library-game",L"--game-dir",f.exe.parent_path().parent_path().wstring()});if(held!=INVALID_HANDLE_VALUE)CloseHandle(held);check(code==2&&f.output.find("LIBRARY_SCAN_REMOVE_CONFIRMED: false")!=std::string::npos&&f.output.find("LIBRARY_GAME_REMOVED:")==std::string::npos&&fileText(config)==saved,"Scan IO fault became successful removal");if(k=="directory")fs::remove(f.scan);writeJsonAtomic(f.scan,f.catalog());check(f.call({L"--remove-library-game",L"--game-dir",f.exe.parent_path().parent_path().wstring()})==0&&f.output.find("LIBRARY_GAME_REMOVED:")!=std::string::npos,"Released scan IO did not retry");
         });
         for(const auto* kind:{"write-failure","readback-change","observed-source-change"})run((std::string("discovery-producer-audit-remove-")+kind).c_str(),[&,kind](const fs::path& p){
             DiscoveryProducerFixture f(p);writeJsonAtomic(f.scan,f.catalog());const auto raw=fileText(f.scan);const auto config=f.data/L"config"/L"library-config.json";const auto saved=fileText(config);const std::string k=kind;bool fired=false;if(k=="write-failure")selftestMoveFault=[&](const std::wstring&,const std::wstring& to)->DWORD{return identityCallerPath(to)==identityCallerPath(f.scan.wstring())?ERROR_ACCESS_DENIED:0;};else ruleTextAfterMove=[&](const std::wstring&,const std::wstring& to){const bool trigger=k=="readback-change"?identityCallerPath(to)==identityCallerPath(f.scan.wstring()):(fs::path(to).filename()==L"original.json"||identityCallerPath(to)==identityCallerPath(config.wstring()));if(!fired&&trigger){fired=true;writeJsonAtomic(f.scan,{{"schemaVersion",99},{"games",json::array()},{"keep","external change"}});}};
-            const auto code=f.call({L"--remove-library-game",L"--game-dir",f.exe.parent_path().parent_path().wstring()});selftestMoveFault={};ruleTextAfterMove={};check(code==0&&f.output.find("LIBRARY_GAME_REMOVED:")==std::string::npos,"Unconfirmed removal scan write was ACKed/threw");check(fileText(config)==saved,"Failed scan submission continued destructive config phase");if(k=="write-failure")check(fs::is_regular_file(f.scan)&&fileText(f.scan)==raw,"Failed scan write deleted original");else check(fired&&loadJsonDocument(f.scan)["keep"]=="external change","Concurrent scan change overwritten/deleted");writeJsonAtomic(f.scan,f.catalog());check(f.call({L"--remove-library-game",L"--game-dir",f.exe.parent_path().parent_path().wstring()})==0&&f.output.find("LIBRARY_GAME_REMOVED:")!=std::string::npos,"Removal write repair did not retry");
+            const auto code=f.call({L"--remove-library-game",L"--game-dir",f.exe.parent_path().parent_path().wstring()});selftestMoveFault={};ruleTextAfterMove={};check(code==2&&f.output.find("LIBRARY_SCAN_REMOVE_CONFIRMED: false")!=std::string::npos&&f.output.find("LIBRARY_GAME_REMOVED:")==std::string::npos,"Unconfirmed removal scan write was not refused");check(fileText(config)==saved,"Failed scan submission continued destructive config phase");if(k=="write-failure")check(fs::is_regular_file(f.scan)&&fileText(f.scan)==raw,"Failed scan write deleted original");else check(fired&&loadJsonDocument(f.scan)["keep"]=="external change","Concurrent scan change overwritten/deleted");writeJsonAtomic(f.scan,f.catalog());check(f.call({L"--remove-library-game",L"--game-dir",f.exe.parent_path().parent_path().wstring()})==0&&f.output.find("LIBRARY_GAME_REMOVED:")!=std::string::npos,"Removal write repair did not retry");
         });
         run("discovery-producer-audit-remove-valid-unknown-preservation",[&](const fs::path& p){
             DiscoveryProducerFixture f(p);auto doc=f.catalog();const json opaque={{"gameDirectory",7},{"opaqueDebt",{{"owner","unknown"}}}};const auto other=f.root/L"Other";doc["games"].push_back(opaque);doc["unscannedGames"]=json::array({{{"gameDirectory",toUtf8(other.wstring())},{"opaque","manual remains"}}});doc["libraryScanRecovery"]={{"schemaVersion",1},{"requiresFreshScan",true},{"unknownPreviousInventory",true}};writeJsonAtomic(f.scan,doc);check(f.call({L"--remove-library-game",L"--game-dir",f.exe.parent_path().parent_path().wstring()})==0&&f.output.find("LIBRARY_GAME_REMOVED:")!=std::string::npos,"Valid explicit removal failed");const auto actual=loadJsonDocument(f.scan);check(actual["games"]==json::array({opaque})&&actual["unscannedGames"]==doc["unscannedGames"]&&actual["futureUnknown"]==doc["futureUnknown"]&&actual["libraryScanRecovery"]==doc["libraryScanRecovery"],"Removal persisted sanitized projection or lost unknown debt");
@@ -3902,6 +4360,75 @@ int wmain(int argc,wchar_t** argv) {
             DiscoveryProducerFixture f(p);const auto dir=f.exe.parent_path().parent_path(),next=dir/L"Alternate.exe";textFile(next,"owned alternate, never launched");auto catalog=f.catalog();catalog["games"][0]["ownerNote"]="keep";catalog["games"].push_back({{"gameDirectory",toUtf8((p/L"OtherGame").wstring())},{"primaryExecutable",toUtf8((p/L"OtherGame"/L"Other.exe").wstring())},{"status","ready"},{"ownerNote","unrelated"}});writeJsonAtomic(f.scan,catalog);fn(f,dir,next);
         };
         auto primaryCall=[&](DiscoveryProducerFixture& f,const fs::path& dir,const fs::path& next,const fs::path& expected){return f.call({L"--set-library-primary",L"--game-dir",dir.wstring(),L"--exe",next.wstring(),L"--publish-primary-state",L"--expected-primary",expected.wstring()});};
+        constexpr std::string_view primaryReceiptPrefix="LIBRARY_EDITOR_PRIMARY_JSON: ";
+        for(const auto* kind:{"stale-primary","primary-config-retry","primary-config-committed","primary-inventory-retry","bucket-retry","bucket-committed"})
+            run((std::string("discovery-producer-editor-power-")+kind).c_str(),[&,kind](const fs::path& p){primaryFixture(p,[&](auto& f,const auto& dir,const auto& next){
+                const std::string_view mode(kind);
+                const bool bucket=mode.starts_with("bucket-");
+                const bool commit=mode.ends_with("committed");
+                const bool inventory=mode=="primary-inventory-retry";
+                const bool stale=mode=="stale-primary";
+                const auto config=f.data/L"config"/L"library-config.json";
+                if(inventory){
+                    auto value=loadLibraryConfig(config);const auto before=value;
+                    value["manualPrimary"][canonicalPathKey(dir)]=lockedUserLibraryRecord(json::object(),{
+                        {"gameDirectory",toUtf8(dir.wstring())},{"exe",toUtf8(next.wstring())},
+                        {"protectedFromAutomaticOverwrite",true}},"manual-primary");
+                    writeJsonWithBackup(config,f.data/L"backups"/L"config","library-config",value,&before);
+                }
+                const auto oldConfig=readBinaryFile(config),oldState=readBinaryFile(f.scan);
+                WorkerPowerFixture power;power.attach();
+                const auto key=power.permit->publicationKey();
+                if(stale)power.owner.revoke();
+                unsigned configMoves=0,stateMoves=0;
+                selftestMoveFault=[&](const auto&,const auto& to)->DWORD{
+                    const bool configTarget=to.ends_with(L"library-config.json"),stateTarget=to.ends_with(L"library-scan.json");
+                    if(configTarget)++configMoves;
+                    if(stateTarget)++stateMoves;
+                    if((inventory&&stateTarget)||(!inventory&&configTarget)){
+                        power.owner.revoke();
+                        return commit?ERROR_SUCCESS:ERROR_SHARING_VIOLATION;
+                    }
+                    return ERROR_SUCCESS;
+                };
+                std::vector<std::wstring> args={power.image.wstring(),bucket?L"--set-library-bucket":L"--set-library-primary",L"--game-dir",dir.wstring()};
+                if(bucket)args.insert(args.end(),{L"--bucket",L"non-game"});
+                else args.insert(args.end(),{L"--exe",next.wstring(),L"--publish-primary-state",L"--expected-primary",f.exe.wstring()});
+                args.insert(args.end(),{L"--workspace-plan-power",toWide(key)});
+                std::vector<wchar_t*> argv;for(auto& arg:args)argv.push_back(arg.data());
+                std::ostringstream out,err;
+                auto* oldOut=std::cout.rdbuf(out.rdbuf());auto* oldErr=std::cerr.rdbuf(err.rdbuf());
+                const auto code=workerMainNotUsedBySelftest(static_cast<int>(argv.size()),argv.data());
+                std::cout.rdbuf(oldOut);std::cerr.rdbuf(oldErr);
+                g_workspaceWritePower.reset();selftestMoveFault={};
+                writeJsonAtomic(p/L"editor-power-observed.json",{{"exitCode",code},{"stdout",out.str()},{"stderr",err.str()},
+                    {"configMoves",configMoves},{"stateMoves",stateMoves}});
+                check(!power.permit->current()&&!hasStages(p),"Editor case missed power revocation or leaked staged files");
+                if(!commit){
+                    check(code==ERROR_CANCELLED&&err.str().find("WORKSPACE_POWER_REVOKED")!=std::string::npos&&out.str().empty()&&
+                        configMoves==(stale||inventory?0u:1u)&&stateMoves==(inventory?1u:0u)&&
+                        readBinaryFile(config)==oldConfig&&readBinaryFile(f.scan)==oldState,"Revoked editor retry changed config, inventory or acknowledgement");
+                }else if(bucket){
+                    check(code==0&&configMoves==1&&stateMoves==0&&readBinaryFile(f.scan)==oldState&&
+                        out.str().find("LIBRARY_BUCKET: non-game")!=std::string::npos&&
+                        loadLibraryConfig(config)["manualBuckets"][canonicalPathKey(dir)]["bucket"]=="non-game","Committed bucket lost its readback");
+                }else{
+                    check(code==0&&configMoves==1&&stateMoves==1&&out.str().find(primaryReceiptPrefix)!=std::string::npos&&
+                        loadLibraryConfig(config)["manualPrimary"][canonicalPathKey(dir)]["exe"]==toUtf8(next.wstring())&&
+                        loadJsonDocument(f.scan)["games"][0]["primaryExecutable"]==toUtf8(next.wstring()),"Committed primary must finish publishing the inventory and receipt");
+                }
+            });});
+        auto primaryReceipt=[&](const DiscoveryProducerFixture& f){
+            const auto start=f.output.find(primaryReceiptPrefix);check(start!=std::string::npos,"Missing primary change receipt");
+            return json::parse(f.output.substr(start+primaryReceiptPrefix.size()));
+        };
+        run("discovery-producer-primary-feedback-receipt-binds-real-change",[&](const fs::path& p){primaryFixture(p,[&](auto& f,const auto& dir,const auto& next){
+            check(primaryCall(f,dir,next,f.exe)==0,"Primary change failed");
+            check(primaryReceipt(f)==json{{"schemaVersion",1},{"dataRoot",toUtf8(f.data.wstring())},{"gameDirectory",toUtf8(dir.wstring())},
+                {"previousExecutable",toUtf8(f.exe.wstring())},{"executable",toUtf8(next.wstring())},{"changed",true}},"Wrong primary change receipt");
+            check(primaryCall(f,dir,next,next)==0&&primaryReceipt(f)["changed"]==false,"Same EXE reported a primary change");
+            check(primaryCall(f,dir,f.exe,f.exe)!=0&&f.output.find(primaryReceiptPrefix)==std::string::npos,"Stale primary reported success");
+        });});
         run("discovery-producer-primary-publishes-exact-game-before-dependent-write",[&](const fs::path& p){primaryFixture(p,[&](auto& f,const auto& dir,const auto& next){
             bootstrapPeIdentityBoundary(p);
             {
@@ -4225,6 +4752,46 @@ int wmain(int argc,wchar_t** argv) {
             const auto outside=p/L"OutsideOther"/L"Other.exe";textFile(outside,"owned outside exe");const auto config=f.data/L"config"/L"library-config.json";const auto before=readBinaryFile(config);check(primaryCall(f,dir,outside,f.exe)!=0&&readBinaryFile(config)==before,"Outside EXE changed primary configuration");
             auto state=loadJsonDocument(f.scan);state["games"][0]["steamNative"]=true;state["games"][0]["contentType"]="steam-native";state["games"][0]["nativeSteamAppId"]=620;writeJsonAtomic(f.scan,state);const auto prior=readBinaryFile(f.scan);check(primaryCall(f,dir,next,f.exe)!=0&&readBinaryFile(config)==before&&readBinaryFile(f.scan)==prior,"Native Steam ownership was reclassified by editor primary save");
         });});
+        run("discovery-producer-manual-game-change-receipt",[](const fs::path& p){
+            DiscoveryProducerFixture f(p);
+            const auto dir=f.games/L"ManualChoice",first=dir/L"ManualChoice.exe",second=dir/L"ManualChoiceAlt.exe";
+            textFile(first,"owned executable, never run");textFile(second,"owned alternate, never run");
+            const auto configPath=f.data/L"config"/L"library-config.json";
+            const auto marker=std::string_view("LIBRARY_GAME_CHANGE_JSON: ");
+            const auto add=[&](const fs::path& exe){return f.call({L"--add-library-game",L"--game-dir",dir.wstring(),L"--exe",exe.wstring()});};
+            const auto readReceipt=[&](const fs::path& exe,bool changed){
+                const auto start=f.output.find(marker);
+                check(start!=std::string::npos&&f.output.find(marker,start+marker.size())==std::string::npos,"Missing or duplicate manual-game transaction receipt");
+                const auto end=f.output.find('\n',start);
+                const auto receipt=json::parse(f.output.substr(start+marker.size(),end-start-marker.size()));
+                check(receipt==json{{"schemaVersion",1},{"operation","add"},{"dataRoot",toUtf8(f.data.wstring())},
+                    {"gameDirectory",toUtf8(fs::weakly_canonical(dir).wstring())},{"executable",toUtf8(fs::weakly_canonical(exe).wstring())},
+                    {"changed",changed}},"Inexact manual-game transaction receipt");
+            };
+            check(add(first)==0,"First manual game addition failed");
+            auto config=loadLibraryConfig(configPath);
+            const auto key=canonicalPathKey(dir);
+            config["manualPrimary"][key]["updatedAt"]=1;
+            config["manualPrimary"][key]["keepPrimary"]=true;
+            config["manualGameDirectories"][0]["updatedAt"]=1;
+            config["manualGameDirectories"][0]["keepDirectory"]=true;
+            config["keepFuture"]=42;
+            writeJsonAtomic(configPath,config);
+            const auto before=fileText(configPath);
+            check(add(first)==0&&fileText(configPath)==before,"Duplicate selection performed a timestamp-only write");
+            readReceipt(first,false);
+            check(add(second)==0,"Changing the selected EXE failed");
+            readReceipt(second,true);
+            const auto changed=loadLibraryConfig(configPath);
+            check(changed["keepFuture"]==42&&changed["manualGameDirectories"]==config["manualGameDirectories"]&&
+                changed["manualPrimary"][key]["keepPrimary"]==true&&changed["manualPrimary"][key]["exe"]==toUtf8(fs::weakly_canonical(second).wstring()),
+                "EXE replacement did not preserve unrelated fields and the directory row");
+            const auto beforeFailure=fileText(configPath);
+            selftestMoveFault=[&](const auto&,const auto& to)->DWORD{return identityCallerPath(to)==identityCallerPath(configPath.wstring())?ERROR_WRITE_FAULT:0;};
+            const auto failure=add(first);selftestMoveFault={};
+            check(failure!=0&&f.output.find(marker)==std::string::npos&&fileText(configPath)==beforeFailure,
+                "Failed activation emitted a receipt or changed the configuration");
+        });
         run("discovery-producer-primary-rejects-blacklisted-and-protected-inventory",[&](const fs::path& p){primaryFixture(p,[&](auto& f,const auto& dir,const auto& next){
             const auto config=f.data/L"config"/L"library-config.json",blocked=dir/L"Steam.exe";textFile(blocked,"owned blocked exe");const auto before=readBinaryFile(config),prior=readBinaryFile(f.scan);check(primaryCall(f,dir,blocked,f.exe)!=0&&readBinaryFile(config)==before&&readBinaryFile(f.scan)==prior,"Explicit primary bypassed executable exclusion");
             auto future=f.catalog(99);writeJsonAtomic(f.scan,future);const auto raw=readBinaryFile(f.scan);check(primaryCall(f,dir,next,f.exe)!=0&&readBinaryFile(config)==before&&readBinaryFile(f.scan)==raw,"Future scan was overwritten by primary save");
@@ -4257,8 +4824,8 @@ int wmain(int argc,wchar_t** argv) {
 
         run("discovery-producer-primary-state-write-failure-reports-and-retains-choice-for-retry",[&](const fs::path& p){primaryFixture(p,[&](auto& f,const auto& dir,const auto& next){
             const auto prior=readBinaryFile(f.scan);selftestMoveFault=[&](const auto&,const auto& to){return identityCallerPath(to)==identityCallerPath(f.scan.wstring())?DWORD{ERROR_ACCESS_DENIED}:DWORD{0};};
-            const auto code=primaryCall(f,dir,next,f.exe);selftestMoveFault={};check(code!=0&&readBinaryFile(f.scan)==prior,"Failed primary state publication falsely succeeded or lost old inventory");
-            check(loadLibraryConfig(f.data/L"config"/L"library-config.json")["manualPrimary"][canonicalPathKey(dir)]["exe"]==toUtf8(next.wstring()),"Failure discarded the user's durable primary choice");check(primaryCall(f,dir,next,f.exe)==0&&loadJsonDocument(f.scan)["games"][0]["primaryExecutable"]==toUtf8(next.wstring()),"Explicit retry could not finish a retained primary choice");
+            const auto code=primaryCall(f,dir,next,f.exe);selftestMoveFault={};check(code!=0&&readBinaryFile(f.scan)==prior&&f.output.find(primaryReceiptPrefix)==std::string::npos,"Failed primary state publication falsely succeeded or lost old inventory");
+            check(loadLibraryConfig(f.data/L"config"/L"library-config.json")["manualPrimary"][canonicalPathKey(dir)]["exe"]==toUtf8(next.wstring()),"Failure discarded the user's durable primary choice");check(primaryCall(f,dir,next,f.exe)==0&&loadJsonDocument(f.scan)["games"][0]["primaryExecutable"]==toUtf8(next.wstring())&&primaryReceipt(f)["changed"]==true,"Explicit retry could not finish a retained primary choice");
         });});
         run("discovery-producer-primary-old-full-scan-cannot-replace-new-choice",[&](const fs::path& p){primaryFixture(p,[&](auto& f,const auto& dir,const auto& next){
             LibraryScanObservation observed;const auto report=loadLibraryScanState(f.scan,&observed);const auto configPath=f.data/L"config"/L"library-config.json";auto config=loadLibraryConfig(configPath);const auto captured=config["manualPrimary"];
@@ -4344,7 +4911,9 @@ int wmain(int argc,wchar_t** argv) {
             check(primaryCall(f,dir,next,f.exe)!=0&&readBinaryFile(configPath)==prior&&readBinaryFile(f.scan)==state,"Stale editor replaced a newer durable primary whose publication was pending");
             check(primaryCall(f,dir,third,f.exe)==0&&loadJsonDocument(f.scan)["games"][0]["primaryExecutable"]==toUtf8(third.wstring()),"Retry of the same retained newer primary was not allowed");
         });});
-        check(!producerOnly||(!reports.empty()&&identityCallerNetwork==0&&identityCallerProcesses==0&&discoveryProducerPriorityWrites==0&&discoveryProducerDriveDiscovery==0),"Producer selection escaped inert scope");
+        if(producerOnly&&(!reports.size()||identityCallerNetwork||identityCallerProcesses||discoveryProducerPriorityWrites||discoveryProducerDriveDiscovery))
+            throw std::runtime_error("Producer selection escaped inert scope: "+json{{"cases",reports},{"network",identityCallerNetwork},
+                {"process",identityCallerProcesses},{"priority",discoveryProducerPriorityWrites},{"drives",discoveryProducerDriveDiscovery}}.dump());
         check(!discoveries||(!reports.empty()&&identityCallerNetwork==0&&identityCallerProcesses==0),"Discovery selection empty or external port invoked");
         check(!publisherTexts||(!reports.empty()&&identityCallerNetwork==0&&identityCallerProcesses==0),"Publisher TXT selection empty or external port invoked");
         check(!ruleTexts||(!reports.empty()&&identityCallerNetwork==0&&identityCallerProcesses==0),"TXT selection empty or external port invoked");

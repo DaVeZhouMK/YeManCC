@@ -19,18 +19,20 @@ inline bool unsignedDecimal(std::string_view s,std::uint64_t& value) {
         if(value>(std::numeric_limits<std::uint64_t>::max()-digit)/10)return false;value=value*10+digit;}
     return true;
 }
-inline bool appId(std::string_view raw,std::uint32_t& id) {
+inline bool appId(std::string_view raw,std::uint32_t& id,std::uint64_t* unsignedRaw=nullptr) {
     if(raw.empty())return false;std::uint64_t n=0;
     if(raw[0]=='-') {
         if(!unsignedDecimal(raw.substr(1),n)||!n||n>0x80000000ULL)return false;
-        id=static_cast<std::uint32_t>(0x100000000ULL-n);return true;
+        id=static_cast<std::uint32_t>(0x100000000ULL-n);
+        if(unsignedRaw)*unsignedRaw=0; // Signed legacy spelling is not a full GameID.
+        return true;
     }
     if(!unsignedDecimal(raw,n)||!n)return false;
-    if(n<=0xffffffffULL){id=static_cast<std::uint32_t>(n);return true;}
+    if(n<=0xffffffffULL){id=static_cast<std::uint32_t>(n);if(unsignedRaw)*unsignedRaw=n;return true;}
     // Steam shortcut GameID encodes the AppID in the upper32, type=2 in lower32.
     // Never round this 64-bit decimal through JS Number or truncate an arbitrary ID.
     if((n&0xffffffffULL)!=0x02000000ULL||!(n>>32))return false;
-    id=static_cast<std::uint32_t>(n>>32);return true;
+    id=static_cast<std::uint32_t>(n>>32);if(unsignedRaw)*unsignedRaw=n;return true;
 }
 inline std::string pathKey(std::string s) {
     std::replace(s.begin(),s.end(),'/','\\');
@@ -131,8 +133,10 @@ inline std::array<Binding,2> trackScopes(const std::vector<std::string>& lines,s
     if(lines.empty())return results;
     if(!trackerLinesWithinBudget(lines)){for(auto& item:results)item.status="incomplete";return results;}
     std::array<std::map<std::uint32_t,Binding>,2> live;
+    std::string selectedPath;
+    bool selectedPathReady=false;
     std::array<bool,2> removed{};unsigned scanned=0;
-    for(const auto& row:lines) {
+    for(const std::string_view row:lines) {
         ++scanned;
         // Classify the original three message kinds once; unrelated rows retain
         // their byte budget and line number without timestamp/body copies.
@@ -140,7 +144,7 @@ inline std::array<Binding,2> trackScopes(const std::vector<std::string>& lines,s
         const unsigned kind=row.compare(22,6,"AppID ")==0?1:row.compare(22,7,"Remove ")==0?2:
             row.compare(22,15,"Client version:")==0?3:0;
         if(!kind)continue;
-        std::string at;if(!timestamp(row,at))continue;const auto text=row.substr(22);
+        std::string_view at;if(!timestampView(row,at))continue;const auto text=row.substr(22);
         if(kind==3){for(auto& state:live)state.clear();removed.fill(false);continue;}
         if(kind==2) {
             const auto end=text.find(" from running list",7);std::uint32_t id=0;
@@ -150,13 +154,15 @@ inline std::array<Binding,2> trackScopes(const std::vector<std::string>& lines,s
         }
         const auto sep=text.find(' ',6);if(sep==std::string::npos)continue;std::uint32_t id=0;
         if(!appId(text.substr(6,sep-6),id))continue;
-        const auto action=text.substr(sep);const std::string adding=" adding PID ",dropping=" no longer tracking PID ";
+        const auto action=text.substr(sep);constexpr std::string_view adding=" adding PID ",dropping=" no longer tracking PID ";
         const bool add=action.rfind(adding,0)==0,drop=action.rfind(dropping,0)==0;if(!add&&!drop)continue;
         const auto begin=add?adding.size():dropping.size();const auto end=action.find_first_of(" ,",begin);std::uint64_t candidate=0;
         if(end==std::string::npos||!unsignedDecimal(action.substr(begin,end-begin),candidate)||candidate!=pid)continue;
         if(drop){for(std::size_t i=0;i<live.size();++i)if(live[i].erase(id))removed[i]=true;continue;}
-        const std::string marker=" as a tracked process ";if(action.compare(end,marker.size(),marker)!=0)continue;
-        if(at<earliest||at>latest||pathKey(commandExe(action.substr(end+marker.size())))!=pathKey(exe))continue;
+        constexpr std::string_view marker=" as a tracked process ";if(action.compare(end,marker.size(),marker)!=0)continue;
+        if(at<earliest||at>latest)continue;
+        if(!selectedPathReady){selectedPath=pathKey(exe);selectedPathReady=true;}
+        if(pathKey(commandExe(action.substr(end+marker.size())))!=selectedPath)continue;
         Binding b;b.status="tracked";b.at=at;b.appid=id;b.line=scanned;b.exactPath=true;for(auto& state:live)state[id]=b;
     }
     for(std::size_t i=0;i<live.size();++i){
@@ -179,12 +185,11 @@ inline NativePrimaryProcessInventory nativePrimaryProcessInventoryText(const std
     if(bytes.size()>nativePrimaryMaximumBytes){result.complete=false;result.reason="steam-native-primary-byte-limit";return result;}
     // Search the complete source for the marker. Count skipped line breaks
     // only when a candidate needs its physical line number.
-    std::size_t offset=0;
+    std::size_t offset=0,countedThrough=0;
     for(auto marker=bytes.find("Game process ");marker!=std::string::npos;marker=bytes.find("Game process ",offset)){
         const auto previous=bytes.rfind('\n',marker);
         const auto lineBegin=previous==std::string::npos?0:previous+1;
         const auto end=bytes.find('\n',marker);
-        scanned+=1+static_cast<unsigned>(std::count(bytes.data()+offset,bytes.data()+lineBegin,'\n'));
         const std::string_view line(bytes.data()+lineBegin,(end==std::string::npos?bytes.size():end)-lineBegin);
         offset=end==std::string::npos?bytes.size():end+1;
         std::string_view at;if(!timestampView(line,at)){
@@ -204,6 +209,8 @@ inline NativePrimaryProcessInventory nativePrimaryProcessInventoryText(const std
         bool local=false;
         if(!removed){if(pidEnd==std::string::npos||text.compare(pidEnd,5,", IP ")!=0){result.complete=false;result.reason="steam-native-primary-diagnostic-malformed";return result;}local=text.substr(pidEnd+5)=="0.0.0.0:0";}
         else if(pidEnd!=std::string::npos&&text.find_first_not_of(" \t\r",pidEnd)!=std::string::npos){result.complete=false;result.reason="steam-native-primary-diagnostic-malformed";return result;}
+        scanned+=1+static_cast<unsigned>(std::count(bytes.data()+countedThrough,bytes.data()+lineBegin,'\n'));
+        countedThrough=offset;
         result.rows[app]={app,static_cast<std::uint32_t>(pid),std::string(at),std::string(text.substr(sep+1,proc-sep-1)),local,removed,scanned};
         if(result.rows.size()>32){result.complete=false;result.reason="steam-native-primary-record-limit";return result;}
     }

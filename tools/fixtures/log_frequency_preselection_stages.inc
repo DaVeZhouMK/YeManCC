@@ -45,6 +45,29 @@ int wmain(int argc,wchar_t** argv){try{
     Failure legacy;legacy.record(Failure::preparationException,"screen-touchpads-state");legacy.record(Failure::preparationException,"already-selected",Failure::PreparationSource::residentRecord);legacy.observeEventAppendSuccess();recovery=legacy.snapshot()["eventAppendRecovery"];
     check(legacy.preselectionStages[0].count==0&&legacy.preselectionStages[1].count==0&&recovery["schemaVersion"]==7&&legacy.recoveryEpoch()==1&&recovery["oldLostRowRestored"]==false,
         "legacy two and three argument record calls retain exact schema7 named and selected recovery behavior");
+    const char* checkpointField="bindingSelectionReadCheckpointV1";
+    unsigned fixtureRow=0;
+    for(const auto& [stage,checkpoint]:std::initializer_list<std::pair<const char*,const char*>>{
+            {"selection-qualified-no-game","before-client-discovery"},
+            {"selection-observation-pending","after-client-discovery"},
+            {"selection-qualified-no-game","after-client-discovery"},
+            {"window-unavailable","before-client-discovery"}}){
+        appendNativeLifecycleLog("steam-game-link-state",{{"phase","idle"},{"reason","waiting-unique-original-instance"},
+            {"active",false},{"linked",false},{"observedAtTick",900000+ ++fixtureRow},{"bindingStageV1",stage},
+            {checkpointField,checkpoint}});
+    }
+    if(g_nativeLifecycleLog.is_open())g_nativeLifecycleLog.flush();
+    unsigned checkedRows=0, matchingRows=0;
+    for(const auto& row:readRecoveryRows(root)){
+        if(row.value("event",std::string{})!="steam-game-link-state")continue;
+        const auto tick=row.value("observedAtTick",0);
+        if(tick<900001||tick>900004)continue;
+        ++checkedRows;
+        if(tick==900001)matchingRows+=row.value(checkpointField,std::string{})=="before-client-discovery";
+        else if(tick==900002)matchingRows+=row.value(checkpointField,std::string{})=="after-client-discovery";
+        else matchingRows+=!row.contains(checkpointField);
+    }
+    check(checkedRows==4&&matchingRows==4,"actual resident append preserves valid selection read checkpoints and drops incompatible pairs");
 #endif
     ymcc::testing::allocationFault::failAfter(-1);timestampAllocationFault=false;mirrorThrows=false;closeStreams();DWORD after=0;GetProcessHandleCount(GetCurrentProcess(),&after);check(before==after,"all owned preselection consumer handles returned before exit");
     unsigned failures=0;for(const auto& row:checks)failures+=!row["pass"].get<bool>();

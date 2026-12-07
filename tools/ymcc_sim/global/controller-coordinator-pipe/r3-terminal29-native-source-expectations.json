@@ -1,0 +1,560 @@
+{
+  "nativeCore": [
+    {
+      "symbol": "inputHostTargetReturnAcceptedRecreateLocked",
+      "source": "expanded-native-main",
+      "sha256": "cb900bd1884c2f160c6c42de93f87db659c1805db34d3ad1a37ca96ef0704898"
+    },
+    {
+      "symbol": "inputHostTargetReturnAfterPsQuarantineLocked",
+      "source": "expanded-native-main",
+      "sha256": "fad0b915bc54437a500805dc57c63fe4368c0dc4a13a4ef11be3c0baf9346093"
+    },
+    {
+      "symbol": "hidHideCliReapPendingLocked",
+      "source": "expanded-native-main",
+      "sha256": "c6ef2764c15896c7a6ad2d81dca6b1b0155f1b2300b55ba1e0870bb45bc5097c"
+    },
+    {
+      "symbol": "inputHostTargetReturnBeforeCreateLocked",
+      "source": "expanded-native-main",
+      "sha256": "0e73cf7e8ad35baef57d5bbc36a204e917275ab08cf6d982e7511ac7d02daa4c"
+    },
+    {
+      "symbol": "inputHostTargetReturnAcceptPsLocked",
+      "source": "expanded-native-main",
+      "sha256": "54ba877d02e39f4a6481db0d873d1640b3596ddd8230f6b2b84f37aea5a6a04e"
+    },
+    {
+      "symbol": "inputHostTargetReturnTargetExitedLocked",
+      "source": "expanded-native-main",
+      "sha256": "bcc0e1ff6be5a7467c2c240f74d863ecc026fc6a6a35885ca547d5b28c280eaf"
+    },
+    {
+      "symbol": "inputHostTargetReturnBeforeHideLocked",
+      "source": "expanded-native-main",
+      "sha256": "dca2ffcc4e229ba073fcb09951523a858a317ad0d541333e768b3b3025113d26"
+    },
+    {
+      "symbol": "inputHostTargetReturnAfterPhysicalRestoreLocked",
+      "source": "expanded-native-main",
+      "sha256": "29f5cdb93adb16c89c9da626374f1e77d8ccf627aba4efe0e86fd2bdef4f559c"
+    },
+    {
+      "symbol": "inputHostApplyHelloCapabilities",
+      "source": "expanded-native-main",
+      "sha256": "ca402407991e6f7cd18955532ebdb4e0fa819c534a24330d76a715203e884a30"
+    },
+    {
+      "symbol": "inputHostRequestPreparedLocked",
+      "source": "expanded-native-main",
+      "sha256": "aed32d969e029d4d432e71a514550aab931a20c19072b2417f78618568740b08"
+    },
+    {
+      "symbol": "inputHostRequestHasExecutionDeadline",
+      "source": "expanded-native-main",
+      "sha256": "f0754b90e444f0d2197c51e34b1f84c4d6efd6f0b36e5a3db12747dd44ef5f20"
+    },
+    {
+      "symbol": "psWakeCaptureEndpointOwnership",
+      "source": "expanded-native-main",
+      "sha256": "3f485972bf61173e77ff5cc378f5f43e4d20a02bbabe1ccf6530526e7dc94311"
+    },
+    {
+      "symbol": "inputHostRefreshPersonaMatchLocked",
+      "source": "expanded-native-main",
+      "sha256": "bda2c3ffa9c5bfc12973302f1c6030af2432e9e949790d2cc74d2e571d06ac02"
+    },
+    {
+      "symbol": "inputHostSetBoundPersona",
+      "source": "expanded-native-main",
+      "sha256": "fdf12805cfe91ed7f4b6b7aaf3ffd5f33473ed14dc3c5aeef9f70d8bef4f4f94"
+    },
+    {
+      "symbol": "inputHostClearBoundPersona",
+      "source": "expanded-native-main",
+      "sha256": "87ff25e5531529debbb53c5d809a4727bce18ccf133bbf625becc0283a11f76c"
+    },
+    {
+      "symbol": "inputHostXboxPreparedHid",
+      "source": "expanded-native-main",
+      "sha256": "89e145aa95c72d0614fed2cbc974203967303e1bb4f249b16198bd0c08b0fcce"
+    },
+    {
+      "symbol": "inputHostXboxPreparedRoot",
+      "source": "expanded-native-main",
+      "sha256": "19fa94ea798ead1d5d793d19001c74d6dd9ddc4c565e880c8b755ffe8bb86181"
+    },
+    {
+      "symbol": "inputHostXboxInterfaceIsTarget",
+      "source": "expanded-native-main",
+      "sha256": "fd60db7a8f8c9f036f8d4453a44b585c0404ed55c9cd537aca5675e071daf5bd"
+    },
+    {
+      "symbol": "inputHostXboxConfirmStartupLocked",
+      "source": "expanded-native-main",
+      "sha256": "caf978517dbfb21f72c1573c64298e6553a44050b9078ec27ec9b2cd220a7f17"
+    },
+    {
+      "symbol": "inputHostRequestPsWakeRearm",
+      "source": "expanded-native-main",
+      "sha256": "711a7793f3324604abf98233c8d5c63117028356b9b65d8854af76e46cc9d663"
+    },
+    {
+      "symbol": "inputHostConsumePsWakeRearm",
+      "source": "expanded-native-main",
+      "sha256": "5c0d371b573bfac78a782fea9d61464fede4266b4c5507bd44ef64632dc0075d"
+    },
+    {
+      "symbol": "inputHostPerformPsWakeRearm",
+      "source": "expanded-native-main",
+      "sha256": "ac5bdf20d8dc9418b10f38f2cdebbe7e1eab127ac182eabaf6333b1c45e61789"
+    },
+    {
+      "symbol": "psWakeProbeOwnEndpoint",
+      "source": "expanded-native-main",
+      "sha256": "4b2256310b92768747ad2a183f511ea2008e94d05b3e46c66a5a54757d387b6d"
+    },
+    {
+      "symbol": "psWakeDecide",
+      "source": "expanded-native-main",
+      "sha256": "ffcea87cd3daa1036d669d536660f22c07c078426d8f38be5cf6fde8bef86374"
+    },
+    {
+      "symbol": "inputHostRecreatePreparedTarget",
+      "source": "expanded-native-main",
+      "sha256": "eac23cfc46112ba7b3448490ef9f6bfd663e50ab0866a8a66d7e9888cf7d363e"
+    },
+    {
+      "symbol": "inputHostRequestWakeRescan",
+      "source": "expanded-native-main",
+      "sha256": "14b5eeb4ee0eddae2d07bb36b70bcc3bd25964e88bbec18f67c6aafcfe0b9a03"
+    },
+    {
+      "symbol": "inputHostConsumeWakeRescan",
+      "source": "expanded-native-main",
+      "sha256": "efae9c291c32284720ebc02dcdd3f9c4e171c5bcebeab15aeecccc5d0611ab88"
+    },
+    {
+      "symbol": "inputHostPerformWakeHotReplace",
+      "source": "expanded-native-main",
+      "sha256": "6e64217f8da27b9931b36edbe337231c862e3c251e7bab0908ba695571e59806"
+    },
+    {
+      "symbol": "inputHostWakePhysicalHandshakeReady",
+      "source": "expanded-native-main",
+      "sha256": "254c1ba8b5c0e4641d3eaad7093b17eb61cd1f14b99d8327c17b4ada4aa60b0f"
+    },
+    {
+      "symbol": "sgShouldKeepInputDuringStandby",
+      "source": "expanded-native-main",
+      "sha256": "2d00a2e973ee43521eb54c9974ad687e192dfe9afa335c32a159ae48066e86f3"
+    },
+    {
+      "symbol": "inputHostRequestPowerRelease",
+      "source": "expanded-native-main",
+      "sha256": "3fa32e206432bfb9e8c173de45ce66f4bfae8a54e5db830992615f08818e0da5"
+    },
+    {
+      "symbol": "inputHostRequestPowerRearm",
+      "source": "expanded-native-main",
+      "sha256": "ae509c8f0d6392236fb7d8eeaeb9b7078471511e758b3a8c407b0cac0cebb447"
+    },
+    {
+      "symbol": "inputHostConsumePowerRequests",
+      "source": "expanded-native-main",
+      "sha256": "b36378a11e69a8c480d94bc56c576b6d6204af7163ed3f4c4f1fcc97a9a3aaa6"
+    },
+    {
+      "symbol": "inputCaptureSuspendSensorsForPower",
+      "source": "expanded-native-main",
+      "sha256": "3914cb13d600162b251dc8ee31d35a9659f2e4c36abc0a2d0248eea384fbc046"
+    },
+    {
+      "symbol": "inputCaptureResumeSensorsForPower",
+      "source": "expanded-native-main",
+      "sha256": "0cfbb4a6e0fe15d35a94aa74f939f3ea4281d23056dfcc630012b24e234b0458"
+    },
+    {
+      "symbol": "inputHostSubmitPad",
+      "source": "expanded-native-main",
+      "sha256": "54114c14e6afe413479bf10ea4dea988a067d754896851e4f7fb56dec98a1acf"
+    },
+    {
+      "symbol": "inputHostFrameSubmissionCurrent",
+      "source": "expanded-native-main",
+      "sha256": "077d45476284cdb36b7aa08102098c5567fe9e26e699b2a1130691e799b7c863"
+    },
+    {
+      "symbol": "inputHostPhysicalPublicationSourceAdmitted",
+      "source": "expanded-native-main",
+      "sha256": "f02dbae1e3f796335cddb305397b20e86ff966859b73eceaaa420146552f85fe"
+    },
+    {
+      "symbol": "inputHostFreshNeutralReady",
+      "source": "expanded-native-main",
+      "sha256": "f37765198aae31ecb88575f85209237f194683538ff5ee3fc54c15724666147e"
+    },
+    {
+      "symbol": "inputHostStart",
+      "source": "expanded-native-main",
+      "sha256": "75d79700b54d53b3912a8e3d093d53e8ee6e381ac695fa3fb812f41da3724fde"
+    },
+    {
+      "symbol": "inputHostStopLocked",
+      "source": "expanded-native-main",
+      "sha256": "e869c7e5ffb9649512a9199ae2e9020c00e81fffb53a83b1716edd4f560199fa"
+    },
+    {
+      "symbol": "inputHostStop",
+      "source": "expanded-native-main",
+      "sha256": "6074324be9cf5f3fa016d373b87487585ee22e4ff8540e81f5cfc4c0b7b4c8c5"
+    },
+    {
+      "symbol": "inputHostClearLocked",
+      "source": "expanded-native-main",
+      "sha256": "adf17e3d12291e0b76ce42aff0e580f60fffb76835f734cbc2073a906fe8ad29"
+    },
+    {
+      "symbol": "inputHostRunQueuedLifecycleWork",
+      "source": "expanded-native-main",
+      "sha256": "8a3214f40a3e18864afb2a3d818c9c531275bbb1ec7f493336dfd97ec422ce0a"
+    },
+    {
+      "symbol": "inputHostReconcileQuarantine",
+      "source": "expanded-native-main",
+      "sha256": "e00ff32d1df18cd34507e6224947e65a8d8467454d54677364da59008d044906"
+    },
+    {
+      "symbol": "inputHostReconcileQuarantineOnLifecycleThread",
+      "source": "expanded-native-main",
+      "sha256": "4d3ee01bed4bdcaa2c5b80e51fe67b7caaf6a0aa635182501b10fd4f7f71778f"
+    },
+    {
+      "symbol": "msiSteamDeckRecheckOwnedRemovalDebt",
+      "source": "expanded-native-main",
+      "sha256": "91b1d34271c432725ab041ddfb4d346cb51e9f6baa6b3a8371988e7c2561fc41"
+    },
+    {
+      "symbol": "ymStartPipeSeamServe",
+      "source": "expanded-native-main",
+      "sha256": "b7a6a82509df3ec3c5297f0d8f0b36ef4f5d7bd3a79e7b1ae4ce0fbd9d0fac7b"
+    },
+    {
+      "symbol": "ymStartEnsureRoute",
+      "source": "expanded-native-main",
+      "sha256": "7b9a658d39d51d01975594c72e412b86e96479070dfcf829bee25d0857d61b19"
+    },
+    {
+      "symbol": "msiClawOpenModeCommand",
+      "source": "expanded-native-main",
+      "sha256": "d98a17bc1398afd1cf6dec194c03b930e46919691de57012606632154070c4dd"
+    },
+    {
+      "symbol": "msiDinputSubmitModeWriteIntent",
+      "source": "expanded-native-main",
+      "sha256": "8c5e331aa36880150e35b6426aeebc6e5de0d6dbed21d7ea6f04f6a263d47dfd"
+    },
+    {
+      "symbol": "msiStartOrderEntrySelfTest",
+      "source": "expanded-native-main",
+      "sha256": "9e3be470d09904d0b4154a08ea1dbd314cd8df3dc264ec8a77d9a153abb716e5"
+    },
+    {
+      "symbol": "inputHostTargetAdmission",
+      "source": "expanded-native-main",
+      "sha256": "96d9d48405725ad51e0e6284329b801c023188bdc44ab9be47de55d468175e5b"
+    },
+    {
+      "symbol": "inputHostStartProtectionFinish",
+      "source": "expanded-native-main",
+      "sha256": "d0c25183dec7cd84fa22f2e66ef00089082fdf97c86305b0d72aeea4c62119d9"
+    },
+    {
+      "symbol": "nativeInputShortcutToggle",
+      "source": "expanded-native-main",
+      "sha256": "7dd8b1d41b0d83f47ba9bcf25cece5c5b0141e33b9358c008f8db816f0993a6c"
+    },
+    {
+      "symbol": "clearInputShortcutRuntime",
+      "source": "expanded-native-main",
+      "sha256": "9da8a88f284b1f8859a9df3eac2183e85b59b608cd107246234b304b294b1ca7"
+    },
+    {
+      "symbol": "inputCaptureRefreshRealStickSettings",
+      "source": "expanded-native-main",
+      "sha256": "90e863aef985d8fe5faf79a5e8ea51fb34ccb320f78ab8194e885d19bc218c60"
+    },
+    {
+      "symbol": "inputHostTargetReturnHistorySettledLocked",
+      "source": "expanded-native-main",
+      "sha256": "dadd553e34e3e38bb81cca7840b7f4cd4b7399802e9e379a9addd68490a5f88b"
+    },
+    {
+      "symbol": "inputHostTargetReturnColdPassLocked",
+      "source": "expanded-native-main",
+      "sha256": "9ad19216de9594dbc9e9a96fb6c8fbc66165d4301f45314e8a6235d048b3aa0f"
+    },
+    {
+      "symbol": "inputHostTargetReturnQueueColdStartup",
+      "source": "expanded-native-main",
+      "sha256": "f507d66f754b53dabbf8a5635b175fad2e58a446abfcf2de381c862dd50482a0"
+    },
+    {
+      "symbol": "logLocked",
+      "source": "native/virtual_switch_execution_return_runtime.h",
+      "sha256": "2f9fffcba4f751497d291ee6e8ce9ac266a47b61ec4edccd2bccd649fed160f0"
+    },
+    {
+      "symbol": "currentLocked",
+      "source": "native/virtual_switch_execution_return_runtime.h",
+      "sha256": "e94c04a2a2a8828f8eba76288845612779326e66ab9f9c3cd1f62b3ae58e3b5e"
+    },
+    {
+      "symbol": "cleanLocked",
+      "source": "native/virtual_switch_execution_return_runtime.h",
+      "sha256": "733faec91d6c19ba369c0551fb1e65a3b3d8aee23ff3ab3011090a98be8dca4a"
+    },
+    {
+      "symbol": "coldPredecessorsReturnedLocked",
+      "source": "native/virtual_switch_execution_return_runtime.h",
+      "sha256": "3b2efe84e5c4869fe475280ac54226c9b3c1be2b8cf2f18fd06ba9785b973879"
+    },
+    {
+      "symbol": "pausedLocked",
+      "source": "native/virtual_switch_execution_return_runtime.h",
+      "sha256": "dcf11ec520c67de26c4e0ad6936b56c4ff7b1eb2b7f4dadbee58d0989aeecc96"
+    },
+    {
+      "symbol": "currentProofPausedLocked",
+      "source": "native/virtual_switch_execution_return_runtime.h",
+      "sha256": "0eac3aaeb893d743e5ca84d6265e7ec6029d34ff681a6292fcc95b2ac352d62b"
+    },
+    {
+      "symbol": "retireLocked",
+      "source": "native/virtual_switch_execution_return_runtime.h",
+      "sha256": "c5e6120ffa340024e75f9a313bf9d86205b0046bb9a2ad0f3f592104aab27e0e"
+    },
+    {
+      "symbol": "exhaustLocked",
+      "source": "native/virtual_switch_execution_return_runtime.h",
+      "sha256": "a8bcc53a3fc6b47395cb5e5ce15e29fd649afc73a1d703e3b20f7d9956e110a1"
+    },
+    {
+      "symbol": "inputHostSwitchExecutionAwaitingLocked",
+      "source": "native/virtual_switch_execution_return_runtime.h",
+      "sha256": "9b2e0e2a378e2a732afeec8561b95df70a4785ac52dcea34389ca114a251ef93"
+    },
+    {
+      "symbol": "inputHostSwitchExecutionBeginColdLocked",
+      "source": "native/virtual_switch_execution_return_runtime.h",
+      "sha256": "588506cc746859af84a1fe354e430b69a07a052c898c213ae558bc99a94d68ac"
+    },
+    {
+      "symbol": "inputHostSwitchExecutionCarryColdOffLocked",
+      "source": "native/virtual_switch_execution_return_runtime.h",
+      "sha256": "eca8b491cd6528c1288edb2cf2cb619b5ae23bfa8dd911f6a510b9404bebb106"
+    },
+    {
+      "symbol": "inputHostNativeVisibilityColdPeriodHeldLocked",
+      "source": "native/virtual_switch_execution_return_runtime.h",
+      "sha256": "663f486c9a3e2637ede860301fe2130c0baa72b8a93c47785e40bbaad01206c2"
+    },
+    {
+      "symbol": "inputHostNativeVisibilityColdReturnOrQueueLocked",
+      "source": "native/virtual_switch_execution_return_runtime.h",
+      "sha256": "844d4224ef542677d01bc14aadc9e0dc62d4ee62032995e2e3a5fae645c05913"
+    },
+    {
+      "symbol": "inputHostPerformColdStartupReturn",
+      "source": "native/virtual_switch_execution_return_runtime.h",
+      "sha256": "3cb1aee944318359de1c09de34d93ee3a13f2ff2d7f3bd815132fe24cc62f355"
+    },
+    {
+      "symbol": "inputHostSwitchExecutionBeginReturnLocked",
+      "source": "native/virtual_switch_execution_return_runtime.h",
+      "sha256": "6ffd6ae7bc63f19c3aa22978df20c844fae23f67f6ccccc2a22e78a582940149"
+    },
+    {
+      "symbol": "inputHostSwitchExecutionReturnStoppedLocked",
+      "source": "native/virtual_switch_execution_return_runtime.h",
+      "sha256": "60e5dab1c3aaeb391f7507e2ed12c84fbc0639fb093457d8937af792b6d39a81"
+    },
+    {
+      "symbol": "inputHostSwitchExecutionReturnedLocked",
+      "source": "native/virtual_switch_execution_return_runtime.h",
+      "sha256": "16c7e847062134eff6e19af29fe1d00dde53e5d9b1ca2ec0b3129cd8db7c6d73"
+    },
+    {
+      "symbol": "inputHostSwitchExecutionPreserveMsiIntentLocked",
+      "source": "native/virtual_switch_execution_return_runtime.h",
+      "sha256": "bf62234b810bf86ae49f4524084e57be4a990e7801ba8a64737d8abb2b654c6c"
+    },
+    {
+      "symbol": "inputHostSwitchExecutionHoldMsiIntent",
+      "source": "native/virtual_switch_execution_return_runtime.h",
+      "sha256": "9d7d8d08a21979417a944d36ecb0a08d45275da157e1d4c6a290bf959038a15a"
+    },
+    {
+      "symbol": "inputHostSwitchExecutionReturnMaintenanceLocked",
+      "source": "native/virtual_switch_execution_return_runtime.h",
+      "sha256": "358b1ad954e81ab894626cb67a56e81ee46dc7816c461cdb6e26ec7c7c235b67"
+    },
+    {
+      "symbol": "inputHostPerformSwitchExecutionReturn",
+      "source": "native/virtual_switch_execution_return_runtime.h",
+      "sha256": "34a0d377681193b32daabd343e83cc5c1ddd007b0f83622f1733c054c41f988d"
+    }
+  ],
+  "nativeStructCore": [
+    {
+      "symbol": "ColdEnvironment",
+      "kind": "struct",
+      "source": "native/virtual_target_return_cold_runtime.h",
+      "sha256": "26f4d0ffc7f68f50273dacf2cccc3ee1716ec3b36f05e192b70f0dc17b254db7"
+    }
+  ],
+  "nativeCompilerHeaders": [
+    {
+      "source": "native/virtual_target_return_cold_execution.h",
+      "sha256": "f6657423ea1ee11d3215987e6851e823a7c06ad91ebd6e77e648b22a1a927bdc"
+    },
+    {
+      "source": "native/virtual_target_return_pnp_absence.h",
+      "sha256": "d1b734ae9395984d4c96dcac9454b0a5e2620311cff846a772025e548d199ed0"
+    },
+    {
+      "source": "native/virtual_target_return_record.h",
+      "sha256": "05a9a9e73d872b011c2949ce78fb3787f2327620c83fd7724e5b41d371263483"
+    },
+    {
+      "source": "native/virtual_target_return_session.h",
+      "sha256": "afc165b166264ea0ebf3ed98cdb27126358866e0f158dc44c430a915d9dd42a2"
+    },
+    {
+      "source": "native/virtual_target_return_store.h",
+      "sha256": "60a9e522c20c7ac8b5156484394fe951ab2778b0c7f42b53cde35f5b02e5ca7d"
+    },
+    {
+      "source": "native/virtual_switch_execution_return_runtime.h",
+      "sha256": "12f4ae7a01731105e4e3e49f33149839389069d1081f0316896e2583c79701c6"
+    }
+  ],
+  "originalSourceFixtureFiles": [
+    {
+      "path": "tools/fixtures/input_coordinator_lifecycle/fixture.cpp",
+      "sha256": "212616532cc618134f62071ec696e940741cb34c19bf43c3d61cae542ba40ab4"
+    },
+    {
+      "path": "tools/fixtures/input_coordinator_lifecycle/cold_archive_cases.inc",
+      "sha256": "e23551eb3f64944374af3f780dadcfcd3400d3b3de4c5f58448ca05554a730dd"
+    },
+    {
+      "path": "tools/fixtures/input_coordinator_lifecycle/target_return_cases.inc",
+      "sha256": "0a86d941cbf3275adb9a36c82a363753deb431b1c7c4c2498a93ac25ea2c1c95"
+    },
+    {
+      "path": "tools/fixtures/input_coordinator_lifecycle/persona_lifecycle_cases.inc",
+      "sha256": "ce6c2b641b5160dd8df0e3c2235a41f3f956f305907cd608ec7f0eb533548e49"
+    },
+    {
+      "path": "tools/fixtures/input_coordinator_lifecycle/pipe_cases.inc",
+      "sha256": "af8e05bc242dcef1bf6ca1fc8af5691d74c052adf8af5a9c157ec1a80cb4c591"
+    },
+    {
+      "path": "tools/fixtures/input_coordinator_lifecycle/off_lifecycle_cases.inc",
+      "sha256": "45e8c59cf365bcaa1ca8da097856abffd6705bb027cd043ffbcdf229cd069e25"
+    },
+    {
+      "path": "tools/fixtures/input_coordinator_lifecycle/prepare_ack_cases.inc",
+      "sha256": "7829d42f980b234c4b875d359a64e5b8e61ef3913f9c844858f10496ea570a05"
+    },
+    {
+      "path": "tools/fixtures/input_coordinator_lifecycle/ps_return_cases.inc",
+      "sha256": "876fccde14bfafc21bac70c42133360bf8ace6ecbbd4fcf257f6cabce5145be7"
+    },
+    {
+      "path": "tools/fixtures/input_coordinator_lifecycle/tuple_recovery_cases.inc",
+      "sha256": "2448da666e439f037c48a2ecaa4cb10b34a85af393b988e802ad3be070697e25"
+    },
+    {
+      "path": "tools/fixtures/input_coordinator_lifecycle/ps_wake_cases.inc",
+      "sha256": "f2a4ff71f7aff350c44889ac0a3872f9c2364aea3fbf6389626e6ae93d9bbee9"
+    },
+    {
+      "path": "tools/input_coordinator_lifecycle_selftest.mjs",
+      "sha256": "4eddc93b65bc6e6c8dd2d8cfb91a60345bcaef016b03e45a1157fef1535c27be",
+      "readMode": "known-lifecycle-log-data",
+      "fullSourceSha256ProvenanceOnly": true,
+      "dataPin": {
+        "schemaVersion": 2,
+        "relative": "tools/input_coordinator_lifecycle_selftest.mjs",
+        "key": "appendNativeLifecycleLog",
+        "bytes": 270670,
+        "sha256": "b634837e92788b85561d523bd18491588b44e588d1f70997bc14c35fd4c350cb",
+        "selectionContract": "default-core-no-directed-sd-v1",
+        "expectedLiteralRows": 2,
+        "selectedLiteral": 0,
+        "decodedUtf8Bytes": 1390,
+        "decodedUtf8Sha256": "22a134d8c573e44c07c4f9e866d84abfdb4ba7dc2518072790a8d93056473f4f",
+        "literals": [
+          {
+            "sourceLine": 780,
+            "sourceUtf8Byte": 109382,
+            "sourceUtf8Bytes": 1421,
+            "rowSha256": "890312506e82ff561535f9ddc35b35c9349848474b70205c999964f31c8ec6e8",
+            "decodedUtf8Bytes": 1390,
+            "decodedUtf8Sha256": "22a134d8c573e44c07c4f9e866d84abfdb4ba7dc2518072790a8d93056473f4f",
+            "expected905Error": "CURRENT_LOG_DATA_VALUE_CHANGED",
+            "producerExecuted": false,
+            "role": "base-default"
+          },
+          {
+            "sourceLine": 889,
+            "sourceUtf8Byte": 125607,
+            "sourceUtf8Bytes": 111,
+            "rowSha256": "ebf87f8b46589d25e64f0970cf3b43402dd2768936eef307126265692382856c",
+            "decodedUtf8Bytes": 80,
+            "decodedUtf8Sha256": "805e025dca44d1d66f8d82121539abb6865795ee64702c2bccd88bbdfb2d0555",
+            "expected905Error": "CURRENT_LOG_DATA_VALUE_CHANGED",
+            "producerExecuted": false,
+            "role": "sd-off-source-lost-only"
+          }
+        ],
+        "previousVersion1Expected": {
+          "schemaVersion": 1,
+          "decodedUtf8Bytes": 905,
+          "decodedUtf8Sha256": "0d1ce123abecf8e263d1157b0daa5bd64bbfd93139ae5bd884677385adb02e12"
+        }
+      }
+    },
+    {
+      "path": "tools/msi_late_hide_pending_regression.h",
+      "sha256": "96984c81e1bd16389064033c6c30bfae09d1e6f741fc1a9ce8b51fd5d9670a76"
+    },
+    {
+      "path": "tools/msi_late_hide_publication_regression.h",
+      "sha256": "93897c2036b8e81d980d90db22f91d979d710faf4d045248f1280e365d29b36c"
+    },
+    {
+      "path": "tools/msi_late_hide_inflight_regression.h",
+      "sha256": "3d9a34e999a5c40725f6ce4cf77662e33b99ebdd5755d596ceb0746db6963854"
+    },
+    {
+      "path": "tools/fixtures/input_coordinator_lifecycle/recovery_cost_cases.inc",
+      "sha256": "5fb0acd7a341a950cc9b270a74ac13d6cb823ff09cd9ab67b78f6d512a67a9fc"
+    },
+    {
+      "path": "tools/fixtures/input_coordinator_lifecycle/worker_cost_cases.inc",
+      "sha256": "8386ad177a5e033a59b715032e2864c39ed38bc8f841d69cd51297bc247e69ff"
+    },
+    {
+      "path": "tools/fixtures/input_coordinator_lifecycle/cold_msi_archive_cases.inc",
+      "sha256": "ac3a3a33960dc1348d3333c81aec79e08afa95ffe69a5528c5fa3b653e57b058"
+    },
+    {
+      "path": "tools/fixtures/input_coordinator_lifecycle/focus_recovery_cases.inc",
+      "sha256": "ac6c415c34d33335ae996c815423bbbedab039d00ae605e13796dcc8e8642aac"
+    }
+  ]
+}

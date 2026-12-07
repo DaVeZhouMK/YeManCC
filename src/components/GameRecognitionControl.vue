@@ -11,6 +11,8 @@ import {
   type DetectedGame,
 } from '@/bridge/gamedetect';
 import { on as onIpc } from '@/bridge/ipc';
+import { captureKeyFeedbackGamepadPower, captureKeyFeedbackPopupActivation, createPopupKeyFeedback, type KeyFeedbackScope } from '@/bridge/keyFeedback';
+import { topGamepadModal } from '@/gamepad/controlScope';
 import { focusGamepadElement, setGamepadFocused, getGamepadViewportSafeArea } from '@/gamepad/focus';
 import { getLockedGameTarget, isGameTargetSame, unlockGameTarget } from '@/bridge/gameQuickSession';
 
@@ -35,10 +37,13 @@ const game = ref<DetectedGame | null>(null);
 const summonCandidate = ref<SummonCandidate | null>(null);
 const gameIdentifying = ref(false);
 const gameRuleMenu = ref<'quick' | null>(null);
-const quickActions = shallowRef<typeof import('@/components/GameQuickActions.vue')['default'] | null>(null);
+type QuickActions = typeof import('@/components/GameQuickActions.vue')['default'];
+const quickActions = shallowRef<QuickActions | null>(null);
+const quickPanel = shallowRef<InstanceType<QuickActions> | null>(null);
 const quickLoadFailed = ref(false);
 const gameRuleTriggerEl = ref<HTMLElement | null>(null);
 const gameRulePanelEl = ref<HTMLElement | null>(null);
+const gameMenuFeedback = createPopupKeyFeedback();
 const statusMsg = ref('');
 const errMsg = ref('');
 
@@ -51,7 +56,8 @@ let activeSummonGeneration = 0;
 let blockedSummonPid = 0;
 let refreshAfterIdentification = false;
 let menuResizeObserver: ResizeObserver | null = null;
-let quickRefreshPending = false;
+let quickRefreshPending: { power: KeyFeedbackScope | null } | null = null;
+let menuOpeningPower: KeyFeedbackScope | null = null;
 
 function updateGameMenuViewport(): void {
   const panel = gameRulePanelEl.value;
@@ -163,12 +169,15 @@ async function refreshGameRecognition(): Promise<void> {
 watch(gameRuleMenu, (menu, _previous, onCleanup) => {
   menuResizeObserver?.disconnect();
   menuResizeObserver = null;
+  const openingPower = menuOpeningPower;
+  menuOpeningPower = null;
   if (!menu) return;
   let current = true;
-  onCleanup(() => { current = false; quickRefreshPending = false; });
+  onCleanup(() => { current = false; quickRefreshPending = null; gameMenuFeedback.close(false); });
   quickLoadFailed.value = false;
   nextTick(() => {
     if (!current || !gameRulePanelEl.value) return;
+    if (openingPower && topGamepadModal(document) === gameRulePanelEl.value) gameMenuFeedback.show(gameRulePanelEl.value, openingPower);
     updateGameMenuViewport();
     menuResizeObserver = new ResizeObserver(updateGameMenuViewport);
     menuResizeObserver.observe(gameRulePanelEl.value);
@@ -176,10 +185,12 @@ watch(gameRuleMenu, (menu, _previous, onCleanup) => {
   });
   const ready = () => {
     focusGameRulePanel();
-    if (quickRefreshPending) {
-      quickRefreshPending = false;
-      void nextTick(() => { if (current && gameRuleMenu.value) window.dispatchEvent(new CustomEvent('game-quick-refresh')); });
-    }
+    void nextTick(() => {
+      const pending = quickRefreshPending;
+      if (!current || !gameRuleMenu.value || !pending) return;
+      quickRefreshPending = null;
+      void quickPanel.value?.refreshGame(pending.power);
+    });
   };
   if (quickActions.value) ready();
   else void import('@/components/GameQuickActions.vue').then(({ default: panel }) => {
@@ -191,26 +202,30 @@ watch(gameRuleMenu, (menu, _previous, onCleanup) => {
   });
 });
 
-function openGameRuleRoot(): void {
+function openGameRuleRoot(power: KeyFeedbackScope | null): void {
   statusMsg.value = '';
   errMsg.value = '';
   // There is exactly one top-level game menu. It is valid before, during and
   // after recognition; Y refreshes the same menu instead of switching roots.
-  gameRuleMenu.value = 'quick';
+  if (!gameRuleMenu.value) {
+    menuOpeningPower = power;
+    gameRuleMenu.value = 'quick';
+  }
 }
 
-function closeQuickMenu(): void {
+function onOpenGameMenuClick(event: MouseEvent): void {
+  const modal = topGamepadModal(document);
+  if (!modal || modal === gameRulePanelEl.value) openGameRuleRoot(captureKeyFeedbackPopupActivation(event));
+}
+
+function closeQuickMenu(power: KeyFeedbackScope | null = null): void {
+  if (!gameRuleMenu.value) return;
+  const panel = gameRulePanelEl.value;
+  gameMenuFeedback.close(!!power && !!panel && panel === topGamepadModal(document), power);
+  menuOpeningPower = null;
   gameRuleMenu.value = null;
   // 顶部识别入口只保留鼠标/触屏点击；Y 是它的手柄入口，因此关闭后也
   // 不把 DOM/视觉焦点恢复到这里，避免再次出现“手柄可选中”的假象。
-  nextTick(() => {
-    gameRuleTriggerEl.value?.blur();
-    setGamepadFocused(null);
-  });
-}
-
-function closeGameRuleMenus(): void {
-  gameRuleMenu.value = null;
   nextTick(() => {
     gameRuleTriggerEl.value?.blur();
     setGamepadFocused(null);
@@ -308,6 +323,7 @@ function onGamepadSummon(e: Event): void {
 }
 
 function onGamepadBack(e: Event): void {
+  if (e.defaultPrevented) return;
   if (document.querySelector('[data-gp-game-quick-dialog]')) {
     e.preventDefault();
     return;
@@ -330,9 +346,9 @@ function onGamepadBack(e: Event): void {
     window.dispatchEvent(new CustomEvent('game-quick-rules-back'));
     return;
   }
-  if (!gameRuleMenu.value) return;
+  if (!gameRuleMenu.value || !gameRulePanelEl.value || topGamepadModal(document) !== gameRulePanelEl.value) return;
   e.preventDefault();
-  closeGameRuleMenus();
+  closeQuickMenu(captureKeyFeedbackGamepadPower());
 }
 
 function onGamepadEdit(e: Event): void {
@@ -349,16 +365,16 @@ function onGamepadEdit(e: Event): void {
   if (gameIdentifying.value) {
     e.preventDefault();
     refreshAfterIdentification = true;
-    gameRuleMenu.value = 'quick';
+    openGameRuleRoot(captureKeyFeedbackGamepadPower());
     return;
   }
   e.preventDefault();
   if (!gameRuleMenu.value) {
-    openGameRuleRoot();
-  } else if (quickActions.value) {
-    window.dispatchEvent(new CustomEvent('game-quick-refresh'));
+    openGameRuleRoot(captureKeyFeedbackGamepadPower());
+  } else if (quickPanel.value) {
+    void quickPanel.value.refreshGame(captureKeyFeedbackGamepadPower());
   } else if (!quickLoadFailed.value) {
-    quickRefreshPending = true;
+    quickRefreshPending ??= { power: captureKeyFeedbackGamepadPower() };
   }
 }
 
@@ -400,7 +416,8 @@ onUnmounted(() => {
       data-gp-global-y
       data-gp-ignore
       :title="recognitionTitle"
-      @click="openGameRuleRoot"
+      data-key-feedback-own-cue
+      @click="onOpenGameMenuClick"
     >
       <AppIcon :name="gameIdentifying ? 'search' : 'gamepad'" />
       <OverflowGameName class="game-recognition-label" :name="gameButtonStatus" :interactive="false" />
@@ -412,6 +429,7 @@ onUnmounted(() => {
         <component
           :is="quickActions"
           v-if="quickActions"
+          ref="quickPanel"
           :game="game"
           :open="gameRuleMenu === 'quick'"
           @status="({ message, error }) => { statusMsg = message || ''; errMsg = error || ''; }"

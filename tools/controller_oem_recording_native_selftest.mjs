@@ -584,7 +584,7 @@ enum class SerialJobKind{YmccOwn,ExternalInjection};
 static constexpr uint64_t kOemShortcutUnboundEpoch=~0ull;
 static std::deque<std::function<void()>>actionJobs;
 static bool fixtureQueueAccepts=true;
-static bool gamepadSerialSubmit(std::function<void()>job,SerialJobKind){if(!fixtureQueueAccepts)return false;actionJobs.push_back(std::move(job));return true;}
+static bool gamepadSerialSubmit(std::function<void()>job,SerialJobKind,std::uint64_t){if(!fixtureQueueAccepts)return false;actionJobs.push_back(std::move(job));return true;}
 static thread_local unsigned long long g_gamepadSerialActionPower=0;
 ${fn('gamepadSerialSubmitCurrentPower')}
 ${fn('nativeYmccShortcutSubmit')}

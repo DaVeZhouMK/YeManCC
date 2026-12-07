@@ -63,7 +63,7 @@ inline HANDLE WINAPI firstChange(LPCWSTR name,BOOL subtree,DWORD filter){
 }
 inline BOOL WINAPI closeChange(HANDLE h){const auto ok=::FindCloseChangeNotification(h);if(ok)++closed;else ++invalid;return ok;}
 inline DWORD WINAPI waitMany(DWORD count,const HANDLE* handles,BOOL all,DWORD timeout){
-    if(count>=2){borrowedCancellation=handles[1];if(count==2&&timeout&&timeout<500)throttleEntered=true;}
+    if(count>=2){borrowedCancellation=handles[1];if(count==2&&timeout&&timeout<=500)throttleEntered=true;}
     return ::WaitForMultipleObjects(count,handles,all,timeout);
 }
 inline DWORD WINAPI waitOne(HANDLE handle,DWORD timeout){

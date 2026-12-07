@@ -559,7 +559,7 @@ async function sharedSleepMain(){
   check('shared-sleep-coalesced-same-generation-ready-rebuilds-owned-helper-once',continuedOnce);
   calls=[];
   const sharedResponder=(globalThis as any).__mockIpcResponder;
-  let settledSerial=15;
+  let settledSerial=16;
   (globalThis as any).__mockIpcResponder=(cmd:string,args:any)=>{
    if(cmd==='tdpDaemon.request'&&args.op==='resume'){
     calls.push({cmd,args});throw Error('fixture response lost');
@@ -570,13 +570,14 @@ async function sharedSleepMain(){
    return sharedResponder(cmd,args);
   };
   try{
+   publish(121,17,false);await settle();
    const acceptedOldReceipt=await resumeTdpDaemonAfterWake(true);
    check('shared-sleep-old-helper-receipt-cannot-settle-current-suspend',!acceptedOldReceipt&&!sentControl()&&
     calls.filter(c=>c.cmd==='tdpDaemon.request'&&c.args.op==='resume').length===1);
-   calls=[];settledSerial=16;
+   calls=[];settledSerial=17;
    const acceptedCurrentReceipt=await resumeTdpDaemonAfterWake(true);
    check('shared-sleep-current-helper-receipt-settles-a-lost-response',acceptedCurrentReceipt&&!sentControl()&&
-    calls.filter(c=>c.cmd==='tdpDaemon.request').map(c=>c.args.op).join(',')==='ping,resume,ping');
+    calls.filter(c=>c.cmd==='tdpDaemon.request').map(c=>c.args.op).join(',')==='ping');
   }finally{(globalThis as any).__mockIpcResponder=sharedResponder;}
 
   calls=[];
@@ -591,7 +592,7 @@ async function sharedSleepMain(){
   finally{(globalThis as any).__mockIpcResponder=sharedResponder;}
   const rejectedWrite=calls.find(c=>c.cmd==='tdpDaemon.request'&&c.args.op==='set');
   check('shared-sleep-unsent-daemon-set-is-scoped-and-does-not-poison-session',oldWrite===false&&
-   JSON.stringify(rejectedWrite?.args.powerScope)==='[2,16,120]'&&!calls.some(c=>c.cmd==='shell.run'));
+   JSON.stringify(rejectedWrite?.args.powerScope)==='[2,17,121]'&&!calls.some(c=>c.cmd==='shell.run'));
   calls=[];
   let recoveredWrite=false;
   try{recoveredWrite=await setTdp('ac',37,{apply:true,save:false,source:'ui'});}catch{/* record a failed assertion below */}
@@ -615,11 +616,12 @@ async function sharedSleepMain(){
     return previous(cmd,args);
    };
    const scopeOf=({args}:any)=>msi?args.powerScope:[args.expectedPowerGeneration,args.expectedPowerSuspendSerial,args.expectedPowerNotificationSequence];
+   const publicationOf=({args}:any)=>msi?args.powerPublicationRevision:args.expectedPowerPublicationRevision;
    try{
     calls=[];let first:boolean|undefined;
     try{first=await setTdp('ac',30,{apply:true,save:false,vendor:'intel',source:'ui'});}catch{/* observe original failure below */}
     const previousRequests=calls.filter(c=>c.cmd===route);
-    const retired=first===false&&previousRequests.length===1&&JSON.stringify(scopeOf(previousRequests[0]))===(msi?'[2,17,121]':'[2,19,123]');
+    const retired=first===false&&previousRequests.length===1&&JSON.stringify(scopeOf(previousRequests[0]))===(msi?'[2,17,121]':'[2,19,123]')&&publicationOf(previousRequests[0])===(msi?121:123);
     refuse=false;
     publish(msi?122:124,msi?18:20,false);await settle();calls=[];
     let next=false;
@@ -627,6 +629,7 @@ async function sharedSleepMain(){
     const live=calls.filter(c=>c.cmd===route);
     check(msi?'shared-sleep-msi-writes-keep-original-scope-and-recover':'shared-sleep-cli-writes-keep-original-scope-and-recover',retired&&next&&live.length===1&&
      JSON.stringify(scopeOf(live[0]))===(msi?'[2,18,122]':'[2,20,124]')&&
+     publicationOf(live[0])===(msi?122:124)&&
      !calls.some(c=>c.cmd===(msi?'shell.run':'tdpMsi.set')||c.cmd==='tdpDaemon.request'&&c.args.op==='set'));
    }finally{(globalThis as any).__mockIpcResponder=previous;}
   }
@@ -653,6 +656,20 @@ async function sharedSleepMain(){
   reply.release(prior);
   await Promise.all([stale,current]);
   check('shared-sleep-same-scope-readmission-releases-old-tdp-read',revision>previousRevision&&released&&!sentControl());
+  scenario='daemon-held-set';calls=[];
+  const oldPower={scope:[2,21,125] as const,publication:127};
+  const inFlight=setTdp('ac',32,{apply:true,save:false,power:oldPower});await settle();
+  const complete=holdSet as unknown as ((value:unknown)=>void)|null;
+  if(!complete)throw Error('fixture did not capture original publication write');
+  const queued=setTdp('ac',33,{apply:true,save:false,power:oldPower});
+  lifecycleScope={publicationRevision:128,observedNotificationSequence:125,suspendSerial:21,notificationPending:false};
+  emitMockIpcEvent('power.lifecycleChanged',{...restored,publicationRevision:128});await settle();
+  scenario='daemon-shared-readmission';complete({ok:true,rc:0});
+  const oldResults=await Promise.all([inFlight,queued]);
+  const newResult=await setTdp('ac',34,{apply:true,save:false});
+  const writes=calls.filter(c=>c.cmd==='tdpDaemon.request'&&c.args.op==='set');
+  check('shared-sleep-same-scope-publication-retires-queued-watts-and-late-receipt',oldResults.every(result=>!result)&&newResult&&
+   JSON.stringify(writes.map(c=>[c.args.args.watts,c.args.powerScope,c.args.powerPublicationRevision]))===JSON.stringify([[32,[2,21,125],127],[34,[2,21,125],128]]));
  }finally{settleOld(null);releaseCapability();lifecycleFails=lifecycleUnknown=false;(globalThis as any).__mockIpcResponder=originalResponder;await stopTdpDaemon();}
  const report={checks,failures:checks.filter(c=>!c.pass).length,selection:'shared-sleep-only',scope:'REAL_FRONTEND_UNIFIED_ENTRY_WITH_OFFLINE_IPC_NO_PRODUCT_OR_HARDWARE',realHardwareExecuted:false};writeFileSync(join(base,'report.json'),JSON.stringify(report,null,2)+'\n');console.log(JSON.stringify(report));process.exitCode=report.failures?1:0;
 }

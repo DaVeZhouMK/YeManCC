@@ -10,7 +10,7 @@ const timers=new Map<number,{at:number;fn:()=>unknown;origin?:string}>(),calls:a
 let native:any=mode==='version-fence'?{phase:'downloaded',version:APP_VERSION,sha256:manifest.sha256,downloadActive:false}:{phase:'idle',downloadActive:false};let pending:any=null;
 let holdManifest=false,failManifest=false,manifestLockHeld=false;const manifestRequests:any[]=[];
 let holdTarget=false;const targetRequests:any[]=[];
-let holdPolicy=false;const policyReads:any[]=[];
+let holdPolicy=false,failPolicyReads=0;const policyReads:any[]=[];
 let holdInstallerRead=false;const installerReads:any[]=[];
 const game={known:true,game:null,listeners:new Set<()=>void>()};(globalThis as any).__updaterGameFixture=game;
 const realSet=globalThis.setTimeout,realClear=globalThis.clearTimeout,realNow=Date.now;
@@ -30,7 +30,7 @@ case 'app.updatePredownloadActivity':
   assert.deepEqual(req.args.power,[power.generation,power.suspendSerial,power.observedNotificationSequence],
    'an idle activity request must carry the currently observed public power scope');
  if(holdActivity&&req.args.idle){activities.push(req);break;}ok(mode==='activity-rejected'?false:true);break;
-case 'app.updatePredownloadRead':if(holdPolicy){policyReads.push(req);break;}ok({...policy});break;
+case 'app.updatePredownloadRead':if(failPolicyReads>0){--failPolicyReads;receive({data:{id:req.id,error:'Transient policy read failure'}});break;}if(holdPolicy){policyReads.push(req);break;}ok({...policy});break;
 case 'app.updatePredownloadTarget':if(holdTarget){targetRequests.push(req);break;}ok(true);break;
 case 'app.updatePredownloadSchedule':Object.assign(policy,req.args);ok(true);break;
 case 'app.updatePredownloadNotified':ok(true);break;
@@ -220,7 +220,12 @@ try{const manager=await import('../../../../src/bridge/updateManager');
   holdActivity=false;native={phase:'idle',downloadActive:false};manifest.version=vPower(2);publish({hardwareWritesAllowed:true,inputReady:false});await flush();await advance(1000);assert.ok(pending,'current same-generation Native Ready did not resume background work');assert.equal(pending.args.version,vPower(2),'recovered service did not select current manifest');check('service.power-same-generation-current-ready-recovers',{inputReady:false},{version:pending.args.version,downloads:count('app.downloadUpdate')});
   const cancels=count('app.cancelUpdateDownload'),network=count('app.checkUpdate')+count('app.downloadUpdate'),activity=count('app.updatePredownloadActivity');publish({inputReady:true});publish({inputReady:true});await flush();await advance(1000);assert.equal(count('app.cancelUpdateDownload'),cancels,'metadata-only Ready cancelled healthy transfer');assert.equal(count('app.checkUpdate')+count('app.downloadUpdate'),network,'metadata-only Ready duplicated business');assert.equal(count('app.updatePredownloadActivity'),activity,'input-only Ready repeated activity transaction');check('service.power-metadata-does-not-repeat',{metadataAndInputOnly:true},{cancels,network,activity});
   const previousSequence=power.observedNotificationSequence;publish({notificationPending:true});await flush();const heldNetwork=count('app.checkUpdate')+count('app.downloadUpdate');receive({data:{event:'power.lifecycleChanged',data:{...power,notificationPending:false,publicationRevision:power.publicationRevision+1,observedNotificationSequence:previousSequence}}});receive({data:{event:'power.resumed',data:{generation:power.generation}}});await flush();await advance(1000);assert.equal(count('app.checkUpdate')+count('app.downloadUpdate'),heldNetwork);assert.equal(manager.updateSnapshot.backgroundPaused,true,'out-of-order Native or legacy Ready reopened service');check('service.power-stale-native-and-legacy-ready-stay-denied',{olderSequence:true,legacyReady:true},{networkRequests:heldNetwork});
-  native={phase:'idle',downloadActive:false};publish({notificationPending:false});await flush();await advance(1000);assert.ok(pending,'fresh Native Ready could not recover after stale notifications');check('service.power-current-ready-after-stale-recovers',{sameGeneration:true},{version:pending.args.version});
+  native={phase:'idle',downloadActive:false};
+  const beforeWakeActivity=count('app.updatePredownloadActivity'),beforeWakePolicy=count('app.updatePredownloadRead');
+  failPolicyReads=1;publish({notificationPending:false});await flush();
+  assert.equal(count('app.updatePredownloadRead'),beforeWakePolicy+2,'one same-scope policy readback after losing the first reply');
+  assert.equal(count('app.updatePredownloadActivity'),beforeWakeActivity+1,'policy readback must not resend the acknowledged activity');
+  await advance(1000);assert.ok(pending,'fresh Native Ready could not recover after stale notifications');check('service.power-current-ready-after-stale-recovers',{sameGeneration:true,firstPolicyReadFailed:true},{version:pending.args.version,activityRequests:1,policyReadsBeforeScheduler:2});
   for (const lostReply of [false,true]) {
    const retired=pending,downloads=count('app.downloadUpdate'),reads=count('app.updateState'),schedule=count('app.updatePredownloadSchedule');
    const cancels=count('app.cancelUpdateDownload'),sequence=power.observedNotificationSequence;

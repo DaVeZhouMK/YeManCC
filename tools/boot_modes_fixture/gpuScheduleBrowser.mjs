@@ -17,7 +17,13 @@ const gpuMemory={value:gpuInitial.missing?undefined:gpuInitial.value??null,ack:t
  holdReads:!!gpuInitial.holdReads,holdNextRead:false,holdWrite:false,
  reads:[],writes:[],pendingReads:[],pendingWrites:[]};
 (window as any).__gpuScheduleFixture=gpuMemory;
+function captureTaskBatchPower(){return {powerScope:[4,6,9],publicationRevision:3,check(){},async confirm(){}};}
 async function invoke<T>(op:string,args:unknown):Promise<T>{
+ if(op==='gpuSchedule.setOverride'){
+  const request=args as {enabled:boolean;powerScope:number[];powerPublicationRevision:number};
+  if(typeof request.enabled!=='boolean'||request.powerScope.join(':')!=='4:6:9'||request.powerPublicationRevision!==3)throw Error('Unexpected GPU power permit');
+  return await registry.write('HKLM','SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers','HwSchMode',request.enabled?2:1) as T;
+ }
  if(op!=='gpuSchedule.getState'||JSON.stringify(args)!=='{}')throw Error('Unexpected GPU memory invoke command or arguments');
  const call={op,args,enabled:gpuMemory.osEnabled,failed:gpuMemory.osQueryError};gpuMemory.osQueries.push(call);
  if(call.failed)throw Error('fixture GPU state query denied');return {ok:true,enabled:call.enabled} as T;

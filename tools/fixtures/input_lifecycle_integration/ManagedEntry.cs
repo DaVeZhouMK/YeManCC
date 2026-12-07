@@ -145,9 +145,11 @@ internal static partial class Program
 
     private static void ManagedObserve(string kind, object? data = null)
     {
+        var tick = Stopwatch.GetTimestamp();
         _managedObservations.Add(new
         {
             index = _managedObservations.Count,
+            tick,
             kind,
             command = _managedLastCommand,
             sequence = _managedLastSequence,
@@ -387,6 +389,7 @@ internal static partial class Program
 
     private static async Task<int> Main(string[] args)
     {
+        var entryTick = Stopwatch.GetTimestamp();
         if (!TryManagedOptions(args, out var parsed))
         {
             Console.Error.WriteLine("fixture arguments invalid; use --pipe NAME --parent-pid PID --receipt ABS_NEW_JSON [--fault output-stop-once]");
@@ -417,6 +420,10 @@ internal static partial class Program
         int? pipeLoopExitCode = null;
         var requestedExitCode = 3;
         var inputPath = Path.Combine(AppContext.BaseDirectory, "fixture-manifest.json");
+        var startupBindingStartTick = Stopwatch.GetTimestamp();
+        long? startupBindingEndTick = null;
+        long? pipeStartTick = null;
+        long? pipeEndTick = null;
         try
         {
             buildReceiptPath = inputPath;
@@ -447,6 +454,7 @@ internal static partial class Program
                 runtimeArtifacts = outputChecks,
                 loadedAssemblies = LoadedManagedBindings(manifest)
             };
+            startupBindingEndTick = Stopwatch.GetTimestamp();
 
             Fixture.Reset();
             Fixture.OutputStops = options.Fault != "output-stop-once";
@@ -457,7 +465,13 @@ internal static partial class Program
             _msiHostStageEvidence = new Stage();
             ManagedObserve("child-ready", new { options.Pipe, options.ParentPid, options.Fault });
             requestedExitCode = await HostTerminalCleanup.RunAsync(async () => {
-                var loop = await RunPipeClientAsync(options.Pipe, options.ParentPid, session).ConfigureAwait(false);
+                pipeStartTick = Stopwatch.GetTimestamp();
+                HostTerminalCleanup.LoopResult loop;
+                try
+                {
+                    loop = await RunPipeClientAsync(options.Pipe, options.ParentPid, session).ConfigureAwait(false);
+                }
+                finally { pipeEndTick = Stopwatch.GetTimestamp(); }
                 pipeLoopExitCode = loop.ExitCode;
                 pipeLoopReturned = true;
                 stateAfterLoop = session.ManagedSnapshot(); // Before the unique terminal settlement.
@@ -494,6 +508,7 @@ internal static partial class Program
             powerOwnershipAfterFinalCleanup = session.ManagedPowerOwnershipAtTerminal();
 #endif
             _msiHostStageEvidence = null;
+            var finalBindingStartTick = Stopwatch.GetTimestamp();
             try
             {
                 if (inputManifest is { } manifest)
@@ -514,6 +529,7 @@ internal static partial class Program
                 failure ??= "final-binding:" + ex.GetType().Name + ":" + ex.Message;
                 requestedExitCode = 3;
             }
+            var finalBindingEndTick = Stopwatch.GetTimestamp();
             // A child can record that it is returning, but cannot observe its
             // own OS exit. The native parent must confirm wait + exit code.
             var receipt = new
@@ -569,6 +585,17 @@ internal static partial class Program
                 inputBindings = inputManifest,
                 startupBindings,
                 finalBindings,
+                fixtureTiming = new
+                {
+                    frequency = Stopwatch.Frequency,
+                    entryTick,
+                    startupBindingStartTick,
+                    startupBindingEndTick,
+                    pipeStartTick,
+                    pipeEndTick,
+                    finalBindingStartTick,
+                    finalBindingEndTick
+                },
                 actualProductionPipeLoop = true,
                 actualProductionMessageCodec = true,
                 actualProductionParentProcessLifetime = true,

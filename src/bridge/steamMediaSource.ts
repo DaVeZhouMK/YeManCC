@@ -5,7 +5,7 @@ import {
   type DynamicBackgroundState,
 } from './background';
 import type { DetectedGame } from './gamedetect';
-import { getUiSetting, setUiSettings } from './uiSettings';
+import { getUiSetting } from './uiSettings';
 import { invoke } from './ipc';
 
 // V2 is keyed by the normalized performance-schedule title, so stale exe-name matches are ignored.
@@ -173,10 +173,6 @@ function readConfig(): DynamicBackgroundConfig {
 
 export function getDynamicBackgroundConfig(): DynamicBackgroundConfig {
   return readConfig();
-}
-
-export function setDynamicBackgroundEnabled(enabled: boolean): Promise<void> {
-  return setUiSettings({ dynamicBackgroundEnabled: enabled });
 }
 
 function cachedAppId(titleKey: string): number | null {

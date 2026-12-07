@@ -83,6 +83,8 @@ static void protectedTupleRecoveryCases() {
             "tuple work completes on the serialized owner within sixteen dispatches");
     };
     const auto queueTuple = [&](unsigned long long epoch) {
+        // The offline mouse backend has stopped before this tuple can dispatch.
+        inputHostDesktopMouseStopped(g_desktopMouseTakeover.view());
         check(epoch != 0, "injected worker token names an actual nonzero Host epoch");
         std::string reason;{std::lock_guard<InputHostMutex> lock(g_inputHostMx);reason=inputHostTupleRecoveryReason(inputHostTupleRecoveryTokenLocked(epoch,g_inputHostSequence));}
         check(inputHostQueueLifecycleWork(reason.c_str()), "actual lifecycle queue accepts tuple token");
@@ -119,6 +121,7 @@ static void protectedTupleRecoveryCases() {
         fixtureXinputSourceLive = true; fixtureFrameFirstAck = false;
         g_xinputAdmittedMask = 1; g_xinputPhysicalSourceMask = 1; g_xinputConnectedMask = 1;
         readCurrent();
+        inputHostDesktopMouseStopped(g_desktopMouseTakeover.view());
         check(inputHostStart(), "real Start creates the first native owned-event Host");
         check(g_inputHostProcess && g_inputHostEpoch && !g_inputHostRunId.empty() &&
                 WaitForSingleObject(g_inputHostProcess, 0) == WAIT_TIMEOUT,
@@ -335,6 +338,7 @@ static void protectedTupleRecoveryCases() {
         check(writeTarget(beforeSettings, targetDocument("dualsense-edge", 2)).value("ok", false),
             "real settings admission owns the normal persona switch");
         inputCaptureRefreshRealStickSettings(true);
+        inputHostDesktopMouseStopped(g_desktopMouseTakeover.view());
         const auto epoch = g_inputHostEpoch; const auto run = g_inputHostRunId;
         g_startEntrySeam.hostExitWait = WAIT_TIMEOUT;
         check(!inputHostStart(), "normal transition waits for actual old Host exit");

@@ -118,32 +118,59 @@ private:
             retainHistoricalParentsFromSource(*source,generation,epoch,current);
             next.reserve(32);
             for(const auto& old:previous)if(old->sourceEpochRetained()&&startupSourceMatches(*old,*source))next.push_back(old);
+            const auto noteRejection=[&](DWORD pid,const char* reason,DWORD error=0){
+                if(result.rejection)return;
+                result.rejectedPid=pid;
+                result.rejection=reason;
+                result.openError=error;
+            };
             for(const auto& row:source->runningInventory.rows){
                 ++result.considered;
                 if(!current()){result.status=StartupLaunchCapture::Status::ContextChanged;return result;}
                 if(!row.pid||row.pid==steam.pid||row.identityConflict||!row.fullGameIdKnown||!exactGameId(row.appid,row.fullGameId)||
-                    !row.sourceLine||row.sourceLine>source->lines.size())continue;
+                    !row.sourceLine||row.sourceLine>source->lines.size()){
+                    noteRejection(row.pid,"source-row-identity-unqualified");
+                    continue;
+                }
                 unsigned count=0;for(const auto& other:source->lifetimeInventory.rows)if(other.pid==row.pid)++count;
-                if(count!=1)continue;
+                if(count!=1){noteRejection(row.pid,"source-lifetime-row-not-unique");continue;}
                 const auto reused=std::find_if(next.begin(),next.end(),[&](const auto& old){return old->launcher_->witness().pid==row.pid&&
                     old->appid_==row.appid&&old->fullGameId_==row.fullGameId&&old->line_==row.sourceLine&&old->at_==row.at&&
                     ymcc::sleepsteam::pathKey(old->sourcePath_)==ymcc::sleepsteam::pathKey(row.path);});
                 if(reused!=next.end()){++result.reused;continue;}
                 if(next.size()>=32){result.status=StartupLaunchCapture::Status::Capacity;return result;}
                 detail::Handle process(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION|SYNCHRONIZE,FALSE,row.pid));
-                const auto object=processParentEvidenceOwner().capture(process.value);
+                if(!process.value){noteRejection(row.pid,"process-open-failed",GetLastError());continue;}
+                auto object=processParentEvidenceOwner().capture(process.value);
+                const bool historyPinOnly=!object&&fullShortcutIdentity(row.fullGameId);
+                if(historyPinOnly)object=processParentEvidenceOwner().captureExitedSteamChild(process.value,steam.pid,steam.birth,steam.windowsSession);
                 const auto path=group_detail::utf16(row.path);
-                if(!object||path.empty()||object->windowsSession()!=steam.windowsSession||
-                    object->witness().created<steam.birth||!group_detail::launchWindow(object->witness().created,row.at)||!object->stillAlive())continue;
+                if(!object){noteRejection(row.pid,"live-process-object-unavailable");continue;}
+                if(path.empty()){noteRejection(row.pid,"source-path-decode-failed");continue;}
+                if(object->windowsSession()!=steam.windowsSession){noteRejection(row.pid,"process-session-mismatch");continue;}
+                if(object->witness().created<steam.birth||!group_detail::launchWindow(object->witness().created,row.at)){
+                    noteRejection(row.pid,"process-birth-outside-launch-window");
+                    continue;
+                }
+                if(!historyPinOnly&&!object->stillAlive()){noteRejection(row.pid,"process-no-longer-live");continue;}
                 // ShellExecute logs the shortcut's script path, while the held
                 // process image is the Windows script host. Bind only its actual
                 // script operand, and only for the original full shortcut ID.
-                if(!samePath(object->witness().image,path)&&
-                    ((row.fullGameId&0xffffffffULL)!=0x02000000ULL||
-                        !detail::scriptHostRunsVbs(process.value,object->witness().image,path,steam.pid)))continue;
+                const bool imageMatches=historyPinOnly?historicalSourceNativePath(row.path,object->witness().image):samePath(object->witness().image,path);
+                if(!imageMatches&&
+                    (historyPinOnly||(row.fullGameId&0xffffffffULL)!=0x02000000ULL||
+                        !detail::scriptHostRunsVbs(process.value,object->witness().image,path,steam.pid))){
+                    noteRejection(row.pid,"process-image-mismatch");
+                    continue;
+                }
                 auto launch=std::shared_ptr<const StartupLaunchEvidence>(new StartupLaunchEvidence(steam,epoch,object,
-                    source->observation.sourceRevision,row.appid,row.fullGameId,row.sourceLine,row.at,row.path,source->lines[row.sourceLine-1]));
-                if(!startupSourceMatches(*launch,*source)||!current()){result.status=StartupLaunchCapture::Status::ContextChanged;return result;}
+                    source->observation.sourceRevision,row.appid,row.fullGameId,row.sourceLine,row.at,row.path,source->lines[row.sourceLine-1],historyPinOnly));
+                if(!startupSourceMatches(*launch,*source)){
+                    noteRejection(row.pid,"source-binding-mismatch");
+                    result.status=StartupLaunchCapture::Status::ContextChanged;
+                    return result;
+                }
+                if(!current()){result.status=StartupLaunchCapture::Status::ContextChanged;return result;}
                 next.push_back(std::move(launch));++result.captured;
             }
             if(!current()){result.status=StartupLaunchCapture::Status::ContextChanged;return result;}
@@ -158,12 +185,15 @@ private:
         }catch(...){return result;}
     }
 public:
-    StartupLaunchCapture captureStartupLaunches(const SteamLogSourceIdentity& key,const TrackerOwnerCurrent& admit) {
+    StartupLaunchCapture captureStartupLaunches(const SteamLogSourceIdentity& key,const TrackerOwnerCurrent& admit,
+        std::shared_ptr<const SteamLogSourceView>* notice=nullptr) {
         StartupLaunchCapture refused;
         if(!key||!MainTrackerFactsAdapter::sourceCurrent(*key)||!startupContextCurrent(key->facts(),admit))return refused;
         const auto current=[&]{return MainTrackerFactsAdapter::sourceCurrent(*key)&&startupContextCurrent(key->facts(),admit);};
         const auto generation=startupReadGeneration();if(!generation)return refused;
         const auto source=readLogSource(key,SteamLogKind::GameProcess,SteamLogReadPolicy::CompleteOnly,current);
+        // This notice is about the bytes, not success at retaining process objects.
+        if(notice&&source&&source->complete&&!source->diagnosticOnly&&source->steam==key->facts()&&current())*notice=source;
         return captureStartupFromSource(key,admit,source,generation);
     }
 private:
@@ -189,7 +219,7 @@ private:
             std::shared_ptr<const StartupHandoffEvidence> result;
             for(const auto& launch:launches){
                 bool removed=false;
-                if(launch->epoch_!=epoch||!launch->sourceEpochRetained()||source->observation.sourceRevision<launch->sourceRevision_)continue;
+                if(launch->historyPinOnly_||launch->epoch_!=epoch||!launch->sourceEpochRetained()||source->observation.sourceRevision<launch->sourceRevision_)continue;
                 if(!startupSourceMatches(*launch,*source,&removed)){launch->retained_->store(false,std::memory_order_release);continue;}
                 const auto relation=processParentEvidenceOwner().relate(child,launch->launcher_);
                 if(!relation)continue;

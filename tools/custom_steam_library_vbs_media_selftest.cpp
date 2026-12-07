@@ -38,7 +38,46 @@ static void bindingRecovery(const fs::path& root) {
     }
 }
 
+static void lifetimeIdentity() {
+    namespace lifetime = custom_steam_library::process_tree;
+    const auto directory = lifetime::shortcutModuleDirectory();
+    const auto exe = directory / L"Several Games" / L"ActualGame.exe";
+    const auto cwd = exe.parent_path();
+    const auto file = directory / L"Steam" / L"userdata" / L"19627" / L"config" / L"shortcuts.vdf";
+    const auto options = lifetime::shortcutLaunchOptions(cwd.native(),exe.native(),L"--name \"one two\" %TEMP%");
+    const auto launcher = directory / lifetime::launcherFileName;
+    const auto quotePath = [](const fs::path& path) { return utf8(lifetime::quote(path.native())); };
+    const Json row{{"appid",uint32_t{0xc0800123}}, {"appname","Another game"},
+        {"exe",quotePath(launcher)}, {"startdir",quotePath(cwd)}, {"launchoptions",utf8(options)}};
+    auto checkPrimary = [&](const Json& candidate) {
+        const auto observed = describeShortcut(candidate,file,{},"19627");
+        check(observed.at("executable")==utf8(exe.native()),"Media identity used the wrapper as the game");
+        check(observed.at("shortcutAppId")==std::to_string(uint32_t{0xc0800123}),"Media identity changed the stored AppID");
+    };
+    checkPrimary(row);
+    auto installed = row;
+    installed["exe"] = quotePath(directory/L"CustomSteamLibrary"/lifetime::launcherFileName);
+    checkPrimary(installed);
+    auto rejected = [&](const Json& candidate, const char* account) {
+        try { (void)describeShortcut(candidate,file,{},account); }
+        catch (const std::exception& e) { return std::string_view(e.what())=="media-shortcut-lifetime-binding-unconfirmed"; }
+        return false;
+    };
+    check(rejected(row,"19628"),"Wrong account accepted");
+    for (const auto* key : {"exe","startdir","launchoptions"}) {
+        auto changed = row;
+        changed[key] = std::string_view(key)=="exe" ? quotePath(directory/L"Elsewhere"/launcher.filename()) :
+            std::string_view(key)=="startdir" ? quotePath(directory) : utf8(options+L" --extra");
+        check(rejected(changed,"19627"),"Unowned, inconsistent or altered launch accepted");
+    }
+}
+
 int wmain(int argc, wchar_t** argv) try {
+    if (argc==2 && std::wstring_view(argv[1])==L"--lifetime-identity") {
+        lifetimeIdentity();
+        std::cout << "SHORTCUT_LIFETIME_MEDIA_IDENTITY_OK\n";
+        return 0;
+    }
     if(argc==3&&std::wstring_view(argv[2])==L"--binding-recovery") {
         bindingRecovery(fs::absolute(argv[1]));
         std::cout << "VBS_MEDIA_BINDING_RECOVERY_OK\n";

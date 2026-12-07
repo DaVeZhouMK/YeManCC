@@ -12,6 +12,7 @@ const appid=2399932135,gameid='10307630032478011392';
 const build=vm.runInNewContext('('+body.replace(anchor,'return {fn,request,stats,state,apply,window,SteamClient,ui,active,editor,row};')+')',
  {source,appid,gameid,assert,vm,performance,setTimeout,clearTimeout,queueMicrotask,console});
 const GETTER='GetOverlayInstances(Zt){let Nt=Array.from(this.m_mapOverlayPopupByPID.values()).reverse();return Nt=Nt.filter(Er=>Er.params.browserInfo.m_unAppID==Zt),Nt}';
+const GETTER_1794536281='GetOverlayInstances(Zt){let sr=Array.from(this.m_mapOverlayPopupByPID.values()).reverse();return sr=sr.filter(lr=>lr.params.browserInfo.m_unAppID==Zt),sr}';
 const results=[];
 const plain=x=>JSON.parse(JSON.stringify(x));
 function fixture({pids=[],other=[],mobx=true,status=4}={}){
@@ -31,6 +32,17 @@ async function test(name,run){await run();results.push({name,passed:true});}
 await test('empty source-qualified cache is a real zero while UI is already not running',async()=>{const f=fixture({status:11}),d=await read(f);assert(d.sourceMatched);assert.equal(d.rows[0].available,true);assert.equal(d.rows[0].popupCount,0);assert.deepEqual(d.rows[0].pidCandidates,[]);assert.equal(d.normalGetterCalls,2);});
 await test('native Map uses the same production filter and preserves target PID',async()=>{const f=fixture({pids:[11960],mobx:false}),d=await read(f);assert.equal(d.rows[0].popupCount,1);assert.deepEqual(d.rows[0].pidCandidates,[11960]);});
 await test('MobX values are read by the known Valve method, not treated as missing data',async()=>{const f=fixture({pids:[11960,22000]}),d=await read(f);assert.equal(d.rows[0].popupCount,2);assert.deepEqual(d.rows[0].pidCandidates,[22000,11960]);assert.equal(f.counters.values,2);});
+await test('installed Big Picture getter qualifies both an empty and a populated cache',async()=>{
+ for(const pids of [[],[11960,22000]]){
+  const f=fixture({pids});f.ws.GetOverlayInstances=vm.runInNewContext('({'+GETTER_1794536281+'}).GetOverlayInstances');
+  const d=await read(f);assert(d.sourceMatched);assert.equal(d.sourceContract,'GetOverlayInstances-win64-1794536281-sp');
+  assert.equal(d.rows[0].available,true);assert.deepEqual(d.rows[0].pidCandidates,[...pids].reverse());assert.equal(f.counters.values,2);
+ }
+});
+await test('similar but unverified filter never runs',async()=>{
+ const f=fixture({pids:[11960]});f.ws.GetOverlayInstances=vm.runInNewContext('({'+GETTER_1794536281.replace('==Zt','!=Zt')+'}).GetOverlayInstances');
+ const d=await read(f);assert.equal(d.sourceMatched,false);assert.equal(d.rows[0].popupCount,null);assert.equal(f.counters.values,0);
+});
 await test('other app popup data and arbitrary fields never enter the diagnostic',async()=>{const other={params:{browserInfo:{m_unAppID:42,m_unPID:9911,privateAccount:'SECRET_ACCOUNT'}}};const f=fixture({pids:[11960],other:[other]}),d=await read(f);assert.equal(d.rows[0].popupCount,1);assert(!JSON.stringify(d).includes('SECRET_ACCOUNT'));assert(!JSON.stringify(d).includes('9911'));});
 await test('missing data store stays unknown without calling its aggregate getter',async()=>{const f=fixture();delete f.ui.m_WindowStore;const d=await read(f);assert.equal(d.rows[0].popupCount,null);assert.equal(d.rows[0].reason,'window-store-unavailable');});
 await test('unrecognized getter body is not invoked even with a spoofed toString',async()=>{const f=fixture();const unsafe=()=>{f.counters.unsafe++;return [];};unsafe.toString=()=>GETTER;f.ws.GetOverlayInstances=unsafe;const d=await read(f);assert.equal(d.sourceMatched,false);assert.equal(d.rows[0].popupCount,null);assert.equal(d.rows[0].reason,'getter-source-unverified');assert.equal(f.counters.unsafe,0);});

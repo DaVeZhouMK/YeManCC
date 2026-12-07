@@ -8,7 +8,7 @@ class Dispatch {
 public:
     enum class Kind { Apply, Stop };
     struct Work {Kind kind=Kind::Apply;SourceBoundCommand command{};std::uint64_t version=0,pulse=0;};
-    struct Stats {bool desired=false,dirty=false,busy=false,waitingStop=false,manualBlocked=false,yielding=false;std::uint64_t owner=0,offered=0,coalesced=0,applied=0,expired=0,revoked=0;};
+    struct Stats {bool desired=false,dirty=false,busy=false,waitingStop=false,manualBlocked=false,yielding=false;std::uint64_t owner=0,offered=0,coalesced=0,applied=0,expired=0,revoked=0,ignoredRepeatedReads=0;};
 private:
     SourceBoundCommand desired_{},applied_{};
     Stats state_{};
@@ -25,6 +25,16 @@ private:
 public:
     Stats snapshot()const noexcept{return state_;}
     bool interested()const noexcept{return state_.desired||state_.owner||state_.busy||state_.waitingStop;}
+    bool ignoreRepeatedRead(const SourceBoundCommand& frame) noexcept {
+        if(!state_.desired||stop_||state_.waitingStop||!sameContext(frame,desired_))return false;
+        const auto& a=frame.read.window;
+        const auto& b=desired_.read.window;
+        if(!a.readAttemptSequence||a.readAttemptSequence!=b.readAttemptSequence||
+            a.readStartedTick!=b.readStartedTick||a.readCompletedTick!=b.readCompletedTick||
+            frame.read.msi!=desired_.read.msi||frame.read.msiRevision!=desired_.read.msiRevision)return false;
+        ++state_.ignoredRepeatedReads;
+        return true; // Do not refresh the source window or enqueue any output.
+    }
     bool offer(const SourceBoundCommand& frame,bool update) noexcept {
         ++state_.offered;
         if(!frame.valid){const bool had=interested();retire();return had;}

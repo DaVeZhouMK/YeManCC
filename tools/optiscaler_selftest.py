@@ -63,6 +63,11 @@ class LedgerPorts:
             environ = port.environ
             def __getattr__(self, name):
                 if name == "replace": return port.replace
+                if name == "rename":
+                    def rename(source, destination):
+                        port.guard(source); port.guard(destination)
+                        return os.rename(source, destination)
+                    return rename
                 if name in ("remove", "unlink"):
                     def remove(path):
                         port.guard(path)
@@ -584,6 +589,153 @@ class OptiScalerTests(unittest.TestCase):
         self.assertTrue(result["ok"], result)
         self.assertEqual(self.snapshot(), before)
         self.assertFalse(self.backup.exists())
+
+    def test_power_revocation_stops_install_after_first_game_commit_and_rolls_back(self):
+        (self.game / "dxgi.dll").write_bytes(b"original")
+        before = self.snapshot()
+        active = True
+        deployed = []
+        replace = ctl.os.replace
+
+        def revoke_after_first_replace(src, dst):
+            nonlocal active
+            replace(src, dst)
+            if Path(src).name.startswith(".YeManCC-") and Path(dst).is_relative_to(self.game) and active:
+                deployed.append(Path(dst))
+                active = False
+
+        with patch.object(ctl.os, "replace", side_effect=revoke_after_first_replace):
+            result = ctl._optiscaler_install(str(self.game), self.cfg(), False, "fsr", power_current=lambda: active)
+        self.assertEqual(len(deployed), 1)
+        self.assertFalse(result["ok"], result)
+        self.assertIn("OPT_POWER_RETIRED", result["msgs"][0])
+        self.assertEqual(self.snapshot(), before)
+        backup = Path(ctl._ymcc_backup_dir(str(self.game)))
+        self.assertFalse(backup.exists())
+        self.assertFalse(Path(str(backup) + ".pending").exists())
+
+    @unittest.skipUnless(os.name == "nt", "requires Windows inherited events")
+    def test_power_revocation_cli_consumes_actual_inherited_event(self):
+        import _winapi
+        import subprocess
+
+        # Import only the real CLI functions in a separate interpreter. The
+        # install stub verifies that the CLI forwards the live native handle.
+        child = r'''
+import _winapi, ast, ctypes, json, os, re, sys, time
+from pathlib import Path
+names = {"optiscaler_cmd", "_opti_check_power", "_opti_inherited_power_check"}
+tree = ast.parse(Path(sys.argv[1]).read_text(encoding="utf-8-sig"))
+module = ast.Module(body=[n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in names], type_ignores=[])
+exec(compile(module, sys.argv[1], "exec"))
+_optiscaler_cfg = dict
+def _optiscaler_install(*args, power_current=None):
+    assert power_current is not None and power_current()
+    _winapi.SetEvent(int(sys.argv[3]))
+    end = time.monotonic() + 5
+    while power_current() and time.monotonic() < end:
+        time.sleep(0.01)
+    _opti_check_power(power_current)
+    raise AssertionError("revocation was not observed")
+raise SystemExit(optiscaler_cmd(["install", "unused", "--ymcc-power-event=" + sys.argv[2]]))
+'''
+        event = _winapi.CreateEventW(0, True, False, None)
+        ready = _winapi.CreateEventW(0, True, False, None)
+        inherited = []
+        proc = None
+        try:
+            for handle, access in ((event, 0x00100000), (ready, 0x0002)):
+                own = _winapi.GetCurrentProcess()
+                inherited.append(_winapi.DuplicateHandle(own, handle, own, access, True, 0))
+            startup = subprocess.STARTUPINFO(lpAttributeList={"handle_list": inherited})
+            proc = subprocess.Popen([sys.executable, "-B", "-c", child,
+                                     str(ROOT / "PowerControl/pawnio/YeManTdpCtl.py"), *map(str, inherited)],
+                                    startupinfo=startup, close_fds=True, stdout=subprocess.PIPE,
+                                    stderr=subprocess.PIPE, text=True)
+            self.assertEqual(_winapi.WaitForSingleObject(ready, 5000), 0)
+            _winapi.SetEvent(event)
+            out, err = proc.communicate(timeout=7)
+            self.assertEqual(proc.returncode, 7, (out, err))
+            self.assertIn("OPT_POWER_RETIRED", json.loads(out)["msgs"][0])
+        finally:
+            if proc and proc.poll() is None:
+                proc.kill()
+                proc.communicate(timeout=7)
+            for handle in [*inherited, ready, event]:
+                _winapi.CloseHandle(handle)
+
+    def test_power_revocation_after_install_publish_preserves_committed_install(self):
+        (self.game / "dxgi.dll").write_bytes(b"original")
+        before = self.snapshot()
+        backup = Path(ctl._ymcc_backup_dir(str(self.game)))
+        active = True
+        replace = ctl.os.replace
+
+        def revoke_after_publish(src, dst):
+            nonlocal active
+            replace(src, dst)
+            if Path(dst) == backup:
+                active = False
+
+        with patch.object(ctl.os, "replace", side_effect=revoke_after_publish):
+            result = ctl._optiscaler_install(str(self.game), self.cfg(), False, "fsr", power_current=lambda: active)
+        self.assertFalse(active)
+        self.assertFalse(result["ok"], result)
+        self.assertIn("OPT_POWER_RETIRED", result["msgs"][0])
+        self.assertTrue((backup / "manifest.json").is_file())
+        self.assertNotEqual(self.snapshot(), before)
+        retry = ctl._optiscaler_uninstall(str(self.game), self.cfg(), False, power_current=lambda: True)
+        self.assertTrue(retry["ok"], retry)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_power_revocation_during_restore_keeps_backup_for_explicit_retry(self):
+        (self.game / "dxgi.dll").write_bytes(b"original")
+        before = self.snapshot()
+        installed = ctl._optiscaler_install(str(self.game), self.cfg(), False, "fsr")
+        self.assertTrue(installed["ok"], installed)
+        backup = Path(installed["backup"])
+        active = True
+        original_restore = ctl._opti_atomic_restore
+
+        def revoke_after_restore(*args, **kwargs):
+            nonlocal active
+            original_restore(*args, **kwargs)
+            active = False
+
+        with patch.object(ctl, "_opti_atomic_restore", side_effect=revoke_after_restore):
+            result = ctl._optiscaler_uninstall(str(self.game), self.cfg(), False, power_current=lambda: active)
+        self.assertFalse(result["ok"], result)
+        self.assertIn("OPT_POWER_RETIRED", result["msgs"][0])
+        self.assertTrue((backup / "manifest.json").is_file())
+        self.assertEqual((self.game / "dxgi.dll").read_bytes(), b"original")
+        self.assertNotEqual(self.snapshot(), before, "retired request continued restoring later files")
+        retry = ctl._optiscaler_uninstall(str(self.game), self.cfg(), False, power_current=lambda: True)
+        self.assertTrue(retry["ok"], retry)
+        self.assertEqual(self.snapshot(), before)
+        self.assertFalse(backup.exists())
+
+    def test_power_revocation_after_restore_before_backup_retirement(self):
+        (self.game / "dxgi.dll").write_bytes(b"original")
+        before = self.snapshot()
+        installed = ctl._optiscaler_install(str(self.game), self.cfg(), False, "fsr")
+        self.assertTrue(installed["ok"], installed)
+        backup = Path(installed["backup"])
+        active = True
+        original_apply = ctl._opti_apply_restore
+
+        def revoke_after_apply(*args, **kwargs):
+            nonlocal active
+            result = original_apply(*args, **kwargs)
+            self.assertTrue(result["ok"], result)
+            active = False
+            return result
+
+        with patch.object(ctl, "_opti_apply_restore", side_effect=revoke_after_apply):
+            result = ctl._optiscaler_uninstall(str(self.game), self.cfg(), False, power_current=lambda: active)
+        self.assertFalse(result["ok"], result)
+        self.assertIn("OPT_POWER_RETIRED", result["msgs"][0])
+        self.assertEqual(self.snapshot(), before)
+        self.assertTrue((backup / "manifest.json").is_file())
 
     def test_failed_ini_write_rolls_back_every_file(self):
         (self.game / "dxgi.dll").write_bytes(b"original")
@@ -1214,13 +1366,103 @@ class OptiScalerTests(unittest.TestCase):
     @unittest.skipUnless(LEDGER_MODE, "requires --ledger-storm owned AST mode")
     def test_ledger_clear_failure_retains_debt_then_explicit_restore_retries(self):
         root, file, _ = self.ledger_seed()
-        remove = ctl.shutil.rmtree
-        with patch.object(ctl.shutil, "rmtree", side_effect=PermissionError("owned cleanup denied")):
+        with patch.object(ctl.os, "rename", side_effect=PermissionError("owned retirement denied"), create=True):
             self.assertFalse(ctl._optiscaler_uninstall(str(self.game), self.cfg(), False)["ok"])
         self.assertTrue(file.exists())
         self.assertEqual((self.game / 'dxgi.dll').read_bytes(), b'ledger-original')
         self.assertTrue(ctl._optiscaler_uninstall(str(self.game), self.cfg(), False)["ok"])
         self.assertFalse(root.exists())
+
+    @unittest.skipUnless(LEDGER_MODE, "requires --ledger-storm owned AST mode")
+    def test_ledger_process_termination_at_backup_retirement(self):
+        import subprocess
+
+        child = r'''
+import os, runpy, sys, time
+from pathlib import Path
+fixture, case, backup, phase = sys.argv[1:]
+sys.argv.append("--ledger-storm")
+suite = runpy.run_path(fixture)
+ports, ctl = suite["LEDGER_PORT"], suite["ctl"]
+ports.case = Path(case)
+active = Path(backup)
+original_rename = ports.os.rename
+def rename(source, destination):
+    assert Path(source) == active
+    if phase == "after":
+        original_rename(source, destination)
+    marker = ports.guard(Path(case) / (phase + "-rename.ready"))
+    temporary = marker.with_suffix(".tmp")
+    temporary.write_text(str(destination), encoding="utf-8")
+    os.replace(temporary, marker)
+    time.sleep(60)
+    raise AssertionError("parent failed to terminate the fixture")
+ports.os.rename = rename
+ctl._opti_retire_backup(str(active), str(active.parent), lambda: True)
+'''
+        proxy = self.game / "dxgi.dll"
+        for phase in ("before", "after"):
+            with self.subTest(phase=phase):
+                active, manifest, _ = self.ledger_seed()
+                manifest_bytes = manifest.read_bytes()
+                # Uninstall retires the ledger only after original bytes are restored.
+                proxy.write_bytes(b"ledger-original")
+                marker = self.root / (phase + "-rename.ready")
+                env = dict(os.environ, YMCC_OPTI_LEDGER_OUT=str(self.root / (phase + "-child")),
+                           YMCC_OPTI_LEDGER_SOURCE=str(LEDGER_SOURCE))
+                with subprocess.Popen([sys.executable, "-B", "-c", child, str(Path(__file__).resolve()),
+                                       str(self.root), str(active), phase], cwd=self.root, env=env,
+                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
+                    deadline = time.monotonic() + 15
+                    try:
+                        while not marker.exists() and process.poll() is None and time.monotonic() < deadline:
+                            time.sleep(0.01)
+                    finally:
+                        killed = process.poll() is None
+                        if killed:
+                            process.kill()
+                        _, stderr = process.communicate(timeout=5)
+                    self.assertTrue(killed and process.returncode != 0 and marker.is_file(), stderr.decode(errors="replace"))
+                retired = Path(marker.read_text(encoding="utf-8"))
+                self.assertEqual(retired.parent, active.parent / ".ymcc-retired")
+                self.assertEqual(proxy.read_bytes(), b"ledger-original")
+                if phase == "before":
+                    self.assertEqual(manifest.read_bytes(), manifest_bytes)
+                    self.assertFalse(retired.exists())
+                    self.assertTrue(ctl._optiscaler_uninstall(str(self.game), self.cfg(), False)["ok"])
+                else:
+                    self.assertFalse(active.exists())
+                    self.assertEqual((retired / manifest.name).read_bytes(), manifest_bytes)
+                    self.assertIsNone(ctl._find_ymcc_backup_dir(str(self.game)))
+                    self.assertTrue(ctl._optiscaler_install(str(self.game), self.cfg(), False, "fsr")["ok"])
+                    self.assertTrue(ctl._optiscaler_uninstall(str(self.game), self.cfg(), False)["ok"])
+                self.assertEqual(proxy.read_bytes(), b"ledger-original")
+                self.assertFalse(active.exists())
+                self.assertFalse(retired.exists())
+
+    @unittest.skipUnless(LEDGER_MODE, "requires --ledger-storm owned AST mode")
+    def test_ledger_partial_retired_cleanup_does_not_block_new_transaction(self):
+        root, _, _ = self.ledger_seed()
+        retired_paths = []
+
+        def interrupted_cleanup(path):
+            retired = Path(path)
+            self.assertEqual(retired.parent, root.parent / ".ymcc-retired")
+            self.assertFalse(root.exists())
+            self.assertTrue((retired / "manifest.json").is_file())
+            backup = next((retired / "files").iterdir())
+            backup.unlink()
+            retired_paths.append(retired)
+            raise PermissionError("interrupted during recursive cleanup")
+
+        with patch.object(ctl.shutil, "rmtree", side_effect=interrupted_cleanup):
+            self.assertTrue(ctl._optiscaler_uninstall(str(self.game), self.cfg(), False)["ok"])
+        self.assertTrue((retired_paths[0] / "manifest.json").exists())
+        self.assertEqual((self.game / "dxgi.dll").read_bytes(), b"ledger-original")
+        self.assertIsNone(ctl._find_ymcc_backup_dir(str(self.game)))
+        self.assertTrue(ctl._optiscaler_install(str(self.game), self.cfg(), False, "fsr")["ok"])
+        self.assertTrue(ctl._optiscaler_uninstall(str(self.game), self.cfg(), False)["ok"])
+        self.assertFalse(retired_paths[0].exists())
 
     @unittest.skipUnless(LEDGER_MODE, "requires --ledger-storm owned AST mode")
     def test_ledger_install_manifest_and_directory_publish_require_receipts(self):
@@ -1469,6 +1711,7 @@ if __name__ == "__main__":
         import platform
         names = [name for name in dir(OptiScalerTests) if name.startswith("test_ledger_")]
         names += [name for name in dir(OptiScalerTests) if name.startswith("test_runtime_log_")]
+        names += [name for name in dir(OptiScalerTests) if name.startswith("test_power_revocation_")]
         names += ["test_both_modes_install_and_exact_uninstall_roundtrip", "test_failed_ini_write_rolls_back_every_file",
                   "test_partial_rollback_retains_original_backups", "test_pending_recovery_is_retriable_after_failed_rollback",
                   "test_missing_original_backup_refuses_uninstall_without_deleting", "test_legacy_ymcc_manifest_and_modified_ini_restore",
@@ -1513,6 +1756,8 @@ if __name__ == "__main__":
                    "consumerSha256": hashlib.sha256(test_before).hexdigest(), "functionPins": LEDGER_PINS,
                    "sourceDrift": changed, "runtimeModules": runtime_modules,
                    "wholeScriptImported": False, "realHardwareProcessRegistryNetworkActions": 0,
+                   "ownedInterpreterProcessTestSelected": "test_power_revocation_cli_consumes_actual_inherited_event" in names,
+                   "backupRetirementProcessTestSelected": "test_ledger_process_termination_at_backup_retirement" in names,
                    "python": {"path": sys.executable, "version": platform.python_version(),
                               "sha256": hashlib.sha256((Path(sys.base_prefix) / "python.exe").read_bytes()).hexdigest()}}
         (LEDGER_OUT / "RESULT.json").write_text(json.dumps(receipt, ensure_ascii=False, indent=2), encoding="utf-8")

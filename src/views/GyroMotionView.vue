@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { feedbackOnChange } from '@/bridge/keyFeedback';
+import { captureKeyFeedbackAction, captureKeyFeedbackPopupActivation, feedbackOnSwitch, sendKeyFeedback, type KeyFeedbackScope } from '@/bridge/keyFeedback';
 // [AI:USER:GYRO] 开启→按当前全局预设使用体感；关闭→停止体感效果；预设修改保存到全局输入设置。
 // 体感开关与“虚拟手柄联动”是不同选择；未识别来源不能当作已开启，校准未确认不能当作已保存。
 // 切页不代表关闭，用户关闭后旧请求不能重新开启；输入来源/输出支持查总库与现有实现，不按设备名称猜测。
@@ -10,10 +10,11 @@ import { loadGameCustomConfig, removeGameCustomProfile, restorePerformanceSchedu
 import { tryAcquireQuickAction } from '@/bridge/quickActionLock';
 import GyroSimulationWindow from '@/components/GyroSimulationWindow.vue';
 import { focusGamepadElement } from '@/gamepad/focus';
+import { isControlAvailable, topGamepadModal } from '@/gamepad/controlScope';
 import GameProfileModeBanner from '@/components/GameProfileModeBanner.vue';
 import IntegratedPage from '@/components/IntegratedPage.vue';
 import UsbipUpgradeStatus from '@/components/UsbipUpgradeStatus.vue';
-import { nextTick, computed, onActivated, onDeactivated, onBeforeUnmount, onMounted, ref, toRaw, watch } from 'vue';
+import { nextTick, computed, onActivated, onDeactivated, onBeforeUnmount, onMounted, ref, shallowRef, toRaw, watch } from 'vue';
 import SegButton from '@/components/SegButton.vue';
 import Slider from '@/components/Slider.vue';
 import Toggle from '@/components/Toggle.vue';
@@ -21,17 +22,19 @@ import Dropdown from '@/components/Dropdown.vue';
 import InlineIcon from '@/components/InlineIcon.vue';
 import { type InputSettingsSnapshot } from '@/bridge/settingsRepository';
 import { normalizeGyroTelemetry } from '@/bridge/inputContracts';
-import { invoke, on, setGyroTelemetryInterest } from '@/bridge/ipc';
+import { invoke, isNativeRuntime, on, setGyroTelemetryInterest } from '@/bridge/ipc';
 import { useInputShortcutRuntime } from '@/bridge/inputShortcutRuntimeState';
 import { readGameInputEditor, onGameInputEditorChanged, type GameInputEditor } from '@/bridge/gameInputEditor';
 import {saveGyroEditorPatch} from '@/bridge/gyroPresetSave';
 import {gyroMotionParamsForPreset} from '@/bridge/gyroPresetModel';
+import {equalSettingsDocuments} from '@/bridge/settingsBaseline';
 import { isUiVisible, onUiVisibilityChange } from '@/bridge/uiLifecycle';
 import { createGyroPresentationGate, gyroStickPreviewSample } from '@/bridge/gyroPresentation';
 import { acceptVirtualOutputRuntime, virtualOutputPresentation, type VirtualOutputRuntimeState } from '@/bridge/virtualOutputStatus';
-import { isUiPowerReady, onSharedPowerLifecycle, requestSharedPowerLifecycleScopedReadback, sharedPowerOperationKey, sharedPowerWriteScope, type SharedPowerLifecycleSnapshot, type SharedPowerWriteScope } from '@/bridge/powerLifecycleState';
+import { getSharedPowerLifecycle, isUiPowerReady, onSharedPowerLifecycle, requestSharedPowerLifecycleScopedReadback, sharedPowerOperationKey, sharedPowerWriteScope, type SharedPowerLifecycleSnapshot, type SharedPowerWriteScope } from '@/bridge/powerLifecycleState';
 
 const simulationOpen = ref(false);
+let simulationFeedbackOrigin: KeyFeedbackScope | null = null;
 const simulationSettings = ref<HTMLElement | null>(null);
 const simulationMotion = ref({x:0,y:0});
 const stickPreviewMotion = ref({x:0,y:0});
@@ -39,7 +42,13 @@ const stickPreviewAdmitted = ref(false);
 const stickPreviewTarget = ref('');
 const stickPreviewReceivedAt = ref(-Infinity);
 const simulationAdmitted = ref(false);
+function openSimulation(event: MouseEvent) {
+  if (simulationOpen.value || !virtualControllerReady.value) return;
+  simulationFeedbackOrigin = captureKeyFeedbackPopupActivation(event);
+  simulationOpen.value = true;
+}
 function closeSimulation() {
+  simulationFeedbackOrigin = null;
   simulationSettings.value=null;simulationOpen.value=false;
   void nextTick(()=>focusGamepadElement(document.querySelector<HTMLElement>('.gyro-simulation-open')));
 }
@@ -242,7 +251,83 @@ const aimingSightsMultiplier = ref(0.3);
 const aimingSightsTrigger = ref('');
 const autoCalibrate = ref(true);
 const advancedOpen = ref(false);
+function toggleAdvanced(event: MouseEvent): void {
+  const accepted = captureKeyFeedbackAction(event);
+  advancedOpen.value = !advancedOpen.value;
+  accepted?.();
+}
 const loaded = ref(false);
+const gyroRanges = {
+  aimingSightsMultiplier, velocityScale, steeringMaxAngle, steeringPower, steeringDeadzone, gyroWeight,
+  gyroMultiplier, accelerometerMultiplier, motionSensitivityX, motionSensitivityY,
+  innerDeadzone, outerDeadzone, antiDeadzone,
+};
+type GyroRange = keyof typeof gyroRanges;
+type GyroRangeEdit = {
+  field: GyroRange; input: HTMLInputElement; panel: HTMLElement; from: number; value: number;
+  editor: GameInputEditor; preset: typeof activePreset.value; power: string | undefined;
+};
+const gyroRangeEdit = shallowRef<GyroRangeEdit>();
+function ownsGyroRange(input: HTMLInputElement): boolean {
+  if (!isUiVisible() || !input.isConnected || !isControlAvailable(input)) return false;
+  const modal = topGamepadModal(document);
+  return !modal || modal.contains(input);
+}
+function cancelGyroRange(): void {
+  gyroRangeEdit.value = undefined;
+}
+function retireGyroRange(): void {
+  const edit = gyroRangeEdit.value;
+  if (!edit) return;
+  cancelGyroRange();
+  window.dispatchEvent(new CustomEvent('gp:slider-edit-invalidated', { detail: { panel: edit.panel, input: edit.input } }));
+}
+function beginGyroRange(field: GyroRange, event: Event): void {
+  const { target: input, currentTarget: panel } = event;
+  const editor = inputEditor.value;
+  if (!loaded.value || !editor || controlsLocked.value || !(input instanceof HTMLInputElement) ||
+      !(panel instanceof HTMLElement) || !ownsGyroRange(input)) return;
+  if (gyroRangeEdit.value?.input === input) return;
+  retireGyroRange();
+  const from = gyroRanges[field].value;
+  gyroRangeEdit.value = { field, input, panel, from, value: from, editor, preset: activePreset.value, power: virtualOperation };
+}
+function endGyroRange(event: Event): void {
+  const edit = gyroRangeEdit.value;
+  if (!edit || edit.input !== event.target) return;
+  // Slider emits edit-end before commit, including releases without a change.
+  queueMicrotask(() => { if (gyroRangeEdit.value === edit) cancelGyroRange(); });
+}
+function gyroRangeValue(field: GyroRange): number {
+  const edit = gyroRangeEdit.value;
+  return edit?.field === field ? edit.value : gyroRanges[field].value;
+}
+function gyroRangeBindings(field: GyroRange) {
+  return {
+    requireEditStart: true,
+    'data-gp-slider-draft': '',
+    'onGp:slider-edit-start': (event: Event) => beginGyroRange(field, event),
+    'onGp:slider-edit-end': endGyroRange,
+    'onGp:slider-edit-cancel': cancelGyroRange,
+    'onUpdate:modelValue': (value: number) => {
+      const edit = gyroRangeEdit.value;
+      if (edit?.field === field) gyroRangeEdit.value = { ...edit, value };
+    },
+    onCommit: (value: number) => {
+      const edit = gyroRangeEdit.value;
+      if (edit?.field !== field) return;
+      cancelGyroRange();
+      if (value !== edit.value || value === edit.from || gyroRanges[field].value !== edit.from ||
+          edit.editor !== inputEditor.value || edit.preset !== activePreset.value || edit.power !== virtualOperation ||
+          controlsLocked.value || !ownsGyroRange(edit.input)) return;
+      // The existing preset-scoped save and debounce observe the committed ref only.
+      gyroRanges[field].value = value;
+    },
+  };
+}
+const rangeBindings = Object.fromEntries((Object.keys(gyroRanges) as GyroRange[]).map(field => [field, gyroRangeBindings(field)])) as
+  Record<GyroRange, ReturnType<typeof gyroRangeBindings>>;
+watch([inputEditor, activePreset, controlsLocked, advancedOpen, simulationOpen, motionInput, aimingSightsTrigger, velocityMode], retireGyroRange, { flush: 'sync' });
 const sampleSequence = ref<number | null>(null);
 const sampleTimestamp = ref<string | null>(null);
 const gyroAxes = ref({ x: 0, y: 0, z: 0 });
@@ -287,6 +372,7 @@ function noteGyroConnected(receivedAt: number): void {
 // Older hosts use the original 10s watchdog; MSI's 15s window uses 20s.
 // A result clears the watchdog; the UI never changes calibration acceptance.
 const calibrating = ref(false);
+const calibrationStarting = ref(false);
 const calibResult = ref<{ confidence: number; weight: number; offsetX: number; offsetY: number; offsetZ: number } | null>(null);
 const calibError = ref('');
 const calibUiStatus = ref<'uncalibrated' | 'waiting-still' | 'calibrating' | 'already-calibrated'>('uncalibrated');
@@ -379,8 +465,10 @@ function handleCalibResult(detail: CalibResultDetail): void {
     calibError.value = '未达到确认可信，未保存';
   }
 }
-async function startCalibration(): Promise<void> {
-  if (gameLocked.value) return;
+async function startCalibration(event: MouseEvent): Promise<void> {
+  if (!loaded.value || controlsLocked.value || calibrating.value || calibrationStarting.value) return;
+  const accepted = captureGyroConfirmation(event);
+  calibrationStarting.value = true;
   calibError.value = '';
   calibResult.value = null;
   const request = { requestId: null as string | null, awaitingAck: true, completed: false, receivedResult: false, earlyEvents: [] as Array<() => void> };
@@ -404,14 +492,16 @@ async function startCalibration(): Promise<void> {
         return;
       }
       clearCalibTimeout();
-      if (resp.ok) {
+      if (resp.ok === true) {
+        accepted?.();
         for (const replay of request.earlyEvents.splice(0)) replay();
         if (request.completed) return;
       }
     } else if (controllerCalibRequest === request) {
       controllerCalibRequest = null;
+      if (resp?.ok === true) accepted?.();
     }
-    if (!resp?.ok) { calibError.value = resp?.reason ?? '校准请求被拒绝'; return; }
+    if (resp?.ok !== true) { calibError.value = resp?.reason ?? '校准请求被拒绝'; return; }
     calibrating.value = true;
     // 保留旧主机 10s 兜底；MSI 的 15s 采样窗口另留 5s 回包余量。
     const pollWindowMs = Number.isFinite(resp.pollWindowMs) ? Math.max(5000, Math.min(15000, resp.pollWindowMs!)) : 5000;
@@ -431,6 +521,8 @@ async function startCalibration(): Promise<void> {
     calibError.value = String(e);
     console.error('[gyro.calibrate] invoke-failed', e, new Date().toISOString());
     void invoke('diagnostics.frontendError', { where: 'gyro-motion', message: 'calibration-invoke-failed:' + String(e) }).catch(() => {});
+  } finally {
+    calibrationStarting.value = false;
   }
 }
 
@@ -631,10 +723,16 @@ function applyPresetParams(p: Record<string, unknown> | null | undefined): void 
   // 2026-10-04 用户裁决：按住触发/按住抑制/切换 必须有触发键（默认 LT 防呆）。
   ensureMotionTrigger();
 }
-function applyPreset(raw: string | number): void {
-  if (gameLocked.value) return;
+function applyPreset(raw: string | number, event: MouseEvent): void {
+  if (!inputEditor.value || !loaded.value || removalBusy.value) return;
   const next = asGyroPreset(raw);
   if (!next) return;
+  const matches = (input: InputSettingsSnapshot) => input.gyroMotion.activePreset === next &&
+    input.gyroMotion.preset === next && input.gyroMotion.outputMode === 'virtual-stick' && gyroPowerMatches(input, true);
+  if (next === activePreset.value && enabled.value && outputMode.value === 'virtual-stick' && matches(inputEditor.value.input)) return;
+  if (next !== activePreset.value) retirePresetParameterFeedback();
+  saveFeedback.delete('enabled');
+  registerSaveConfirmation('preset', event, matches);
 
   // 用户裁决（2026-09-15）：预设切换不再顺带开启/关闭。先保存当前预设，
   // 再加载目标预设；有独立记忆用记忆，没有则用该预设默认。
@@ -685,34 +783,123 @@ function applyPreset(raw: string | number): void {
   }
   queueSave(true);
 }
-function onGyroEnabled(value: boolean): void {
-  if (gameLocked.value) return;
-  enabled.value = value;
-  if (value) outputMode.value = 'virtual-stick';
-  queueSave(true);
+type GyroSwitch = 'enabled' | 'virtualPadLink' | 'autoCalibrate' | 'invertHorizontal' | 'invertVertical';
+type GyroPresetChoice = 'velocityMode' | 'outputStick';
+type GyroConfirmation = GyroPresetChoice | 'preset' | 'reset';
+type GyroReceiptMatch = (input: InputSettingsSnapshot) => boolean;
+const gyroDropdowns = {
+  motionMode: { state: motionMode, options: motionModeOptions },
+  motionTrigger: { state: motionTrigger, options: triggerOptions },
+  aimingSightsTrigger: { state: aimingSightsTrigger, options: aimingTriggerOptions },
+  motionInput: { state: motionInput, options: motionInputOptions },
+  steeringAxis: { state: steeringAxis, options: steeringAxisOptions },
+  outputShape: { state: outputShape, options: outputShapeOptions },
+};
+type GyroDropdown = keyof typeof gyroDropdowns;
+const saveFeedback = new Map<GyroSwitch | GyroConfirmation | GyroDropdown, { accepted: () => void; matches: GyroReceiptMatch }>();
+let operationFeedbackEpoch = 0;
+function retirePresetParameterFeedback(): void {
+  saveFeedback.delete('autoCalibrate');
+  saveFeedback.delete('invertHorizontal');
+  saveFeedback.delete('invertVertical');
+  saveFeedback.delete('velocityMode');
+  saveFeedback.delete('outputStick');
+  saveFeedback.delete('reset');
+  for (const field of Object.keys(gyroDropdowns) as GyroDropdown[]) saveFeedback.delete(field);
 }
+function captureGyroConfirmation(event: MouseEvent): (() => void) | undefined {
+  const origin = captureKeyFeedbackPopupActivation(event);
+  if (!origin) return;
+  const target = event.currentTarget as HTMLElement;
+  const epoch = operationFeedbackEpoch;
+  const generation = loadGeneration;
+  return () => {
+    if (epoch === operationFeedbackEpoch && generation === loadGeneration && isUiVisible() && target.isConnected &&
+        target.getClientRects().length && getComputedStyle(target).visibility === 'visible') {
+      sendKeyFeedback('DefaultOk', target, origin);
+    }
+  };
+}
+function registerSaveConfirmation(key: GyroConfirmation, event: MouseEvent, matches: GyroReceiptMatch): void {
+  saveFeedback.delete(key);
+  const accepted = captureGyroConfirmation(event);
+  if (accepted) saveFeedback.set(key, { matches, accepted });
+}
+function commitGyroDropdown(key: GyroDropdown, value: string | number, accepted: () => void): void {
+  if (!loaded.value || controlsLocked.value || activePreset.value === 'steam' || typeof value !== 'string') return;
+  const { state, options } = gyroDropdowns[key];
+  if (!options.some(option => option.value === value)) return;
+  // All six controls use string values; the selected field's existing options validate the union.
+  (state as { value: string }).value = value;
+  if (key === 'motionMode') ensureMotionTrigger();
+  const ownerPreset = activePreset.value;
+  saveFeedback.set(key, { accepted, matches: input => {
+    const motion = input.gyroMotion;
+    if (motion.activePreset !== ownerPreset) return false;
+    if (key === 'motionMode') {
+      if (value === 'suppress') return motion.motionMode === 'on' && !!motion.motionTrigger;
+      if (value === 'on') return motion.motionMode === 'on' && !motion.motionTrigger;
+    }
+    return motion[key] === (key === 'aimingSightsTrigger' ? value || null : value);
+  } });
+  markCustom();
+}
+function commitPresetChoice(key: GyroPresetChoice, value: string | number, event: MouseEvent): void {
+  const editor = inputEditor.value;
+  if (!editor || !loaded.value || controlsLocked.value) return;
+  const ownerPreset = activePreset.value;
+  const matches = (input: InputSettingsSnapshot) =>
+    input.gyroMotion.activePreset === ownerPreset && input.gyroMotion[key] === value;
+  if (key === 'velocityMode') {
+    if (value !== 'default' && value !== 'velocity') return;
+    if (velocityMode.value === value && matches(editor.input)) return;
+    velocityMode.value = value;
+  } else {
+    if (value !== 'left' && value !== 'right') return;
+    if (outputStick.value === value && matches(editor.input)) return;
+    outputStick.value = value;
+  }
+  registerSaveConfirmation(key, event, matches);
+  markCustom();
+}
+const gyroPowerMatches = (input: InputSettingsSnapshot, value: boolean) =>
+  input.gyroMotion.enabled === value && input.outputTarget.gyroEnabled === value;
 // 用户裁决（2026-09-29）：左按钮=陀螺仪电源，可点击切换开/关；「未识别」不可到达。
-function toggleGyroPower(): void {
-  if (gameLocked.value) return;
-  if (gyroPowerState.value === 'unknown') return;
-  onGyroEnabled(!gyroRequested.value);
+function toggleGyroPower(event: MouseEvent): void {
+  if (controlsLocked.value || !loaded.value || gyroPowerState.value === 'unknown') return;
+  feedbackOnSwitch(event, !gyroRequested.value, () => gyroRequested.value, (value, accepted) => {
+    enabled.value = value;
+    if (value) outputMode.value = 'virtual-stick';
+    saveFeedback.delete('preset');
+    saveFeedback.set('enabled', { accepted, matches: input => gyroPowerMatches(input, value) });
+    queueSave(true);
+  });
 }
 // 用户裁决（2026-09-29）：右按钮=虚拟手柄联动，可点击切换（开启=联动，关闭=不联动）。
-function toggleVirtualPadLink(): void {
-  if (gameLocked.value) return;
-  virtualPadLink.value = !virtualPadLink.value;
-  applyVirtualPadLink();
-  queueSave(true);
+function toggleVirtualPadLink(event: MouseEvent): void {
+  if (controlsLocked.value || !loaded.value) return;
+  feedbackOnSwitch(event, !virtualPadLink.value, () => virtualPadLink.value, (value, accepted) => {
+    virtualPadLink.value = value;
+    applyVirtualPadLink();
+    const linkedPower = enabled.value;
+    saveFeedback.set('virtualPadLink', { accepted, matches: input => input.gyroMotion.virtualPadLink === value &&
+      (!value || gyroPowerMatches(input, linkedPower)) });
+    queueSave(true);
+  });
 }
-function onAutoCalibrate(value: boolean): void {
-  if (gameLocked.value) return;
-  autoCalibrate.value = value;
-  queueSave(true);
+function commitPresetSwitch(key: 'autoCalibrate' | 'invertHorizontal' | 'invertVertical', value: boolean, accepted: () => void): void {
+  if (controlsLocked.value || !loaded.value) return;
+  const state = { autoCalibrate, invertHorizontal, invertVertical }[key];
+  state.value = value;
+  const ownerPreset = activePreset.value;
+  saveFeedback.set(key, { accepted, matches: input =>
+    input.gyroMotion.activePreset === ownerPreset && input.gyroMotion[key] === value });
+  queueSave(key === 'autoCalibrate');
 }
 // 用户裁决（2026-09-29）：变速触发键倍率说明文字——统一「百分比(注)」格式，
 // 去掉小数（1.0=100% 不变速 → 100%(不变速)）；步进仍 0.1，仅改显示文案。
 const aimingSightsMultiplierText = computed(() => {
-  const v = aimingSightsMultiplier.value;
+  const v = gyroRangeValue('aimingSightsMultiplier');
   const pct = Math.round(v * 100);
   const note = v === 1 ? '不变速' : (v < 1 ? '变慢' : '加速');
   return `${pct}%(${note})`;
@@ -734,10 +921,6 @@ function ensureMotionTrigger(): void {
   if (motionMode.value !== 'on' && motionTrigger.value.trim() === '') {
     motionTrigger.value = 'LT';
   }
-}
-function onMotionModeChange(): void {
-  ensureMotionTrigger();
-  markCustom();
 }
 // 抖动根因 A（2026-09-14）：telemetry 12.5Hz 直写 6 个响应式变量造成页面抖动。
 // 渲染门：最新一帧暂存，requestAnimationFrame 每帧最多应用一次；
@@ -798,6 +981,7 @@ let loadGeneration = 0;
 // Native initializes power and selected preset from startupDesired once per process.
 async function load(): Promise<void> {
   const generation = ++loadGeneration;
+  saveFeedback.clear();
   loaded.value = false;
   const editor = await readGameInputEditor();
   if (generation !== loadGeneration) return;
@@ -970,24 +1154,37 @@ function applyDefaultParamsForPreset(kind: 'fps' | 'racing' | 'steam' | 'custom'
 const PRESET_LABELS: Record<'fps' | 'racing' | 'steam' | 'custom', string> = {
   fps: 'FPS射击', racing: '赛车', steam: 'Steam', custom: '自定义',
 };
-function resetGyroDefaults(): void {
-  if (gameLocked.value) return;
+function resetGyroDefaults(event: MouseEvent): void {
+  const editor = inputEditor.value;
+  if (!editor || !loaded.value || controlsLocked.value) return;
+  retirePresetParameterFeedback();
   const kind = activePreset.value;
+  const before = capturePresetParams();
   applyDefaultParamsForPreset(kind);
+  const defaults = capturePresetParams();
+  const matches = (input: InputSettingsSnapshot) => {
+    const params = input.gyroMotion.presets?.[kind];
+    return input.gyroMotion.activePreset === kind && params &&
+      Object.keys(defaults).every(key => equalSettingsDocuments(params[key], defaults[key]));
+  };
+  if (matches(editor.input) && equalSettingsDocuments(before, defaults)) return;
+  registerSaveConfirmation('reset', event, matches);
   // 立即把默认收进该预设快照（无需等保存链，避免 3s 防抖窗口内切走丢失）
-  presetStore.value[kind] = capturePresetParams();
+  presetStore.value[kind] = defaults;
   status.value = `已将「${PRESET_LABELS[kind]}」重置为默认，即将保存。`;
   queueSave(true);
 }
 function queueSave(immediate = false): void {
   if (gameLocked.value || !loaded.value) return;
   saveRequested = true;
+  saveImmediate ||= immediate;
   if (saveTimer) window.clearTimeout(saveTimer);
   // 用户裁决（2026-09-14）：滑块输入 3 秒防抖（期间有新输入自动顺延），
   // 避免拖动过程中反复写盘触发原生刷新造成页面抖动。
   // 开启/预设立即落盘，否则用户开了还要等 3 秒才真正请求手柄。
   saveTimer = window.setTimeout(() => {
     saveTimer = null;
+    saveImmediate = false;
     void saveNow();
   }, saveImmediate ? 0 : 3000);
 }
@@ -995,6 +1192,7 @@ async function saveNow(): Promise<void> {
   if (gameLocked.value || !snapshot.value || busy.value) return;
   saveRequested = false;
   busy.value = true;
+  const submittedFeedback = Array.from(saveFeedback);
   try {
     // 用户裁决（2026-09-14）：预设独立记忆——保存前把当前 refs 收进当前预设，
     // 未定义过的预设不落盘（null 跳过），落盘 presets 对象 + activePreset。
@@ -1070,21 +1268,32 @@ async function saveNow(): Promise<void> {
       },
     }, () => saveGeneration === loadGeneration && inputEditor.value === saveOwner);
     const {result} = saved;
+    if (saveGeneration !== loadGeneration || inputEditor.value !== saveOwner) return;
     inputEditor.value = saved.editor;
     // 抖动根因 B（2026-09-14）：保存失败不再整页 load() 回填（拖动中的
     // 滑块会被快照回跳造成"页面刷新"观感）；仅提示，保留当前编辑值。
-    if (!result.ok) { status.value = '配置版本已变化，请稍后重试保存。'; return; }
+    if (!result.ok) { status.value = '配置保存失败，请核对当前设置后重试。'; return; }
     // Only an explicit page save ends the temporary shortcut; hydration never saves.
+    const committedEditor = inputEditor.value;
     await invoke('input.shortcutRuntime.clear', {}, {timeoutMs:1500}).catch(() => undefined);
+    if (saveGeneration !== loadGeneration || inputEditor.value !== committedEditor) return;
     shortcutGyroEnabled.value = null;
     // The save helper already returns the exact confirmed editor/revision.
     // Another game-detect/read here could block the next queued preset.
     snapshot.value = result.value;
     if (!saveRequested) applyVirtualPad(result.value.outputTarget);
     status.value = editingGame.value ? `已保存 ${editingGame.value} 专属陀螺仪设置` : `已记录（修订 ${result.revision}），等待 InputHost 确认。`;
+    // Dropdown checks its updated disabled prop before sending the receipt cue.
+    busy.value = false;
+    for (const [key, feedback] of submittedFeedback) {
+      if (saveFeedback.get(key) === feedback && feedback.matches(result.value) && !feedback.matches(saveOwner.input)) feedback.accepted();
+    }
   } catch (error) {
     status.value = `保存失败：${(error as Error).message}`;
   } finally {
+    for (const [key, feedback] of submittedFeedback) {
+      if (saveFeedback.get(key) === feedback) saveFeedback.delete(key);
+    }
     busy.value = false;
     if (editorRefreshPending) {
       editorRefreshPending = false;
@@ -1120,6 +1329,7 @@ function observeVirtualPower(power: SharedPowerLifecycleSnapshot): void {
   virtualScope = isUiPowerReady(power) ? sharedPowerWriteScope(power) : null;
   if (virtualScope) lastReadyVirtualScope = virtualScope;
   const next = virtualScope ? sharedPowerOperationKey(power) : undefined;
+  if (next !== virtualOperation) retireGyroRange();
   if (!next || next !== virtualOperation) {
     virtualOutputRuntime.value = null;
   }
@@ -1152,9 +1362,9 @@ function observeVirtualOutput(state: { virtualOutput?: VirtualOutputRuntimeState
   } else if (!sameScope(floor, scope)) {
     pendingVirtualReceipt = { scope, output };
     requestSharedPowerLifecycleScopedReadback(scope);
-  } else if (virtualPower?.phase === 'resuming' && !sameScope(lastReadyVirtualScope, scope)) {
-    // Resuming may already carry the new scope. The existing power readback
-    // will settle it; do not discard the device receipt or start a second read.
+  } else if (!sameScope(lastReadyVirtualScope, scope) && (virtualPower?.phase === 'resuming' ||
+      (virtualPower?.phase === 'ready' && virtualPower.known === true && virtualPower.notificationPending === true))) {
+    // The new scope can be visible before its Ready is confirmed.
     pendingVirtualReceipt = { scope, output };
   }
 }
@@ -1164,14 +1374,14 @@ onMounted(() => {
   gyroPresentation.setVisible(isUiVisible());
   gyroPresentation.setActive(true);
   stopGyroVisibility = onUiVisibilityChange(({ visible }) => {
-    if (!visible) previewPointerDown = false;
+    if (!visible) { previewPointerDown = false; retireGyroRange(); }
     gyroPresentation.setVisible(visible);
   });
   stopOverride = onGameInputEditorChanged(() => {
     if (busy.value) { editorRefreshPending = true; return; }
     inputEditor.value = null;
     if (saveTimer) window.clearTimeout(saveTimer);
-    saveTimer = null; saveRequested = false;
+    saveTimer = null; saveRequested = false; saveImmediate = false;
     void load().catch(() => undefined);
   });
   window.addEventListener('input:motion-telemetry', telemetry);
@@ -1194,6 +1404,9 @@ onActivated(() => {
   void load().catch(() => undefined);
 });
 onDeactivated(() => {
+  retireGyroRange();
+  ++operationFeedbackEpoch;
+  saveFeedback.clear();
   setGyroTelemetryInterest(telemetry, false);
   simulationSettings.value=null;simulationOpen.value=false;
   ++sourceProbePollToken;
@@ -1202,6 +1415,9 @@ onDeactivated(() => {
   gyroPresentation.setActive(false);
 });
 onBeforeUnmount(() => {
+  retireGyroRange();
+  ++operationFeedbackEpoch;
+  saveFeedback.clear();
   setGyroTelemetryInterest(telemetry, false);
   ++sourceProbePollToken;
   gyroPresentation.dispose();
@@ -1223,9 +1439,22 @@ onBeforeUnmount(() => {
 const sourceProbeRunning = ref(false);
 const sourceProbeMessage = ref('');
 let sourceProbePollToken = 0;
-async function detectMotionSources(): Promise<void> {
-  if (sourceProbeRunning.value || controlsLocked.value || calibrating.value) return;
+async function detectMotionSources(event: MouseEvent): Promise<void> {
+  if (!loaded.value || sourceProbeRunning.value || controlsLocked.value || calibrating.value || calibrationStarting.value) return;
+  const power = getSharedPowerLifecycle();
+  const powerScope = sharedPowerWriteScope(power), powerPublicationRevision = power?.publicationRevision;
+  const operation = sharedPowerOperationKey(power);
+  if (isNativeRuntime && (!isUiPowerReady(power) || power?.known !== true || power.scopeReadbackPending || !operation || !powerScope ||
+    typeof powerPublicationRevision !== 'number' || !Number.isSafeInteger(powerPublicationRevision) || powerPublicationRevision < 0)) return;
+  const accepted = captureGyroConfirmation(event);
   const token = ++sourceProbePollToken;
+  const current = () => {
+    if (token !== sourceProbePollToken) return false;
+    if (!isNativeRuntime) return true;
+    const live = getSharedPowerLifecycle();
+    return isUiPowerReady(live) && live?.known === true && !live.scopeReadbackPending &&
+      live.publicationRevision === powerPublicationRevision && sharedPowerOperationKey(live) === operation;
+  };
   sourceProbeRunning.value = true;
   sourceProbeMessage.value = '正在检测，请轻轻转动设备';
   const messages: Record<string, string> = {
@@ -1235,21 +1464,25 @@ async function detectMotionSources(): Promise<void> {
     'source-changed': '来源已变化，请稍后重新检测',
     'sensor-thread-unavailable': '当前无法检测，请开启陀螺仪后重试',
     'sensor-thread-wake-failed': '检测未开始，请重试',
+    'power-transition': '检测因电源状态变化而中断，请重试',
     busy: '已有检测正在进行，稍后可导出日志',
   };
   try {
-    const request = await invoke<{ ok: boolean; reason?: string; requestId?: number; truncated?: boolean }>('gyro.windowsSourceProbe.start', {});
-    if (token !== sourceProbePollToken) return;
-    if (!request?.ok || !Number.isSafeInteger(request.requestId)) {
+    if (!current()) return;
+    const request = await invoke<{ ok: boolean; reason?: string; requestId?: number; truncated?: boolean }>('gyro.windowsSourceProbe.start',
+      isNativeRuntime ? { powerScope, powerPublicationRevision } : {});
+    if (!current()) return;
+    if (request?.ok !== true || !Number.isSafeInteger(request.requestId) || Number(request.requestId) <= 0) {
       sourceProbeMessage.value = messages[request?.reason || ''] || '暂时无法检测，请导出日志';
       return;
     }
-    for (let i = 0; i < 24 && token === sourceProbePollToken; i++) {
+    accepted?.();
+    for (let i = 0; i < 24 && current(); i++) {
       await new Promise<void>((resolve) => window.setTimeout(resolve, 250));
-      if (token !== sourceProbePollToken) return;
+      if (!current()) return;
       const result = await invoke<{ busy?: boolean; contextCurrent?: boolean; observationState?: string;
         lastObservation?: { requestId?: number }; currentPairEvidence?: { parts?: { kind?: string; rawSourceCurrent?: boolean }[] }[] }>('gyro.windowsSourceProbe.get', {});
-      if (token !== sourceProbePollToken) return;
+      if (!current()) return;
       if (result.lastObservation?.requestId !== request.requestId) continue;
       if (result.busy) continue;
       const sources = (result.currentPairEvidence || []).flatMap((entry) => entry.parts || []).filter((part) => part.rawSourceCurrent === true);
@@ -1261,11 +1494,14 @@ async function detectMotionSources(): Promise<void> {
         : '尚未确认持续六轴数据，请导出日志';
       return;
     }
-    if (token === sourceProbePollToken) sourceProbeMessage.value = '检测仍在进行，稍后可导出日志';
+    if (current()) sourceProbeMessage.value = '检测仍在进行，稍后可导出日志';
   } catch {
-    if (token === sourceProbePollToken) sourceProbeMessage.value = '检测暂未完成，请导出日志';
+    if (current()) sourceProbeMessage.value = '检测暂未完成，请导出日志';
   } finally {
-    if (token === sourceProbePollToken) sourceProbeRunning.value = false;
+    if (token === sourceProbePollToken) {
+      if (!current()) sourceProbeMessage.value = messages['power-transition'];
+      sourceProbeRunning.value = false;
+    }
   }
 }
 </script>
@@ -1279,7 +1515,7 @@ async function detectMotionSources(): Promise<void> {
         <span class="gyro-virtual-status" :class="{ on: gyroConnected }"><i aria-hidden="true"/>陀螺仪信号{{gyroConnected ? '有' : '无'}}</span>
         <span class="gyro-virtual-status" :class="virtualControllerStatus.tone" :title="virtualControllerStatus.detail"><i aria-hidden="true"/>{{virtualControllerStatus.text}}</span>
       </div>
-      <button type="button" class="gyro-simulation-open" data-gp-row="-2" data-gp-col="1" :disabled="!virtualControllerReady" :title="virtualControllerStatus.detail" @click="simulationOpen=true"><InlineIcon v-if="virtualControllerReady" name="play"/>{{virtualControllerReady ? '模拟陀螺仪' : virtualControllerStatus.tone === 'pending' ? '等待手柄就绪' : virtualControllerStatus.tone === 'warning' ? '虚拟手柄不可用' : '未启用虚拟手柄'}}</button>
+      <button type="button" class="gyro-simulation-open" data-gp-row="-2" data-gp-col="1" data-key-feedback-own-cue :disabled="!virtualControllerReady" :title="virtualControllerStatus.detail" @click="openSimulation"><InlineIcon v-if="virtualControllerReady" name="play"/>{{virtualControllerReady ? '模拟陀螺仪' : virtualControllerStatus.tone === 'pending' ? '等待手柄就绪' : virtualControllerStatus.tone === 'warning' ? '虚拟手柄不可用' : '未启用虚拟手柄'}}</button>
     </header>
     <GameProfileModeBanner v-if="editingGame" :game-name="editingGame"><template #actions><button class="gyro-profile-exit" data-gyro-profile-exit data-gp-row="-1" data-gp-col="2" :disabled="controlsLocked" @click="requestProfileRemoval">退出专属</button></template></GameProfileModeBanner>
     <section class="card gyro-overview-card" aria-label="陀螺仪状态与预设">
@@ -1295,7 +1531,7 @@ async function detectMotionSources(): Promise<void> {
             data-gp-row="0"
             data-gp-col="0"
             data-key-feedback-own-cue
-            @click="feedbackOnChange($event, 'switch', !gyroRequested, () => gyroRequested, toggleGyroPower)"
+            @click="toggleGyroPower"
           >
             <span>陀螺仪</span><small><i v-if="gyroPowerState === 'warning'" aria-hidden="true"/>{{gyroPowerLabel}}</small>
           </button>
@@ -1309,7 +1545,7 @@ async function detectMotionSources(): Promise<void> {
             data-gp-row="0"
             data-gp-col="1"
             data-key-feedback-own-cue
-            @click="feedbackOnChange($event, 'switch', !virtualPadLink, () => virtualPadLink, toggleVirtualPadLink)"
+            @click="toggleVirtualPadLink"
           >
             <span>虚拟手柄联动</span><small>{{virtualPadLink?'已开启':'已关闭'}}</small>
           </button>
@@ -1317,7 +1553,7 @@ async function detectMotionSources(): Promise<void> {
         <UsbipUpgradeStatus errors-only />
         <div class="field gyro-preset-field">
           <span>使用预设</span>
-          <SegButton :model-value="preset" :options="presetOptions" full :disabled="removalBusy || gameLocked" :gp-row="1" @update:model-value="applyPreset" />
+          <SegButton :model-value="preset" :options="presetOptions" full :disabled="!loaded || removalBusy || gameLocked" :gp-row="1" :commit="applyPreset" />
         </div>
       </div>
     </section>
@@ -1335,18 +1571,18 @@ async function detectMotionSources(): Promise<void> {
         >
           <label class="field">
             <span>触发方式</span>
-            <Dropdown v-model="motionMode" :options="motionModeOptions" :disabled="controlsLocked" :gp-row="3" :gp-col="0" @change="onMotionModeChange" />
+            <Dropdown :model-value="motionMode" :options="motionModeOptions" :disabled="controlsLocked" :gp-row="3" :gp-col="0" :commit="(value, accepted) => commitGyroDropdown('motionMode', value, accepted)" />
           </label>
           <label v-if="motionMode !== 'on'" class="field">
             <span>触发键</span>
-            <Dropdown v-model="motionTrigger" :options="triggerOptions" :disabled="controlsLocked" :gp-row="3" :gp-col="1" @change="markCustom" />
+            <Dropdown :model-value="motionTrigger" :options="triggerOptions" :disabled="controlsLocked" :gp-row="3" :gp-col="1" :commit="(value, accepted) => commitGyroDropdown('motionTrigger', value, accepted)" />
           </label>
           <label class="field">
             <span>变速触发键</span>
-            <Dropdown v-model="aimingSightsTrigger" :options="aimingTriggerOptions" :disabled="controlsLocked" :gp-row="3" :gp-col="motionMode !== 'on' ? 2 : 1" @change="markCustom" />
+            <Dropdown :model-value="aimingSightsTrigger" :options="aimingTriggerOptions" :disabled="controlsLocked" :gp-row="3" :gp-col="motionMode !== 'on' ? 2 : 1" :commit="(value, accepted) => commitGyroDropdown('aimingSightsTrigger', value, accepted)" />
           </label>
         </div>
-        <Slider v-model="aimingSightsMultiplier" label="变速触发键倍率" :min="0" :max="2" :step="0.1" :value-text="aimingSightsMultiplierText" :disabled="controlsLocked || !aimingSightsTrigger" :gp-row="4" :gp-col="0" @update:model-value="markCustom" />
+        <Slider v-bind="rangeBindings.aimingSightsMultiplier" :model-value="gyroRangeValue('aimingSightsMultiplier')" label="变速触发键倍率" :min="0" :max="2" :step="0.1" :value-text="aimingSightsMultiplierText" :disabled="controlsLocked || !aimingSightsTrigger" :gp-row="4" :gp-col="0" />
       </div>
         </div>
         <p v-else class="steam-preset-hint">请在 Steam 内设置触发方式，支持 SteamDeck 和 PS5 虚拟手柄</p>
@@ -1354,20 +1590,20 @@ async function detectMotionSources(): Promise<void> {
         <div class="field-grid">
           <label class="field">
             <span>输入方式</span>
-            <Dropdown v-model="motionInput" :options="motionInputOptions" :disabled="controlsLocked" show-selected-sub :gp-row="5" :gp-col="0" @change="markCustom" />
+            <Dropdown :model-value="motionInput" :options="motionInputOptions" :disabled="controlsLocked" show-selected-sub :gp-row="5" :gp-col="0" :commit="(value, accepted) => commitGyroDropdown('motionInput', value, accepted)" />
           </label>
           <div class="field">
             <span>速度模式</span>
-            <SegButton v-model="velocityMode" :options="velocityModeOptions" full :disabled="controlsLocked" :gp-row="5" :gp-col-start="1" @update:model-value="markCustom" />
+            <SegButton :model-value="velocityMode" :options="velocityModeOptions" full :disabled="controlsLocked" :gp-row="5" :gp-col-start="1" :commit="(value, event) => commitPresetChoice('velocityMode', value, event)" />
           </div>
         </div>
-        <Slider v-if="velocityMode === 'velocity'" v-model="velocityScale" label="变速倍率" :min="0.1" :max="5" :step="0.1" :value-text="velocityScale.toFixed(1)" :disabled="controlsLocked" :gp-row="6" :gp-col="0" @update:model-value="markCustom" />
+        <Slider v-if="velocityMode === 'velocity'" v-bind="rangeBindings.velocityScale" :model-value="gyroRangeValue('velocityScale')" label="变速倍率" :min="0.1" :max="5" :step="0.1" :value-text="gyroRangeValue('velocityScale').toFixed(1)" :disabled="controlsLocked" :gp-row="6" :gp-col="0" />
 
         <template v-if="motionInput === 'joystick-steering'">
           <div class="modifier-title">赛车倾斜</div>
-          <Slider v-model="steeringMaxAngle" label="最大倾角" unit="°" :min="10" :max="80" :step="1" :disabled="controlsLocked" :gp-row="9" :gp-col="0" @update:model-value="markCustom" />
-          <Slider v-model="steeringPower" label="转向曲线" :min="0.2" :max="5" :step="0.1" :value-text="steeringPower.toFixed(1)" :disabled="controlsLocked" :gp-row="10" :gp-col="0" @update:model-value="markCustom" />
-          <Slider v-model="steeringDeadzone" label="倾斜死区" unit="°" :min="0" :max="5" :step="0.1" :disabled="controlsLocked" :gp-row="11" :gp-col="0" @update:model-value="markCustom" />
+          <Slider v-bind="rangeBindings.steeringMaxAngle" :model-value="gyroRangeValue('steeringMaxAngle')" label="最大倾角" unit="°" :min="10" :max="80" :step="1" :disabled="controlsLocked" :gp-row="9" :gp-col="0" />
+          <Slider v-bind="rangeBindings.steeringPower" :model-value="gyroRangeValue('steeringPower')" label="转向曲线" :min="0.2" :max="5" :step="0.1" :value-text="gyroRangeValue('steeringPower').toFixed(1)" :disabled="controlsLocked" :gp-row="10" :gp-col="0" />
+          <Slider v-bind="rangeBindings.steeringDeadzone" :model-value="gyroRangeValue('steeringDeadzone')" label="倾斜死区" unit="°" :min="0" :max="5" :step="0.1" :disabled="controlsLocked" :gp-row="11" :gp-col="0" />
         </template>
 
         </div>
@@ -1375,9 +1611,9 @@ async function detectMotionSources(): Promise<void> {
       <div class="gyro-workflow-section gyro-output-section">
         <h4>输出</h4>
         <div class="field-stack">
-          <div v-if="preset !== 'steam'" class="field"><span>输出到</span><SegButton v-model="outputStick" :options="stickOptions" full :disabled="controlsLocked" :gp-row="12" @update:model-value="markCustom" /></div>
+          <div v-if="preset !== 'steam'" class="field"><span>输出到</span><SegButton :model-value="outputStick" :options="stickOptions" full :disabled="controlsLocked" :gp-row="12" :commit="(value, event) => commitPresetChoice('outputStick', value, event)" /></div>
           <p v-else class="gyro-steam-output">Steam 体感输出</p>
-        <Slider v-if="preset !== 'steam'" v-model="gyroWeight" label="陀螺仪权重【倍率】" :min="1" :max="3" :step="0.1" :value-text="gyroWeight.toFixed(1)" :disabled="controlsLocked" :gp-row="8" :gp-col="0" @update:model-value="markCustom" />
+        <Slider v-if="preset !== 'steam'" v-bind="rangeBindings.gyroWeight" :model-value="gyroRangeValue('gyroWeight')" label="陀螺仪权重【倍率】" :min="1" :max="3" :step="0.1" :value-text="gyroRangeValue('gyroWeight').toFixed(1)" :disabled="controlsLocked" :gp-row="8" :gp-col="0" />
         </div>
       </div>
     </section>
@@ -1385,7 +1621,7 @@ async function detectMotionSources(): Promise<void> {
     <section class="card">
       <div class="advanced-head">
         <h3 class="card-title"><InlineIcon name="settings" /> 高级</h3>
-        <button type="button" class="expand" :aria-expanded="advancedOpen" data-gp-row="15" data-gp-col="0" @click="advancedOpen = !advancedOpen">
+        <button type="button" class="expand" :aria-expanded="advancedOpen" data-gp-row="15" data-gp-col="0" data-key-feedback-own-cue @click="toggleAdvanced">
           {{ advancedOpen ? '收起' : '展开' }}
         </button>
       </div>
@@ -1394,12 +1630,12 @@ async function detectMotionSources(): Promise<void> {
         <div class="inner gyro-advanced-calibration"><div class="modifier-title">校准</div><div class="calib-row integrated-calib-row">
           <div class="calib-static">
             <span class="row-label">静态校准</span>
-            <button type="button" class="calib-btn" :disabled="calibrating || busy" data-gp-row="16" data-gp-col="0" @click="startCalibration">
+            <button type="button" class="calib-btn" :disabled="!loaded || calibrating || calibrationStarting || controlsLocked" data-gp-row="16" data-gp-col="0" data-key-feedback-own-cue @click="startCalibration">
               {{ calibrating ? '校准中' : '开始校准' }}
             </button>
           </div>
           <div class="calib-auto">
-            <Toggle :model-value="autoCalibrate" label="自动校准" :disabled="controlsLocked" :gp-row="16" :gp-col="1" @update:model-value="onAutoCalibrate" />
+            <Toggle :model-value="autoCalibrate" label="自动校准" :disabled="controlsLocked" :gp-row="16" :gp-col="1" :commit="(value, accepted) => commitPresetSwitch('autoCalibrate', value, accepted)" />
             <span v-if="calibResult && calibUiStatus === 'already-calibrated'" class="calib-result">
               可信度 {{ (calibResult.confidence * 100).toFixed(0) }}%
             </span>
@@ -1408,7 +1644,7 @@ async function detectMotionSources(): Promise<void> {
         </div></div>
 
         <div class="inner">
-          <button type="button" class="calib-btn" :disabled="sourceProbeRunning || controlsLocked || calibrating" data-gp-row="17" data-gp-col="0" @click="detectMotionSources">
+          <button type="button" class="calib-btn" :disabled="!loaded || sourceProbeRunning || controlsLocked || calibrating || calibrationStarting" data-gp-row="17" data-gp-col="0" data-key-feedback-own-cue @click="detectMotionSources">
             {{ sourceProbeRunning ? '检测中' : '检测体感来源' }}
           </button>
           <p v-if="sourceProbeMessage" class="calib-result" role="status" aria-live="polite">{{ sourceProbeMessage }}</p>
@@ -1418,56 +1654,56 @@ async function detectMotionSources(): Promise<void> {
           <Slider :model-value="motionSensitivityX" label="灵敏度" :min="0.5" :max="2" :step="0.1" :value-text="motionSensitivityX.toFixed(1)" :disabled="controlsLocked" :gp-row="18" :gp-col="0" @update:model-value="onSensitivityLevel" />
         </div>
         <div class="inner">
-          <Slider v-model="gyroMultiplier" label="速度" :min="0.1" :max="3" :step="0.1" :value-text="gyroMultiplier.toFixed(1)" :disabled="controlsLocked" :gp-row="19" :gp-col="0" @update:model-value="markCustom" />
+          <Slider v-bind="rangeBindings.gyroMultiplier" :model-value="gyroRangeValue('gyroMultiplier')" label="速度" :min="0.1" :max="3" :step="0.1" :value-text="gyroRangeValue('gyroMultiplier').toFixed(1)" :disabled="controlsLocked" :gp-row="19" :gp-col="0" />
         </div>
         <div class="inner">
-          <Slider v-model="accelerometerMultiplier" label="加速度倍率" :min="0.1" :max="3" :step="0.1" :value-text="accelerometerMultiplier.toFixed(1)" :disabled="controlsLocked" :gp-row="20" :gp-col="0" @update:model-value="markCustom" />
+          <Slider v-bind="rangeBindings.accelerometerMultiplier" :model-value="gyroRangeValue('accelerometerMultiplier')" label="加速度倍率" :min="0.1" :max="3" :step="0.1" :value-text="gyroRangeValue('accelerometerMultiplier').toFixed(1)" :disabled="controlsLocked" :gp-row="20" :gp-col="0" />
         </div>
         <div class="inner">
-          <Slider v-model="motionSensitivityX" label="水平" :min="0.1" :max="3" :step="0.1" :value-text="motionSensitivityX.toFixed(1)" :disabled="controlsLocked" :gp-row="21" :gp-col="0" @update:model-value="markCustom" />
+          <Slider v-bind="rangeBindings.motionSensitivityX" :model-value="gyroRangeValue('motionSensitivityX')" label="水平" :min="0.1" :max="3" :step="0.1" :value-text="gyroRangeValue('motionSensitivityX').toFixed(1)" :disabled="controlsLocked" :gp-row="21" :gp-col="0" />
         </div>
         <div class="inner">
-          <Slider v-model="motionSensitivityY" label="垂直" :min="0.1" :max="3" :step="0.1" :value-text="motionSensitivityY.toFixed(1)" :disabled="controlsLocked" :gp-row="22" :gp-col="0" @update:model-value="markCustom" />
+          <Slider v-bind="rangeBindings.motionSensitivityY" :model-value="gyroRangeValue('motionSensitivityY')" label="垂直" :min="0.1" :max="3" :step="0.1" :value-text="gyroRangeValue('motionSensitivityY').toFixed(1)" :disabled="controlsLocked" :gp-row="22" :gp-col="0" />
         </div>
         <div class="inner">
           <div class="field-grid" :class="{ 'three-col': motionInput === 'local-space' }">
             <label v-if="motionInput === 'local-space'" class="field">
               <span>转向轴</span>
-              <Dropdown v-model="steeringAxis" :options="steeringAxisOptions" :disabled="controlsLocked" :gp-row="23" :gp-col="0" @change="markCustom" />
+              <Dropdown :model-value="steeringAxis" :options="steeringAxisOptions" :disabled="controlsLocked" :gp-row="23" :gp-col="0" :commit="(value, accepted) => commitGyroDropdown('steeringAxis', value, accepted)" />
             </label>
             <div class="field">
               <span>水平反转</span>
-              <Toggle v-model="invertHorizontal" compact :disabled="controlsLocked" :gp-row="23" :gp-col="motionInput === 'local-space' ? 1 : 0" @update:model-value="markCustom" />
+              <Toggle :model-value="invertHorizontal" aria-label="水平反转" compact :disabled="controlsLocked" :gp-row="23" :gp-col="motionInput === 'local-space' ? 1 : 0" :commit="(value, accepted) => commitPresetSwitch('invertHorizontal', value, accepted)" />
             </div>
             <div class="field">
               <span>垂直反转</span>
-              <Toggle v-model="invertVertical" compact :disabled="controlsLocked" :gp-row="23" :gp-col="motionInput === 'local-space' ? 2 : 1" @update:model-value="markCustom" />
+              <Toggle :model-value="invertVertical" aria-label="垂直反转" compact :disabled="controlsLocked" :gp-row="23" :gp-col="motionInput === 'local-space' ? 2 : 1" :commit="(value, accepted) => commitPresetSwitch('invertVertical', value, accepted)" />
             </div>
           </div>
         </div>
         <div class="modifier-title">陀螺输出修饰</div>
         <div class="inner">
-          <Slider v-model="innerDeadzone" label="内死区" unit="%" :min="0" :max="25" :step="0.5" :disabled="controlsLocked" :gp-row="24" :gp-col="0" @update:model-value="markCustom" />
+          <Slider v-bind="rangeBindings.innerDeadzone" :model-value="gyroRangeValue('innerDeadzone')" label="内死区" unit="%" :min="0" :max="25" :step="0.5" :disabled="controlsLocked" :gp-row="24" :gp-col="0" />
         </div>
         <div class="inner">
-          <Slider v-model="outerDeadzone" label="外死区" unit="%" :min="0" :max="25" :step="5" :disabled="controlsLocked" :gp-row="25" :gp-col="0" @update:model-value="markCustom" />
+          <Slider v-bind="rangeBindings.outerDeadzone" :model-value="gyroRangeValue('outerDeadzone')" label="外死区" unit="%" :min="0" :max="25" :step="5" :disabled="controlsLocked" :gp-row="25" :gp-col="0" />
         </div>
         <div class="inner">
-          <Slider v-model="antiDeadzone" label="反死区" unit="%" :min="0" :max="40" :step="5" :disabled="controlsLocked" :gp-row="26" :gp-col="0" @update:model-value="markCustom" />
+          <Slider v-bind="rangeBindings.antiDeadzone" :model-value="gyroRangeValue('antiDeadzone')" label="反死区" unit="%" :min="0" :max="40" :step="5" :disabled="controlsLocked" :gp-row="26" :gp-col="0" />
         </div>
         <div class="inner row-inner">
           <span class="row-label">输出形状</span>
-          <Dropdown v-model="outputShape" :options="outputShapeOptions" width="104px" :disabled="controlsLocked" :gp-row="27" :gp-col="0" @change="markCustom" />
+          <Dropdown :model-value="outputShape" :options="outputShapeOptions" width="104px" :disabled="controlsLocked" :gp-row="27" :gp-col="0" :commit="(value, accepted) => commitGyroDropdown('outputShape', value, accepted)" />
         </div>
         </template>
-        <button type="button" class="reset-preset-btn" :disabled="controlsLocked" data-gp-row="28" data-gp-col="0" @click="resetGyroDefaults">重置此预设</button>
+        <button type="button" class="reset-preset-btn" :disabled="controlsLocked" data-gp-row="28" data-gp-col="0" data-key-feedback-own-cue @click="resetGyroDefaults">重置此预设</button>
       </div>
     </section>
 
   </div>
 
   </Teleport>
-  <GyroSimulationWindow v-if="simulationOpen" :motion="simulationMotion" :connected="gyroConnected" :enabled="gyroPowerState === 'on'" :admitted="virtualControllerReady && preset !== 'steam' && simulationAdmitted" @settings-host="element=>simulationSettings=element" @close="closeSimulation" />
+  <GyroSimulationWindow v-if="simulationOpen" :motion="simulationMotion" :connected="gyroConnected" :enabled="gyroPowerState === 'on'" :admitted="virtualControllerReady && preset !== 'steam' && simulationAdmitted" :feedback-origin="simulationFeedbackOrigin" @settings-host="element=>simulationSettings=element" @close="closeSimulation" />
   <GameProfileRemoveDialog v-if="removal" :game-name="removal.gameName" :busy="removalBusy" :error="removalError" @cancel="cancelProfileRemoval" @confirm="confirmProfileRemoval" />
   </IntegratedPage>
 </template>

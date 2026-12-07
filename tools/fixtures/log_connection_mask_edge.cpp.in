@@ -1,0 +1,80 @@
+#include "json.hpp"
+#include <atomic>
+#include <iostream>
+#include <string_view>
+
+using json=nlohmann::json;
+struct Pad { unsigned wButtons=0,bLeftTrigger=0,bRightTrigger=0; int sThumbLX=0,sThumbLY=0,sThumbRX=0,sThumbRY=0; };
+static constexpr unsigned XINPUT_GAMEPAD_TRIGGER_THRESHOLD=30;
+static bool g_gamepadInputSampleInitialized=false,g_xinputPhysicalSourceLocked=false,g_xinputSpecialButton=false;
+static constexpr bool kXInputPermissiveAnyConnectedInput=false;
+static unsigned g_gamepadInputSampleMask=0,g_xinputConnectedMask=1,g_xinputVirtualEndpointMask=0,g_xinputPrimarySlot=0;
+static bool g_inputHostPrepared=true;
+static std::atomic<bool> g_domainLogEnabled[2]{};
+static unsigned queries=0,details=0,residents=0,detailOffers=0;
+static Pad g_gamepadInputSamplePad;
+static json lastResidentEvidence,lastDetailEvidence;
+namespace ymcc::logging {
+struct Sink { unsigned epoch=0; unsigned recoveryEpoch() const {return epoch;} };
+static Sink& nativeLogFailureEvidence(){static Sink sink;return sink;}
+}
+static bool focusMainWindowIsForeground(){++queries;return false;}
+static void appendNativeLifecycleLog(std::string_view event,const json& row){
+    if(event=="domain-pad-truth"){++residents;lastResidentEvidence=row;}
+    else if(event=="gamepad-xinput-input"){
+        ++detailOffers;
+        if(g_domainLogEnabled[1]){++details;lastDetailEvidence=row;}
+    }
+}
+static void offer(bool live,const Pad& pad,unsigned admittedMask,bool multipleActive){
+    const bool rogRawInputSubstitution=false;
+    const char* inputSource="fixture";
+@@DOMAIN_TRUTH_REGION@@
+}
+int main(){
+    Pad pad;
+    offer(true,pad,1,false);
+    if(residents!=1||details!=0||queries!=1||detailOffers!=0)return 1;
+    g_xinputConnectedMask=3;
+    offer(true,pad,1,false);
+    if(residents!=2||details!=0||queries!=2||lastResidentEvidence["connectedMask"]!=3||lastResidentEvidence["admittedMask"]!=1||lastResidentEvidence["diagnosticRecoveryReoffer"]!=false)return 2;
+    g_domainLogEnabled[1]=true;
+    for(unsigned i=0;i<100000;++i)offer(true,pad,1,false);
+    if(residents!=2||details!=0||queries!=2)return 3;
+    g_xinputConnectedMask=1;
+    offer(true,pad,1,false);
+    if(residents!=3||details!=0||queries!=3||lastResidentEvidence["connectedMask"]!=1||g_gamepadInputSampleMask!=1)return 4;
+    pad.wButtons=1;
+    offer(true,pad,1,false);
+    if(residents!=3||details!=1||queries!=4||lastDetailEvidence["digitalChangeMaskV1"]!=4)return 5;
+    ++ymcc::logging::nativeLogFailureEvidence().epoch;
+    offer(true,pad,1,false);
+    if(residents!=4||details!=1||queries!=5||lastResidentEvidence["diagnosticRecoveryReoffer"]!=true)return 6;
+    pad.sThumbLX=50;pad.bLeftTrigger=29;
+    offer(true,pad,1,false);
+    if(details!=1)return 7;
+    pad.bLeftTrigger=30;pad.bRightTrigger=31;pad.wButtons=3;
+    offer(true,pad,3,true);
+    if(details!=2||lastDetailEvidence["digitalChangeMaskV1"]!=30)return 8;
+    pad.bLeftTrigger=29;
+    offer(true,pad,3,true);
+    if(details!=3||lastDetailEvidence["digitalChangeMaskV1"]!=8)return 9;
+    g_gamepadInputSampleInitialized=false;
+    pad.bRightTrigger=0;
+    offer(true,pad,1,false);
+    if(details!=4||lastDetailEvidence["digitalChangeMaskV1"]!=1)return 10;
+    g_domainLogEnabled[1]=false;
+    const auto previousOffers=detailOffers,previousResidents=residents;
+    pad.wButtons=0x0400;
+    offer(true,pad,1,false);
+    if(detailOffers!=previousOffers||residents!=previousResidents+1||
+       lastResidentEvidence["guide"]!=true||g_gamepadInputSamplePad.wButtons!=pad.wButtons)return 11;
+    g_domainLogEnabled[1]=true;
+    offer(true,pad,1,false);
+    if(detailOffers!=previousOffers||residents!=previousResidents+1)return 12;
+    pad.wButtons=0;
+    offer(true,pad,1,false);
+    if(detailOffers!=previousOffers+1||details!=5||residents!=previousResidents+2||
+       lastDetailEvidence["digitalChangeMaskV1"]!=4||lastResidentEvidence["guide"]!=false)return 13;
+    std::cout<<"13/13 producer checks passed\n";
+}

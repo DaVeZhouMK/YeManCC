@@ -12,8 +12,13 @@ import { appPowerResumeSource } from '../../../fixtures/power_resume_app_source.
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../..');
 const flag = process.argv.indexOf('--output');
 if (flag >= 0) assert(process.argv[flag + 1], 'OUTPUT_FILE_REQUIRED');
-const scope = beginPowerResumeTools(repo, flag >= 0 ? process.argv[flag + 1] : undefined);
 const originalSource = fs.readFileSync(path.join(repo, 'tools/power_resume_selftest.ts'), 'utf8');
+const selectedFlag = process.argv.indexOf('--case'), selectedCase = selectedFlag < 0 ? null : process.argv[selectedFlag + 1];
+const declaredNames = [...originalSource.matchAll(/await test\('([^']+)'/g)].map(match => match[1]);
+if (selectedFlag >= 0) assert(declaredNames.includes(selectedCase), 'POWER_RESUME_UNKNOWN_SELECTED_CASE');
+const appSharedSourceOnly=process.argv.includes('--app-shared-source-only');
+if(selectedCase)assert(selectedCase.startsWith('actual App shared source ')===appSharedSourceOnly,'POWER_RESUME_SHARED_CASE_SCOPE_REQUIRES_MATCHING --app-shared-source-only');
+const scope = beginPowerResumeTools(repo, flag >= 0 ? process.argv[flag + 1] : undefined);
 const mainEntry = `main().catch((error) => {
   console.error(error);
   process.exitCode = 1;
@@ -49,9 +54,6 @@ const sharedBody=sharedBytes.slice(sharedImport.length,singleton);
 assert.equal(source.split('/*__ACTUAL_SHARED_POWER_SOURCE__*/').length,2);
 source=source.replace('/*__ACTUAL_SHARED_POWER_SOURCE__*/',sharedBody);
 const sharedSourceBindings={exactBody:sharedBody,excludedImport:sharedImport,excludedInactiveSingleton:sharedBytes.slice(singleton),scope:'Actual complete public source body; only inactive singleton IPC wiring excluded; original factory, admission and current getter unchanged'};
-const selectedFlag = process.argv.indexOf('--case'), selectedCase = selectedFlag < 0 ? null : process.argv[selectedFlag + 1];
-const declaredNames = [...originalSource.matchAll(/await test\('([^']+)'/g)].map(match => match[1]);
-if (selectedFlag >= 0) assert(declaredNames.includes(selectedCase), 'POWER_RESUME_UNKNOWN_SELECTED_CASE');
 if(appSleepPlanOnly&&selectedCase)assert(selectedCase.startsWith(appSleepConfirmationOnly?'actual App sleep plan confirmation ':'actual App sleep plan '),'POWER_RESUME_SLEEP_PLAN_SELECTION_MISMATCH');
 if(appSleepReadRetirementNegative)assert.equal(selectedCase,'actual App sleep plan confirmation metadata-only ingress change heals a held plan read');
 if (appFirstReadyNegative) assert.equal(selectedCase, 'actual App retains resume-ready before its first known Ready and leaves cold Ready idle');
@@ -81,10 +83,9 @@ const optionalSleepCases=declaredNames.filter(name=>name.startsWith('actual App 
 const optionalSleepConfirmationCases=declaredNames.filter(name=>name.startsWith('actual App sleep plan confirmation ')).length;
 const optionalContinuationCases=declaredNames.filter(name=>name.startsWith('actual App continuation ')).length;
 const appContinuationOnly=process.argv.includes('--app-continuation-only');
-const appSharedSourceOnly=process.argv.includes('--app-shared-source-only');
 const optionalSharedCases=declaredNames.filter(name=>name.startsWith('actual App shared source ')).length;
 assert.equal(caseCount-optionalContinuationCases-optionalSharedCases-optionalSleepCases, 23, 'POWER_RESUME_ORIGINAL_CASE_COUNT_CHANGED');
-assert.equal(optionalSharedCases,27,'POWER_RESUME_SHARED_CASE_COUNT_CHANGED');
+assert.equal(optionalSharedCases,31,'POWER_RESUME_SHARED_CASE_COUNT_CHANGED');
 assert.equal(optionalContinuationCases, 5, 'POWER_RESUME_CONTINUATION_CASE_COUNT_CHANGED');
 assert([appSchedulerOnly,appContinuationOnly,appSharedSourceOnly,appSleepPlanOnly].filter(Boolean).length<=1,'POWER_RESUME_SELECTION_CONFLICT');
 const built = await auditedPowerResumeBuild(scope, {
@@ -93,7 +94,34 @@ const built = await auditedPowerResumeBuild(scope, {
   alias: { '@': path.join(repo, 'src') }, logLevel: 'silent',
 });
 const importUrl = originalPowerResumeDataUrl(scope, built);
-await import(importUrl);
+const compactStack = stack => stack.replaceAll(importUrl, 'ymcc-power-resume-bundle');
+const originalConsoleError = console.error;
+console.error = (...args) => {
+  const restored = new Map();
+  try {
+    for (const arg of args) {
+      if (!(arg instanceof Error) || typeof arg.stack !== 'string' || restored.has(arg)) continue;
+      const compact = compactStack(arg.stack);
+      if (compact !== arg.stack) {
+        restored.set(arg, arg.stack);
+        arg.stack = compact;
+      }
+    }
+    originalConsoleError.apply(console, args);
+  } finally {
+    for (const [error, stack] of restored) error.stack = stack;
+  }
+};
+try {
+  await import(importUrl);
+} catch (error) {
+  if (error instanceof Error && typeof error.stack === 'string') {
+    error.stack = compactStack(error.stack);
+  }
+  throw error;
+} finally {
+  console.error = originalConsoleError;
+}
 finishPowerResumeTools(scope, {
   schemaVersion: 1, domain: 'sleep', status: 'PASS', originalSelftestExecuted: true,
   productSourceExecuted: !serialNegative && !appFirstReadyNegative, sourceAssertionsMigrated: true,

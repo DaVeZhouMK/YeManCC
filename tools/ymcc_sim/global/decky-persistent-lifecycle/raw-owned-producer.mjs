@@ -8,6 +8,16 @@ const hash=file=>crypto.createHash('sha256').update(fs.readFileSync(file)).diges
 const read=file=>JSON.parse(fs.readFileSync(file,'utf8').replace(/^\uFEFF/,''));
 const key=file=>path.resolve(file).toLowerCase();
 const pin=file=>({path:path.resolve(file),sha256:hash(file)});
+export function verifyRawOutputLimit(terminal,maxOutputBytes){
+ assert(Number.isSafeInteger(maxOutputBytes)&&maxOutputBytes>0&&maxOutputBytes<=16*1024*1024,'RAW_OUTPUT_LIMIT_INVALID');
+ assert.equal(terminal.maxOutputBytes,maxOutputBytes,'RAW_OUTPUT_LIMIT_MISMATCH');
+ assert.equal(terminal.outputLimitExceeded,false,'RAW_OUTPUT_LIMIT_EXCEEDED');
+ for(const stream of ['stdout','stderr']){
+  const bytes=terminal[stream+'Bytes'];
+  assert(Number.isSafeInteger(bytes)&&bytes>=0&&bytes<=maxOutputBytes,'RAW_OUTPUT_SIZE_INVALID');
+  assert.equal(terminal.logs?.[stream]?.bytes,bytes,'RAW_OUTPUT_LOG_SIZE_MISMATCH:'+stream);
+ }
+}
 export function verifyRawProducerCompletion(terminal,toolCleanupPolicy,toolArtifacts){
  assert.equal(terminal.collectionComplete,true,'RAW_COMPLETION_NOT_COLLECTED');
  assert.equal(terminal.job.activeProcessesFinal,0,'RAW_COMPLETION_ACTIVE_PROCESSES');assert.equal(terminal.job.zeroObservedBeforeDispose,true);assert.equal(terminal.job.disposed,true);
@@ -51,7 +61,7 @@ export function verifyRawProducerBudget(process,originalBudgetMs,parentBudgetMs)
  assert.equal(process.pid,terminal.business.pid);samePin(process.program,terminal.business.program);assert.deepEqual(process.arguments,terminal.business.arguments);assert.equal(key(process.cwd),key(terminal.business.cwd));assert.equal(key(request.cwd),key(process.cwd));
  assert.equal(terminal.business.atomicJobAdmission,true);assert.equal(terminal.owner.handleBound,true);assert.equal(terminal.logsClosedAndFlushed,true);assert.equal(terminal.declaredPinsUnchanged,true);assert.equal(terminal.job.cleanupError,null);
  for(const field of ['collectionComplete','cancelled','ownerLost','residualDescendants']){assert.equal(raw[field],terminal[field]);assert.equal(terminal[field],field==='collectionComplete');}
- assert.equal(process.timedOut,terminal.timedOut);assert.equal(terminal.timedOut,false);assert.equal(terminal.outputLimitExceeded,false);
+ assert.equal(process.timedOut,terminal.timedOut);assert.equal(terminal.timedOut,false);verifyRawOutputLimit(terminal,Object.hasOwn(request,'maxOutputBytes')?request.maxOutputBytes:16*1024*1024);
  for(const [field,value]of [['launcher',terminal.launcher],['actualBusiness',terminal.business],['job',terminal.job],['logs',terminal.logs],['sourceBefore',terminal.declaredInputsBefore],['sourceAfter',terminal.declaredInputsAfter]])assert.deepEqual(raw[field],value,'RAW_BUDGET_TERMINAL_PROOF:'+field);
  assert.equal(raw.helperPid,terminal.launcher.pid);assert.equal(raw.helperExitCode,terminal.helperExitCode);assert.equal(raw.helperSignal,null);
  samePin(checked(raw.helperSource),terminal.launcher.helper);samePin(checked(raw.arguments),terminal.argumentsPin);samePin(raw.arguments,request.arguments);assert.deepEqual(read(raw.arguments.path),process.arguments);
@@ -75,7 +85,8 @@ export function verifyRawProducerBudget(process,originalBudgetMs,parentBudgetMs)
  assert.deepEqual(raw.completion,verifyRawProducerCompletion(terminal,request.toolCleanupPolicy??null,request.tools),'RAW_BUDGET_COMPLETION_PROOF');
  return budget;
 }
-export function startOwnedRawProducer({id,program,args,cwd,env,host,powershell,ownerStartTicks,directory,stdoutPath,stderrPath,deadlineEpochMs,allocatedAtEpochMs,parentStartedAtEpochMs,parentBudgetMs,cleanupReserveMs=5000,sourceInputs,toolArtifacts,originalBudgetMs,parentRemainingBeforeMs,toolCleanupPolicy=null}){
+export function startOwnedRawProducer({id,program,args,cwd,env,host,powershell,ownerStartTicks,directory,stdoutPath,stderrPath,deadlineEpochMs,allocatedAtEpochMs,parentStartedAtEpochMs,parentBudgetMs,cleanupReserveMs=5000,sourceInputs,toolArtifacts,originalBudgetMs,parentRemainingBeforeMs,toolCleanupPolicy=null,maxOutputBytes=16*1024*1024}){
+ assert(Number.isSafeInteger(maxOutputBytes)&&maxOutputBytes>0&&maxOutputBytes<=16*1024*1024,'RAW_OUTPUT_LIMIT_INVALID');
  assert(path.isAbsolute(directory)&&!fs.existsSync(directory),'RAW_PRODUCER_FRESH_DIRECTORY');
  assert(/^\d{17,20}$/.test(String(ownerStartTicks)),'RAW_PRODUCER_OWNER_BIRTH');
  fs.mkdirSync(directory,{recursive:true});assert.equal(key(fs.realpathSync(directory)),key(directory),'RAW_PRODUCER_REPARSE');
@@ -87,7 +98,7 @@ export function startOwnedRawProducer({id,program,args,cwd,env,host,powershell,o
  assert(allocatedAtEpochMs>=parentStartedAtEpochMs&&requestCreatedEpochMs>=allocatedAtEpochMs,'RAW_ALLOCATION_CLOCK_ORDER');
  assert.equal(parentRemainingBeforeMs,parentBudgetMs-(allocatedAtEpochMs-parentStartedAtEpochMs));assert.equal(allocatedBudgetMs,Math.min(originalBudgetMs,parentRemainingBeforeMs),'RAW_ALLOCATION_MISMATCH');
  const budget={schemaVersion:1,parentStartedAtEpochMs,parentBudgetMs,allocatedAtEpochMs,requestCreatedEpochMs,originalBudgetMs,allocatedBudgetMs,parentRemainingBeforeMs,deadlineEpochMs,cleanupReserveMs};
- const request={schemaVersion:1,kind:'ymcc-raw-program-v1',budget,cancelNonce:nonce,cwd,arguments:{...pin(argumentsFile)},environment,sources:sourceInputs,tools:toolArtifacts,...(toolCleanupPolicy?{toolCleanupPolicy}:{}),maxOutputBytes:16*1024*1024};
+ const request={schemaVersion:1,kind:'ymcc-raw-program-v1',budget,cancelNonce:nonce,cwd,arguments:{...pin(argumentsFile)},environment,sources:sourceInputs,tools:toolArtifacts,...(toolCleanupPolicy?{toolCleanupPolicy}:{}),maxOutputBytes};
  fs.writeFileSync(requestFile,JSON.stringify(request)+'\n',{flag:'wx'});
  const launchArgs=['-NoLogo','-NoProfile','-NonInteractive','-File',host,'-RawProgram','-ProgramPath',program,'-ArgumentsPath',argumentsFile,'-RawDirectory',directory,'-RawRequestPath',requestFile,'-RawRequestSha256',hash(requestFile),'-OwnerProcessId',String(process.pid),'-OwnerStartTicks',String(ownerStartTicks),'-DeadlineEpochMs',String(deadlineEpochMs),'-CleanupReserveMs',String(cleanupReserveMs)];
  const requested=Date.now();assert(requested>=requestCreatedEpochMs&&requested<deadlineEpochMs,'RAW_PREPARATION_EXHAUSTED_DEADLINE');
@@ -107,6 +118,7 @@ export function startOwnedRawProducer({id,program,args,cwd,env,host,powershell,o
     const detail=typeof terminal.error==='string'?terminal.error.replace(/^;/,'').slice(0,1600):'';
     throw Error('RAW_COLLECTION_INCOMPLETE'+(detail?': '+detail:''));
    }
+   verifyRawOutputLimit(terminal,maxOutputBytes);
    assert.equal(terminal.declaredPinsUnchanged,true,'RAW_DECLARED_INPUT_DRIFT');assert.equal(terminal.logsClosedAndFlushed,true,'RAW_LOGS_NOT_CLOSED');
    assert.equal(terminal.job.zeroObservedBeforeDispose,true,'RAW_JOB_ZERO_NOT_OBSERVED');assert.equal(terminal.job.activeProcessesFinal,0,'RAW_DESCENDANTS_LIVE');assert.equal(terminal.job.disposed,true,'RAW_JOB_NOT_DISPOSED');
    assert.equal(terminal.job.cleanupError,null,'RAW_JOB_CLEANUP_ERROR');assert.equal(terminal.business.atomicJobAdmission,true,'RAW_JOB_ADMISSION');assert.equal(terminal.launcher.pid,child.pid,'RAW_LAUNCHER_PID');assert.notEqual(terminal.business.pid,child.pid,'RAW_BUSINESS_IS_NOT_LAUNCHER');assert.equal(key(terminal.launcher.program.path),key(powershell),'RAW_LAUNCHER_IMAGE');assert.equal(terminal.launcher.program.sha256,hash(powershell));assert.equal(terminal.launcher.helper.sha256,hash(host),'RAW_HELPER_SOURCE');
@@ -115,7 +127,7 @@ export function startOwnedRawProducer({id,program,args,cwd,env,host,powershell,o
    const declaredBefore=terminal.declaredInputsBefore.map(row=>[row.role,key(row.path),row.sha256]);
    assert.deepEqual(declaredBefore,[...sourceInputs.map(row=>['sources',key(row.path),row.sha256]),...toolArtifacts.map(row=>['tools',key(row.path),row.sha256])],'RAW_INPUT_MEMBERSHIP');
    assert.equal(terminal.deadlineEpochMs,deadlineEpochMs);assert(terminal.finishedEpochMs<=deadlineEpochMs,'RAW_TERMINAL_OVER_DEADLINE');
-   for(const [kind,target]of [['stdout',stdoutPath],['stderr',stderrPath]]){const raw=terminal.logs[kind];assert.equal(key(raw.path),key(path.join(directory,kind+'.raw')));assert.equal(hash(raw.path),raw.sha256);assert(!fs.existsSync(target),'RAW_CANONICAL_LOG_CONFLICT');fs.copyFileSync(raw.path,target,fs.constants.COPYFILE_EXCL);assert.equal(hash(target),raw.sha256);}
+   for(const [kind,target]of [['stdout',stdoutPath],['stderr',stderrPath]]){const raw=terminal.logs[kind];assert.equal(key(raw.path),key(path.join(directory,kind+'.raw')));assert.equal(fs.statSync(raw.path).size,raw.bytes,'RAW_OUTPUT_LOG_SIZE_CHANGED:'+kind);assert.equal(hash(raw.path),raw.sha256);assert(!fs.existsSync(target),'RAW_CANONICAL_LOG_CONFLICT');fs.copyFileSync(raw.path,target,fs.constants.COPYFILE_EXCL);assert.equal(hash(target),raw.sha256);}
    const born=Number((BigInt(terminal.business.startFileTimeUtc)-116444736000000000n)/10000n);
    assert(born>=requested-100&&born<=finish,'RAW_BUSINESS_START_WINDOW');
    let completion=null;try{completion=verifyRawProducerCompletion(terminal,toolCleanupPolicy,toolArtifacts);}catch{}const natural=completion!==null;

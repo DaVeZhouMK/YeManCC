@@ -1,6 +1,7 @@
 import { app, fs, shell, windowApi } from '@/bridge/api';
 import { invoke, on, IpcRemoteError } from '@/bridge/ipc';
-import { getSharedPowerLifecycle, onSharedPowerLifecycle, sharedPowerOperationKey, sharedPowerWriteScope, type SharedPowerWriteScope } from './powerLifecycleState';
+import { reportFrontendError } from '@/robust/frontendDiagnostics';
+import { beginSharedPowerLifecycleReadback, getSharedPowerLifecycle, onSharedPowerLifecycle, sharedPowerOperationKey, sharedPowerWriteScope, type SharedPowerLifecycleSnapshot, type SharedPowerWriteScope } from './powerLifecycleState';
 
 /**
  * Preparation gate for the Custom Steam Library integration.
@@ -119,6 +120,8 @@ function observePendingMutation(pending: PendingMutation): () => void {
   let observeAgain = false;
   let recheck: ReturnType<typeof setTimeout> | undefined;
   let rechecks = 0;
+  let readyRecheckUsed = false;
+  let readyRecheckPending = false;
   const clearRecheck = () => {
     if (recheck !== undefined) clearTimeout(recheck);
     recheck = undefined;
@@ -154,19 +157,46 @@ function observePendingMutation(pending: PendingMutation): () => void {
     }).catch(() => {}).finally(() => {
       observing = false;
       if (observeAgain) { observeAgain = false; recover(); }
+      drainReadyRecheck();
       armRecheck();
     });
   };
-  let scope = sharedPowerOperationKey(getSharedPowerLifecycle());
+  const drainReadyRecheck = () => {
+    if (!readyRecheckPending || readyRecheckUsed || observing || pendingMutation !== pending ||
+        rechecks < MUTATION_RECEIPT_RECHECK_DELAYS.length || !scope ||
+        sharedPowerOperationKey(getSharedPowerLifecycle()) !== scope) return;
+    readyRecheckPending = false;
+    readyRecheckUsed = true;
+    recover();
+  };
+  const initialPower = getSharedPowerLifecycle();
+  let scope = sharedPowerOperationKey(initialPower);
+  let retrySuspendSerial = initialPower?.suspendSerial;
   const stopPower = onSharedPowerLifecycle(state => {
     const next = sharedPowerOperationKey(state);
     if (next === scope) return;
     scope = next;
+    readyRecheckPending = false;
     clearRecheck();
     // Retire only the read; the outstanding Native mutation keeps its ticket.
     pending.read?.abort();
-    if (next) recover();
-  }, { observeNotificationSequence: true, observeSuspendSerial: true });
+    // A nested power delivery may have replaced the scope while aborting.
+    if (pendingMutation !== pending || scope !== next || sharedPowerOperationKey(getSharedPowerLifecycle()) !== next) return;
+    if (next) {
+      // Only a newer suspend starts a fresh bounded watch of the same ticket.
+      const serial = state.suspendSerial!;
+      if (retrySuspendSerial !== undefined && serial > retrySuspendSerial) {
+        rechecks = 0;
+        readyRecheckUsed = false;
+      }
+      retrySuspendSerial = serial;
+      recover();
+    }
+  }, { observeNotificationSequence: true, observeSuspendSerial: true, onReadyRecheck: state => {
+    if (pendingMutation !== pending || !scope || sharedPowerOperationKey(state) !== scope || readyRecheckUsed) return;
+    readyRecheckPending = true;
+    drainReadyRecheck();
+  } });
   const stopCompletion = on<{ ticket?: number }>('customSteamLibrary.mutationCompleted', value => {
     if (value?.ticket === pending.ticket) recover();
   });
@@ -424,7 +454,7 @@ async function stopNativeIntegrationSession(generation: number): Promise<void> {
   await setCustomSteamLibrarySessionIntent(false, generation).catch(() => false);
 }
 
-function beginSessionWatch(generation: number, powerInterrupted = false): void {
+function beginSessionWatch(generation: number, powerInterrupted = false, handoffPid?: number): void {
   if (generation !== sessionGeneration) return;
   clearSessionWatch();
   const watch: SessionWatch = { generation, timer: null, deadline: Date.now() + SESSION_STARTUP_GRACE_MS,
@@ -436,6 +466,16 @@ function beginSessionWatch(generation: number, powerInterrupted = false): void {
   let readStartedAt = 0;
   let timerDue = 0;
   let returnCheckAt: number | null = null;
+  const reportStartupFailure = (stage: 'window-not-observed' | 'window-state-unavailable') => {
+    if (handoffPid === undefined || watch.observedPresent) return;
+    reportFrontendError('custom-steam-library.open', `${stage}; pid=${handoffPid}`);
+    return {
+      pid: handoffPid,
+      startupError: stage === 'window-not-observed'
+        ? '未检测到自定义游戏库窗口，请重新打开。'
+        : '无法确认自定义游戏库的窗口状态，请重新打开。',
+    };
+  };
   const queueRead = (delay: number) => {
     if (!admitted() || watch.read) return;
     const wait = Math.max(0, delay);
@@ -457,7 +497,7 @@ function beginSessionWatch(generation: number, powerInterrupted = false): void {
     queueRead(returnDelay());
   };
   const visibilityChanged = () => { if (document.visibilityState === 'visible') hintReturn(); };
-  const close = async (event: 'closed' | 'conflict', detail?: { inputOwner: string; pid?: number }) => {
+  const close = async (event: 'closed' | 'conflict', detail?: { inputOwner?: string; pid?: number; startupError?: string }) => {
     if (!current()) return;
     // Retire synchronously. A late disable receipt must never clear a newer
     // watch, and a queued disable must check generation before it is sent.
@@ -475,6 +515,23 @@ function beginSessionWatch(generation: number, powerInterrupted = false): void {
     const read = new AbortController();
     watch.read = read;
     const readCurrent = () => admitted() && watch.read === read;
+    const confirmClose = async () => {
+      if (!readCurrent()) return false;
+      const scope = sharedPowerWriteScope(getSharedPowerLifecycle());
+      const acceptPower = beginSharedPowerLifecycleReadback({ confirmReady: true });
+      const fresh = await invoke<SharedPowerLifecycleSnapshot>('power.lifecycle', {}, {
+        signal: read.signal, timeoutMs: 3000,
+      }).catch(() => null);
+      if (!fresh || !readCurrent()) return false;
+      acceptPower(fresh);
+      const publicState = getSharedPowerLifecycle();
+      const confirmed = sharedPowerWriteScope(publicState);
+      const observed = sharedPowerWriteScope(fresh);
+      return readCurrent() && fresh.known === true && fresh.scopeReadbackPending !== true &&
+        publicState?.known === true && publicState.scopeReadbackPending !== true &&
+        fresh.publicationRevision !== undefined && fresh.publicationRevision === publicState.publicationRevision &&
+        !!scope && !!confirmed && !!observed && scope.every((part, i) => part === confirmed[i] && part === observed[i]);
+    };
     try {
       const status = await invoke<CustomSteamLibraryStatus>('customSteamLibrary.status', {}, {
         signal: read.signal, timeoutMs: SESSION_STARTUP_GRACE_MS,
@@ -482,18 +539,26 @@ function beginSessionWatch(generation: number, powerInterrupted = false): void {
       if (!readCurrent()) return;
       if (status.present) {
         watch.observedPresent = true;
-        if (status.compatible === false || status.inputOwner !== 'parent') {
+        if ((status.compatible === false || status.inputOwner !== 'parent') && await confirmClose() && readCurrent()) {
           await close('conflict', { inputOwner: status.inputOwner || 'unknown', pid: status.pid });
+        } else if (handoffPid !== undefined && Date.now() < watch.deadline && readCurrent() &&
+          status.compatible === true && status.inputOwner === 'parent' && status.foreground === true && status.pid === handoffPid) {
+          handoffPid = undefined;
+          requestYeManWindowAction('minimize');
         }
         return;
       }
       // Preserve the launch grace until a child has actually been observed.
       if (Date.now() < watch.deadline && !watch.observedPresent) return;
-      await close('closed');
+      if (await confirmClose() && readCurrent()) {
+        await close('closed', reportStartupFailure('window-not-observed'));
+      }
     } catch {
       // Neither an established child nor a startup interrupted by sleep is
       // proved absent by a transport failure.
-      if (readCurrent() && !watch.observedPresent && !powerInterrupted && Date.now() >= watch.deadline) await close('closed');
+      if (readCurrent() && !watch.observedPresent && !powerInterrupted && Date.now() >= watch.deadline && await confirmClose() && readCurrent()) {
+        await close('closed', reportStartupFailure('window-state-unavailable'));
+      }
     } finally {
       if (current() && watch.read === read) {
         watch.read = null;
@@ -517,7 +582,7 @@ function beginSessionWatch(generation: number, powerInterrupted = false): void {
   };
   stopPower = onSharedPowerLifecycle(power => {
     const next = sharedPowerOperationKey(power);
-    if (!next || (powerScope && next !== powerScope)) powerInterrupted = true;
+    if (!next || (powerScope && next !== powerScope)) { powerInterrupted = true; handoffPid = undefined; }
     if (next === powerScope) return;
     powerScope = next;
     if (watch.timer !== null) clearTimeout(watch.timer);
@@ -549,6 +614,7 @@ export async function launchCustomSteamLibrary(): Promise<CustomSteamLibraryLaun
   let stopPower: (() => void) | undefined;
   let enableSent = false;
   let executable = '';
+  let stage = 'settle-prior-session';
   const superseded = (): CustomSteamLibraryLaunchResult => ({ ok: false, executable,
     reason: 'Custom Steam Library session was stopped or replaced' });
   const retire = async (): Promise<CustomSteamLibraryLaunchResult> => {
@@ -569,6 +635,7 @@ export async function launchCustomSteamLibrary(): Promise<CustomSteamLibraryLaun
       return { ok: true, executable, pid: result.pid };
     }
     clearSessionWatch();
+    stage = 'enable-session';
     // Native remains the sole input owner. Mutations have no local abort or
     // timeout: an unknown native outcome cannot grant a newer launch passage.
     const armed = await setCustomSteamLibrarySessionIntent(true, generation, () => {
@@ -579,11 +646,14 @@ export async function launchCustomSteamLibrary(): Promise<CustomSteamLibraryLaun
     if (generation !== sessionGeneration) return superseded();
     if (!admitted()) return await retire();
     if (armed !== true) throw new Error('Custom Steam Library session was not accepted');
+    stage = 'resolve-executable';
     executable = await resolveExecutable(preparation.signal);
     if (generation !== sessionGeneration) return superseded();
     if (!admitted()) return await retire();
+    stage = 'read-parent-pid';
     const parentPid = await app.pid(MUTATION_READ_MS, preparation.signal);
     if (generation !== sessionGeneration) return superseded();
+    stage = 'create-process';
     const launched = await mutateSession(generation, () => admitted() ? submitSessionMutation('launch', generation, admitted,
       mutationTicket => shell.hidden(executable, [
       '--integration=YeManCC',
@@ -594,17 +664,21 @@ export async function launchCustomSteamLibrary(): Promise<CustomSteamLibraryLaun
     if (generation !== sessionGeneration) return superseded();
     if (launched?.ok === true) {
       const readyForHandoff = admitted();
-      beginSessionWatch(generation, !readyForHandoff);
-      if (readyForHandoff && admitted()) requestYeManWindowAction('minimize');
+      beginSessionWatch(generation, !readyForHandoff, readyForHandoff && admitted() ? launched.pid : undefined);
     } else {
       if (!admitted()) return await retire();
+      reportFrontendError('custom-steam-library.open', 'create-process-refused');
       await stopNativeIntegrationSession(generation);
     }
     return { ok: launched?.ok === true, executable, pid: launched?.pid };
   } catch (error) {
     if (generation !== sessionGeneration) return superseded();
-    if (error instanceof MutationUnconfirmed) return { ok: false, executable, reason: error.message };
+    if (error instanceof MutationUnconfirmed) {
+      reportFrontendError('custom-steam-library.open', `${stage}-unconfirmed`);
+      return { ok: false, executable, reason: error.message };
+    }
     if (!admitted()) return await retire();
+    reportFrontendError('custom-steam-library.open', `${stage}-failed`);
     clearSessionWatch();
     if (enableSent) await stopNativeIntegrationSession(generation);
     throw error;

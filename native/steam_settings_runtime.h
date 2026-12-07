@@ -1,6 +1,13 @@
 // Included by main.cpp after the existing overlay/mouse adapters. One write lane
 // owns both legacy features and the new performance monitor. No idle polling.
 static std::mutex g_steamSettingsMx;
+// Disk retains the intent for inspection, never authority to cross a power
+// boundary or a YMCC process restart. Both fields belong to g_steamSettingsMx.
+static std::function<bool()> g_steamMonitorPendingCurrent;
+static json g_steamMonitorPendingDocument;
+static bool steamMonitorPendingCurrent(const json& saved){
+    return g_steamMonitorPendingCurrent && g_steamMonitorPendingCurrent() && g_steamMonitorPendingDocument==saved;
+}
 static std::atomic<bool> g_steamSettingsQueued{false}, g_steamClientPending{false};
 static std::atomic<bool> g_steamModuleProfilePreparationPending{false};
 // Optional one-shot startup consumer; the existing write lane owns execution.
@@ -90,9 +97,10 @@ static json steamMonitorStateLocked() {
         result["ok"]=true;result["available"]=true;
         const bool same=saved.value("account",std::string())==account && saved.value("path",std::string())==W2U(path);
         if(same){
-            const bool pending=saved.value("pending",false);
+            const bool retired=saved.value("pending",false)&&!steamMonitorPendingCurrent(saved);
+            const bool pending=saved.value("pending",false)&&!retired;
             result["pending"]=pending;
-            result["reason"]=saved.value("reason",std::string());
+            result["reason"]=retired?"steam-monitor-power-expired":saved.value("reason",std::string());
             result["restartRequired"]=pending && saved.value("restartRequired",false);
             if(pending && saved.contains("desired"))result.update(saved["desired"]);
             if(!pending && !saved.value("reason",std::string()).empty())result["ok"]=false;
@@ -165,8 +173,10 @@ static json steamMonitorGet(){
     std::lock_guard<std::mutex> lock(g_steamSettingsMx);
     return steamMonitorGetLocked();
 }
-static json steamMonitorSet(const json& patch,bool awaitApplied=false){
+static json steamMonitorSet(const json& patch,bool awaitApplied=false,const std::function<bool()>& requestPower=steamMonitorCapturePower()){
     if(!ymcc::steamsettings::valid(patch))return {{"ok",false},{"reason","invalid-monitor-settings"}};
+    const auto powerExpired=[] {return steamMonitorUnknown("steam-monitor-power-expired");};
+    if(!requestPower||!requestPower())return powerExpired();
     {
         std::lock_guard<std::mutex> lock(g_steamSettingsMx);
         if(g_aiFanMockSession.isolated)return {{"ok",false},{"reason","isolated-session"}};
@@ -181,18 +191,25 @@ static json steamMonitorSet(const json& patch,bool awaitApplied=false){
         const DWORD requestPid=awaitApplied&&identity->registeredPidReadError==ERROR_SUCCESS?identity->registeredPid:DWORD{0};
         auto saved=steamMonitorSavedSection();
         json desired=json::object();
-        if(steamMonitorSavedValid(saved) && saved.value("pending",false) && saved.value("account",std::string())==account && saved.value("path",std::string())==W2U(path))desired=saved.value("desired",json::object());
+        if(steamMonitorSavedValid(saved) && saved.value("pending",false) && steamMonitorPendingCurrent(saved) && saved.value("account",std::string())==account && saved.value("path",std::string())==W2U(path))desired=saved.value("desired",json::object());
         desired.update(patch);
         saved={{"pending",true},{"account",account},{"path",W2U(path)},{"desired",desired},{"reason",""},{"restartRequired",false}};
         if(!sameIdentity())return {{"ok",false},{"reason","steam-session-changed"}};
-        if(!ymSettingsWriteSection("steamMonitor",saved))return {{"ok",false},{"reason","settings-write-failed"}};
+        if(!requestPower())return powerExpired();
+        if(!ymSettingsWriteSection("steamMonitor",saved,{},requestPower))
+            return requestPower()?json{{"ok",false},{"reason","settings-write-failed"}}:powerExpired();
+        g_steamMonitorPendingCurrent=requestPower;
+        g_steamMonitorPendingDocument=saved;
+        if(!requestPower())return powerExpired();
         g_steamClientPending.store(true,std::memory_order_release);
         if(awaitApplied){
             // One lock covers this request's intent, write receipt and fresh GET.
             // A GET can confirm current state, never whether THIS SET succeeded.
             json receipt={{"ok",false},{"reason","no-application-receipt"}};
             steamClientSettingsAttemptLocked(&receipt,identity);
+            if(!requestPower())return powerExpired();
             auto state=steamMonitorGetLocked();
+            if(!requestPower())return powerExpired();
             std::wstring currentPath;std::string currentAccount;
             const bool same=steamSettingsIdentityTarget(identity,&currentPath,&currentAccount)&&currentPath==path&&currentAccount==account;
             const bool sameProcess=requestPid!=0&&sameIdentity();
@@ -212,7 +229,9 @@ static json steamMonitorSet(const json& patch,bool awaitApplied=false){
         }
     }
     steamSettingsQueue("monitor-user");
-    return steamMonitorGet(); // ordinary sliders retain coalescing / queue ACK
+    if(!requestPower())return powerExpired();
+    auto state=steamMonitorGet(); // ordinary sliders retain coalescing / queue ACK
+    return requestPower()?state:powerExpired();
 }
 static void steamClientSettingsAttemptLocked(json* monitorAck,const SteamSettingsIdentity& expectedIdentity){
     // Abandoned sleep overlay requests never enter the shared monitor write lane.
@@ -229,7 +248,14 @@ static void steamClientSettingsAttemptLocked(json* monitorAck,const SteamSetting
         ipc_emit("steam.settings.updated",{{"monitor",steamMonitorUnknown("invalid-steam-monitor-state")}});
         return; // Preserve original; do not replay, normalize or write from retry.
     }
-    const bool monitorPending=saved.value("pending",false);
+    const bool savedPending=saved.value("pending",false);
+    const bool monitorPending=savedPending&&steamMonitorPendingCurrent(saved);
+    if(savedPending&&!monitorPending){
+        g_steamMonitorPendingCurrent={};g_steamMonitorPendingDocument=nullptr;
+        if(monitorAck)*monitorAck=steamMonitorUnknown("steam-monitor-power-expired");
+    }
+    const auto monitorPower=g_steamMonitorPendingCurrent;
+    const auto powerCurrent=[&]{return !monitorPending||(monitorPower&&monitorPower());};
     json persistedIntent=saved;
     if(!overlayPending && !monitorPending){g_steamClientPending.store(false);return;}
     json monitor=monitorPending?saved.value("desired",json::object()):json::object();
@@ -239,19 +265,36 @@ static void steamClientSettingsAttemptLocked(json* monitorAck,const SteamSetting
     auto finish=[&](bool ok,bool pending,const std::string& via,const std::string& reason){
         bool remainingPending=pending;
         if(monitorPending){
+            g_steamMonitorPendingCurrent={};g_steamMonitorPendingDocument=nullptr;
+            if(!powerCurrent()){
+                if(monitorAck)*monitorAck=steamMonitorUnknown("steam-monitor-power-expired");
+                g_steamClientPending.store(g_sofPending.load(std::memory_order_acquire),std::memory_order_release);
+                return;
+            }
             if(monitorAck)*monitorAck={{"ok",ok},{"pending",pending},{"via",via},{"reason",reason},{"persisted",false}};
             saved["pending"]=pending;saved["reason"]=reason;saved["via"]=via;
             saved["restartRequired"]=pending && via=="deferred" && reason!="steam-session-starting";
             if(!ymSettingsWriteSection("steamMonitor",saved,[&](json&,json& root){
                 const auto current=root.find("steamMonitor");
-                return current!=root.end()&&*current==persistedIntent&&
+                return powerCurrent()&&current!=root.end()&&*current==persistedIntent&&
                     (!enteredLive||(!pending&&!(ok&&via=="live"))||sameIdentity());
-            })){
+            },powerCurrent)){
                 remainingPending=false;saved["pending"]=false;saved["reason"]="settings-write-failed";
+                if(!powerCurrent()){
+                    if(monitorAck)*monitorAck=steamMonitorUnknown("steam-monitor-power-expired");
+                    g_steamClientPending.store(false,std::memory_order_release);
+                    return;
+                }
                 if(monitorAck){(*monitorAck)["ok"]=false;(*monitorAck)["reason"]="settings-write-failed";}
                 // Do not silently sign failed durable acknowledgement as success.
                 ipc_emit("steam.settings.updated",{{"monitor",{{"ok",false},{"available",true},{"pending",false},{"reason","settings-write-failed"}}}});
             }else{
+                if(!powerCurrent()){
+                    if(monitorAck)*monitorAck=steamMonitorUnknown("steam-monitor-power-expired");
+                    g_steamClientPending.store(false,std::memory_order_release);
+                    return;
+                }
+                if(pending&&powerCurrent()){g_steamMonitorPendingCurrent=monitorPower;g_steamMonitorPendingDocument=saved;}
                 if(monitorAck)(*monitorAck)["persisted"]=true;
                 ipc_emit("steam.settings.updated",{{"monitor",steamMonitorStateLocked()}});
             }
@@ -299,16 +342,18 @@ static void steamClientSettingsAttemptLocked(json* monitorAck,const SteamSetting
                 auto consumed=saved;consumed["pending"]=false;consumed["via"]="unknown";
                 consumed["reason"]="live-application-unconfirmed";consumed["restartRequired"]=false;
                 if(!ymSettingsWriteSection("steamMonitor",consumed,[&](json&,json& root){
-                    const auto current=root.find("steamMonitor");return current!=root.end()&&*current==persistedIntent;
-                })){
+                    const auto current=root.find("steamMonitor");return powerCurrent()&&current!=root.end()&&*current==persistedIntent;
+                },powerCurrent)){
                     if(monitorAck)*monitorAck={{"ok",false},{"pending",false},{"via","unknown"},{"reason","settings-write-failed"},{"persisted",false}};
                     g_steamClientPending.store(false,std::memory_order_release);return;
                 }
                 persistedIntent=std::move(consumed);
             }
             enteredLive=true;json result;
-            try{result=steamLiveRequest(static_cast<DWORD>(std::stoul(account)),{{"operation","settings.set"},{"values",ymcc::steamsettings::clientPatch(monitor,overlay)}},sameIdentity,sameIdentity);}
+            const auto current=[&]{return powerCurrent()&&sameIdentity();};
+            try{result=steamLiveRequest(static_cast<DWORD>(std::stoul(account)),{{"operation","settings.set"},{"values",ymcc::steamsettings::clientPatch(monitor,overlay)}},current,current);}
             catch(const std::exception&){finish(false,false,"unknown","invalid-steam-monitor-receipt");return;}
+            if(!powerCurrent()){finish(false,false,"unknown","steam-monitor-power-expired");return;}
             if(!sameIdentity()){finish(false,false,"unknown","steam-session-changed");return;}
             if(!steamMonitorSetReceiptValid(result,ymcc::steamsettings::clientPatch(monitor,overlay))){finish(false,false,"unknown","invalid-steam-monitor-receipt");return;}
             if(result.value("ok",false)){
@@ -333,11 +378,13 @@ static void steamClientSettingsAttemptLocked(json* monitorAck,const SteamSetting
         if(!sofFindLocalConfig(&current,&currentAccount) || current!=path || currentAccount!=account){finish(false,false,"error","steam-account-changed");return;}
         if(sgReadFile(path)!=text){finish(false,false,"error","localconfig-changed");return;}
         if(output!=text){
+            if(!powerCurrent()){finish(false,false,"unknown","steam-monitor-power-expired");return;}
             if(!CopyFileW(path.c_str(),(path+L".ymcc-bak").c_str(),FALSE)){finish(false,false,"error","backup-failed");return;}
             if(sofSteamRunning()){finish(false,true,"deferred","steam-session-starting");return;}
             if(!sofFindLocalConfig(&current,&currentAccount) || current!=path || currentAccount!=account){finish(false,false,"error","steam-account-changed");return;}
             if(sgReadFile(path)!=text){finish(false,false,"error","localconfig-changed");return;}
-            if(!sgWriteFileAtomic(path,output)){finish(false,false,"error","write-failed");return;}
+            if(!powerCurrent()){finish(false,false,"unknown","steam-monitor-power-expired");return;}
+            if(!steamMonitorWriteFile(path,output,powerCurrent)){finish(false,false,"error","write-failed");return;}
         }
         const auto readback=sgReadFile(path);
         if(!ymcc::steamsettings::matches(ymcc::steamsettings::read(readback),monitor) ||
@@ -450,18 +497,22 @@ static json steamMonitorApplyOwned(const json& patch,const std::function<bool()>
         {"via","live"},{"liveConfirmed",true},{"applicationConfirmed",true}});
     return values;
 }
-static json steamSettingsSet(const json& args,const std::function<bool()>& current={}){
+static json steamSettingsSet(const json& args,const std::function<bool()>& current={},const std::function<bool()>& power=steamMonitorCapturePower()){
     if(!args.is_object())return steamMonitorUnknown("invalid-steam-settings");
     if(current){
         if(args.size()!=4||!args.contains("monitor")||args.value("awaitApplied",json())!=true||
            args.value("origin",json())!="boot-mode"||!args.contains("bootContext"))return steamMonitorUnknown("invalid-steam-settings");
-        return steamMonitorApplyOwned(args.at("monitor"),current);
+        return steamMonitorApplyOwned(args.at("monitor"),[&]{return power&&power()&&current();});
     }
     const bool awaited=args.contains("awaitApplied");
     if(awaited&&(!args.contains("monitor")||args.size()!=2||!args["awaitApplied"].is_boolean()))return {{"ok",false},{"reason","invalid-steam-settings"}};
-    if(!awaited&&args.size()!=1)return {{"ok",false},{"reason","invalid-steam-settings"}};
+    if(!awaited&&args.size()!=1&&!(args.size()==2&&args.contains("mousePercent")&&args.contains("powerScope")))return {{"ok",false},{"reason","invalid-steam-settings"}};
     if(args.contains("overlayOffFix"))return ymcc::sleepprefs::retiredOverlayReply();
-    if(args.contains("monitor"))return steamMonitorSet(args["monitor"],awaited&&args["awaitApplied"].get<bool>());
-    if(args.contains("mousePercent"))return steamDeckMouseSet({{"percent",args["mousePercent"]}});
+    if(args.contains("monitor"))return steamMonitorSet(args["monitor"],awaited&&args["awaitApplied"].get<bool>(),power);
+    if(args.contains("mousePercent")){
+        json request={{"percent",args["mousePercent"]}};
+        if(args.contains("powerScope"))request["powerScope"]=args.at("powerScope");
+        return steamDeckMouseSet(request);
+    }
     return {{"ok",false},{"reason","invalid-steam-settings"}};
 }

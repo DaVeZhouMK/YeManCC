@@ -165,6 +165,10 @@ static void signal(const Session& s,const char* mode,const char* epoch="document
  if(state.at("mode")=="bigpicture")productionCssBigPicture(s,state,{},stable);
  if(!stable&&state.at("known")==true)productionModeChanged(s,state,"mode");
 }
+// Keep the extracted production callbacks optimized; the assertion driver is not timed.
+#ifdef _MSC_VER
+#pragma optimize("", off)
+#endif
 int main(int argc,char** argv){try{
  if(argc!=2)throw std::runtime_error("isolated artifact directory required");
  const std::filesystem::path out=argv[1];std::filesystem::create_directories(out);

@@ -1,14 +1,17 @@
 <script setup lang="ts">
 // [AI:USER:FEEDBACK] 震动测试/灯光调整→请求对应实体效果；能力与当前设备/消费者绑定，先查 capabilities/ 总库。
 // 保存强度、手动测试、触摸反馈与真实游戏反馈分别判断；不支持或未确认时如实呈现，不能由一项成功推断其他项。
-import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref } from 'vue';
+import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, shallowRef } from 'vue';
 import InlineIcon from '@/components/InlineIcon.vue';
 import Dropdown from '@/components/Dropdown.vue';
 import Slider from '@/components/Slider.vue';
 import Toggle from '@/components/Toggle.vue';
 import { gamepadFeedback, type LedFeedbackCapabilities } from '@/bridge/api';
 import { invoke } from '@/bridge/ipc';
-import { getSettingsRecoveryState, loadSettings, saveSettingsSection } from '@/bridge/settingsRepository';
+import { captureKeyFeedbackAction } from '@/bridge/keyFeedback';
+import { getSharedPowerLifecycle, onSharedPowerLifecycle, sharedPowerOperationKey, sharedPowerWriteScope } from '@/bridge/powerLifecycleState';
+import { getSettingsRecoveryState, loadSettings, saveControllerLightingTuning, saveSettingsSection } from '@/bridge/settingsRepository';
+import { isUiVisible, onUiVisibilityChange } from '@/bridge/uiLifecycle';
 import { EDIT_REPEAT_BASE_MS } from '@/gamepad/sliderRepeat';
 
 interface LightingSettings {
@@ -65,7 +68,7 @@ const ownershipOptions = computed(() => [
 const vibrationTestBusy = ref(false);
 const vibrationTestMessage = ref('');
 const vibrationTestFailed = ref(false);
-let vibrationTestRequest = 0;
+let retireVibrationTest: (() => void) | undefined;
 function vibrationFailure(reason?: string): string {
   if (reason === 'no-xinput-physical-source' || reason === 'source-pending') return '实体手柄震动源未就绪，请待手柄恢复后再试。';
   if (reason === 'source-changed') return '实体手柄来源已变化，本次测试未完成。';
@@ -75,41 +78,83 @@ function vibrationFailure(reason?: string): string {
   if (reason === 'manual-pulse-active' || reason === 'queue-full' || reason === 'throttled') return '震动通路正忙，请稍后手动重试。';
   return '震动请求未被确认，请导出本次日志。';
 }
-async function triggerVibration(): Promise<void> {
+function feedbackWritePowerKey(): string | undefined {
+  const power = getSharedPowerLifecycle();
+  return power?.scopeReadbackPending ? undefined : sharedPowerOperationKey(power);
+}
+async function triggerVibration(event: MouseEvent): Promise<void> {
   if (!feedbackActive || !vibrationAvailable.value || vibrationTestBusy.value) return;
-  const epoch = feedbackEpoch, request = ++vibrationTestRequest;
+  const original = getSharedPowerLifecycle();
+  const power = feedbackWritePowerKey(), powerScope = sharedPowerWriteScope(original);
+  const powerPublicationRevision = original?.publicationRevision;
+  const powerCurrent = () => {
+    const live = getSharedPowerLifecycle();
+    if (original?.known === true && power && powerScope && powerPublicationRevision !== undefined &&
+        Number.isSafeInteger(powerPublicationRevision) && powerPublicationRevision >= 0 &&
+        live?.known === true && live.publicationRevision === powerPublicationRevision && feedbackWritePowerKey() === power) return true;
+    vibrationTestFailed.value = true;
+    vibrationTestMessage.value = vibrationFailure('power-transition');
+    return false;
+  };
+  if (!powerCurrent() || !powerScope || powerPublicationRevision === undefined) return;
+  const permit = { powerScope, powerPublicationRevision };
+  const confirmSound = captureKeyFeedbackAction(event);
+  const epoch = feedbackEpoch;
+  const controller = new AbortController();
+  let stopPower: (() => void) | undefined;
+  const finish = () => {
+    if (retireVibrationTest !== finish) return;
+    retireVibrationTest = undefined;
+    stopPower?.();
+    controller.abort();
+    vibrationTestBusy.value = false;
+  };
+  retireVibrationTest = finish;
   const strength = settings.value.vibrationStrength;
-  const current = () => currentFeedbackSession(epoch) && request === vibrationTestRequest;
+  const current = () => currentFeedbackSession(epoch) && retireVibrationTest === finish;
   vibrationTestBusy.value = true;
   vibrationTestFailed.value = false;
   vibrationTestMessage.value = '正在等待实体震动请求回执…';
   try {
-    const first = await gamepadFeedback.vibrate(strength);
-    if (!current()) return;
+    stopPower = onSharedPowerLifecycle(() => {
+      if (current() && !powerCurrent()) finish();
+    }, { observeNotificationSequence: true, observeSuspendSerial: true });
+    if (!current()) { stopPower(); return; }
+    const first = await gamepadFeedback.vibrate(strength, permit, controller.signal);
+    if (!current() || !powerCurrent()) return;
     if (first?.ok !== true) {
       vibrationTestFailed.value = true;
       vibrationTestMessage.value = vibrationFailure(first?.reason);
       return;
     }
-    await new Promise(resolve => window.setTimeout(resolve, 125));
-    if (!current()) return;
+    await new Promise<void>(resolve => {
+      const done = () => {
+        window.clearTimeout(timer);
+        controller.signal.removeEventListener('abort', done);
+        resolve();
+      };
+      const timer = window.setTimeout(done, 125);
+      controller.signal.addEventListener('abort', done, { once: true });
+    });
+    if (!current() || !powerCurrent()) return;
     if (!vibrationAvailable.value) {
       vibrationTestFailed.value = true;
       vibrationTestMessage.value = '实体手柄状态已变化，本次测试未完成。';
       return;
     }
-    const second = await gamepadFeedback.vibrate(strength);
-    if (!current()) return;
+    const second = await gamepadFeedback.vibrate(strength, permit, controller.signal);
+    if (!current() || !powerCurrent()) return;
     vibrationTestFailed.value = second?.ok !== true;
     vibrationTestMessage.value = second?.ok !== true
       ? '后段请求未完成：' + vibrationFailure(second?.reason)
       : strength === 0 ? '强度为 0，仅提交零强度请求，无法据此判断震感。' : '请求已受理，实际震感仍需手动确认。';
+    if (second?.ok === true) confirmSound?.();
   } catch {
-    if (!current()) return;
+    if (!current() || !powerCurrent()) return;
     vibrationTestFailed.value = true;
     vibrationTestMessage.value = '未取得震动回执，实际结果未确认；本次不会自动重试。';
   } finally {
-    if (request === vibrationTestRequest) vibrationTestBusy.value = false;
+    finish();
   }
 }
 // 能力探测进行中（首帧 capabilites 未返回）：灯光块显示"加载中"，控件禁用。
@@ -196,6 +241,20 @@ function clampPresetToCaps(): void {
     settings.value.lighting.presetId = presetOptions.value[0]!.value;
 }
 
+function readLighting(lighting?: Partial<LightingSettings>): LightingSettings {
+  return {
+    ownership: lighting?.ownership === 'oem' ? 'oem' : 'ymcc',
+    enabled: lighting?.enabled === true,
+    off: lighting?.off === true,
+    mode: typeof lighting?.mode === 'string' && effectLabels[lighting.mode] ? lighting.mode : DEFAULT_FEEDBACK.lighting.mode,
+    presetId: typeof lighting?.presetId === 'string' ? lighting.presetId : '',
+    color: validColor(lighting?.color ?? DEFAULT_FEEDBACK.lighting.color),
+    color2: validColor(lighting?.color2 ?? DEFAULT_FEEDBACK.lighting.color2),
+    speed: clampInt(lighting?.speed, DEFAULT_FEEDBACK.lighting.speed, 0, 100),
+    brightness: clampInt(lighting?.brightness, DEFAULT_FEEDBACK.lighting.brightness, 0, 100),
+  };
+}
+
 async function loadFeedback(epoch: number): Promise<void> {
   feedbackLoadFailed.value = false;
   try {
@@ -206,20 +265,9 @@ async function loadFeedback(epoch: number): Promise<void> {
       return;
     }
     const raw = all.gamepad?.feedback as Partial<FeedbackSettings> | undefined;
-    const lighting = raw?.lighting as Partial<LightingSettings> | undefined;
     settings.value = {
       vibrationStrength: clampInt(raw?.vibrationStrength, DEFAULT_FEEDBACK.vibrationStrength, 0, 100),
-      lighting: {
-        ownership: lighting?.ownership === 'oem' ? 'oem' : 'ymcc',
-        enabled: lighting?.enabled === true,
-        off: lighting?.off === true,
-        mode: typeof lighting?.mode === 'string' && effectLabels[lighting.mode] ? lighting.mode : DEFAULT_FEEDBACK.lighting.mode,
-        presetId: typeof lighting?.presetId === 'string' ? lighting.presetId : '',
-        color: validColor(lighting?.color ?? DEFAULT_FEEDBACK.lighting.color),
-        color2: validColor(lighting?.color2 ?? DEFAULT_FEEDBACK.lighting.color2),
-        speed: clampInt(lighting?.speed, DEFAULT_FEEDBACK.lighting.speed, 0, 100),
-        brightness: clampInt(lighting?.brightness, DEFAULT_FEEDBACK.lighting.brightness, 0, 100),
-      },
+      lighting: readLighting(raw?.lighting),
     };
   } catch {
     if (!currentFeedbackSession(epoch)) return;
@@ -252,18 +300,18 @@ async function refreshCapabilities(showLoading = false, epoch = feedbackEpoch): 
   clampPresetToCaps();
 }
 
-async function saveFeedback(): Promise<boolean> {
+async function saveFeedback(patch: { lighting?: Partial<LightingSettings>; vibrationStrength?: number }, permit?: LightingPermit): Promise<boolean> {
   if (!feedbackActive || ayaLightingLoading.value) return false;
   const epoch = feedbackEpoch, request = ++feedbackSaveRequest;
   feedbackSavePending = true;
   try {
-    await saveSettingsSection('gamepad', { feedback: settings.value });
-    if (currentFeedbackSession(epoch) && request === feedbackSaveRequest) feedbackSaveIssue.value = '';
+    await saveSettingsSection('gamepad', { feedback: patch }, undefined, undefined, permit?.check, permit?.wire);
+    if (currentFeedbackSession(epoch) && request === feedbackSaveRequest && (!permit || permit.current())) feedbackSaveIssue.value = '';
     return true;
   } catch {
     // Ordinary lighting still applies best-effort. A request receipt cannot
     // confirm the separately failed settings write or silence its warning.
-    if (currentFeedbackSession(epoch) && request === feedbackSaveRequest) feedbackSaveIssue.value = 'failed';
+    if (currentFeedbackSession(epoch) && request === feedbackSaveRequest && (!permit || permit.current())) feedbackSaveIssue.value = 'failed';
     return false;
   } finally {
     if (request === feedbackSaveRequest) feedbackSavePending = false;
@@ -271,13 +319,27 @@ async function saveFeedback(): Promise<boolean> {
 }
 
 let applyTimer: number | undefined;
-function scheduleLedApply(): void {
+function captureLightingPermit() {
+  const power = getSharedPowerLifecycle();
+  const powerScope = sharedPowerWriteScope(power), key = sharedPowerOperationKey(power);
+  const powerPublicationRevision = power?.publicationRevision;
+  if (power?.known !== true || power.scopeReadbackPending || !powerScope || !key ||
+      powerPublicationRevision === undefined || !Number.isSafeInteger(powerPublicationRevision) || powerPublicationRevision < 0) return null;
+  const current = () => {
+    const live = getSharedPowerLifecycle();
+    return live?.known === true && !live.scopeReadbackPending && sharedPowerOperationKey(live) === key && live.publicationRevision === powerPublicationRevision;
+  };
+  return { wire: { powerScope, powerPublicationRevision }, current,
+    check: () => { if (!current()) throw Error('灯光操作的电源许可已失效'); } };
+}
+type LightingPermit = NonNullable<ReturnType<typeof captureLightingPermit>>;
+function scheduleLedApply(permit: LightingPermit): void {
   if (!feedbackActive || !ledAvailable.value || ownershipBusy.value || oemLightingSelected.value) return;
   if (applyTimer !== undefined) window.clearTimeout(applyTimer);
   const epoch = feedbackEpoch;
   applyTimer = window.setTimeout(() => {
     applyTimer = undefined;
-    if (currentFeedbackSession(epoch)) void applyLed();
+    if (currentFeedbackSession(epoch) && permit.current()) void applyLed(permit);
   }, 250);
 }
 
@@ -296,8 +358,8 @@ async function copyDiagnostics(): Promise<void> {
   }
 }
 let ledApplyRequest = 0;
-async function applyLed(): Promise<void> {
-  if (!feedbackActive || ayaLightingLoading.value || !ledAvailable.value) return;
+async function applyLed(permit: LightingPermit): Promise<void> {
+  if (!feedbackActive || ayaLightingLoading.value || !ledAvailable.value || !permit.current()) return;
   const epoch = feedbackEpoch;
   const request = ++ledApplyRequest;
   const light = settings.value.lighting;
@@ -317,9 +379,9 @@ async function applyLed(): Promise<void> {
       color2: light.color2,
       speed: light.speed,
       brightness: light.enabled ? (light.off ? 0 : light.brightness) : 0,
-    });
+    }, permit.wire);
     if (request !== ledApplyRequest) return;
-    if (!currentFeedbackSession(epoch)) return;
+    if (!currentFeedbackSession(epoch) || !permit.current()) return;
     status.value = oemLightingSelected.value
       ? result.ok && result.ownershipRequestCompleted === true
         ? '归还请求已完成，原厂灯光和充电显示仍需手动确认。'
@@ -331,74 +393,147 @@ async function applyLed(): Promise<void> {
         : '灯光请求已完成，实体效果仍需手动确认。';
   } catch (error) {
     if (request !== ledApplyRequest) return;
-    if (!currentFeedbackSession(epoch)) return;
+    if (!currentFeedbackSession(epoch) || !permit.current()) return;
     status.value = `灯光应用失败：${(error as Error).message}`;
   }
 }
 
-async function onOwnership(value: string | number): Promise<void> {
-  if (!feedbackActive || ownershipBusy.value || !ayaFeedback.value || ayaLightingLoading.value || !ledAvailable.value) return;
-  if (value !== 'ymcc' && value !== 'oem') return;
+async function onOwnership(value: string | number, accepted: () => void): Promise<void> {
+  if (!ayaFeedback.value || (value !== 'ymcc' && value !== 'oem')) return;
   if (value === 'oem' && caps.value.oemRestoreAvailable !== true) return;
-  const epoch = feedbackEpoch, previous = settings.value.lighting.ownership;
-  if (applyTimer !== undefined) { window.clearTimeout(applyTimer); applyTimer = undefined; }
-  ++ledApplyRequest;
-  settings.value.lighting.ownership = value;
-  ownershipBusy.value = true;
-  try {
-    // Persist intent before applying. Unlike best-effort slider writes, failure
-    // here must not claim a policy that startup/recovery cannot restore.
-    if (!await saveFeedback()) throw new Error('feedback-save-unconfirmed');
-    if (!currentFeedbackSession(epoch)) return;
-    await applyLed();
-  } catch {
-    settings.value.lighting.ownership = previous;
-    if (currentFeedbackSession(epoch)) status.value = '灯光来源保存失败，未发送本次切换请求，请手动重试。';
-  } finally { ownershipBusy.value = false; }
+  await commitLighting('ownership', value, accepted);
 }
-async function onLightingChanged(): Promise<void> {
-  if (!feedbackActive) return;
+async function commitLighting<K extends keyof LightingSettings>(field: K, value: LightingSettings[K], accepted: () => void) {
+  if (!feedbackActive || !feedbackLoaded.value || !ledAvailable.value || capsLoading.value || ownershipBusy.value) return;
+  const permit = captureLightingPermit();
+  if (!permit) return;
+  const light = settings.value.lighting;
+  if (light[field] === value || (field !== 'ownership' && (oemLightingSelected.value || (field !== 'enabled' && !light.enabled)))) return;
+  cancelLightingDraft();
   const epoch = feedbackEpoch;
-  await saveFeedback();
-  if (currentFeedbackSession(epoch)) scheduleLedApply();
+  const direct = field === 'ownership' || (field === 'enabled' && ayaFeedback.value);
+  const bestEffort = field === 'enabled' && !direct;
+  if (direct) {
+    if (applyTimer !== undefined) { window.clearTimeout(applyTimer); applyTimer = undefined; }
+    ++ledApplyRequest;
+  }
+  ownershipBusy.value = true;
+  let saved = false;
+  try {
+    const patch: Partial<LightingSettings> = { [field]: value };
+    // Native wake consumes the saved preset ID directly, not the UI fallback.
+    if (field === 'mode' && value === 'preset') patch.presetId = light.presetId;
+    saved = await saveFeedback({ lighting: patch }, permit);
+    if (!currentFeedbackSession(epoch) || !permit.current()) return;
+    if (saved || bestEffort) settings.value.lighting[field] = value;
+    if (direct) {
+      if (saved) await applyLed(permit);
+      else status.value = field === 'ownership' ? '灯光来源保存失败，未发送本次切换请求，请手动重试。' : '灯光开关未保存，未发送本次灯光请求。';
+    }
+  } finally { ownershipBusy.value = false; }
+  if (!currentFeedbackSession(epoch) || !permit.current()) return;
+  if (saved) accepted();
+  if (!direct && (saved || bestEffort)) scheduleLedApply(permit);
 }
-async function onEnabled(value: boolean): Promise<void> {
-  if (!ayaFeedback.value) {
-    settings.value.lighting.enabled = value;
-    await onLightingChanged();
+function chooseLighting(field: 'presetId' | 'mode' | 'color' | 'color2', value: string | number, accepted: () => void) {
+  const options = field === 'mode' ? effectOptions.value : field === 'presetId' ? presetOptions.value : colorOptions.value;
+  if (typeof value !== 'string' || !options.some(option => option.value === value)) return;
+  if (field === 'presetId' && settings.value.lighting.mode !== 'preset') return;
+  if (field === 'color' && settings.value.lighting.mode === 'preset') return;
+  if (field === 'color2' && !(presetSecondColor.value || (supportsSecondColor.value && settings.value.lighting.mode !== 'preset'))) return;
+  return commitLighting(field, value, accepted);
+}
+type LightingRange = 'brightness' | 'speed';
+type LightingDraft = { field: LightingRange; baseline: { value: number; mode: string }; input: HTMLInputElement; epoch: number; permit: LightingPermit; retired: boolean };
+const lightingDraft = shallowRef<LightingDraft>();
+const lightingPreview = ref(0);
+let stopLightingVisibility: (() => void) | undefined;
+let stopLightingPower: (() => void) | undefined;
+function lightingRangeAvailable(field: LightingRange): boolean {
+  return feedbackLoaded.value && ledAvailable.value && !capsLoading.value && !oemLightingSelected.value && settings.value.lighting.enabled &&
+    (field === 'brightness' ? caps.value.brightnessAvailable && !settings.value.lighting.off : speedRelevant.value);
+}
+function lightingValue(field: LightingRange): number {
+  return lightingDraft.value?.field === field ? lightingPreview.value : settings.value.lighting[field];
+}
+function retireLightingDraft(): LightingDraft | undefined {
+  const draft = lightingDraft.value;
+  lightingDraft.value = undefined;
+  return draft;
+}
+function stopLightingObservers(): void {
+  stopLightingVisibility?.(); stopLightingVisibility = undefined;
+  stopLightingPower?.(); stopLightingPower = undefined;
+}
+function cancelLightingDraft(): void {
+  const draft = retireLightingDraft();
+  if (!draft) return;
+  draft.retired = true;
+  stopLightingObservers();
+  const panel = draft?.input.closest('.slider');
+  if (draft && panel) window.dispatchEvent(new CustomEvent('gp:slider-edit-invalidated', { detail: { panel, input: draft.input } }));
+}
+function beginLightingDraft(field: LightingRange, event: Event): void {
+  const input = event.target;
+  const permit = captureLightingPermit();
+  if (lightingDraft.value || !feedbackActive || !isUiVisible() || !permit || ownershipBusy.value ||
+      !lightingRangeAvailable(field) || !(input instanceof HTMLInputElement)) return;
+  const baseline = { value: settings.value.lighting[field], mode: settings.value.lighting.mode };
+  lightingPreview.value = baseline.value;
+  const draft = { field, baseline, input, epoch: feedbackEpoch, permit, retired: false };
+  lightingDraft.value = draft;
+  const withdraw = () => {
+    draft.retired = true;
+    if (lightingDraft.value === draft) cancelLightingDraft();
+    else stopLightingObservers();
+  };
+  stopLightingVisibility = onUiVisibilityChange((state, source) => {
+    if (source !== 'initial' && !state.visible) withdraw();
+  });
+  stopLightingPower = onSharedPowerLifecycle(() => {
+    if (!permit.current()) withdraw();
+  }, { observeNotificationSequence: true, observeSuspendSerial: true });
+}
+function previewLighting(field: LightingRange, value: number): void {
+  if (lightingDraft.value?.field === field) lightingPreview.value = value;
+}
+async function commitLightingDraft(field: LightingRange, value: number): Promise<void> {
+  const draft = lightingDraft.value;
+  if (!draft || draft.field !== field) return;
+  retireLightingDraft();
+  const current = () => !draft.retired && currentFeedbackSession(draft.epoch) && isUiVisible() && draft.permit.current();
+  if (value === draft.baseline.value || ownershipBusy.value || !lightingRangeAvailable(field) || !current()) {
+    stopLightingObservers();
     return;
   }
-  if (!feedbackActive || ayaLightingLoading.value || !ledAvailable.value || ownershipBusy.value || oemLightingSelected.value) return;
-  const epoch = feedbackEpoch, previous = settings.value.lighting.enabled;
-  if (applyTimer !== undefined) { window.clearTimeout(applyTimer); applyTimer = undefined; }
-  ++ledApplyRequest;
-  settings.value.lighting.enabled = value;
   ownershipBusy.value = true;
-  // Commit the explicit switch before writing; the slider debounce is not a switch receipt.
+  const request = ++feedbackSaveRequest;
+  feedbackSavePending = true;
+  feedbackSaveIssue.value = '';
+  let apply = false;
   try {
-    const saved = await saveFeedback();
-    if (!saved) settings.value.lighting.enabled = previous;
-    if (!currentFeedbackSession(epoch)) return;
-    if (!saved) {
-      status.value = '灯光开关未保存，未发送本次灯光请求。';
+    const receipt = await saveControllerLightingTuning(field, value, draft.baseline, current, draft.permit.wire);
+    if (!receipt || !current()) return;
+    settings.value.lighting = readLighting(receipt.lighting);
+    clampLedModeToCaps();
+    clampPresetToCaps();
+    if (!receipt.confirmed) {
+      if (request === feedbackSaveRequest) feedbackSaveIssue.value = 'failed';
       return;
     }
-    await applyLed();
+    apply = current();
+  } catch {
+    if (current() && request === feedbackSaveRequest) feedbackSaveIssue.value = 'failed';
   } finally {
+    if (request === feedbackSaveRequest) feedbackSavePending = false;
     ownershipBusy.value = false;
+    stopLightingObservers();
+  }
+  if (apply && current()) {
+    if (applyTimer !== undefined) { window.clearTimeout(applyTimer); applyTimer = undefined; }
+    void applyLed(draft.permit);
   }
 }
-function onOff(value: boolean): void { settings.value.lighting.off = !value; void onLightingChanged(); } // B1-ext: 模型正向（开=!off）
-function onPreset(value: string | number): void { settings.value.lighting.presetId = String(value); void onLightingChanged(); }
-function onMode(value: string | number): void { settings.value.lighting.mode = String(value); void onLightingChanged(); }
-function onColor(value: string | number): void { settings.value.lighting.color = String(value); void onLightingChanged(); }
-function onColor2(value: string | number): void { settings.value.lighting.color2 = String(value); void onLightingChanged(); }
-function onBrightness(value: number): void {
-  settings.value.lighting.brightness = value;
-  if (settings.value.lighting.off) settings.value.lighting.off = false; // 手动调亮度即恢复
-  void onLightingChanged();
-}
-function onSpeed(value: number): void { settings.value.lighting.speed = value; void onLightingChanged(); }
 
 const strengthRow = ref<HTMLElement | null>(null);
 let strengthEditStart: number | undefined;
@@ -411,7 +546,7 @@ function cancelStrengthEdit(): void {
 }
 function commitStrength(): void {
   strengthEditStart = undefined;
-  void saveFeedback();
+  void saveFeedback({ vibrationStrength: settings.value.vibrationStrength });
 }
 function onStrength(value: number): void {
   settings.value.vibrationStrength = value;
@@ -423,23 +558,26 @@ function activateFeedback(): void {
   feedbackActive = true;
   const epoch = ++feedbackEpoch;
   const initialize = !feedbackLoaded.value;
+  const permit = captureLightingPermit();
   void refreshCapabilities(true, epoch).then(async () => {
     if (!currentFeedbackSession(epoch)) return;
     if (initialize) await loadFeedback(epoch);
     if (!currentFeedbackSession(epoch)) return;
     if (initialize && oemLightingSelected.value && caps.value.oemRestoreAvailable !== true)
       status.value = '本机暂无经确认的原厂灯光归还通路，未应用缓存灯效。';
-    if (initialize && ledAvailable.value && settings.value.lighting.enabled && !oemLightingSelected.value) void applyLed();
+    if (initialize && permit && ledAvailable.value && settings.value.lighting.enabled && !oemLightingSelected.value) void applyLed(permit);
   });
 }
 function deactivateFeedback(): void {
+  cancelLightingDraft();
+  stopLightingObservers();
   if (strengthRow.value) window.dispatchEvent(new CustomEvent('gp:slider-edit-invalidated', { detail: { panel: strengthRow.value, input: strengthRow.value.querySelector('input[type=range]') } }));
   cancelStrengthEdit();
   if (feedbackSavePending) feedbackSaveIssue.value = 'unconfirmed';
   feedbackSavePending = false;
   ++feedbackSaveRequest;
   feedbackActive = false;
-  ++vibrationTestRequest;
+  retireVibrationTest?.();
   vibrationTestBusy.value = false;
   vibrationTestMessage.value = '';
   vibrationTestFailed.value = false;
@@ -497,7 +635,7 @@ onBeforeUnmount(deactivateFeedback);
             @update:model-value="onStrength"
             @commit="commitStrength"
           />
-          <button type="button" class="vibrate-button" :disabled="!vibrationAvailable || vibrationTestBusy" @click="triggerVibration">
+          <button type="button" class="vibrate-button" data-key-feedback-own-cue data-key-feedback-own-vibration :disabled="!vibrationAvailable || vibrationTestBusy" @click="triggerVibration">
             {{ vibrationTestBusy ? '测试中…' : '立即震动' }}
           </button>
         </div>
@@ -523,7 +661,7 @@ onBeforeUnmount(deactivateFeedback);
           <span class="field-label">灯光来源</span>
           <Dropdown :model-value="settings.lighting.ownership" :options="ownershipOptions"
             aria-label="灯光来源" :disabled="capsLoading || ayaLightingLoading || ownershipBusy || !ledAvailable"
-            color="accent" @update:model-value="onOwnership" />
+            color="accent" :commit="onOwnership" />
         </div>
         <p v-if="oemLightingSelected" class="unavailable-hint">
           {{ caps.sharedChargeIndicatorDeclared ? '本机手册声明摇杆灯兼作充电显示。' : '本机充电灯是否共用灯位尚未确认。' }}
@@ -536,8 +674,8 @@ onBeforeUnmount(deactivateFeedback);
           <Toggle
             :model-value="settings.lighting.enabled"
             :label="capsLoading || (ayaLightingLoading && !feedbackLoadFailed) ? '加载中' : '启用控制'"
-            :disabled="capsLoading || ayaLightingLoading || !ledAvailable || ownershipBusy"
-            @update:model-value="onEnabled"
+            :disabled="capsLoading || !feedbackLoaded || !ledAvailable || ownershipBusy"
+            :commit="(value, accepted) => commitLighting('enabled', value, accepted)"
           />
         </div>
         <!-- 灯光亮度 = HC LEDBrightness 归零：接管中把亮度降为 0（灯灭），效果保持。
@@ -548,7 +686,7 @@ onBeforeUnmount(deactivateFeedback);
             :model-value="!settings.lighting.off"
             label="灯光亮度"
             :disabled="capsLoading || !ledAvailable || ownershipBusy || !settings.lighting.enabled"
-            @update:model-value="onOff"
+            :commit="(value, accepted) => commitLighting('off', !value, accepted)"
           />
         </div>
         <template v-if="!capsLoading && !ayaLightingLoading && ledAvailable">
@@ -557,14 +695,15 @@ onBeforeUnmount(deactivateFeedback);
             <Dropdown
               :model-value="settings.lighting.mode"
               :options="effectOptions"
+              aria-label="灯光效果"
               :disabled="ownershipBusy || !settings.lighting.enabled"
               color="accent"
-              @update:model-value="onMode"
+              :commit="(value, accepted) => chooseLighting('mode', value, accepted)"
             />
           </div>
           <div v-if="settings.lighting.mode === 'preset'" class="setting-field preset-field" :class="{ muted: !settings.lighting.enabled }">
             <span class="field-label">灯光预设</span>
-            <Dropdown :model-value="settings.lighting.presetId" :options="presetOptions" :disabled="ownershipBusy || !settings.lighting.enabled" color="accent" @update:model-value="onPreset" />
+            <Dropdown :model-value="settings.lighting.presetId" :options="presetOptions" aria-label="灯光预设" :disabled="ownershipBusy || !settings.lighting.enabled" color="accent" :commit="(value, accepted) => chooseLighting('presetId', value, accepted)" />
           </div>
           <p v-if="caps.presetDeclared && caps.presetImplemented === false" class="unavailable-hint">此机型的灯光预设暂不可用。</p>
           <div v-if="settings.lighting.mode !== 'preset'" class="setting-field color-field" :class="{ muted: !settings.lighting.enabled }">
@@ -574,7 +713,8 @@ onBeforeUnmount(deactivateFeedback);
               :options="colorOptions"
               :disabled="ownershipBusy || !settings.lighting.enabled"
               color="accent"
-              @update:model-value="onColor"
+              :aria-label="splitColorEffect ? '左侧颜色' : '主颜色'"
+              :commit="(value, accepted) => chooseLighting('color', value, accepted)"
             />
           </div>
           <div v-if="(supportsSecondColor && settings.lighting.mode !== 'preset') || presetSecondColor" class="setting-field color-field" :class="{ muted: !settings.lighting.enabled }">
@@ -584,34 +724,41 @@ onBeforeUnmount(deactivateFeedback);
               :options="colorOptions"
               :disabled="ownershipBusy || !settings.lighting.enabled"
               color="accent"
-              @update:model-value="onColor2"
+              :aria-label="splitColorEffect ? '右侧颜色' : presetSecondColor ? '标志与功能键颜色' : '副颜色'"
+              :commit="(value, accepted) => chooseLighting('color2', value, accepted)"
             />
           </div>
           <p v-if="splitColorEffect" class="unavailable-hint lighting-effect-hint">当前氛围为左右分区固定配色，可分别调整；不会随屏幕或时间自动变色。</p>
           <p v-if="caps.lightingFixedSpeed" class="unavailable-hint">本机灯效速度由固件固定。</p>
-          <div class="light-slider-grid">
+          <div class="light-slider-grid" data-gp-slider-draft @gp:slider-edit-cancel="cancelLightingDraft">
             <Slider
               v-if="caps.brightnessAvailable"
-              :model-value="settings.lighting.brightness"
+              :model-value="lightingValue('brightness')"
               :min="0"
               :max="100"
               :step="1"
               label="亮度"
               unit="%"
-              :value-text="`${settings.lighting.brightness}%`"
-              :disabled="ownershipBusy || !settings.lighting.enabled || settings.lighting.off"
-              @update:model-value="onBrightness"
+              :value-text="`${lightingValue('brightness')}%`"
+              :disabled="ownershipBusy || !lightingRangeAvailable('brightness')"
+              require-edit-start
+              @gp:slider-edit-start="beginLightingDraft('brightness', $event)"
+              @update:model-value="previewLighting('brightness', $event)"
+              @commit="commitLightingDraft('brightness', $event)"
             />
             <Slider
-              :model-value="settings.lighting.speed"
+              :model-value="lightingValue('speed')"
               :min="0"
               :max="100"
               :step="1"
               label="速度"
               unit="%"
-              :value-text="`${settings.lighting.speed}%`"
-              :disabled="ownershipBusy || !settings.lighting.enabled || !speedRelevant"
-              @update:model-value="onSpeed"
+              :value-text="`${lightingValue('speed')}%`"
+              :disabled="ownershipBusy || !lightingRangeAvailable('speed')"
+              require-edit-start
+              @gp:slider-edit-start="beginLightingDraft('speed', $event)"
+              @update:model-value="previewLighting('speed', $event)"
+              @commit="commitLightingDraft('speed', $event)"
             />
           </div>
         </template>

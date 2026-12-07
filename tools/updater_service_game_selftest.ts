@@ -12,16 +12,20 @@ Object.defineProperty(globalThis,'navigator',{value:{onLine:true},configurable:t
 class FixtureEvent extends Event{detail:unknown;constructor(type:string,init:{detail?:unknown}){super(type);this.detail=init.detail;}}
 (globalThis as any).CustomEvent=FixtureEvent;
 Object.assign(globalThis,{document:Object.assign(new EventTarget(),{visibilityState:'visible',createElement:()=>({content:{}})})});
-let rejectActivity=false,holdActivityPolicy=false;
+let rejectActivity=false,holdActivityPolicy=false,rejectNextIdle=0,failNextActivityPolicy=0;
+let holdNextActivityPolicy=false;const heldActivityPolicy:((fail?:boolean)=>void)[]=[];
+let holdNextIdleAdmission=false;const heldIdleAdmissions:(()=>void)[]=[];
+let holdPowerRead=false;const heldPowerReads:(()=>void)[]=[];
 let pending:any=null,native:any={phase:'idle',downloadActive:false},gate=false;
+const initializationResumeOnly=process.argv.includes('--power-initialization-resume');
 const powerSequenceOnly=process.argv.includes('--power-sequence');
 const powerActivityReadmissionOnly=process.argv.includes('--power-activity-readmission');
 const powerCacheResumeOnly=process.argv.includes('--power-cache-resume');
 const powerAdoptedResumeOnly=process.argv.includes('--power-adopted-resume');
 const powerManifestResumeOnly=process.argv.includes('--power-manifest-resume');
 const powerInitialManifestResumeOnly=process.argv.includes('--power-initial-manifest-resume');
-const initialPower={phase:'ready',generation:1,known:true,hardwareWritesAllowed:true};
-let power={...initialPower,publicationRevision:1,suspendSerial:1,observedNotificationSequence:1};
+const initialPower={phase:'ready',generation:1,known:true,hardwareWritesAllowed:true,publicationRevision:1,suspendSerial:1,observedNotificationSequence:1};
+let power={...initialPower};
 let holdState=false,stateReads=0;const heldState:((value:any)=>void)[]=[];
 const heldCache:{result(value:unknown):void;error(text:string):void}[]=[];
 let holdManifest=false;const heldManifest:((value:unknown)=>void)[]=[];
@@ -34,12 +38,28 @@ win.setTimeout=(callback:()=>unknown)=>{windowTimers.set(++windowTimerId,callbac
 win.clearTimeout=(id:number)=>windowTimers.delete(id);
 win.chrome={webview:{addEventListener(_name:string,fn:typeof receive){receive=fn;},postMessage(req:any){if(typeof req.id!=='number')return;calls.push(req);queueMicrotask(()=>{
  const result=(value:any)=>receive({data:{id:req.id,result:value}}),error=(text:string)=>receive({data:{id:req.id,error:text}});
- if(req.cmd==='power.lifecycle')result(powerSequenceOnly||powerActivityReadmissionOnly||powerCacheResumeOnly||powerAdoptedResumeOnly||powerManifestResumeOnly||powerInitialManifestResumeOnly?power:initialPower);
- else if(req.cmd==='app.updatePredownloadActivity'){gate=!rejectActivity&&req.args.known&&req.args.idle;result(!rejectActivity);}
+ if(req.cmd==='power.lifecycle'){
+  const snapshot=initializationResumeOnly||powerSequenceOnly||powerActivityReadmissionOnly||powerCacheResumeOnly||powerAdoptedResumeOnly||powerManifestResumeOnly||powerInitialManifestResumeOnly?power:initialPower;
+  if(holdPowerRead)heldPowerReads.push(()=>result(snapshot));else result(snapshot);
+ }
+ else if(req.cmd==='app.updatePredownloadActivity'){
+  const reject=rejectActivity||(req.args.idle&&rejectNextIdle>0&&rejectNextIdle-- >0);
+  gate=!reject&&req.args.known&&req.args.idle;
+  if(req.args.idle&&holdNextIdleAdmission){holdNextIdleAdmission=false;heldIdleAdmissions.push(()=>result(!reject));}
+  else result(!reject);
+ }
  else if(req.cmd==='app.updatePredownloadSet'){policy.enabled=req.args.enabled;result({...policy});}
- else if(req.cmd==='app.updatePredownloadRead'){if(!holdActivityPolicy)result({...policy});}
- else if(req.cmd==='app.updatePredownloadSchedule'){Object.assign(policy,req.args);result(true);}
- else if(req.cmd==='app.updateState'){++stateReads;if(holdState||powerAdoptedResumeOnly&&stateReads===2)heldState.push(result);else result({...native});}
+ else if(req.cmd==='app.updatePredownloadRead'){
+  if(failNextActivityPolicy>0){--failNextActivityPolicy;error('fixture policy read failed');}
+  else if(holdNextActivityPolicy){holdNextActivityPolicy=false;const saved={...policy};heldActivityPolicy.push(fail=>fail?error('fixture held policy read failed'):result(saved));}
+  else if(!holdActivityPolicy)result({...policy});
+ }
+ else if(req.cmd==='app.updatePredownloadSchedule'){
+  assert.equal(Number.isSafeInteger(req.args.powerPublicationRevision),true);
+  assert.equal(req.args.powerScope?.length,3);
+  policy.failureCount=req.args.failureCount;policy.nextCheckAt=req.args.nextCheckAt;result(true);
+ }
+ else if(req.cmd==='app.updateState'){++stateReads;if(initializationResumeOnly&&stateReads===1&&!holdState)error('fixture state read failed');else if(holdState||powerAdoptedResumeOnly&&stateReads===2)heldState.push(result);else result({...native});}
  else if(req.cmd==='app.checkUpdate'){assert.ok(gate&&game.known&&!game.game,'game must admit manifest IO');if(holdManifest)heldManifest.push(result);else result(manifest);}
  else if(req.cmd==='app.updatePredownloadTarget'&&powerManifestResumeOnly)result(true);
  else if(req.cmd==='app.downloadUpdate'){
@@ -58,9 +78,47 @@ try{
  const {startUpdatePredownload}=await import('../src/bridge/updatePredownloadService');
  const {updatePredownloadState}=await import('../src/bridge/updatePredownload');
  const idleTimersOnly=process.argv.includes('--idle-timers');
- if(powerInitialManifestResumeOnly){
+ if(initializationResumeOnly){
+  const {updateSnapshot}=await import('../src/bridge/updateManager');
+  const interrupt=process.argv.includes('--interrupt');
+  observe(true,true);
+  holdState=interrupt;
+  native={operationId:'native-install',phase:'installing',stage:'install',installerActive:true,
+   version:manifest.version,sha256:manifest.sha256,updateInfo:manifest};
+  const service=startUpdatePredownload();
+  const publish=(patch:Partial<typeof power>)=>{
+   power={...power,...patch,publicationRevision:power.publicationRevision+1};
+   receive({data:{event:'power.lifecycleChanged',data:power}});
+  };
+  try{
+   await flush();
+   check('one initial state read fails or remains in flight',()=>assert.equal(stateReads,1));
+   publish({phase:'suspended',hardwareWritesAllowed:false,suspendSerial:2,observedNotificationSequence:2});
+   await flush();await advance(1000);
+   check('no state retry while suspended',()=>assert.equal(stateReads,1));
+   holdState=false;
+   publish({phase:'ready',hardwareWritesAllowed:true,generation:2,observedNotificationSequence:3});
+   await flush();await advance(1000);
+   check('current Ready adopts the Native installer without waiting on the old reply',()=>{
+    assert.equal(stateReads,2);
+    assert.equal(updateSnapshot.installerActive,true);
+    assert.equal(updateSnapshot.operationId,'native-install');
+   });
+   heldState.shift()?.({phase:'idle',downloadActive:false});
+   publish({});
+   observe(true,false);
+   await flush();await advance(1000);
+   check('late reply and duplicate Ready preserve the installer and do not compete with it',()=>{
+    assert.equal(updateSnapshot.operationId,'native-install');
+    assert.equal(updateSnapshot.installerActive,true);
+    assert(!calls.some(c=>['app.checkUpdate','app.downloadUpdate','app.installUpdate'].includes(c.cmd)));
+   });
+  }finally{service.stop();await flush();}
+  console.log('UPDATER_SERVICE_INITIALIZATION_RESUME_OK checks='+checks);
+ }else if(powerInitialManifestResumeOnly){
   game.known=true;holdManifest=true;
   const priorFailure=process.argv.includes('--prior-failure');
+  const missedReady=process.argv.includes('--missed-ready');
   const {updateSnapshot}=await import('../src/bridge/updateManager');
   const service=startUpdatePredownload();
   const publish=(patch:Partial<typeof power>)=>{
@@ -71,12 +129,24 @@ try{
    await flush();await advance(1000);
    check('first background check has one held manifest request',()=>assert.equal(heldManifest.length,1));
    publish({phase:'suspended',hardwareWritesAllowed:false,suspendSerial:2,observedNotificationSequence:2});
+   const oldSuspend=power;
    await flush();await advance(1000);
    check('suspended service does not start another manifest check',()=>assert.equal(heldManifest.length,1));
    if(priorFailure)Object.assign(updateSnapshot,{phase:'failed',stage:'download',error:'previous check failed'});
-   publish({phase:'ready',hardwareWritesAllowed:true,generation:2,observedNotificationSequence:3});
-   await flush();await advance(1000);
+   const ready={phase:'ready',hardwareWritesAllowed:true,generation:2,observedNotificationSequence:3};
+   const callsBeforeReady=calls.length;
+   if(missedReady)power={...power,...ready,publicationRevision:power.publicationRevision+1};
+   else publish(ready);
+   await flush();await advance(missedReady?5000:1000);
    check('current Ready checks a manifest before the old renderer reply arrives',()=>assert.equal(heldManifest.length,2));
+   if(missedReady)check('shared readback readmits idle work in the new power scope',()=>{
+    const recovery=calls.slice(callsBeforeReady);
+    const read=recovery.findIndex(c=>c.cmd==='power.lifecycle');
+    const admission=recovery.findIndex(c=>c.cmd==='app.updatePredownloadActivity'&&c.args.idle===true);
+    const check=recovery.findIndex(c=>c.cmd==='app.checkUpdate');
+    assert(read>=0&&read<admission&&admission<check);
+    assert.deepEqual(recovery[admission].args.power,[2,2,3]);
+   });
    heldManifest.shift()!({version:v(3),sha256:sha});await flush();
    check('late prior manifest cannot start a download',()=>assert.equal(pending,null));
    if(process.argv.includes('--native-busy')){
@@ -96,6 +166,18 @@ try{
    check('only the current manifest begins one background transfer',()=>{
     assert.equal(pending?.args.version,v(2));assert.equal(calls.filter(c=>c.cmd==='app.downloadUpdate'&&!c.args.cacheOnly).length,1);
    });
+   if(missedReady){
+    const transfer=pending;
+    const cancels=calls.filter(c=>c.cmd==='app.cancelUpdateDownload').length;
+    receive({data:{event:'power.lifecycleChanged',data:oldSuspend}});
+    receive({data:{event:'power.lifecycleChanged',data:power}});
+    await flush();await advance(1000);
+    check('late Suspend and duplicate Ready leave the readback-restored transfer running',()=>{
+     assert(pending&&pending===transfer);
+     assert.equal(calls.filter(c=>c.cmd==='app.cancelUpdateDownload').length,cancels);
+     assert.equal(calls.filter(c=>c.cmd==='app.downloadUpdate'&&!c.args.cacheOnly).length,1);
+    });
+   }
   }finally{service.stop();await flush();}
  }else if(powerManifestResumeOnly){
   game.known=true;
@@ -114,8 +196,164 @@ try{
    });
    holdManifest=false;heldManifest.shift()!({version:v(2),sha256:sha});await flush();
    check('current manifest saves only the successor in scope',()=>{
-    assert.deepEqual(calls.filter(c=>c.cmd==='app.updatePredownloadTarget').map(c=>[c.args.version,c.args.power.observedNotificationSequence]),[[v(2),2]]);
+    assert.deepEqual(calls.filter(c=>c.cmd==='app.updatePredownloadTarget').map(c=>[c.args.version,c.args.powerScope[2],c.args.powerPublicationRevision]),[[v(2),2,power.publicationRevision]]);
    });
+  }finally{service.stop();await flush();}
+ }else if(powerActivityReadmissionOnly&&process.argv.includes('--policy-read-failure')){
+  game.known=true;manifest={version:APP_VERSION,sha256:sha};
+  power={...power,phase:'suspended',hardwareWritesAllowed:false};
+  const service=startUpdatePredownload();
+  try{
+   const initialHeld=process.argv.includes('--initial-held-recheck');
+   const admissionHeld=process.argv.includes('--admission-held-recheck');
+   await flush();calls.length=0;failNextActivityPolicy=initialHeld||admissionHeld?0:2;
+   holdNextActivityPolicy=initialHeld;
+   holdNextIdleAdmission=admissionHeld;
+   power={...power,phase:'ready',hardwareWritesAllowed:true,publicationRevision:2,observedNotificationSequence:2};
+   receive({data:{event:'power.lifecycleChanged',data:power}});await flush();
+   const admissions=()=>calls.filter(c=>c.cmd==='app.updatePredownloadActivity'&&c.args.idle).length;
+   const reads=()=>calls.filter(c=>c.cmd==='app.updatePredownloadRead').length;
+   assert.equal(failNextActivityPolicy,0);assert.equal(admissions(),1);
+   const prior=reads();
+   if(admissionHeld&&process.argv.includes('--reentrant-idle-ack')){
+    const {restoreBackgroundTarget,setBackgroundGamePaused,updateSnapshot}=await import('../src/bridge/updateManager');
+    const {watch}=await import('vue');
+    assert.equal(prior,0);assert.equal(heldIdleAdmissions.length,1);
+    setBackgroundGamePaused(true);
+    await restoreBackgroundTarget({version:v(1),sha256:sha});
+    let replaced=false;
+    const off=watch(()=>updateSnapshot.phase,phase=>{
+     if(phase!=='available'||replaced)return;
+     replaced=true;
+     holdNextIdleAdmission=true;
+     power={...power,publicationRevision:3,suspendSerial:2,observedNotificationSequence:3};
+     receive({data:{event:'power.lifecycleChanged',data:power}});
+    },{flush:'sync'});
+    try{
+     heldIdleAdmissions.shift()!();await flush();
+     assert(replaced);assert.equal(admissions(),2);assert.equal(reads(),0);
+     assert.equal(heldIdleAdmissions.length,1);
+     const before=calls.filter(c=>c.cmd==='power.lifecycle').length;
+     receive({data:{event:'window.shown',data:{}}});await flush();
+     assert.equal(calls.filter(c=>c.cmd==='power.lifecycle').length,before+1);
+     failNextActivityPolicy=2;
+     heldIdleAdmissions.shift()!();await flush();
+     check('an old acknowledgement cannot take the successor policy retry slot',()=>{
+      assert.equal(reads(),3);assert.equal(admissions(),2);
+     });
+    }finally{off();}
+   }else if(admissionHeld){
+    assert.equal(prior,0);assert.equal(heldIdleAdmissions.length,1);
+    const powerReads=()=>calls.filter(c=>c.cmd==='power.lifecycle').length;
+    const before=powerReads();
+    for(const event of ['window.shown','window.focus']){receive({data:{event,data:{}}});await flush();}
+    assert.equal(powerReads(),before+2);assert.equal(reads(),0);
+    const retire=process.argv.includes('--suspend-during-retry');
+    if(retire){
+     power={...power,phase:'suspended',hardwareWritesAllowed:false,generation:2,suspendSerial:2,publicationRevision:3,observedNotificationSequence:3};
+     receive({data:{event:'power.lifecycleChanged',data:power}});await flush();
+    }
+    failNextActivityPolicy=2;
+    heldIdleAdmissions.shift()!();await flush();
+    check(retire?'new suspend retires confirmation held before idle admission':'confirmation held before idle admission yields one policy retry',()=>{
+     assert.equal(reads(),retire?0:3);assert.equal(admissions(),1);
+     assert.ok(!calls.some(c=>['app.downloadUpdate','app.updatePredownloadSchedule','app.updatePredownloadTarget','app.checkUpdate'].includes(c.cmd)));
+    });
+   }else if(initialHeld){
+    assert.equal(prior,1);assert.equal(heldActivityPolicy.length,1);
+    const powerReads=()=>calls.filter(c=>c.cmd==='power.lifecycle').length;
+    const before=powerReads();
+    receive({data:{event:'window.shown',data:{}}});await flush();
+    receive({data:{event:'window.focus',data:{}}});await flush();
+    assert.equal(powerReads(),before+2);assert.equal(reads(),prior);
+    const retire=process.argv.includes('--suspend-during-retry');
+    if(retire){
+     power={...power,phase:'suspended',hardwareWritesAllowed:false,generation:2,suspendSerial:2,publicationRevision:3,observedNotificationSequence:3};
+     receive({data:{event:'power.lifecycleChanged',data:power}});await flush();
+    }
+    failNextActivityPolicy=1;
+    heldActivityPolicy.shift()!(true);await flush();
+    check(retire?'new suspend retires initial Ready confirmation':'early Ready confirmations yield one read after both initial attempts fail',()=>{
+     assert.equal(reads(),prior+(retire?0:2));assert.equal(admissions(),1);
+     assert.ok(!calls.some(c=>['app.downloadUpdate','app.updatePredownloadSchedule','app.updatePredownloadTarget','app.checkUpdate'].includes(c.cmd)));
+    });
+   }else if(process.argv.includes('--held-recheck')){
+    const retire=process.argv.includes('--suspend-during-retry');
+    const recheck=async(event:string)=>{receive({data:{event,data:{}}});await flush();};
+    const powerReads=()=>calls.filter(c=>c.cmd==='power.lifecycle').length;
+    const existingTimers=new Set(timers.keys());
+    holdNextActivityPolicy=true;
+    await recheck('window.shown');
+    check('one shared confirmation starts the held policy retry',()=>{
+     assert.equal(heldActivityPolicy.length,1);assert.equal(reads(),prior+1);assert.equal(admissions(),1);
+    });
+    const beforeRechecks=powerReads();
+    await recheck('window.restored');await recheck('window.focus');
+    check('independent shared confirmations arrive without starting parallel policy reads',()=>{
+     assert.equal(powerReads(),beforeRechecks+2);assert.equal(reads(),prior+1);
+    });
+    if(retire){
+     const policyTimers=[...timers].filter(([id,timer])=>!existingTimers.has(id)&&timer.at===now+5000);
+     assert.equal(policyTimers.length,1,'the held policy IPC owns one timeout');
+     power={...power,phase:'suspended',hardwareWritesAllowed:false,generation:2,suspendSerial:2,publicationRevision:3,observedNotificationSequence:3};
+     receive({data:{event:'power.lifecycleChanged',data:power}});await flush();
+     check('suspend releases the held policy IPC before its reply',()=>assert(!timers.has(policyTimers[0][0])));
+    }
+    const beforeReply=reads();
+    const oldReply=heldActivityPolicy.shift()!;
+    if(retire&&process.argv.includes('--wake-before-policy-reply')){
+     const transfers=()=>calls.filter(c=>c.cmd==='app.downloadUpdate'&&!c.args.cacheOnly).length;
+     manifest={version:v(1),sha256:sha};
+     power={...power,phase:'ready',hardwareWritesAllowed:true,publicationRevision:4,observedNotificationSequence:4};
+     receive({data:{event:'power.lifecycleChanged',data:power}});await flush();await advance(1000);
+     check('new Ready starts one transfer before the retired policy reply',()=>{
+      assert.equal(admissions(),2);assert(reads()>beforeReply);assert.equal(transfers(),1);assert.equal(pending?.args.version,v(1));
+     });
+     const transfer=pending,afterWake=calls.length;
+     oldReply();await flush();
+     check('late old policy success leaves the current transfer and admission undisturbed',()=>{
+      assert.equal(pending,transfer);assert.equal(calls.length,afterWake);assert.equal(transfers(),1);assert(gate);
+     });
+    }else{
+     oldReply(true);await flush();
+     check(retire?'new suspend cancels the retained confirmation':'held failure uses the retained confirmation once before the minute probe',()=>{
+      assert.equal(reads(),beforeReply+(retire?0:1));assert.equal(admissions(),1);
+      assert.ok(!calls.some(c=>['app.downloadUpdate','app.updatePredownloadSchedule','app.updatePredownloadTarget','app.checkUpdate'].includes(c.cmd)));
+      if(retire)assert.equal(gate,false);
+     });
+    }
+   }else if(process.argv.includes('--minute-probe')){
+    const retire=process.argv.includes('--suspend-during-retry');
+    manifest={version:v(1),sha256:sha};
+    const transfers=()=>calls.filter(c=>c.cmd==='app.downloadUpdate'&&!c.args.cacheOnly).length;
+    const publishes=()=>calls.filter(c=>['app.updatePredownloadSchedule','app.updatePredownloadTarget','app.checkUpdate'].includes(c.cmd)).length;
+    holdNextActivityPolicy=retire;
+    await advance(60000);
+    check('the minute probe retries policy without a new notification or idle admission',()=>{
+     assert(reads()>prior);assert.equal(admissions(),1);assert.equal(heldActivityPolicy.length,retire?1:0);
+    });
+    if(retire){
+     assert.equal(transfers(),0);
+     power={...power,phase:'suspended',hardwareWritesAllowed:false,generation:2,suspendSerial:2,publicationRevision:3,observedNotificationSequence:3};
+     receive({data:{event:'power.lifecycleChanged',data:power}});await flush();
+     const before=publishes();
+     heldActivityPolicy.shift()!();await flush();await advance(1000);
+     check('the retired policy reply cannot start or reschedule a transfer',()=>{
+      assert.equal(transfers(),0);assert.equal(publishes(),before);assert.equal(admissions(),1);assert.equal(gate,false);
+     });
+     power={...power,phase:'ready',hardwareWritesAllowed:true,publicationRevision:4,observedNotificationSequence:4};
+     receive({data:{event:'power.lifecycleChanged',data:power}});await flush();
+    }
+    await advance(1000);
+    check('current policy starts exactly one transfer under the current idle admission',()=>{
+     assert.equal(pending?.args.version,v(1));assert.equal(transfers(),1);assert.equal(admissions(),retire?2:1);
+    });
+   }else{
+    receive({data:{event:'window.shown',data:{}}});await flush();
+    check('same-scope shared recheck retries the policy without replaying idle admission',()=>{assert(reads()>prior);assert.equal(admissions(),1);});
+    await advance(61000);
+    check('settled policy does not replay the activity on the original probe cadence',()=>assert.equal(admissions(),1));
+   }
   }finally{service.stop();await flush();}
  }else if(powerActivityReadmissionOnly){
   game.known=true;
@@ -150,6 +388,37 @@ try{
    });
    power={...power,phase:'suspended',hardwareWritesAllowed:false,publicationRevision:5,observedNotificationSequence:5,suspendSerial:3};emit();await flush();
    check('new suspend closes the activity again',()=>{assert.equal(gate,false);assert.equal(activities(),before+1);});
+   rejectNextIdle=1;
+   const {getSharedPowerLifecycleDiagnostics}=await import('../src/bridge/powerLifecycleState');
+   const confirmations=()=>getSharedPowerLifecycleDiagnostics().counters.confirmationDelivered??0;
+   const afterSuspend=activities(),beforeConfirmation=confirmations();
+   power={...power,phase:'ready',hardwareWritesAllowed:true,publicationRevision:6,observedNotificationSequence:6};emit();await flush();
+   check('a wake activity rejection gets one replacement after confirming the same Ready',()=>{
+    assert.equal(confirmations(),beforeConfirmation+1);
+    assert.equal(activities(),afterSuspend+2);assert.equal(gate,true);
+   });
+   rejectNextIdle=2;
+   power={...power,phase:'suspended',hardwareWritesAllowed:false,publicationRevision:7,observedNotificationSequence:7,suspendSerial:4};emit();await flush();
+   const deniedStart=activities();
+   power={...power,phase:'ready',hardwareWritesAllowed:true,publicationRevision:8,observedNotificationSequence:8};emit();await flush();
+   emit();await flush();
+   check('a second rejection and duplicate Ready leave the idle gate closed without looping',()=>{
+    assert.equal(activities(),deniedStart+2);assert.equal(gate,false);
+   });
+   power={...power,phase:'suspended',hardwareWritesAllowed:false,publicationRevision:9,observedNotificationSequence:9,suspendSerial:5};emit();await flush();
+   const beforeHeld=activities();rejectNextIdle=1;holdPowerRead=true;
+   power={...power,phase:'ready',hardwareWritesAllowed:true,publicationRevision:10,observedNotificationSequence:10};emit();await flush();
+   assert.equal(activities(),beforeHeld+1);
+   assert(heldPowerReads.length>0);
+   assert.equal(getSharedPowerLifecycleDiagnostics().read.pendingReadyConfirmations,1);
+   holdPowerRead=false;
+   power={...power,phase:'suspended',hardwareWritesAllowed:false,publicationRevision:11,observedNotificationSequence:11,suspendSerial:6};emit();await flush();
+   for(const reply of heldPowerReads.splice(0))reply();
+   await flush();
+   check('new suspend cancels the held confirmation and its late Ready cannot register idle',()=>{
+    assert.equal(getSharedPowerLifecycleDiagnostics().read.pendingReadyConfirmations,0);
+    assert.equal(activities(),beforeHeld+1);assert.equal(gate,false);
+   });
   }finally{service.stop();await flush();}
  }else if(powerAdoptedResumeOnly){
   const suspend=process.argv.includes('--suspend');

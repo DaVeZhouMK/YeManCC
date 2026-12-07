@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, onDeactivated } from 'vue';
 import InlineIcon from './InlineIcon.vue';
 import { editRepeatInterval } from '@/gamepad/sliderRepeat';
+import { gamepadTargetInCurrentLayer, isControlAvailable } from '@/gamepad/controlScope';
 import { captureKeyFeedbackPower, sendKeyFeedback } from '@/bridge/keyFeedback';
 
 const props = withDefaults(
@@ -16,6 +17,8 @@ const props = withDefaults(
     accelerate?: boolean;
     /** Opt-in continuous editing: accelerate the interval, keeping each step precise. */
     repeatIntervalMs?: number;
+    /** A scoped draft may not be restarted by a late input or change after cancel. */
+    requireEditStart?: boolean;
     label?: string;
     ariaLabel?:string;
     icon?: string;
@@ -66,53 +69,83 @@ function inputValue(e: Event): number {
   return value;
 }
 let editing=false, editStartValue=props.modelValue;
+let editRevision = 0, needsNewEdit = false;
 let pointerCommit: number | null = null;
 let feedbackEdit: {source: number | 'key'; power: NonNullable<ReturnType<typeof captureKeyFeedbackPower>>} | null = null;
+function ownsRange(target: EventTarget | null): target is HTMLInputElement {
+  return target instanceof HTMLInputElement && target.isConnected && isControlAvailable(target) && gamepadTargetInCurrentLayer(target);
+}
 function beginEdit(e: Event, source?: number | 'key') {
-  if(props.disabled || editing)return;
+  if (!ownsRange(e.target)) { rejectEdit(e); return false; }
+  if(editing)return true;
+  if (source === undefined && needsNewEdit) return false;
   editing=true; editStartValue=props.modelValue; pointerCommit=null;
+  const revision = ++editRevision;
+  needsNewEdit = false;
   // A delayed release can commit the value but cannot borrow the new power scope.
   const power = source !== undefined && e.isTrusted ? captureKeyFeedbackPower() : null;
   feedbackEdit = source !== undefined && power ? {source, power} : null;
-  (e.target as HTMLElement).dispatchEvent(new CustomEvent('gp:slider-edit-start',{bubbles:true}));
+  e.target.dispatchEvent(new CustomEvent('gp:slider-edit-start',{bubbles:true}));
+  if (revision !== editRevision) return false;
+  if (!ownsRange(e.target)) { rejectEdit(e); return false; }
+  return true;
 }
 function beginPointerEdit(e: PointerEvent) { beginEdit(e, e.pointerId); }
-function resumeEdit() {
-  if(!editing){editStartValue=props.modelValue;feedbackEdit=null;}
-  editing=true; pointerCommit=null;
+function resumeEdit(e: Event) {
+  if (editing || !ownsRange(e.target)) return;
+  ++editRevision;
+  needsNewEdit = false;
+  editStartValue = props.modelValue;
+  editing = true;
+  pointerCommit = null;
 }
-function endEdit(e: Event) {
-  if(!editing)return;
+function resetEdit() {
+  ++editRevision;
+  needsNewEdit=true;editing=false;feedbackEdit=null;pointerCommit=null;keyAccelStart=0;stopKeyRepeat();
+}
+function rejectEdit(e: Event, hadEdit = editing) {
+  resetEdit();
+  if (hadEdit) e.target?.dispatchEvent(new CustomEvent('gp:slider-edit-cancel', {bubbles:true}));
+}
+function cancelEdit(e: Event) { if (editing) rejectEdit(e); }
+function finishEdit(e: Event) {
+  if (!ownsRange(e.target)) { rejectEdit(e); return false; }
+  if (!editing) return !needsNewEdit && !props.requireEditStart;
+  const revision = editRevision;
   editing=false;feedbackEdit=null;stopKeyRepeat();
-  (e.target as HTMLElement).dispatchEvent(new CustomEvent('gp:slider-edit-end',{bubbles:true}));
-}
-function resetEdit(_e: Event) { editing=false;feedbackEdit=null;pointerCommit=null;keyAccelStart=0;stopKeyRepeat(); }
-function cancelEdit(e: Event) {
-  if(!editing)return;
-  resetEdit(e);
-  (e.target as HTMLElement).dispatchEvent(new CustomEvent('gp:slider-edit-cancel',{bubbles:true}));
+  e.target.dispatchEvent(new CustomEvent('gp:slider-edit-end',{bubbles:true}));
+  // Parents must see the end before commit, but may retire the edit in that callback.
+  if (revision !== editRevision) return false;
+  if (!ownsRange(e.target)) { rejectEdit(e, true); return false; }
+  return true;
 }
 function onInput(e: Event) {
-  beginEdit(e);
+  if ((props.requireEditStart && !editing) || !beginEdit(e)) {
+    if (!editing) (e.target as HTMLInputElement).value = String(props.modelValue);
+    return;
+  }
   emit('update:modelValue', inputValue(e));
 }
 function onPointerup(e: PointerEvent) {
   if(!editing)return;
   const value=inputValue(e), start=editStartValue;
   const feedback=e.isTrusted && feedbackEdit?.source === e.pointerId ? feedbackEdit : null;
-  endEdit(e);
+  if (!finishEdit(e)) return;
   // Complete before a parent's deferred refresh. A controlled range can lose
   // the browser's later change event when Vue updates its value during drag.
   if(value !== start) {
     pointerCommit=value; emit('commit',value);
-    if(feedback)sendKeyFeedback(value > start ? 'SliderUp' : 'SliderDown', e.target as HTMLElement, feedback.power);
+    if(feedback && ownsRange(e.target))sendKeyFeedback(value > start ? 'SliderUp' : 'SliderDown', e.target, feedback.power);
   }
 }
 function onChange(e: Event) {
   const value=inputValue(e);
   if(pointerCommit===value) return;
+  if (!finishEdit(e)) {
+    if (!editing) (e.target as HTMLInputElement).value = String(props.modelValue);
+    return;
+  }
   pointerCommit=null;
-  endEdit(e);
   emit('commit',value);
 }
 // Opted-in performance sliders repeat one grid step on a bounded hold timer.
@@ -139,20 +172,36 @@ function repeatKeyStep() {
     keyRepeatTimer = null;
     if (!keyInput || !keyDirection || props.disabled || document.visibilityState === 'hidden' ||
         document.activeElement !== keyInput || !keyInput.isConnected) { stopKeyRepeat(); return; }
+    const input = keyInput;
+    if (!ownsRange(keyInput)) {
+      resetEdit();
+      input.dispatchEvent(new CustomEvent('gp:slider-edit-cancel', {bubbles:true}));
+      return;
+    }
     keyValue = keyStep(keyDirection, 1, keyValue);
     emit('update:modelValue', keyValue);
     repeatKeyStep(); // schedule one next step, never replay missed ticks
   }, editRepeatInterval(performance.now() - keyStarted, props.repeatIntervalMs, props.accelerate));
 }
 function keyDirectionFor(key: string): number {
-  return key === 'ArrowRight' || key === 'ArrowUp' ? 1 : key === 'ArrowLeft' || key === 'ArrowDown' ? -1 : 0;
+  return key === 'ArrowRight' || key === 'ArrowUp' || (props.requireEditStart && (key === 'End' || key === 'PageUp')) ? 1 :
+    key === 'ArrowLeft' || key === 'ArrowDown' || (props.requireEditStart && (key === 'Home' || key === 'PageDown')) ? -1 : 0;
 }
 function onKeydown(e: KeyboardEvent) {
   const dir = keyDirectionFor(e.key);
-  if (!dir) return;
+  if (!dir) {
+    // Non-scoped ranges still use the browser's native Home/End/Page behaviour.
+    if (!props.requireEditStart && (e.key === 'Home' || e.key === 'End' || e.key === 'PageUp' || e.key === 'PageDown') &&
+        !beginEdit(e, e.repeat ? undefined : 'key')) e.preventDefault();
+    return;
+  }
   e.preventDefault();
   if (props.disabled || (props.repeatIntervalMs && e.repeat)) return;
-  beginEdit(e, 'key');
+  if (!beginEdit(e, e.repeat ? undefined : 'key')) return;
+  if (props.requireEditStart && (e.key === 'Home' || e.key === 'End')) {
+    emit('update:modelValue', e.key === 'Home' ? props.min : props.max);
+    return;
+  }
   if (props.repeatIntervalMs) {
     const input = e.target as HTMLInputElement;
     if (keyInput === input && keyDirection === dir) return;
@@ -171,14 +220,14 @@ function onKeydown(e: KeyboardEvent) {
 }
 function onKeyup(e: KeyboardEvent) {
   const dir = keyDirectionFor(e.key);
-  if (!dir || (props.repeatIntervalMs && keyDirection !== dir)) return;
+  if (!dir || !editing || (props.repeatIntervalMs && keyDirection !== dir)) return;
   const value = props.repeatIntervalMs && keyInput ? keyValue : props.modelValue;
   const start=editStartValue;
   const feedback=e.isTrusted && feedbackEdit?.source === 'key' ? feedbackEdit : null;
   keyAccelStart = 0;
-  endEdit(e);
+  if (!finishEdit(e)) return;
   emit('commit', value);
-  if(feedback && value !== start) sendKeyFeedback(value > start ? 'SliderUp' : 'SliderDown', e.target as HTMLElement, feedback.power);
+  if(feedback && value !== start && ownsRange(e.target)) sendKeyFeedback(value > start ? 'SliderUp' : 'SliderDown', e.target, feedback.power);
 }
 function stopHiddenKeyRepeat() { if (document.visibilityState === 'hidden') stopKeyRepeat(); }
 // No timer remains when the page/slider loses its input session.

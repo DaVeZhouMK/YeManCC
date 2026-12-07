@@ -1,12 +1,4 @@
-﻿{
-    "version":  "0.0.45",
-    "notes":  "0.0.45：自动更新下载加速与官方回退，改进弱网续传、Steam 侧边栏和监控。",
-    "sha256":  "F25E68A13B87CD766B8855CB7761A5099DC53C73A0ADD2A4F7602C43B8AB6846",
-    "publishedAt":  "2026-12-01",
-    "buildId":  "3dc840880a08b6ca84de165b7103d78f45d4d600251e3dab0974fa8eb482a0f5",
-    "nativeSha256":  "d43af70bc8e30594a1331dcb9908c8f9929e9458bc2d402fddba2eb4071cb699",
-    "pluginSha256":  "016b3bb27d46d05f521a1aca75acc33a7072391912d30ee954382530ad900fe9",
-    "package":  "Packages/YeManCC.zip",
-    "releaseMode":  "fast",
-    "fixtureValidation":  "NOT_RUN"
+{
+  "version": "0.0.46",
+  "notes": "YeManCC v0.0.46"
 }

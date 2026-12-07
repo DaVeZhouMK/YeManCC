@@ -3,6 +3,7 @@
 #include "decky_sidebar_health.h"
 // Low-frequency diagnostics have an explicit field allowlist. Bootstrap tokens,
 // request args, endpoints, config contents and game identities never enter logs.
+#include <charconv>
 #include <chrono>
 #include <limits>
 #include <cstring>
@@ -806,6 +807,10 @@ inline Json record(const std::string& event,const Json& detail) {
         const auto path=detail.find("modeReadPath");
         if(path!=detail.end()&&(*path=="pre-live"||*path=="budget-cache"||*path=="budget-paused"||*path=="live-path"))
             result["modeReadPath"]=*path;
+        const auto timeoutStage=detail.find("modeTransportTimeoutStage");
+        if(path!=detail.end()&&*path=="live-path"&&detail.value("reason",Json{})=="live-ui-read-timeout"&&
+           timeoutStage!=detail.end()&&(*timeoutStage=="before-dispatch"||*timeoutStage=="after-dispatch"))
+            result["modeTransportTimeoutStage"]=*timeoutStage;
         const auto cancel=detail.find("modeReadCancelCheck"),startPower=detail.find("modeReadStartPowerGeneration"),
             startSerial=detail.find("modeReadStartSuspendSerial");
         if(detail.value("reason",Json{})=="shared-mode-read-cancelled"&&cancel!=detail.end()&&cancel->is_string()&&
@@ -878,26 +883,26 @@ inline Json record(const std::string& event,const Json& detail) {
         if(clientState!=detail.end()&&clientState->is_string()&&deckyfrontend::clientState(clientState->get_ref<const std::string&>()))result["deckyClientState"]=*clientState;
         const auto qamPanelState=detail.find("deckyQamPanelState");
         if(qamPanelState!=detail.end()&&qamPanelState->is_string()&&deckyfrontend::qamPanelState(qamPanelState->get_ref<const std::string&>()))result["deckyQamPanelState"]=*qamPanelState;
-        for(const auto* key:{"sessionPidPresent","sessionBirthPresent","sessionRootPresent","registryAccountPresent",
+        for(const std::string_view key:{"sessionPidPresent","sessionBirthPresent","sessionRootPresent","registryAccountPresent",
             "modeKnown","modeRunning","modeIdentityConfirmed","uiAccountPresent","uiAccountWatchKnown","uiAccountWatchAvailable",
             "deckyBackendKnown","deckyBackendConnected","deckyHooksKnown","deckyHooksInstalled","deckyClientKnown","deckyClientConnected","deckyClientCheckingKnown","deckyClientChecking","deckyClientVerifiedKnown","deckyClientVerified",
             "uiRegistryAccountComparable","uiRegistryAccountMatches","uiAccountSelected","registryMismatchIgnored","registryReadKnown","registryReadAccountPresent",
             "registryReadMatchesSession","registryReadMatchesUi","registryReadPidKnown","registryReadPidPresent","registryReadPidMatchesSession","registryReadFromSharedSnapshot","registrySnapshotAvailable","registrySnapshotMatchesProcess"})
-            if(detail.contains(key)&&detail[key].is_boolean())result[key]=detail[key];
-        if(detail.contains("steamPid")&&detail["steamPid"].is_number_unsigned()&&detail["steamPid"].get<unsigned long long>()<=0xffffffffull)result["steamPid"]=detail["steamPid"];
-        if(detail.contains("steamBirth")&&detail["steamBirth"].is_string()){
-            const auto& birth=detail["steamBirth"].get_ref<const std::string&>();
+            if(const auto field=detail.find(key);field!=detail.end()&&field->is_boolean())result[std::string(key)]=*field;
+        if(const auto pid=detail.find(std::string_view{"steamPid"});pid!=detail.end()&&pid->is_number_unsigned()&&pid->get<unsigned long long>()<=0xffffffffull)result["steamPid"]=*pid;
+        if(const auto field=detail.find(std::string_view{"steamBirth"});field!=detail.end()&&field->is_string()){
+            const auto& birth=field->get_ref<const std::string&>();
             if(!birth.empty()&&birth.size()<=20&&birth.find_first_not_of("0123456789")==std::string::npos)result["steamBirth"]=birth;
         }
-        if(detail.contains("proofStage")&&detail["proofStage"].is_string()){
-            const auto& stage=detail["proofStage"].get_ref<const std::string&>();
+        if(const auto field=detail.find(std::string_view{"proofStage"});field!=detail.end()&&field->is_string()){
+            const auto& stage=field->get_ref<const std::string&>();
             for(const auto* allowed:{"session-pid-missing","session-birth-missing","session-root-missing","mode-unconfirmed",
                 "mode-identity-mismatch","desktop","account-mismatch","registry-account","ui-account-missing",
                 "ui-account-watch-unconfirmed","verified-steam-ui"})if(stage==allowed){result["proofStage"]=stage;break;}
         }
     }
-    if(event=="steam-mode-read")for(const auto* key:{"registryReadError","registryReadPidError"})
-        if(detail.contains(key)&&detail[key].is_number_unsigned()&&detail[key].get<unsigned long long>()<=0xffffffffull)result[key]=detail[key];
+    if(event=="steam-mode-read")for(const std::string_view key:{"registryReadError","registryReadPidError"})
+        if(const auto field=detail.find(key);field!=detail.end()&&field->is_number_unsigned()&&field->get<unsigned long long>()<=0xffffffffull)result[std::string(key)]=*field;
     if(event=="steam-session-check") {
         result={{"event",event}};
         for(const auto* key:{"pidPresent","birthPresent","accountPresent","rootPresent","uiAccountConfirmed"})
@@ -1138,11 +1143,38 @@ inline Json record(const std::string& event,const Json& detail) {
             result["notificationSequence"]=*notification;
         }
     }
-    if (event == "steam-css-guard" && detail.value("reason", Json{}) == "bigpicture-entered") {
+    if (event == "steam-css-guard" && (detail.value("reason", Json{}) == "bigpicture-entered" ||
+        detail.value("reason", Json{}) == "bigpicture-document-replaced")) {
         const auto timing = detail.find("modeHandoff");
         if (timing != detail.end()) {
             auto bounded = cssModeHandoffRecord(*timing);
             if (bounded.is_object()) result["modeHandoff"] = std::move(bounded);
+        }
+    }
+    if(event=="steam-css-guard") {
+        const auto uint32Field=[](const Json& object,const char* key) {
+            const auto value=object.find(key);
+            return value!=object.end() && value->is_number_unsigned() &&
+                value->get<std::uint64_t>()<=(std::numeric_limits<std::uint32_t>::max)();
+        };
+        if(uint32Field(detail,"automaticRecoveries")) result["automaticRecoveries"]=detail["automaticRecoveries"];
+        const auto exit=detail.find("backendExit");
+        if(exit!=detail.end() && exit->is_object() && uint32Field(*exit,"pid")) {
+            const auto birth=exit->find("birth"),known=exit->find("codeKnown");
+            if(birth!=exit->end() && birth->is_string() && known!=exit->end() && known->is_boolean()) {
+                const auto& text=birth->get_ref<const std::string&>();
+                const bool codeKnown=known->get<bool>();
+                if(!text.empty() && text.size()<=20 && (!codeKnown || uint32Field(*exit,"code"))) {
+                    std::uint64_t ticks=0;
+                    const auto end=text.data()+text.size();
+                    const auto parsed=std::from_chars(text.data(),end,ticks);
+                    if(parsed.ec==std::errc{} && parsed.ptr==end) {
+                        Json bounded={{"pid",(*exit)["pid"]},{"birth",*birth},{"codeKnown",codeKnown}};
+                        if(codeKnown) bounded["code"]=(*exit)["code"];
+                        result["backendExit"]=std::move(bounded);
+                    }
+                }
+            }
         }
     }
     if(event=="steam-mode-signal"&&detail.value("reason",Json{})=="shared-verified-mode") {

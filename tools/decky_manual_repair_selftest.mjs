@@ -90,6 +90,19 @@ export async function manualRepairTests(root,out,{upgradeActionsFile=process.env
  io.writeFileSync(path.join(out,'manual-repair-inputs.json'),JSON.stringify({source:{path:sourcePath,sha256:hash(sourcePath)},embedded:{path:embeddedPath,sha256:hash(embeddedPath)},consumer:{path:path.join(root,'tools/decky_manual_repair_selftest.mjs'),sha256:hash(path.join(root,'tools/decky_manual_repair_selftest.mjs'))},overrides:{source:!!sourceOverride,embedded:!!embeddedOverride},scope:'Actual full source and embedded repair script in isolated VM; no native Steam action'},null,2)+'\n');
  const source=io.readFileSync(sourcePath,'utf8');const header=io.readFileSync(embeddedPath,'utf8').split('inline constexpr const char kUiModeScript[] =')[0];
  const embedded=[...header.matchAll(/R"YMSTEAM\(([\s\S]*?)\)YMSTEAM"/g)].map(m=>m[1]).join('');const cases=[],traces=[];
+ const digest=text=>crypto.createHash('sha256').update(text).digest('hex');
+ const evaluate=async(script,request,context,phase)=>{
+  const requestJson=JSON.stringify(request),code=script+'('+requestJson+')';
+  try{return await runInContext(code,context);}
+  catch(error){
+   if(error?.name==='SyntaxError'){
+    const receipt={schemaVersion:1,phase,operation:request.operation,scriptKind:script===source?'source':script===embedded?'embedded':'mutation',scriptSha256:digest(script),inputSha256:digest(code),inputBytes:Buffer.byteLength(code),requestSha256:digest(requestJson),nativeActionSha256:nativeActionSha,nodeVersion:process.version};
+    try{io.writeFileSync(path.join(out,'manual-repair-vm-syntax-error.json'),JSON.stringify(receipt,null,2)+'\n',{flag:'wx'});}
+    catch(writeError){error.message+=' (VM diagnostic write failed: '+(writeError.code??writeError.name)+')';}
+   }
+   throw error;
+  }
+ };
  const invoke=async(script,options={})=>{
   const old='a'.repeat(64),fresh='b'.repeat(64),request={operation:'decky.repairConnection',userInitiated:true,expectedFrontendBuild:old,installedFrontendBuild:fresh,loaderVersion:'v3.3.0',...options.request};
   const loader={plugins:[{name:'ymcc-sidebar'}],deckyState:{publicState:()=>({versionInfo:{current:options.version??'v3.3.0'}})}};
@@ -102,7 +115,7 @@ export async function manualRepairTests(root,out,{upgradeActionsFile=process.env
    let refreshes=0,modeReads=0,restartAttempts=0,timerErrors=0;const timers=[];const SteamClient={UI:{GetUIMode:async()=>{modeReads++;if(options.accountModeRace)actualAccount=differentAccount;if(options.race)window.__YMCC_DECKY_FRONTEND__={active:true,buildId:fresh};if(options.registryModeRace)loader.plugins=options.registryModeRace(loader.plugins);return options.desktop?7:4}},Browser:{RestartJSContext(){restartAttempts++;refreshes++;if(options.restartThrows)throw Error("fixture-restart-result-uncertain");}}};
   const diagnosticLogs=[];const diagnosticConsole={info(tag,payload){if(options.loggingThrows)throw Error('fixture-diagnostic-sink-failed');if(tag==='[YMCC:DeckyRepair]')diagnosticLogs.push({tag,...JSON.parse(payload)});}};
   const context=vm.createContext({console:diagnosticConsole,window,location:{origin:options.foreign?'https://example.invalid':'https://steamloopback.host'},SteamClient,Date,Math,Promise,Number,Array,Object,setTimeout(fn,ms){if(ms===0){timers.push(fn);return 1}return setTimeout(fn,ms)},clearTimeout});
-  const result=await runInContext(script+'('+JSON.stringify(request)+')',context);const before=refreshes;if(options.bridgeRace&&window.__YMCC_DECKY_MIRROR__)window.__YMCC_DECKY_MIRROR__.frontendBuildId=(window.__YMCC_DECKY_MIRROR__.frontendBuildId==='c'.repeat(64)?'d':'c').repeat(64);if(options.timerRace)window.__YMCC_DECKY_FRONTEND__={active:true,buildId:fresh};if(options.accountRace)actualAccount=differentAccount;if(options.epochRace)window.__ymccSteamUiModeWatch.entries++;if(options.desktopRace)window.__ymccSteamUiModeWatch.mode='desktop';if(options.markerRace)window.__ymccDeckyManualRepair={foreignOwner:true};
+  const result=await evaluate(script,request,context,'initial');const before=refreshes;if(options.bridgeRace&&window.__YMCC_DECKY_MIRROR__)window.__YMCC_DECKY_MIRROR__.frontendBuildId=(window.__YMCC_DECKY_MIRROR__.frontendBuildId==='c'.repeat(64)?'d':'c').repeat(64);if(options.timerRace)window.__YMCC_DECKY_FRONTEND__={active:true,buildId:fresh};if(options.accountRace)actualAccount=differentAccount;if(options.epochRace)window.__ymccSteamUiModeWatch.entries++;if(options.desktopRace)window.__ymccSteamUiModeWatch.mode='desktop';if(options.markerRace)window.__ymccDeckyManualRepair={foreignOwner:true};
   if(options.timerGuardThrows)loader.deckyState.publicState=()=>{throw Error('fixture-guard-read-before-restart');};
    if(options.registryTimerRace)loader.plugins=options.registryTimerRace(loader.plugins);
   const runTimer=fn=>{try{fn();}catch(error){if(!options.restartThrows)throw error;timerErrors++;}};
@@ -113,7 +126,7 @@ export async function manualRepairTests(root,out,{upgradeActionsFile=process.env
    if(options.timerGuardThrows)loader.deckyState.publicState=()=>({versionInfo:{current:options.version??'v3.3.0'}});
    const freshRequest={operation:'decky.repairConnection',userInitiated:true,expectedFrontendBuild:window.__YMCC_DECKY_FRONTEND__?.buildId,installedFrontendBuild:fresh,loaderVersion:options.version??'v3.3.0'};
    const firstTimerCount=timers.length,firstRefreshes=refreshes;
-   const next=await runInContext(script+'('+JSON.stringify(freshRequest)+')',context);
+   const next=await evaluate(script,freshRequest,context,'fresh-request');
    const freshMarker=window.__ymccDeckyManualRepair;
    for(const timer of originalTimers)runTimer(timer); // Late old callback must not clear the new operation's marker.
    const markerPreserved=window.__ymccDeckyManualRepair===freshMarker;

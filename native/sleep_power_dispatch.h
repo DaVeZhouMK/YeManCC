@@ -34,6 +34,7 @@ private:
     bool committedWake_=false,committedWindowWake_=false;
     Sequence lastCommittedWakeGeneration_=0,lastCommittedWakeSuspendSerial_=0;
     Sequence lastWindowFallbackHead_=0,lastWindowFallbackScope_=0;
+    bool windowFallbackPosted_=false;
     Sequence issued_=0,claimed_=0,completed_=0;
     Receipt latest_; // Latest receipt eligible for delivery, independent of diagnostic-only receipts.
     Receipt latestSleepBoundary_; // Original ingress witness; never a second power owner.
@@ -44,7 +45,7 @@ private:
     Receipt beforeSuspendResume_; // Quarantined until the pending suspend is admitted.
     Receipt activeBeforeSuspendResume_; // Same debt while its suspend is in the UI handler.
     bool consuming_=false;
-    Sequence active_=0;
+    Receipt active_; // Exact active ingress, independent of diagnostic history.
     std::uint64_t stale_=0,postFailures_=0,replays_=0,deferred_=0;
     std::atomic<bool> pendingSuspend_{false};
     std::atomic<Sequence> observed_{0}; // Last receipt eligible to change public power.
@@ -83,7 +84,7 @@ private:
     }
     void startDelivery(const Receipt& receipt,Sequence tick,bool known) noexcept {
         if(receipt.sequence>claimed_)claimed_=receipt.sequence;
-        active_=receipt.sequence;consuming_=true;
+        active_=receipt;consuming_=true;
         if(receipt.sequence==unclaimedSuspend_.sequence){
             unclaimedSuspend_={};
             activeBeforeSuspendResume_=beforeSuspendResume_;
@@ -160,7 +161,8 @@ public:
         if(consuming_||(lastWindowFallbackHead_==next.sequence&&lastWindowFallbackScope_==latest_.sequence))return;
         lastWindowFallbackHead_=next.sequence;
         lastWindowFallbackScope_=latest_.sequence;
-        if(!forward(next))++postFailures_;
+        windowFallbackPosted_=forward(next);
+        if(!windowFallbackPosted_)++postFailures_;
     }
     bool signalOwnerWake() {
         std::lock_guard lock(mutex_);
@@ -178,17 +180,17 @@ public:
         projectionWake_=false;
         return pending;
     }
-    // One initial fallback per committed scope. Only the owner's bounded
-    // UNKNOWN retry may reuse a slot after the previous delivery was taken.
+    // One initial fallback per committed scope. The owner can retry after a
+    // bounded UNKNOWN read or after a nested delivery leaves work deferred.
     // WM_POWER_RESUME_COMMIT reserves 0 for normal and 1 for degraded delivery.
     static constexpr WPARAM committedWindowTag=2;
     template<class Forward> void scheduleCommittedWake(Sequence generation,Sequence suspendSerial,Forward&& forward,
-                                                       bool retryUnknown=false) {
+                                                       bool retryConsumed=false) {
         std::lock_guard lock(mutex_);
         const bool sameScope=generation==lastCommittedWakeGeneration_&&suspendSerial==lastCommittedWakeSuspendSerial_;
         if(!generation||generation<lastCommittedWakeGeneration_||
            (generation==lastCommittedWakeGeneration_&&suspendSerial<lastCommittedWakeSuspendSerial_)||
-           (sameScope&&(!retryUnknown||committedWake_||committedWindowWake_)))return;
+           (sameScope&&(!retryConsumed||committedWake_||committedWindowWake_)))return;
         lastCommittedWakeGeneration_=generation;
         lastCommittedWakeSuspendSerial_=suspendSerial;
         committedWake_=false;
@@ -249,6 +251,13 @@ public:
         // Production Query starts come from the window. Only the current
         // eligible Query can owe replay; older observations were never posted.
         if(type==PBT_APMQUERYSUSPEND&&sequence!=latest_.sequence){++stale_;return {};}
+        if(windowFallbackPosted_&&sequence==lastWindowFallbackHead_){
+            windowFallbackPosted_=false;
+            // A nested pump can drain the posted wake without claiming it.
+            // The outer completion may rearm this still-pending head once.
+            if(consuming_&&sequence==(boundary?boundary.sequence:latest_.sequence))
+                lastWindowFallbackHead_=0;
+        }
         // Older boundary posts cannot bypass the selected suspend or its disposition.
         if(consuming_||waitsForBoundary(sequence)||
             (unclaimedSuspend_&&sequence<unclaimedSuspend_.sequence&&(type==PBT_APMSUSPEND||resumeRank(type)))){++deferred_;return {};}
@@ -269,13 +278,13 @@ public:
             timing.completed=true;timing.completedTick=completedTick;timing.endKnown=completedTick!=0;
         }
         if(receipt.sequence>completed_)completed_=receipt.sequence;
-        if(receipt.sequence==active_){
+        if(receipt.sequence==active_.sequence){
             if(receipt.type==PBT_APMSUSPEND){
                 if(suspendDisposition==SuspendDisposition::Ignored)
                     retainResume(unclaimedSuspend_?beforeSuspendResume_:unclaimedResume_,activeBeforeSuspendResume_);
                 activeBeforeSuspendResume_={};
             }
-            consuming_=false;active_=0;
+            consuming_=false;active_={};
             // Keep the ingress fence closed until both the newest receipt and
             // a wake restored below the claim watermark have been consumed.
             if(latest_.sequence<=completed_&&!firstUnclaimedBoundary())
@@ -289,6 +298,10 @@ public:
         if(!first&&latest_.sequence<=claimed_)return {};
         ++replays_;
         return first?first:latest_;
+    }
+    Sequence activeResumeReceiptTick() const {
+        std::lock_guard lock(mutex_);
+        return resumeRank(active_.type)?active_.tick:0;
     }
     Receipt latestSleepBoundary() const {
         std::lock_guard lock(mutex_);

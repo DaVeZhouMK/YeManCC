@@ -20,6 +20,7 @@ export function getFanGlobalAdapter(repoRoot=defaultRepo){
     "{outDir}/fan-global-result.json"
   ],
   "timeoutMs": 210000,
+  "inheritExecutionDeadline": true,
   "profiles": [
     "desktop",
     "full"
@@ -28,7 +29,26 @@ export function getFanGlobalAdapter(repoRoot=defaultRepo){
   "resultFiles": [
     "fan-global-result.json"
   ],
+  "cacheOutputManifest": "fan-global/output-manifest.json",
   "evidenceInputs": [
+    "src/version.ts",
+    "src/bug-report/availability.ts",
+    "src/bug-report/wire-values.json",
+    "src/bridge/virtualTargetPolicy.ts",
+    "src/bridge/virtualOutputStatus.ts",
+    "src/bug-report/classify.ts",
+    "src/bug-report/endpoint.mjs",
+    "src/bug-report/rules.json",
+    "src/bug-report/queue.ts",
+    "src/bug-report/client.ts",
+    "src/bridge/powerLifecycleState.ts",
+    "src/bridge/monitorControlFramerate.ts",
+    "src/bridge/monitorControlFeed.ts",
+    "src/bridge/steamInstallationFacts.ts",
+    "PowerControl/settings-baseline.json",
+    "src/bridge/settingsBaseline.ts",
+    "src/bridge/bootModeGlobalPreferences.ts",
+    "src/bridge/bootModeSharedShortcuts.ts",
     "tools/ymcc_sim/global/fan-global-adapter.mjs",
     "node_modules/.pnpm/@vue+shared@3.5.41/node_modules/@vue/shared/dist/shared.cjs.prod.js",
     "node_modules/.pnpm/@vue+shared@3.5.41/node_modules/@vue/shared/dist/shared.cjs.js",

@@ -13,12 +13,17 @@ const at = source.indexOf('let steamLaunchInFlight =');
 assert(at >= 0, 'manual launch bridge must be present');
 const code = transformSync(source.slice(at), { loader: 'ts', format: 'cjs' }).code;
 function fixture() {
-  const f = { launches: 0, checks: 0, arguments: [], hold: null, failAck: false, failInvoke: false, shells: [], allowAddonShell: false, shellResult:true };
+  const f = { launches: 0, checks: 0, arguments: [], hold: null, failAck: false, failInvoke: false, shells: [], allowAddonShell: false, shellResult:true, powerReady:true, retireOnDispatch:false };
   const module = { exports: {} };
   vm.runInNewContext(code, {
     module, exports: module.exports, Error, Promise,
     steamRunning: async () => { f.checks++; throw Error('duplicate frontend process check'); },
+    captureTaskBatchPower: () => {const check=()=>{if(!f.powerReady)throw Error('fixture power retired');};check();return {powerScope:[4,6,9],publicationRevision:3,check,confirm:async()=>check()};},
     invoke: async (cmd, args, options) => {
+      if(cmd==='shell.executeScoped'){
+        assert.equal(f.allowAddonShell,true);assert.equal(JSON.stringify(args),JSON.stringify({program:args.program,args:[],powerScope:[4,6,9],powerPublicationRevision:3}));
+        f.shells.push(args.program);if(f.retireOnDispatch)f.powerReady=false;return f.shellResult;
+      }
       assert.equal(cmd, 'steam.ui.launch'); assert.equal(args.userInitiated, true);
       assert.deepEqual(Object.keys(args), args.selectedExecutable === undefined ? ['userInitiated'] : ['userInitiated','selectedExecutable']); assert.equal(options.timeoutMs, 10000);
       f.launches++; f.arguments.push({ cmd, args, options });
@@ -27,7 +32,7 @@ function fixture() {
       return { ok: !f.failAck, reason: 'fixture-refused' };
     },
     fs: new Proxy({}, { get() { throw Error('launcher file dependency forbidden'); } }),
-    shell: { execute: async (file,args) => { assert.equal(f.allowAddonShell,true,'frontend shell/script fallback forbidden'); assert.equal(args.length,0); f.shells.push(file); return f.shellResult; } },
+    shell: { execute: async () => { throw Error('unscoped shell fallback forbidden'); } },
   });
   f.launch = module.exports.launchSteam; f.pending = module.exports.steamLaunchPending; f.addon = module.exports.launchSteamAddon;
   return f;
@@ -43,7 +48,7 @@ async function check(name, fn) {
   if (shortcutOnly && !name.startsWith('shortcut app:')) return;
   if (shortcutRoutingOnly && name !== 'shortcut app: actual request routes selected Steam through the common owner and deduplicates') return;
   if (quickOnly && !name.startsWith('quick app:')) return;
-  if (ordinaryOnly && name !== 'selected addon: ordinary programs and opaque scripts retain the exact plain shell action') return;
+  if (ordinaryOnly && !name.startsWith('selected addon: ordinary')) return;
   if (addonOnly && !name.startsWith('selected addon:')) return;
   try {
     await fn();
@@ -104,11 +109,11 @@ const functions = new Set(['steamReadVisible', 'detectSteamState', 'acceptSteamS
   'steamObservationDelay', 'resumeQueuedSteamObservation', 'refreshSteamState', 'queueSteamStateRefresh',
   'queueSteamResumeRefresh', 'stopSteamConfirmation', 'finishSteamPower',
   'retireSteamObservation', 'cancelSteamPowerWait', 'confirmSteamState', 'launch', 'showNotice',
-  'switchSteamMode', 'toggleSteamPower', 'steamActionText']);
+  'switchSteamMode', 'toggleSteamPower', 'steamActionText', 'captureSteamButtonFeedback']);
 const variables = new Set(['running', 'steamUiState', 'steamPendingTarget', 'steamReadEpoch', 'steamEventTimer',
   'steamObservationEpoch', 'steamStateReadBusy', 'steamObservationCancellation', 'steamObservationBlocked',
   'steamStateRefreshQueued', 'steamReadBudget', 'steamLastStatusRead', 'steamForceObservation', 'busy', 'errMsg',
-  'steamRunKnown', 'steamStateStale', 'steamChecking', 'noticeTimer', 'steamConfirmation', 'steamConfirmationHint',
+  'steamRunKnown', 'steamStateStale', 'steamChecking', 'noticeTimer', 'steamConfirmation', 'steamConfirmationHint', 'steamWakeObservation',
   'steamActive', 'steamPowerIntent', 'steamPowerPending', 'steamVisibilitySeedPending', 'STEAM_CONFIRM_TIMEOUT_MS',
   'STEAM_LAUNCH_BACKSTOPS_MS', 'STEAM_MODE_BACKSTOPS_MS', 'STEAM_CONFIRM_EVENT_GAP_MS']);
 const missingFunctions = new Set(functions), missingVariables = new Set(variables);
@@ -167,6 +172,9 @@ function viewFixture() {
     setTimeout: (fn, delay) => schedule(fn, delay), clearTimeout: id => timers.delete(id),
     setInterval: (fn, delay) => schedule(fn, delay, true), clearInterval: id => timers.delete(id),
     isUiVisible: () => f.visible,
+    // This admission fixture has no DOM gesture or feedback output.
+    captureKeyFeedbackAction: () => undefined,
+    captureKeyFeedbackPopupActivation: () => undefined,
     getUiVisibilityState: () => ({ documentVisible: f.visible, nativeWindowVisible: f.visible }),
     steamUi: {
       read: async () => { f.reads.push(f.now); const state = { ...f.state }; if (f.holdRead) await f.holdRead; return state; },
@@ -244,10 +252,18 @@ await check('failed launch creates no confirmation poll and accepts immediate ex
   assert.equal(f.launches, 2); assert.deepEqual(f.reads, [65000]);
 });
 
-const addonFunctions=ast.statements.filter(n=>ts.isFunctionDeclaration(n)&&['launchCustomAddon','launchFixedAddon'].includes(n.name?.text));
-assert.equal(addonFunctions.length,2);
-const addonCode=transformSync(addonFunctions.map(n=>n.getText(ast)).join('\n')+'\nexport {launchCustomAddon,launchFixedAddon};',{loader:'ts',format:'cjs'}).code;
-function addonView(f){const module={exports:{}},errMsg={value:''};vm.runInNewContext(addonCode,{module,exports:module.exports,errMsg,Error,shell:{execute:async file=>f.shells.push(file)},launchSteamAddon:f.addon});return {...module.exports,errMsg};}
+const addonFunctions=ast.statements.filter(n=>ts.isFunctionDeclaration(n)&&n.name?.text==='launchLinkedAddon');
+assert.equal(addonFunctions.length,1);
+const addonCode=transformSync(addonFunctions[0].getText(ast)+'\nexport {launchLinkedAddon};',{loader:'ts',format:'cjs'}).code;
+function addonView(f){
+ const module={exports:{}},errMsg={value:''},addonConfig={value:{fixed:{},custom:[]}},event={currentTarget:{}};
+ vm.runInNewContext(addonCode,{module,exports:module.exports,errMsg,Error,addonConfig,
+  addonControlsReady:{value:true},addonLaunchBusy:{value:false},addonEditBusy:{value:false},addonConfirmed:{value:true},
+  steamSectionFeedbackEpoch:1,addonViewEpoch:1,getSharedPowerLifecycle:()=>1,linkedPowerKey:value=>value,
+  ownsSteamButtonPresentation:target=>target===event.currentTarget,captureSteamButtonFeedback:()=>undefined,launchSteamAddon:f.addon});
+ return {errMsg,launchCustomAddon({exe}){const row={id:'custom',exe,token:'fixture-custom'};addonConfig.value.custom=[row];return module.exports.launchLinkedAddon(event,exe,row);},
+  launchFixedAddon(exe){addonConfig.value.fixed.fixture={token:'fixture-fixed'};return module.exports.launchLinkedAddon(event,exe,'fixture');}};
+}
 await check('selected addon: actual custom and fixed buttons route literal Steam through the shared owner',async()=>{
  const f=fixture(),v=addonView(f);await v.launchCustomAddon({exe:'X:\\Steam\\StEaM.ExE'});await v.launchFixedAddon('X:/Steam/steam.exe');
  assert.equal(f.launches,2);assert.equal(f.shells.length,0);assert.equal(v.errMsg.value,'');assert.equal(f.arguments[0].args.selectedExecutable,'X:\\Steam\\StEaM.ExE');assert.equal(f.arguments[1].args.selectedExecutable,'X:/Steam/steam.exe');assert.equal(f.checks,0);
@@ -275,6 +291,14 @@ await check('selected addon: selected executable is captured before the last int
 
 
 let quickSource;
+await check('selected addon: ordinary launch denied before IPC and late receipt never replayed',async()=>{
+ const f=fixture();f.allowAddonShell=true;f.powerReady=false;let accepted=0;
+ const options={userInitiated:true,onDispatched:()=>accepted++};
+ await assert.rejects(f.addon('X:/helper.exe',options),/power retired/);assert.deepEqual(f.shells,[]);
+ f.powerReady=true;f.retireOnDispatch=true;
+ await assert.rejects(f.addon('X:/helper.exe',options),/power retired/);
+ assert.deepEqual(f.shells,['X:/helper.exe']);assert.equal(accepted,0);
+});
 if(quickOnly){
  quickSource=fs.readFileSync('src/views/QuickAppView.vue','utf8');
  const qScript=parse(quickSource).descriptor.scriptSetup.content,qAst=ts.createSourceFile('QuickApp.ts',qScript,ts.ScriptTarget.Latest,true,ts.ScriptKind.TS);
@@ -282,8 +306,8 @@ if(quickOnly){
  const qCode=transformSync(qNodes[0].getText(qAst)+'\nexport {launchApp};',{loader:'ts',format:'cjs'}).code;
  function quickView(f,path='X:/Steam/steam.exe'){
   const module={exports:{}},launchBusy={value:false},launchAppsReady={value:true},errMsg={value:''},statusMsg={value:''},launchApps={value:[{path,name:'Chosen app'}]};
-  let closes=0;vm.runInNewContext(qCode,{module,exports:module.exports,launchBusy,launchAppsReady,launchApps,errMsg,statusMsg,Error,closeMenu:()=>closes++,launchSteamAddon:f.addon,shell:{execute:async file=>f.shells.push(file)}});
-  return {...module.exports,launchBusy,launchAppsReady,launchApps,errMsg,statusMsg,closes:()=>closes};
+  let closes=0;vm.runInNewContext(qCode,{module,exports:module.exports,launchBusy,launchAppsReady,launchApps,errMsg,statusMsg,Error,closeMenu:()=>closes++,launchSteamAddon:f.addon,ownsLaunchMenu:()=>true,quickPageEpoch:1,quickPageActive:true,captureKeyFeedbackPopupActivation:()=>null,confirmLaunchAction:()=>{}});
+  return {...module.exports,launchApp:index=>module.exports.launchApp(index,{currentTarget:{}}),launchBusy,launchAppsReady,launchApps,errMsg,statusMsg,closes:()=>closes};
  }
  await check('quick app: actual literal Steam button reaches the shared typed owner with its selected path',async()=>{
   const f=fixture(),v=quickView(f);await v.launchApp(0);assert.equal(f.launches,1);assert.equal(f.arguments[0].args.selectedExecutable,'X:/Steam/steam.exe');assert.equal(f.shells.length,0);assert.equal(f.checks,0);assert.equal(v.launchBusy.value,false);assert.equal(v.errMsg.value,'');assert.match(v.statusMsg.value,/已发送启动请求/);
@@ -313,10 +337,11 @@ if(shortcutOnly){
  const runtimeCode=moduleCode(runtimeRel),actionsCode=moduleCode(actionsRel);
  const fan={exports:{}};vm.runInNewContext(moduleCode(fanRel),{module:fan,exports:fan.exports});
  const powerModule={exports:{}};vm.runInNewContext(moduleCode(powerRel),{module:powerModule,exports:powerModule.exports,queueMicrotask,setTimeout,clearTimeout,AbortController});
- function shortcutFixture(f,path='X:/Steam/steam.exe',realPower=false,observeEarlier){
+ function shortcutFixture(f,path='X:/Steam/steam.exe',realPower=false,observeEarlier,sharedClock){
   const h={now:100000,apps:[{path,name:'Selected app'}],power:{generation:7,known:true,phase:'ready',inputReady:true,hardwareWritesAllowed:true,suspendSerial:1,observedNotificationSequence:1,publicationRevision:1},events:new Map(),complete:[],fanCommands:[],fanSaves:[],claims:0,releases:0,holds:0,settingsReads:0,powerReads:0,powerSignals:[],holdPower:null,holdPowerAt:1,holdSettings:null,holdFanWrite:null,holdWindow:null,taskViews:0,windowReads:0,minimizes:0};
   const powerEvents=new Map(),shared=realPower?powerModule.exports.createSharedPowerLifecycleSource({
    read:async()=>{h.sharedReads=(h.sharedReads??0)+1;const sampled={...h.power};await h.holdSharedPower;return sampled;},listen(name,fn){powerEvents.set(name,fn);return()=>powerEvents.delete(name);},
+   clock:sharedClock,
   }):null;
   if(shared)h.publishPower=patch=>{h.power={...h.power,...patch};powerEvents.get('power.lifecycleChanged')?.(h.power);};
   h.getSharedPower=shared?.getSharedPowerLifecycle??(()=>h.power);
@@ -639,6 +664,21 @@ if(shortcutOnly){
    assert.equal(h.getSharedPower()?.publicationRevision,3);
   }finally{h.stop();}
  });
+ await check('shortcut app: a scoped ticket cannot dispatch on an incomplete Native Ready',async()=>{
+  const f=fixture(),h=shortcutFixture(f,undefined,true),scope=[7,1,1];
+  try{
+   await new Promise(resolve=>setImmediate(resolve));
+   assert.equal(h.getSharedPower()?.publicationRevision,1);
+   h.nativePower=()=>({publicationRevision:undefined});
+   assert(h.submitSwitch('incomplete-ready',scope));await h.runtime.idle();
+   assert.equal(h.taskViews,0,'the cached public Ready cannot validate an incomplete direct receipt');
+   assert.equal(h.complete.at(-1)?.state,'failed');
+   h.nativePower=()=>({publicationRevision:2});
+   assert(h.submitSwitch('complete-ready',scope));await h.runtime.idle();
+   assert.equal(h.taskViews,1);assert.equal(h.complete.at(-1)?.state,'applied');
+   assert.equal(h.getSharedPower()?.publicationRevision,2);assert.equal(h.holds,h.releases);
+  }finally{h.stop();}
+ });
  await check('shortcut app: the shared action queue releases a stale fan admission read on notification advance',async()=>{
   const flush=()=>new Promise(resolve=>setImmediate(resolve));
   for(const at of [1,3,4,5]){
@@ -679,6 +719,35 @@ if(shortcutOnly){
     h.publishPower({inputReady:true,publicationRevision:3});await flush();await h.runtime.idle();
     assert.equal(f.launches,1,order);
     assert.deepEqual(h.complete.map(value=>value.state),['applied']);
+   }finally{h.stop();await h.runtime.idle();}
+  }
+ });
+ await check('shortcut app: a same-scope Resuming waits for input Ready without losing the ticket',async()=>{
+  const flush=()=>new Promise(resolve=>setImmediate(resolve));
+  for(const order of ['ticket-first','resuming-first','readback']){
+   const sharedTimers=new Set();
+   const clock={setTimeout(run){sharedTimers.add(run);return run;},clearTimeout(run){sharedTimers.delete(run);}};
+   const f=fixture(),h=shortcutFixture(f,undefined,true,undefined,clock),scope=[7,2,2];
+   const resuming={phase:'resuming',suspendSerial:2,observedNotificationSequence:2,publicationRevision:2,inputReady:false,hardwareWritesAllowed:false};
+   try{
+    await flush();
+    if(order!=='ticket-first')h.publishPower(resuming);
+    assert(h.submit('during-resuming',undefined,scope));await flush();
+    if(order==='ticket-first')h.publishPower(resuming);
+    await flush();assert.equal(h.claims,0);assert.equal(f.launches,0);
+    const ready={phase:'ready',publicationRevision:3,inputReady:true,hardwareWritesAllowed:true};
+    if(order==='readback'){
+     assert.equal(h.retryTimers.size,1);
+     const [timer]=h.retryTimers;
+     h.power={...h.power,...ready};
+     h.now+=timer.delay;h.retryTimers.delete(timer);timer.run();
+     assert.equal(sharedTimers.size,1);
+     const [retry]=sharedTimers;sharedTimers.delete(retry);retry();
+    }else h.publishPower(ready);
+    await flush();await h.runtime.idle();
+    assert.equal(f.launches,1,order);
+    assert.deepEqual(h.complete.map(value=>value.state),['applied']);
+    assert.equal(h.retryTimers.size,0,order);
    }finally{h.stop();await h.runtime.idle();}
   }
  });
@@ -804,6 +873,25 @@ if(shortcutOnly){
     assert.equal(h.complete.filter(result=>result.state==='applied').length,accepted?16:0,mode);
    }finally{h.holdSharedPower=null;releaseRead?.();f.hold=null;releaseLaunch();h.stop();await h.runtime.idle();}
   }
+ });
+ await check('shortcut app: unconfirmed tickets expire without a power reply',async()=>{
+  const f=fixture(),h=shortcutFixture(f,undefined,true);
+  const flush=()=>new Promise(resolve=>setImmediate(resolve));let release;
+  try{
+   await flush();const reads=h.sharedReads;
+   h.holdSharedPower=new Promise(resolve=>release=resolve);
+   assert(h.submit('expires-offline',undefined,[7,2,2]));await flush();
+   assert.equal(h.sharedReads,reads+1);
+   assert.equal(h.retryTimers?.size,1,'an unconfirmed ticket needs one expiry timer');
+   const [expiry]=h.retryTimers;assert.equal(expiry.delay,30000);
+   h.now+=expiry.delay;h.retryTimers.delete(expiry);expiry.run();await flush();
+   assert.equal(h.retryTimers.size,0);assert.equal(h.sharedReads,reads+1);
+   assert.equal(h.claims,0);assert.equal(f.launches,0);assert.equal(h.complete.length,0);
+   h.publishPower({suspendSerial:2,observedNotificationSequence:2,publicationRevision:2,inputReady:true});
+   release();await flush();assert.equal(h.claims,0);
+   assert(h.submit('fresh-after-expiry',undefined,[7,2,2]));await h.runtime.idle();
+   assert.equal(f.launches,1);assert.equal(h.retryTimers.size,0);
+  }finally{release?.();h.stop();await h.runtime.idle();}
  });
  await check('shortcut app: merged Ready releases the old Task View state read before its reply',async()=>{
   const f=fixture(),h=shortcutFixture(f);let release;h.holdWindow=new Promise(r=>release=r);

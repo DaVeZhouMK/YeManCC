@@ -1,18 +1,28 @@
 [CmdletBinding()]
 param(
  [string]$WorkspaceRoot = 'G:\YeManCC-Work',
- [string]$ProgramZip = 'G:\YeManCC-Work\Deliverables\YMCC-v0.0.39-Permissions-20261113\YeManCC-0.39.zip',
+ [Parameter(Mandatory)][string]$ProgramZip,
+ [Parameter(Mandatory)][string]$ReleaseManifest,
  [string]$SystemRootSource = 'D:\Win11\TEST\野蛮整合优化系统',
  [string]$WebViewBootstrapper = 'G:\YeManCC-Work\Build\Installer\FirstInstall-Light-20261112\acquire\MicrosoftEdgeWebview2Setup.exe',
  [string]$HwExecutable = 'C:\Program Files\HWiNFO64\HWiNFO64.EXE',
  [string]$BuildRoot,
- [string]$CoreVersion = '2026.11.17.4',
+ [ValidateRange(1,65534)][int]$InstallerRevision = 1,
+ [ValidatePattern('^[0-9]+\.[0-9]+\.[0-9]+$')][string]$DesktopRuntimeVersion = '10.0.15',
  [string]$MaintenancePublicKey
 )
 $ErrorActionPreference='Stop'
 $sourceRoot=$PSScriptRoot
-$sdkRoot=Join-Path (Split-Path $sourceRoot -Parent) 'deps\webview2_raw'
-if(!$BuildRoot){$BuildRoot=Join-Path $WorkspaceRoot ('Build\Installer\FirstInstall-Light-20261112\build-'+(Get-Date -Format 'yyyyMMdd-HHmmss'))}
+$projectRoot=Split-Path $sourceRoot -Parent
+$sdkRoot=Join-Path $projectRoot 'deps\webview2_raw'
+. (Join-Path $projectRoot 'tools/release-version-readback.ps1')
+$releaseVersion=Assert-YmccExportSourceVersion -ProjectRoot $projectRoot
+$zipIdentity=Assert-YmccReleaseZipVersion -ZipPath $ProgramZip -ManifestPath $ReleaseManifest -ExpectedVersion $releaseVersion
+$programVersion=$zipIdentity.version
+$coreVersion="$programVersion.$InstallerRevision"
+$programHash=$zipIdentity.zipSha256
+$releaseManifestHash=(Get-FileHash -LiteralPath $ReleaseManifest -Algorithm SHA256).Hash
+if(!$BuildRoot){$BuildRoot=Join-Path $WorkspaceRoot ('Build\Installer\v'+$programVersion+'\build-'+(Get-Date -Format 'yyyyMMdd-HHmmss'))}
 $BuildRoot=[IO.Path]::GetFullPath($BuildRoot)
 if($BuildRoot.StartsWith((Split-Path $sourceRoot -Parent)+[IO.Path]::DirectorySeparatorChar,[StringComparison]::OrdinalIgnoreCase)){throw 'Build output must be outside the repository'}
 if(Test-Path -LiteralPath $BuildRoot){throw 'Build root must be new; preserve previous evidence'}
@@ -20,12 +30,9 @@ $null=New-Item -ItemType Directory -Path $BuildRoot
 $snapshot=Join-Path $BuildRoot 'source';$null=New-Item -ItemType Directory -Path $snapshot;Get-ChildItem -LiteralPath $sourceRoot -File | Copy-Item -Destination $snapshot;Copy-Item -LiteralPath (Join-Path $sourceRoot 'ui') -Destination (Join-Path $snapshot 'ui') -Recurse;$sourceRoot=$snapshot
 $stage=Join-Path $BuildRoot 'payload';$null=New-Item -ItemType Directory -Path $stage
 $csc=Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
-$framework=Split-Path $csc -Parent
-$programHash='B00D1C8EC7B0A0D7C531F55A16D5EA2607FB0472FD193B10656F30D4589A4DE1'
-if((Get-FileHash -LiteralPath $ProgramZip -Algorithm SHA256).Hash -ne $programHash){throw 'Formal program ZIP identity mismatch'}
 Copy-Item -LiteralPath $ProgramZip -Destination (Join-Path $stage 'program.zip')
+if((Get-FileHash -LiteralPath (Join-Path $stage 'program.zip') -Algorithm SHA256).Hash -ne $programHash){throw 'Staged program ZIP identity mismatch'}
 $runtimeSource=Join-Path $SystemRootSource '2系统环境包\2..NET+VC'
-$desktopRuntimeVersion='10.0.12'
 $mapping=[ordered]@{'desktop.exe'="windowsdesktop-runtime-$desktopRuntimeVersion-win-x64.exe";'vc-x64.exe'='VC_redist.x64.exe';'vc-x86.exe'='VC_redist.x86.exe'}
 $signatures=@()
 foreach($item in $mapping.GetEnumerator()){
@@ -62,16 +69,36 @@ $hwFileVersion=('{0}.{1}.{2}.{3}' -f $hwInfo.FileMajorPart,$hwInfo.FileMinorPart
 & $csc /nologo /codepage:65001 /target:winexe /platform:x64 /optimize+ /r:System.Windows.Forms.dll ('/out:'+(Join-Path $stage 'launcher.exe')) (Join-Path $sourceRoot 'Launcher.cs')
 if($LASTEXITCODE){throw 'Launcher compile failed'}
 $files=@(Get-ChildItem -LiteralPath $stage -File | Sort-Object Name | ForEach-Object { [ordered]@{Path=$_.Name;Sha256=(Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant();Length=$_.Length} })
-$bundle=[ordered]@{Schema=1;Version='0.0.39';CoreVersion=$CoreVersion;Files=$files}
+$bundle=[ordered]@{Schema=1;Version=$programVersion;CoreVersion=$coreVersion;Files=$files}
 $manifest=Join-Path $stage 'bundle.json';$bundle|ConvertTo-Json -Depth 5|Set-Content -LiteralPath $manifest -Encoding utf8
 $hash=(Get-FileHash -LiteralPath $manifest -Algorithm SHA256).Hash.ToLowerInvariant()
 $buildInfo=Join-Path $BuildRoot 'BuildInfo.cs'
-('namespace YeMan.Setup { public static class BuildInfo { public const string CoreVersion="'+$CoreVersion+'"; public const string ProgramVersion="0.0.39"; public const string DesktopRuntimeVersion="'+$desktopRuntimeVersion+'"; public const string HwVersion="'+$hwVersion+'"; public const string HwFileVersion="'+$hwFileVersion+'"; public const string ManifestSha256="'+$hash+'"; } }') | Set-Content -LiteralPath $buildInfo -Encoding utf8
+('namespace YeMan.Setup { public static class BuildInfo { public const string CoreVersion="'+$coreVersion+'"; public const string ProgramVersion="'+$programVersion+'"; public const string DesktopRuntimeVersion="'+$desktopRuntimeVersion+'"; public const string HwVersion="'+$hwVersion+'"; public const string HwFileVersion="'+$hwFileVersion+'"; public const string ManifestSha256="'+$hash+'"; } }') | Set-Content -LiteralPath $buildInfo -Encoding utf8
 $payload=Join-Path $BuildRoot 'core-payload.zip'
 [IO.Compression.ZipFile]::CreateFromDirectory($stage,$payload,[IO.Compression.CompressionLevel]::NoCompression,$false)
 $out=Join-Path $BuildRoot '安装YeManCC.exe'
 & (Join-Path $sourceRoot 'Compile-Setup.ps1') -SourceRoot $sourceRoot -Payload $payload -BuildInfo $buildInfo -SdkRoot $sdkRoot -Output $out -MaintenancePublicKey $MaintenancePublicKey
+if((Get-Item -LiteralPath $out).VersionInfo.FileVersion -cne $coreVersion){throw 'Installer file version differs from its release ZIP/revision'}
+$assembly=[Reflection.Assembly]::LoadFile($out)
+$embedded=$assembly.GetManifestResourceStream('core.payload')
+if(!$embedded){throw 'Installer payload resource is missing'}
+try {
+ $archive=[IO.Compression.ZipArchive]::new($embedded,[IO.Compression.ZipArchiveMode]::Read,$true)
+ try {
+  $entries=@($archive.Entries | Where-Object FullName -CEQ 'program.zip')
+  if($entries.Count -ne 1){throw 'Installer must contain one program ZIP'}
+  $stream=$entries[0].Open()
+  try {$embeddedProgramHash=(Get-FileHash -InputStream $stream -Algorithm SHA256).Hash} finally {$stream.Dispose()}
+  if($embeddedProgramHash -ne $programHash){throw 'Installer contains different program ZIP bytes'}
+ } finally {$archive.Dispose()}
+} finally {$embedded.Dispose()}
+if((Get-FileHash -LiteralPath $ProgramZip -Algorithm SHA256).Hash -ne $programHash -or (Get-FileHash -LiteralPath $ReleaseManifest -Algorithm SHA256).Hash -ne $releaseManifestHash){throw 'Release inputs changed during installer build'}
 $sourceHashes=@(Get-ChildItem -LiteralPath $sourceRoot -File -Recurse | ForEach-Object {[ordered]@{Name=$_.FullName.Substring($sourceRoot.Length+1);Sha256=(Get-FileHash -LiteralPath $_.FullName).Hash;Length=$_.Length}})
 $record=[ordered]@{artifact=$out;bytes=(Get-Item -LiteralPath $out).Length;sha256=(Get-FileHash -LiteralPath $out).Hash;manifestSha256=$hash;uiSha256=(Get-FileHash -LiteralPath (Join-Path $sourceRoot 'ui\setup.html')).Hash;source=$sourceHashes;runtimeSignatures=$signatures;hw=@{source=$HwExecutable;version=$hwVersion;fileVersion=$hwFileVersion;sha256=$hwOriginalHash;signature=[string]$hwSig.Status;subject=$hwSig.SignerCertificate.Subject;presetsSource=$hw};webViewRuntimeBundled=$false;webViewBootstrapperBundled=$true;networkPolicy='WEBVIEW2_IF_MISSING_ONLY';firstInstallOnly=$false;localUpdate=$true;fixedInstallRoot='C:\SOFT\YeMan';defenderDefault=$true;defenderScope='7_EXACT_CORE_FILES_6_UNPACK_AND_7_ATOMIC_TEMPORARY_PATHS';defenderSystemTest='NOT_RUN';systemActions='NOT_RUN';fullFixtures='NOT_RUN';programBaselineUnchanged=((Get-FileHash -LiteralPath $ProgramZip).Hash -eq $programHash);compilerSha256=(Get-FileHash -LiteralPath $csc).Hash}
+$record.programVersion=$programVersion
+$record.installerFileVersion=$coreVersion
+$record.programZipSha256=$programHash
+$record.embeddedProgramZipSha256=$embeddedProgramHash
+$record.releaseManifestSha256=$releaseManifestHash
 $record | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $BuildRoot 'build-record.json') -Encoding utf8
 [pscustomobject]$record | Select-Object artifact,bytes,sha256,webViewRuntimeBundled,webViewBootstrapperBundled,systemActions | Format-List

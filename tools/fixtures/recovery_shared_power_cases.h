@@ -17,6 +17,8 @@ static std::atomic<bool> g_exitRequested{false},g_inputReady{false};
 static std::atomic<uint64_t> g_sharedPowerPublicationRevision{1},g_sharedPowerSuspendSerial{1};
 // The watchdog fixture does not start the separate remote Host transport.
 static struct { void requestStop() noexcept {} } g_sharedNativeRemotePowerRuntimeGate;
+// The desktop mouse worker is outside the watchdog fixture.
+static void desktopMouseBoundary() noexcept {}
 #include "recovery-boundary-wiring.generated.h"
 static std::atomic<bool> g_hardwareWriteGate{true};
 static auto& nativeGate=g_hardwareWriteGate;
@@ -35,6 +37,8 @@ template<class... Args> static void traceLogTry(const char*,Args&&...) noexcept 
 static void publishSharedPowerLifecycle(const char*){g_sharedPowerPublicationRevision.fetch_add(1);}
 static HWND g_hwnd=nullptr;
 static void sleepPowerPostResumeCommit(HWND,unsigned long long){++terminalPosts;}
+[[maybe_unused]] static std::atomic<unsigned long long> g_keyFeedbackReturnGeneration{0};
+[[maybe_unused]] static void gamepadSerialRetryKeyFeedbackReturnOnWake(unsigned long long){} // Device return belongs to the feedback owner.
 static bool steamAppearancePublicReady(unsigned long long,const ymcc::sleeppower::SharedPowerV1*) noexcept {return true;}
 [[maybe_unused]] static void deckySidebarRecheckRepeatedCommit(unsigned long long,uint64_t,uint64_t) noexcept {}
 static RecoveryStateSnapshot* g_recoveryStateView=nullptr;
@@ -73,7 +77,13 @@ static HANDLE WINAPI publisherCreateEvent(LPSECURITY_ATTRIBUTES sa,BOOL manual,B
 }
 static BOOL WINAPI publisherCloseHandle(HANDLE h){std::lock_guard<std::mutex> lock(publisherResourceMx);const BOOL ok=::CloseHandle(h);if(ok){if(publisherMappings.erase(h))++publisherMappingsClosed;if(publisherEvents.erase(h))++publisherEventsClosed;}return ok;}
 static BOOL WINAPI publisherUnmapView(LPCVOID view){std::lock_guard<std::mutex> lock(publisherResourceMx);const BOOL ok=::UnmapViewOfFile(view);if(ok&&publisherViews.erase(view))++publisherViewsUnmapped;return ok;}
-static DWORD WINAPI publisherWait(HANDLE h,DWORD ms){if(ms==3000&&publisherTakeFault(PublisherFault::Wait)){SetLastError(ERROR_INVALID_HANDLE);return WAIT_FAILED;}return ::WaitForSingleObject(h,ms);}
+static std::atomic<bool> publisherHoldHeartbeat{false};
+static HANDLE publisherEntered=nullptr;
+static DWORD WINAPI publisherWait(HANDLE h,DWORD ms){
+    if(ms==3000&&publisherTakeFault(PublisherFault::Wait)){SetLastError(ERROR_INVALID_HANDLE);return WAIT_FAILED;}
+    if(ms==1000&&publisherHoldHeartbeat.load()) {SetEvent(publisherEntered);return ::WaitForSingleObject(h,15000);}
+    return ::WaitForSingleObject(h,ms);
+}
 #define CreateFileMappingW publisherCreateMapping
 #define MapViewOfFile publisherMapView
 #define CreateEventW publisherCreateEvent
@@ -99,13 +109,14 @@ static std::thread g_recoveryStateThread;
 #undef WaitForSingleObject
 static const DWORD publisherMainThread=GetCurrentThreadId();
 static std::atomic<bool> publisherStall{false},publisherThrowMain{false},publisherThrowWorker{false};
-static HANDLE publisherEntered=nullptr,publisherRelease=nullptr,publisherWorker=nullptr,publisherHealed=nullptr;
+static HANDLE publisherRelease=nullptr,publisherWorker=nullptr,publisherHealed=nullptr;
 static std::atomic<bool> publisherHadFailure{false};
 static void publisherFixtureGate(){
     ++publisherPublicationCalls;
     if(GetCurrentThreadId()==publisherMainThread){if(publisherThrowMain.exchange(false))throw std::runtime_error("private initial publisher fault");return;}
     if(!publisherEntered)return;
     if(!publisherWorker)publisherWorker=OpenThread(SYNCHRONIZE,FALSE,GetCurrentThreadId());
+    if(publisherHoldHeartbeat.load())return;
     SetEvent(publisherEntered);
     if(publisherStall.load()&&WaitForSingleObject(publisherRelease,15000)!=WAIT_OBJECT_0)throw std::runtime_error("private publisher stall was not returned");
     if(publisherThrowWorker.exchange(false)){publisherHadFailure=true;throw std::runtime_error("private publisher worker fault");}
@@ -125,7 +136,7 @@ struct PublisherFixtureScope {
     void returned(){recoveryCheck(publisherWorker&&WaitForSingleObject(publisherWorker,5000)==WAIT_OBJECT_0,"actual publisher worker returned");CloseHandle(publisherWorker);publisherWorker=nullptr;ResetEvent(publisherEntered);}
     void stop(){recoveryStatePublisherStop();if(publisherWorker)returned();recoveryCheck(!g_recoveryStateStarted.load()&&!g_recoveryStateView&&publisherResourcesBalanced(),"main stop returns all owned mapping view event and thread resources");}
     ~PublisherFixtureScope(){
-        publisherFault=PublisherFault::None;publisherStall=false;publisherThrowMain=false;publisherThrowWorker=false;SetEvent(publisherRelease);
+        publisherFault=PublisherFault::None;publisherHoldHeartbeat=false;publisherStall=false;publisherThrowMain=false;publisherThrowWorker=false;SetEvent(publisherRelease);
         recoveryStatePublisherStop();if(publisherWorker){if(WaitForSingleObject(publisherWorker,5000)!=WAIT_OBJECT_0)std::terminate();CloseHandle(publisherWorker);publisherWorker=nullptr;}
 #if defined(YMCC_RECOVERY_OLD_PUBLISHER_FIXTURE)
         if(g_recoveryStateThread.joinable())g_recoveryStateThread.join();
@@ -261,6 +272,7 @@ int runRecoverySharedPowerCases(int argc,char** argv){
     cases.emplace_back("old-commit-cannot-release-current-suspend",[]{RecoveryMappingScope owner;owner.suspend();g_recoveryResumeCommit.record({7,1,90000});owner.publish();recoveryFixtureNow+=300000;owner.publish();recoveryCheck(guarded(owner.read())&&g_systemSleeping,"old native commit cannot clear a newer real Suspend even after a long wait");});
     cases.emplace_back("native-ready-without-commit-is-not-wake",[]{RecoveryMappingScope owner;owner.suspend();recoveryFixtureNow+=1000;owner.publish();recoveryCheck(guarded(owner.read())&&g_systemSleeping,"Ready and fresh publisher heartbeat alone cannot prove wake");});
     cases.emplace_back("stale-projection-cannot-clear-sleep",[]{RecoveryMappingScope owner;owner.suspend();owner.commit();recoveryFixtureNow+=kHeartbeatStaleMs+1;recoveryCheck(guarded(owner.read())&&g_systemSleeping,"expired original publisher observation cannot reconcile sleep");});
+    cases.emplace_back("missed-resume-reconciles-after-publisher-refresh",[]{RecoveryMappingScope owner;owner.suspend();owner.commit();const auto originalCommit=owner.read().powerObservation.projection.committedTick;recoveryFixtureNow=originalCommit+kWakeGraceMs+1;recoveryCheck(guarded(owner.read())&&g_systemSleeping,"stale publication preserves sleep protection");owner.publish();const auto fresh=owner.read();recoveryCheck(fresh.powerObservation.projection.committedTick==originalCommit&&fresh.powerObservation.publishedTick==recoveryFixtureNow,"heartbeat refresh preserves the original commit time");recoveryCheck(!guarded(fresh)&&!g_systemSleeping&&g_lastWakeTick==originalCommit,"current Native commit settles missed local Resume without restarting grace");});
     cases.emplace_back("future-publication-is-not-fresh",[]{RecoveryMappingScope owner;owner.suspend();owner.commit();owner.full->recovery.lastNativeHeartbeat=recoveryFixtureNow+1;recoveryCheck(guarded(owner.read())&&g_systemSleeping,"future publisher time is not fresh wake proof");});
     cases.emplace_back("commit-after-publication-is-not-coherent",[]{RecoveryMappingScope owner;owner.suspend();owner.commit();owner.full->power.committedTick=recoveryFixtureNow+1;recoveryCheck(guarded(owner.read())&&g_systemSleeping,"commit newer than its published observation is rejected");});
     cases.emplace_back("old-generation-cannot-borrow-new-ready",[]{RecoveryMappingScope owner;owner.suspend();owner.commit();owner.full->power.committedGeneration=6;recoveryCheck(guarded(owner.read())&&g_systemSleeping,"old generation commit cannot be paired with newer Ready");});
@@ -309,7 +321,40 @@ int runRecoverySharedPowerCases(int argc,char** argv){
     cases.emplace_back("termination-callback-on-another-thread-revokes-request",[]{OwnRecoveryGuardChild child;RecoveryGuardConsumer service(child);recoveryCheck(service.capture(),"async boundary current request captured");std::thread callback([]{powerNotifyCallback(nullptr,PBT_APMSUSPEND,nullptr);});callback.join();recoveryCheck(!service.ops.terminateTarget()&&processAlive(child.process),"completed concurrent callback fences real termination");});
     cases.emplace_back("termination-counter-exhaustion-is-fail-closed",[]{OwnRecoveryGuardChild child;RecoveryGuardConsumer service(child);g_recoveryPowerObservationSerial=(std::numeric_limits<std::uint64_t>::max)();powerNotifyCallback(nullptr,PBT_APMRESUMEAUTOMATIC,nullptr);recoveryFixtureNow+=kWakeGraceMs+1;recoveryCheck(!service.capture()&&!service.terminationPermit.accepted&&!service.ops.terminateTarget()&&processAlive(child.process),"notification serial cannot wrap into reusable termination authority");});
 
-    cases.emplace_back("publisher-start-stop-restart-original-reader",[]{PublisherFixtureScope owner;owner.enter();const auto maps=publisherMappingsCreated.load();recoveryStatePublisherStart();recoveryCheck(publisherMappingsCreated==maps,"duplicate start does not allocate another mapping or worker");SnapshotObservation observed;recoveryCheck(readRecoverySnapshot(owner.channel,GetCurrentProcess(),GetCurrentProcessId(),observed)==SnapshotRead::Ok,"actual service reader accepts actual publisher snapshot");owner.stop();recoveryStatePublisherStop();owner.enter();owner.stop();});
+    cases.emplace_back("publisher-start-stop-restart-original-reader",[]{
+        PublisherFixtureScope owner;
+        publisherHoldHeartbeat=true;
+        owner.enter();
+        const auto maps=publisherMappingsCreated.load();
+        recoveryStatePublisherStart();
+        recoveryCheck(publisherMappingsCreated==maps,"duplicate start does not allocate another mapping or worker");
+        SnapshotObservation observed;
+        recoveryCheck(readRecoverySnapshot(owner.channel,GetCurrentProcess(),GetCurrentProcessId(),observed)==SnapshotRead::Ok,"actual service reader accepts actual publisher snapshot");
+        const HANDLE mapping=OpenFileMappingW(FILE_MAP_READ,FALSE,snapshotName(GetCurrentProcessId()).c_str());
+        recoveryCheck(mapping!=nullptr,"strict observation opens the real Native mapping read-only");
+        const auto* view=static_cast<const unsigned char*>(MapViewOfFile(mapping,FILE_MAP_READ,0,0,
+            ymcc::sleeppower::kRecoveryLivePublicationOffset+sizeof(LONG64)));
+        recoveryCheck(view!=nullptr,"Native mapping contains the optional strict publication tail");
+        const auto* live=reinterpret_cast<const volatile LONG64*>(view+ymcc::sleeppower::kRecoveryLivePublicationOffset);
+        const auto original=observed.powerObservation;
+        const auto commandCurrent=[&](const auto& value){return ymcc::sleeppower::recoveryCommandPublicationCurrent(value.projection,value.boundary,live);};
+        recoveryCheck(commandCurrent(original),"current Ready and matching live revision admit strict commands");
+        g_recoveryPowerBoundary.advancePublication(g_sharedPowerPublicationRevision);
+        recoveryCheck(!commandCurrent(original)&&original.boundary.current(),"new publication invalidates strict commands before heartbeat without evicting watchdog ticket");
+        SnapshotObservation stale;
+        recoveryCheck(readRecoverySnapshot(owner.channel,GetCurrentProcess(),GetCurrentProcessId(),stale)==SnapshotRead::Ok&&
+            stale.powerObservation.projection.power.publicationRevision==original.projection.power.publicationRevision&&
+            !commandCurrent(stale.powerObservation),"stale read-only snapshot cannot admit new strict commands before heartbeat");
+        recoveryStatePublishInto(g_recoveryStateView);
+        SnapshotObservation next;
+        recoveryCheck(readRecoverySnapshot(owner.channel,GetCurrentProcess(),GetCurrentProcessId(),next)==SnapshotRead::Ok&&
+            commandCurrent(next.powerObservation)&&!commandCurrent(original),"fresh publication admits a new command but never revives the original");
+        owner.stop();
+        publisherHoldHeartbeat=false;
+        recoveryCheck(ReadAcquire64(live)==0&&!commandCurrent(next.powerObservation),"publisher stop retires the live revision even while a reader retains its view");
+        recoveryCheck(UnmapViewOfFile(view)&&CloseHandle(mapping),"strict reader returns its own mapping resources");
+        recoveryStatePublisherStop();owner.enter();owner.stop();
+    });
     cases.emplace_back("publisher-timeout-retains-event-and-view",[]{PublisherFixtureScope owner;publisherStall=true;owner.enter();const auto events=publisherEventsClosed.load(),views=publisherViewsUnmapped.load(),maps=publisherMappingsCreated.load();recoveryStatePublisherStop();recoveryCheck(publisherEventsClosed==events&&publisherViewsUnmapped==views,"timed-out worker retains its live stop event and mapped view");recoveryCheck(!g_recoveryStateStarted.load()&&!g_recoveryStateView,"timed-out run is retired from new observation");recoveryStatePublisherStart();recoveryCheck(!g_recoveryStateStarted.load()&&publisherMappingsCreated==maps,"restart is refused while the original worker still owns resources");publisherStall=false;SetEvent(publisherRelease);owner.returned();owner.enter();owner.stop();});
     cases.emplace_back("publisher-wait-failure-retains-until-return",[]{PublisherFixtureScope owner;publisherStall=true;owner.enter();const auto events=publisherEventsClosed.load();publisherFault=PublisherFault::Wait;recoveryStatePublisherStop();recoveryCheck(publisherEventsClosed==events,"failed thread wait cannot free a live worker stop event");publisherStall=false;SetEvent(publisherRelease);owner.returned();owner.stop();owner.enter();owner.stop();});
     cases.emplace_back("publisher-partial-resource-failure-heals",[]{PublisherFixtureScope owner;for(const auto fault:{PublisherFault::Mapping,PublisherFault::View,PublisherFault::Event}){publisherFault=fault;recoveryStatePublisherStart();recoveryCheck(!g_recoveryStateStarted.load()&&!g_recoveryStateView&&publisherResourcesBalanced(),"partial startup failure returns every acquired resource");owner.enter();owner.stop();}});
@@ -581,6 +626,28 @@ int runRecoverySharedPowerCases(int argc,char** argv){
         recoveryCheck(result==RoundResult::Stop&&service.spawns==1&&guardKernelCalls==calls+1&&
             recoveryFixtureNow-start<kOwnerReleaseWaitMs,"fresh release resumes the same restart within its original budget");
     });
+    cases.emplace_back("restart-owner-release-must-finish-within-original-budget",[]{
+        for(const bool expired:{false,true}){
+            OwnRecoveryGuardChild child(true,true);
+            RecoveryGuardConsumer service(child);
+            RecoveryEpisodeState episode;
+            auto observation=service.observation();
+            observation.heartbeatFresh=false;
+            const auto calls=guardKernelCalls;
+            const auto start=recoveryFixtureNow;
+            unsigned probes=0;
+            service.ops.ownerProbe=[&]{
+                ++probes;
+                recoveryCheck(WaitForSingleObject(child.process,0)==WAIT_OBJECT_0,"owner scan only runs after target exit");
+                recoveryFixtureNow=start+kOwnerReleaseWaitMs-(expired?0:1);
+                return OwnerProbe{};
+            };
+            const auto result=recoveryDecisionRound(observation,episode,service.ops,L"");
+            recoveryCheck(result==RoundResult::Stop&&probes==1&&guardKernelCalls==calls+1,
+                          "the original recovery attempt stops without another kill or scan");
+            recoveryCheck(service.spawns==(expired?0u:1u),"a clear owner scan may only launch before the original working-time deadline");
+        }
+    });
     cases.emplace_back("restart-unmatched-or-revoked-power-cannot-launch",[]{
         for(const bool revoke:{false,true}){
             OwnRecoveryGuardChild child(true,true);
@@ -605,7 +672,7 @@ int runRecoverySharedPowerCases(int argc,char** argv){
                 "retired authority stops immediately and missing pairing uses one bounded window");
         }
     });
-    if(argc>2)return 2;const std::string selected=argc==2?argv[1]:"";const bool suffix=selected.starts_with("from:");const auto name=suffix?selected.substr(5):selected;if(argc==2&&std::none_of(cases.begin(),cases.end(),[&](const auto& c){return c.first==name;}))return 2;
-    json executed=json::array(),failures=json::array();bool reached=false;for(const auto& c:cases){if(c.first==name)reached=true;if(argc==2&&!(suffix?reached:c.first==name))continue;executed.push_back(c.first);try{c.second();}catch(const std::exception& e){failures.push_back({{"case",c.first},{"message",e.what()}});break;}}
+    if(argc>2)return 2;const std::string selected=argc==2?argv[1]:"";const bool suffix=selected.starts_with("from:"),pair=selected=="missed-resume-pair";const auto name=suffix?selected.substr(5):selected;if(argc==2&&!pair&&std::none_of(cases.begin(),cases.end(),[&](const auto& c){return c.first==name;}))return 2;
+    json executed=json::array(),failures=json::array();bool reached=false;for(const auto& c:cases){if(c.first==name)reached=true;const bool pairMember=c.first=="missed-resume-uses-current-native-commit"||c.first=="old-commit-cannot-release-current-suspend";if(argc==2&&!(pair?pairMember:suffix?reached:c.first==name))continue;executed.push_back(c.first);try{c.second();}catch(const std::exception& e){failures.push_back({{"case",c.first},{"message",e.what()}});break;}}
     std::cout<<json({{"cases",executed},{"assertions",recoveryChecks},{"actualMappingsReturned",recoveryReturned},{"actualGuardChildrenStarted",guardChildrenStarted},{"actualGuardChildrenReturned",guardChildrenReturned},{"forcedGuardChildCleanup",guardForcedCleanup},{"guardHandleCloseFailures",guardHandleCloseFailures},{"guardKernelCalls",guardKernelCalls},{"guardKernelWithoutLock",guardKernelWithoutLock},{"externalTerminateAttempts",guardExternalTerminateAttempts},{"publisherMappingsCreated",publisherMappingsCreated.load()},{"publisherMappingsClosed",publisherMappingsClosed.load()},{"publisherEventsCreated",publisherEventsCreated.load()},{"publisherEventsClosed",publisherEventsClosed.load()},{"publisherViewsMapped",publisherViewsMapped.load()},{"publisherViewsUnmapped",publisherViewsUnmapped.load()},{"publisherPublicationCalls",publisherPublicationCalls.load()},{"failures",failures},{"physicalSleep",false},{"killAndSpawnMocked",true}}).dump()<<std::endl;return failures.empty()?0:1;
 }

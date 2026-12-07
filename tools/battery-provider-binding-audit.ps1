@@ -45,6 +45,10 @@ sealed class MsiProvider : IChargeProvider {}
 sealed class MsiApProvider : IChargeProvider {}
 sealed class Oxp3WmiProvider : IChargeProvider {}
 sealed class SuperXChargeProvider : IChargeProvider {}
+sealed class GpdChargeProvider : IChargeProvider {
+    internal const string RouteId="gpd-tool-charge-ec";
+    public GpdChargeProvider(Route route){if(route.RouteId!=RouteId)throw new ArgumentException();}
+}
 sealed class EcProvider(Route route) : IChargeProvider {
 $($ecMembers -join "`n")
     public bool IsDirect=>Direct;
@@ -84,6 +88,7 @@ $expected=[ordered]@{
     'asus-ally-acpi'=@('AsusProvider'); 'lenovo-go-conservation'=@('LenovoProvider');
     'msi-claw-wmi'=@('MsiProvider'); 'msi-claw-cg3em-ap'=@('MsiApProvider');
     'valve-deck-firmware'=@('DeckProvider'); 'oxp3-wmi-ec'=@('Oxp3WmiProvider'); 'oxp-superx-dual-ec'=@('SuperXChargeProvider');
+    'gpd-tool-charge-ec'=@('GpdChargeProvider');
     'oxp-x1-amd-ec'=@('EcProvider',$true,0x04a3); 'oxp-x1-intel-ec'=@('EcProvider',$true,0x04a3);
     'oxp-x2-mini-pro-direct-ec'=@('EcProvider',$true,0x04e5); 'gpd-win-mini-2025'=@('EcProvider',$false,0x1d);
     'ayaneo-cec-bypass'=@('EcProvider',$false,0x1e,0x55,0xaa); 'ayaneo-ceii-bypass'=@('EcProvider',$true,0xd1d1,1,0x65)

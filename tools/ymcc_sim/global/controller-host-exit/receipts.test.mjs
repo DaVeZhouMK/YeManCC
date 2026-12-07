@@ -5,12 +5,39 @@ import {createHash} from 'node:crypto';
 import {test} from 'node:test';
 import {REPO,contract,sourceInputs,getControllerHostExitAdapters,artifactRows,completionDependencyMismatches} from './adapter.mjs';
 import {toolInputs} from '../controller-signal-evidence/adapter.mjs';
-import {readNativeExitTools,nativeExitEnvironment,nativeExitChildArgs} from './tool-profile.mjs';
+import {readNativeExitTools,nativeExitEnvironment,nativeExitChildArgs,nativeExitPythonFlags} from './tool-profile.mjs';
 import {readNativeExitChildReceipt,readNativeExitScenarioReceipt,validateHelper,validateParent,validateParentScenarios,validateGateProfiles,validateGates,validateNativeExit} from './receipts.mjs';
 import {validateFixedBuildGraphs,verifyGateRuntimeEvidence} from './fixed-build-receipts.mjs';
-import {nativeExitRouteBudget} from './run.mjs';
+import {assertReferenceGuardScript,assertReferenceMainIdentity,referenceGateScript} from './current-reference.mjs';
+import {executeNativeExit,executeInflight,nativeExitCaseDeadline,nativeExitRouteBudget,nativeExitFinalReceiptBudget,validateInflightScenario,validateInflightProfiles,validateInflightSourceIdentity} from './run.mjs';
 const read=p=>JSON.parse(fs.readFileSync(p,'utf8').replace(/^\uFEFF/,''));
 const childReceiptLimit=8*1024*1024;
+test('native exit reference requires the exact guarded owner script and digest',()=>{
+ const digest='a'.repeat(64);
+ const helper=path.join(REPO,contract.routes.helper.consumer);
+ const parent=path.join(REPO,contract.routes.parent.consumer);
+ const guard={sourcePins:[{path:helper,sha256:digest}]};
+ assert.doesNotThrow(()=>assertReferenceGuardScript(guard,helper,digest));
+ assert.throws(()=>assertReferenceGuardScript(guard,parent,digest),/NATIVE_EXIT_REFERENCE_GUARD_SCRIPT/);
+ assert.throws(()=>assertReferenceGuardScript(guard,helper,'b'.repeat(64)),/NATIVE_EXIT_REFERENCE_GUARD_SCRIPT/);
+ assert.throws(()=>assertReferenceGuardScript({},helper,digest),/NATIVE_EXIT_REFERENCE_GUARD_SCRIPT/);
+});
+test('native exit reference checks exact gate arguments before script intake',()=>{
+ const script=path.resolve(REPO,contract.routes.gates.consumer),output=path.resolve(REPO,'unused-output');
+ const args=[...nativeExitPythonFlags,script,'--output-root',output,'--fixed-native-build','--host-only'];
+ assert.equal(referenceGateScript(args,output,'host'),script);
+ assert.throws(()=>referenceGateScript({},output,'host'),/NATIVE_EXIT_REFERENCE_GATE_SCRIPT/);
+ assert.throws(()=>referenceGateScript(args,output,'serial'),/NATIVE_EXIT_REFERENCE_GUARD_ARGUMENTS/);
+ assert.throws(()=>referenceGateScript([...args,'--extra'],output,'host'),/NATIVE_EXIT_REFERENCE_GUARD_ARGUMENTS/);
+});
+test('native exit reference preflight rejects drift in either completion gate alone',()=>{
+ const live='a'.repeat(64),old='b'.repeat(64),parent={mainSha256:live};
+ const gate=sha=>({sourceHashes:{'native/main.cpp':sha}});
+ assert.doesNotThrow(()=>assertReferenceMainIdentity(live,parent,gate(live),gate(live)));
+ for(const [host,serial] of [[gate(old),gate(live)],[gate(live),gate(old)],[gate(live),{}]]){
+  assert.throws(()=>assertReferenceMainIdentity(live,parent,host,serial),/NATIVE_EXIT_REFERENCE_SOURCE_DRIFT:native\/main\.cpp/);
+ }
+});
 function childReceiptWorkspace(){
  const workspace=path.resolve(REPO,'../../../Testing/YMCC/Workspace');
  assert.equal(path.relative(workspace,fs.realpathSync.native(workspace)),'');
@@ -22,6 +49,189 @@ function childReceiptFile(t,bytes){
  fs.writeFileSync(file,bytes,{flag:'wx'});
  return file;
 }
+test('native exit rejects invalid and expired deadlines before source intake',async t=>{
+ const root=childReceiptWorkspace(),key='YMCC_SIM_CASE_DEADLINE_EPOCH_MS',prior=process.env[key];
+ const controls=[['invalid','NaN','NATIVE_EXIT_PARENT_DEADLINE_INVALID'],['expired','1','NATIVE_EXIT_PARENT_DEADLINE_EXHAUSTED:initial-preflight']];
+ t.after(()=>{
+  for(const [name] of controls){
+   const dir=path.join(root,name),receipt=path.join(dir,'result.json');
+   if(fs.existsSync(receipt))fs.unlinkSync(receipt);
+   if(fs.existsSync(dir))fs.rmdirSync(dir);
+  }
+  fs.rmdirSync(root);
+ });
+ try{
+  for(const [name,value,error] of controls){
+   process.env[key]=value;
+   const dir=path.join(root,name),result=await executeNativeExit(dir);
+   assert.deepEqual([result.status,result.error,result.admission.producerExecution],['NOT_RUN_BUDGET',error,'NOT_RUN']);
+   assert.deepEqual(result.sourceHashes,{});
+   assert.deepEqual(result.children,{});
+   assert.deepEqual(fs.readdirSync(dir),['result.json']);
+  }
+ }finally{if(prior===undefined)delete process.env[key];else process.env[key]=prior;}
+});
+test('native exit routes reject a competing output claim before writing evidence',async t=>{
+ const root=childReceiptWorkspace(),out=path.join(root,'case'),file=path.join(out,'result.json');
+ t.after(()=>{if(fs.existsSync(file))fs.unlinkSync(file);if(fs.existsSync(out))fs.rmdirSync(out);fs.rmdirSync(root);});
+ const mkdir=fs.mkdirSync;
+ let claims=0;
+ t.mock.method(fs,'mkdirSync',(p,...args)=>{
+  if(p===out&&++claims===1){
+   mkdir(out);
+   fs.writeFileSync(file,'competing owner',{flag:'wx'});
+  }
+  return mkdir(p,...args);
+ });
+ for(const run of [executeNativeExit,executeInflight]){
+  await assert.rejects(run(out),/NATIVE_EXIT_FRESH_OUTPUT_REQUIRED/);
+  assert.deepEqual(fs.readdirSync(out),['result.json']);
+  assert.equal(fs.readFileSync(file,'utf8'),'competing owner');
+ }
+ assert.equal(claims,2);
+});
+test('native exit records a terminal receipt when raw source admission throws',async t=>{
+ const root=childReceiptWorkspace(),out=path.join(root,'case'),file=path.join(out,'result.json');
+ t.after(()=>{if(fs.existsSync(file))fs.unlinkSync(file);if(fs.existsSync(out))fs.rmdirSync(out);fs.rmdirSync(root);});
+ const readFile=fs.readFileSync,scope=path.join(REPO,contract.completionContract);
+ t.mock.method(fs,'readFileSync',(p,...args)=>{
+  if(p===file)return readFile(p,...args);
+  assert.equal(p,scope);
+  throw Object.assign(Error('synthetic missing completion scope'),{code:'ENOENT'});
+ });
+ const result=await executeNativeExit(out);
+ assert.deepEqual([result.status,result.pass,result.error],['FAIL',false,'synthetic missing completion scope']);
+ assert.deepEqual(result.admission,{status:'FAIL',stage:'completion-gates-raw-dependencies',toolAndRuntimeAcceptance:'NOT_RUN',producerExecution:'NOT_RUN'});
+ assert.deepEqual(result.sourceHashes,{});
+ assert.deepEqual(result.children,{});
+ assert.deepEqual(fs.readdirSync(out),['result.json']);
+ assert.deepEqual(read(file),result);
+});
+test('native exit stops reading the source closure when its budget expires',async t=>{
+ const root=childReceiptWorkspace(),out=path.join(root,'case'),file=path.join(out,'result.json');
+ t.after(()=>{if(fs.existsSync(file))fs.unlinkSync(file);if(fs.existsSync(out))fs.rmdirSync(out);fs.rmdirSync(root);});
+ const key='YMCC_SIM_CASE_DEADLINE_EPOCH_MS',prior=process.env[key],start=Date.now();
+ const scope=path.join(REPO,contract.completionContract),first=sourceInputs.find(name=>name!==contract.completionContract);
+ let now=start;
+ t.mock.method(Date,'now',()=>now);
+ const readFile=fs.readFileSync,reads=[],bytes=Buffer.from('{}');
+ t.mock.method(fs,'readFileSync',(p,...args)=>{
+  if(p===file)return readFile(p,...args);
+  reads.push(p);
+  assert(p===scope||p===path.join(REPO,first));
+  if(p!==scope)now=start+5000;
+  return bytes;
+ });
+ try{
+  process.env[key]=String(start+5000);
+  const result=await executeNativeExit(out);
+  assert.deepEqual(reads,[scope,path.join(REPO,first)]);
+  assert.deepEqual([result.status,result.error,result.admission.producerExecution,result.children],
+   ['NOT_RUN_BUDGET','NATIVE_EXIT_PARENT_DEADLINE_EXHAUSTED:raw-source-intake','NOT_RUN',{}]);
+  assert.equal(result.sourceHashes[first],createHash('sha256').update(bytes).digest('hex'));
+  assert.deepEqual(fs.readdirSync(out),['result.json']);
+  assert.deepEqual(read(file),result);
+ }finally{if(prior===undefined)delete process.env[key];else process.env[key]=prior;}
+});
+test('native exit stops admission before historical reads when its budget expires',async t=>{
+ const root=childReceiptWorkspace(),out=path.join(root,'case'),file=path.join(out,'result.json');
+ const progress=path.join(out,'progress.json');
+ t.after(()=>{for(const p of [file,progress])if(fs.existsSync(p))fs.unlinkSync(p);if(fs.existsSync(out))fs.rmdirSync(out);fs.rmdirSync(root);});
+ const key='YMCC_SIM_CASE_DEADLINE_EPOCH_MS',prior=process.env[key],start=Date.now();
+ let now=start,scopeReads=0;
+ t.mock.method(Date,'now',()=>now);
+ const scopePath=path.join(REPO,contract.completionContract),dep='native/main.cpp',bytes=Buffer.from('synthetic source');
+ const inputs=new Set(sourceInputs.map(n=>path.join(REPO,n)));
+ const readFile=fs.readFileSync,writeFile=fs.writeFileSync;
+ t.mock.method(fs,'readFileSync',(p,...args)=>{
+  if(p===scopePath){scopeReads++;return Buffer.from(JSON.stringify({schemaVersion:1,dependencyHashes:{[dep]:createHash('sha256').update(bytes).digest('hex')}}));}
+  if(inputs.has(p))return bytes;
+  if(p===file)return readFile(p,...args);
+  assert.fail('Unexpected admission read: '+p);
+ });
+ const writes=[];
+ t.mock.method(fs,'writeFileSync',(p,data,...args)=>{
+  writes.push({path:p,status:JSON.parse(data).status,flag:args[0]?.flag});
+  if(p===progress&&JSON.parse(data).admission.stage==='historical-artifact-pins'){
+   assert.equal(fs.existsSync(file),false);
+   now=start+5000;
+  }
+  return writeFile(p,data,...args);
+ });
+ try{
+  process.env[key]=String(start+5000);
+  const result=await executeNativeExit(out);
+  assert.equal(scopeReads,1);
+  assert.equal(result.error,'NATIVE_EXIT_PARENT_DEADLINE_EXHAUSTED:historical-artifact-pins');
+  assert.deepEqual([result.pass,result.admission.producerExecution,result.children],[false,'NOT_RUN',{}]);
+  assert.equal(read(file).error,result.error);
+  assert.deepEqual(writes.filter(w=>w.path===file),[{path:file,status:'FAIL',flag:'wx'}]);
+ }finally{if(prior===undefined)delete process.env[key];else process.env[key]=prior;}
+});
+test('inflight exit records budget refusal without starting a child',async t=>{
+ const root=childReceiptWorkspace(),key='YMCC_SIM_CASE_DEADLINE_EPOCH_MS',prior=process.env[key];
+ const controls=[['missing',undefined,'NATIVE_EXIT_INFLIGHT_REQUIRES_INHERITED_DEADLINE'],['invalid','NaN','NATIVE_EXIT_PARENT_DEADLINE_INVALID'],['expired','1','NATIVE_EXIT_PARENT_DEADLINE_EXHAUSTED:inflight-preflight']];
+ t.after(()=>{
+  for(const [name] of controls){
+   const dir=path.join(root,name),file=path.join(dir,'result.json');
+   if(fs.existsSync(file))fs.unlinkSync(file);
+   if(fs.existsSync(dir))fs.rmdirSync(dir);
+  }
+  fs.rmdirSync(root);
+ });
+ try{
+  for(const [name,value,error] of controls){
+   if(value===undefined)delete process.env[key];else process.env[key]=value;
+   const out=path.join(root,name),result=await executeInflight(out);
+   assert.deepEqual(result,{status:'NOT_RUN_BUDGET',pass:false,error,fullLifecycleAcceptance:'INCOMPLETE',executedCases:0});
+   assert.deepEqual(read(path.join(out,'result.json')),result);
+   assert.deepEqual(fs.readdirSync(out),['result.json']);
+  }
+ }finally{if(prior===undefined)delete process.env[key];else process.env[key]=prior;}
+});
+test('inflight exit requires behavioral evidence even when the child exits successfully',()=>{
+ const normal={name:'exit-inflight-recovery',exitCode:0,result:{exitInflight:{completionAfterEntry:true,dispatchExecuted:false,fenceAtCompletion:true,lateWorkAdmitted:false,queueBeforeCompletion:0,queueAfterCompletion:0,refusals:1,expectedOmissionRejected:false}}};
+ const omitted={name:'exit-inflight-no-fence-control',exitCode:0,result:{exitInflight:{completionAfterEntry:true,dispatchExecuted:false,fenceAtCompletion:false,lateWorkAdmitted:true,queueBeforeCompletion:1,queueAfterCompletion:2,refusals:0,expectedOmissionRejected:true}}};
+ for(const [row,omit] of [[normal,false],[omitted,true]]){
+  row.result.assertionsPassed=64;
+  row.result.fixtureCleanup={privateHandlesClosed:true,childKillOrEventBackstop:false};
+  assert.equal(validateInflightScenario(row,omit),64);
+  for(const fixtureCleanup of [undefined,{privateHandlesClosed:false,childKillOrEventBackstop:false},{privateHandlesClosed:true,childKillOrEventBackstop:true},{privateHandlesClosed:true}]){
+   assert.throws(()=>validateInflightScenario({...row,result:{...row.result,fixtureCleanup}},omit),/NATIVE_EXIT_INFLIGHT_CLEANUP_REQUIRED/);
+  }
+  for(const assertionsPassed of [undefined,0,-1,1.5,'64']){
+   assert.throws(()=>validateInflightScenario({...row,result:{...row.result,assertionsPassed}},omit),/NATIVE_EXIT_INFLIGHT_ASSERTION_COUNT/);
+  }
+  assert.throws(()=>validateInflightScenario(row,!omit),/NATIVE_EXIT_INFLIGHT_FENCE_EVIDENCE/);
+  const changed=structuredClone(row);
+  changed.result.exitInflight.queueAfterCompletion++;
+  assert.throws(()=>validateInflightScenario(changed,omit),/NATIVE_EXIT_INFLIGHT_FENCE_EVIDENCE/);
+  assert.throws(()=>validateInflightScenario({name:row.name,exitCode:0},omit),/NATIVE_EXIT_INFLIGHT_COMPLETION_REQUIRED/);
+ }
+});
+test('inflight exit rejects a summary inconsistent with the completed scenarios',()=>{
+ const scenarios=['exit-inflight-recovery','exit-inflight-no-fence-control'];
+ const receipt={executedAssertions:256,profiles:['Release','Checked'].map(name=>({name,scenarios:scenarios.map((name,i)=>({
+  name,executedThisRun:true,exitCode:0,result:{assertionsPassed:64,fixtureCleanup:{privateHandlesClosed:true,childKillOrEventBackstop:false},exitInflight:{completionAfterEntry:true,dispatchExecuted:false,
+   fenceAtCompletion:i===0,lateWorkAdmitted:i===1,queueBeforeCompletion:i,queueAfterCompletion:2*i,refusals:1-i,expectedOmissionRejected:i===1}},
+ }))}))};
+ validateInflightProfiles(receipt,scenarios);
+ for(const executedAssertions of [undefined,255,257,'256']){
+  assert.throws(()=>validateInflightProfiles({...receipt,executedAssertions},scenarios),/NATIVE_EXIT_INFLIGHT_ASSERTION_TOTAL/);
+ }
+});
+test('inflight exit binds declared source pins and rejects drift or undeclared paths',t=>{
+ const main=path.join(REPO,'native','main.cpp'),body=Buffer.from('synthetic source');
+ const sha256=createHash('sha256').update(body).digest('hex'),readFileSync=fs.readFileSync;
+ t.mock.method(fs,'readFileSync',(file,...args)=>file===main?body:readFileSync(file,...args));
+ const pin={path:main,sha256};
+ const receipt={mainSha256:sha256,wholeMainIdentical:true,sourceStable:true,boundMainFragmentsStable:true,inputs:[pin]};
+ validateInflightSourceIdentity(receipt,sha256);
+ assert.throws(()=>validateInflightSourceIdentity({...receipt,sourceStable:false},sha256),/NATIVE_EXIT_INFLIGHT_SOURCE_IDENTITY/);
+ assert.throws(()=>validateInflightSourceIdentity({...receipt,inputs:[{...pin,sha256:'0'.repeat(64)}]},sha256),/NATIVE_EXIT_INFLIGHT_INPUT_DRIFT/);
+ assert.throws(()=>validateInflightSourceIdentity({...receipt,inputs:[pin,pin]},sha256),/NATIVE_EXIT_INFLIGHT_UNDECLARED_INPUT/);
+ assert.throws(()=>validateInflightSourceIdentity({...receipt,inputs:[{...pin,path:path.join(REPO,'unlisted.cpp')}]},sha256),/NATIVE_EXIT_INFLIGHT_UNDECLARED_INPUT/);
+});
 test('native exit child read accepts an exact-limit JSON receipt and hashes its original BOM bytes',t=>{
  const raw=Buffer.alloc(childReceiptLimit,0x20);
  raw.write('\uFEFF{"pass":true}');
@@ -44,6 +254,32 @@ test('native exit child read refuses growth after observing the file size',t=>{
  });
  assert.throws(()=>readNativeExitChildReceipt(file),/NATIVE_EXIT_ACTUAL_CHILD_RECEIPT_CHANGED/);
  assert(appended);
+});
+test('native exit child read accepts omitted Windows path volume with a bound handle',{skip:process.platform!=='win32'},t=>{
+ const file=childReceiptFile(t,'{}'),lstat=fs.lstatSync,fstat=fs.fstatSync;
+ t.mock.method(fs,'lstatSync',(name,...args)=>{
+  const stat=lstat(name,...args);
+  if(name===file&&args[0]?.bigint)stat.dev=0n;
+  return stat;
+ });
+ t.mock.method(fs,'fstatSync',(fd,...args)=>{
+  const stat=fstat(fd,...args);
+  if(args[0]?.bigint)stat.dev=42n;
+  return stat;
+ });
+ assert.deepEqual(readNativeExitChildReceipt(file).value,{});
+});
+
+test('native exit child read refuses a path volume change with unchanged receipt bytes',t=>{
+ const file=childReceiptFile(t,'{}'),lstat=fs.lstatSync;
+ let observations=0;
+ t.mock.method(fs,'lstatSync',(name,...args)=>{
+  const stat=lstat(name,...args);
+  if(name===file&&args[0]?.bigint&&++observations===2)stat.dev+=1n;
+  return stat;
+ });
+ assert.throws(()=>readNativeExitChildReceipt(file),/NATIVE_EXIT_ACTUAL_CHILD_RECEIPT_CHANGED/);
+ assert.equal(observations,2);
 });
 test('native exit child read refuses a receipt under a redirected parent',t=>{
  const file=childReceiptFile(t,'{}'),aliasRoot=childReceiptWorkspace(),alias=path.join(aliasRoot,'redirect');
@@ -73,11 +309,17 @@ test('native exit scenario read preserves distinct malformed, mismatch and overs
  assert.equal(open.mock.callCount(),0);
 });
 test('native exit route budget preserves standalone limits and reserves time inside the inherited deadline',()=>{
- assert.equal(nativeExitRouteBudget(null,'helper',1000),240000);
+ assert.equal(nativeExitCaseDeadline(undefined,1000),901000);
+ assert.equal(nativeExitCaseDeadline('2000000',1000),901000);
+ assert.equal(nativeExitCaseDeadline('8000',1000),8000);
+ assert.equal(nativeExitRouteBudget(nativeExitCaseDeadline(undefined,1000),'helper',1000),240000);
  assert.equal(nativeExitRouteBudget(400000,'helper',1000),240000);
  assert.equal(nativeExitRouteBudget(8000,'parent',1000),5000);
  assert.equal(nativeExitRouteBudget(3001,'gates',1000),1);
  assert.throws(()=>nativeExitRouteBudget(3000,'gates',1000),/NATIVE_EXIT_PARENT_DEADLINE_EXHAUSTED:gates/);
+ assert.equal(nativeExitFinalReceiptBudget(3000,1000),2000);
+ assert.equal(nativeExitFinalReceiptBudget(3000,2999),1);
+ assert.throws(()=>nativeExitFinalReceiptBudget(3000,3000),/NATIVE_EXIT_PARENT_DEADLINE_EXHAUSTED:final-receipt/);
  for(const value of [0,NaN,Infinity,55.5,'5000'])assert.throws(()=>nativeExitRouteBudget(value,'helper',1000),/NATIVE_EXIT_PARENT_DEADLINE_INVALID/);
 });
 test('fixed build receipts admit the historical environment or the exact telemetry opt-out pair',()=>{
@@ -148,6 +390,7 @@ test('native exit registry reports dependency drift first, then all invalid dire
  assert.equal(blocked.inheritExecutionDeadline,true);
  assert.deepEqual(Object.keys(contract.routes),['helper','parent','gates']);
  assert.equal(new Set(sourceInputs).size,sourceInputs.length);
+ assert(!sourceInputs.includes('tools/ymcc_sim/global/controller-host-exit/receipts.test.mjs'));
  assert(sourceInputs.every(n=>fs.existsSync(path.join(REPO,n))));
  assert.deepEqual(blocked.artifactInputs,[]);
  assert.equal(blocked.blockedReason,'NATIVE_EXIT_GATE_DEPENDENCY_PRECHECK:'+dependency);
@@ -289,6 +532,10 @@ test('native exit parent current matrix distinguishes retained owners from readi
   mutate(result);assert.throws(()=>validate(draft),error);
  };
  reject('capture-worker-retained',r=>{r.beforeFixtureFaultRelief.producerReturned=true;},/RETAINED_OWNER_BOUNDARY/);
+ reject('capture-worker-retained',r=>{r.beforeFixtureFaultRelief.retainedReceipt.processExitAuthorized=true;},/RETAINED_CHECKPOINT/);
+ for(const [key,value] of [['actualAwaitStageElapsedMs','31000'],['steppedSleepCalls',true],['steppedSleepCalls',123.5]]){
+  reject('capture-worker-retained',r=>{r.beforeFixtureFaultRelief[key]=value;},/RETAINED_CHECKPOINT/);
+ }
  reject('busy-host-budget',r=>{r.beforeFixtureFaultRelief.processOwnerRetained=false;},/RETAINED_OWNER_BOUNDARY/);
  reject('permanent-close-budget',r=>{r.beforeFixtureFaultRelief.readyPosts=1;},/RETAINED_CHECKPOINT/);
  reject('capture-nonproducer-debt',r=>{r.actualExitCleanup.originalTid++;},/RETAINED_CHECKPOINT/);

@@ -488,7 +488,7 @@ bool focusQueryProcessIdentity(DWORD pid,std::wstring* path,ULONGLONG* created){
     *path=ymcc::steamgamefacts::detail::image(process.value);*created=ymcc::steamgamefacts::detail::birth(process.value);
     return !path->empty()&&*created&&ymcc::steamgamefacts::detail::alive(process.value);
 }
-enum class NativeGameDiscoveryState {Complete};
+enum class NativeGameDiscoveryState {Complete, Pending, Unavailable};
 struct NativeGameValveSnapshot {
     NativeDetectedGame game;U64 rulesEpoch=9,generation=1,identityGeneration=1;
     NativeGameDiscoveryState discoveryState=NativeGameDiscoveryState::Complete;
@@ -907,6 +907,7 @@ struct TrackerRead {std::string gameId;Binding binding;json primary=json::object
     ymcc::steamgamefacts::TrackerOwnerCurrent startupHandoffCurrent{};
     std::shared_ptr<const ymcc::steamgamefacts::HistoricalStartupHandoffEvidence> historicalStartupHandoff{};
     ymcc::steamgamefacts::TrackerOwnerCurrent historicalStartupHandoffCurrent{};
+    ymcc::steamgamefacts::StartupRemovalWatch startupRemovalWatch{};
 };
 static TrackerRead tracking(const Client& client,const Game& game,TrackingScope scope=TrackingScope::ProcessLifetime,
     ymcc::steamgamefacts::TrackerGroupCapturePolicy groupPolicy=ymcc::steamgamefacts::TrackerGroupCapturePolicy::None,
@@ -1010,6 +1011,11 @@ static SteamGameLink::TrackerRead nativeSteamNativeObservationTracking(
 static json steamOriginalRecoveryEngineHandle(const json&,const std::function<bool()>&,const std::function<void(const json&)>&,
     const std::function<bool()>&,std::uintptr_t,std::uintptr_t,std::uintptr_t,std::shared_ptr<ymcc::steamnative::ReadScope>,
     std::shared_ptr<ymcc::steamgamefacts::ProcessGroupLease>,std::shared_ptr<ymcc::steamgamefacts::RequestCancellation>);
+// The command-pending scope does not admit a live Steam log read.
+static ymcc::steamgamefacts::StartupLaunchCapture nativeSteamCaptureStartupLaunches(
+    const SleepSteamRecovery::Session&,std::shared_ptr<const ymcc::steamgamefacts::SteamLogSourceView>*) {
+    throw std::logic_error("startup log read outside command-pending fixture scope");
+}
 namespace SteamOriginalRecovery {
 using RecoveryRoute=ymcc::steamOriginal::RecoveryRoute;using Trigger=ymcc::steamOriginal::Trigger;
 using Identity=ymcc::steamOriginal::Identity;using Scope=ymcc::steamOriginal::Scope;
@@ -1111,7 +1117,8 @@ std::shared_ptr<Control> current(){return callbackControl;}
 std::wstring root(){return L"fixture-evidence";}
 std::wstring runtimeRoot(){return L"fixture-runtime";}
 std::map<std::wstring,json> saved;
-void publish(const std::shared_ptr<Control>& c,json value,bool=true){std::lock_guard<std::mutex> lock(c->snapshotMx);c->snapshot.update(value);}
+enum class RouteStateLog {admission, noUniqueGame};
+void publish(const std::shared_ptr<Control>& c,json value,const Pending* = nullptr,RouteStateLog = RouteStateLog::admission){std::lock_guard<std::mutex> lock(c->snapshotMx);c->snapshot.update(value);}
 void saveJson(const std::wstring& path,const json& value){saved[path]=value;}
 void log(const std::shared_ptr<Control>&,const char*,const json&){}
 static Identity identity(DWORD pid,ULONGLONG birth,const std::wstring& path){

@@ -5,6 +5,15 @@ using UsbipTransportObservation = FixtureObserver;
 using D = YeManInputHost.Diagnostics.MsiCostWindowDiagnostics;
 
 internal sealed record FixtureController(string Tag);
+internal sealed class FixtureMotorObserver
+{
+    internal int Captures;
+    internal object? CaptureMotorTrace(object? controller)
+    {
+        Captures++;
+        return controller is FixtureController c ? new { binding = c.Tag, sdkWrites = Captures } : null;
+    }
+}
 internal sealed class FixtureObserver
 {
     internal static int Created, Captures;
@@ -37,6 +46,8 @@ internal sealed class ProductionProducer
     private bool _assetVerified=true;
     private Scope? _tuple=new("run-A",1,1,"steamdeck","fixture-profile");
     private object? _controller;
+    private readonly FixtureMotorObserver _gameOutputObservation=new();
+    internal int MotorTraceCaptures=>_gameOutputObservation.Captures;
     private UsbipTransportObservation? _usbipTransportObservation;
     private static readonly SteamDeckPadSubmissionEvidence ScreenPadSubmissionEvidence = new();
     private FixturePhase _phase=FixturePhase.Active;
@@ -159,6 +170,27 @@ internal static class ProducerTests
         Check(b.GetProperty("Reports").GetUInt64()==2&&b.GetProperty("TouchChanges").GetUInt64()==1,"second pad counters do not see later recontact");
         Check(b.GetProperty("Entries")[1].GetProperty("TouchMask").GetByte()==0&&b.GetProperty("LastSuccessfulReport").GetProperty("TouchMask").GetByte()==0,"short release retained in actual worker JSON");
         Check(!b.GetProperty("SteamConsumptionProven").GetBoolean()&&!b.GetProperty("TransferCompletedProven").GetBoolean(),"worker JSON keeps delivery limits");
+    }
+    private static void MotorTraceSnapshot()
+    {
+        using var w=new Worker(blocked:true);
+        var host=new ProductionProducer(w.Diagnostic,new FixtureController("A"));
+        CallAndReturnBeforeRelease(()=>host.Queue(1000),w);
+        Check(w.Entered.Wait(TimeSpan.FromSeconds(3)),"game-motor worker blocked before serializing");
+        host.Mutate(new FixtureController("B"));
+        CallAndReturnBeforeRelease(()=>host.Queue(2000),w);
+        w.Release.Set();Until(()=>w.Diagnostic.QueueCounters.Completed==2,"both deferred motor rows emitted");
+        var rows=w.Rows.Select(x=>JsonDocument.Parse(x).RootElement.Clone()).ToArray();
+        Check(rows[0].TryGetProperty("gameMotorOutput",out var first),"deferred rows contain the game-motor trace");
+        Check(first.GetProperty("binding").GetString()=="A"&&first.GetProperty("sdkWrites").GetInt32()==1,"old row keeps original binding and counts");
+        var second=rows[1].GetProperty("gameMotorOutput");
+        Check(second.GetProperty("binding").GetString()=="B"&&second.GetProperty("sdkWrites").GetInt32()==2,"new row uses its own binding and counts");
+        Check(host.MotorTraceCaptures==2,"one bounded memory copy per admitted window");
+
+        using var disabled=new Worker(enabled:false);
+        var off=new ProductionProducer(disabled.Diagnostic,new FixtureController("off"));
+        off.Queue(1000);
+        Check(off.MotorTraceCaptures==0,"disabled diagnostics do not sample motor observations");
     }
     private static void BlockedAndImmutable()
     {
@@ -330,6 +362,7 @@ internal static class ProducerTests
         Group("actual constructor admission defers non-MSI and MSI cost work for all current personas",ConstructorAdmissionBoundary);
         Group("actual producer is nonblocking and captures immutable data",BlockedAndImmutable);
         Group("actual producer carries immutable per-report pad edges",PadSubmissionSnapshot);
+        Group("actual deferred cost producer carries binding-matched immutable motor counters",MotorTraceSnapshot);
         Group("disabled diagnostics use worker flag gate",OffGate);
         Group("active/pending/closed shutdown stays nonblocking",CloseDoesNotWait);
         Group("source and worker failures stay diagnostic-only",Failures);

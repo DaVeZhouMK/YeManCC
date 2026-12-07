@@ -81,6 +81,9 @@ struct IdentityPorts {
   // Retain the parent's exact lease through owned child/Job resource return.
   // Appended after the existing aggregate fields for custom-provider callers.
   std::shared_ptr<ymcc::steaminfo::SourceLeaseV2> source;
+  bool comprehensive=true;
+  std::function<bool()> commitCurrent;
+  HANDLE powerRevoked=nullptr; // Borrowed from the caller's original power scope.
   void requireCurrent(const Json& target,const fs::path& dataRoot={}) const {
     Json detail;
     // Custom providers keep their original one-call interface without a source.
@@ -115,8 +118,14 @@ inline bool identityNetworkUnavailable(const fs::path& output,const std::string&
     if(observation){
       const auto kind=stringField(failure,"kind");
       for(const auto* known:{"network-unavailable","unrecognized","manual-id-rejected"})if(kind==known)(*observation)["failureKind"]=kind;
-      if(kind=="unrecognized")cache::copySteamLookupStage(failure,*observation);
-      for(const auto* field:{"successfulResponses","retryableFailures","nonRetryableResponses"}){
+      if(kind=="unrecognized"){
+        cache::copySteamLookupStage(failure,*observation);
+        const auto stage=stringField(*observation,"steamLookupStage");
+        if((stage=="no-parsed-candidate"||stage=="no-verification-candidate")&&
+           failure.contains("steamFreshSearchNoVerificationCandidates")&&failure["steamFreshSearchNoVerificationCandidates"]==true)
+          (*observation)["steamFreshSearchNoVerificationCandidates"]=true;
+      }
+      for(const auto* field:{"successfulResponses","retryableFailures","nonRetryableResponses","steamSearchCacheHits","steamSearchStaleHits"}){
         const auto it=failure.find(field);
         if(it!=failure.end()&&it->is_number_integer()&&(it->is_number_unsigned()?it->get<uint64_t>()<=UINT32_MAX:(it->get<int64_t>()>=0&&it->get<int64_t>()<=UINT32_MAX)))(*observation)[field]=*it;
       }
@@ -132,14 +141,14 @@ inline bool identityNetworkUnavailable(const fs::path& output,const std::string&
     status("invalid-fields");return false;
   }catch(...){status("invalid-fields");return false;}
 }
-inline Json identifyShortcut(const fs::path& root,const Json& target,const IdentityPorts& ports,const std::function<void()>& heartbeat){
+inline Json identifyShortcut(const fs::path& root,const Json& target,const IdentityPorts& ports,const std::function<void()>& heartbeat,bool refreshSearchInventory=false){
   // Declared before the cleanup owners: borrowed handles outlive their teardown.
   const auto source=ports.source;
   heartbeat();ports.requireCurrent(target,root);
   Store store(root);const auto exe=stringField(target,"executable");bool storageUnavailable=false;auto cached=store.identity(exe,&storageUnavailable);
   // Reuse the same confirmed launcher/primary projection as the inventory.
   // Known exact-cache IO failure keeps its original no-helper refusal.
-  if(!cached.value("verified",false)&&!storageUnavailable)cached=store.shortcutWallpaperIdentity(exe);
+  if(ports.comprehensive&&!cached.value("verified",false)&&!storageUnavailable&&stringField(target,"catalogSource")!="local-console")cached=store.shortcutWallpaperIdentity(exe);
   if(cached.value("verified",false)){ports.requireCurrent(target,root);return cached;}
   // Reuse the existing cache read: known IO denial cannot benefit from a helper.
   if(storageUnavailable)throw std::runtime_error("media-storage-unavailable");
@@ -148,13 +157,17 @@ inline Json identifyShortcut(const fs::path& root,const Json& target,const Ident
   if(!fs::is_regular_file(fs::path(wide(exe))))throw std::runtime_error("media-identity-target-unavailable");
   const auto output=root/L"cache"/L"jobs"/L"game-media-identity"/wide(randomId());fs::create_directories(output);
   struct Cleanup{fs::path path;~Cleanup(){std::error_code ec;fs::remove_all(custom_steam_library::ioPath(path,true),ec);}} cleanup{output};
-  auto arguments=identityWorkerArguments(exe,output);arguments[1]="--steam-comprehensive-identity-only";auto command=identityQuote(helper.wstring());for(const auto& arg:arguments)command+=L" "+identityQuote(wide(arg.get<std::string>()));
+  auto arguments=identityWorkerArguments(exe,output);
+  if(ports.comprehensive)arguments[1]="--steam-comprehensive-identity-only";
+  if(refreshSearchInventory)arguments.push_back("--refresh-steam-search-inventory");
+  auto command=identityQuote(helper.wstring());for(const auto& arg:arguments)command+=L" "+identityQuote(wide(arg.get<std::string>()));
   std::vector<wchar_t> line(command.begin(),command.end());line.push_back(0);
   HANDLE job=CreateJobObjectW(nullptr,nullptr);if(!job)throw std::runtime_error("media-identity-launch-failed");
   struct Job{HANDLE h;~Job(){CloseHandle(h);}} closeJob{job};JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};limits.BasicLimitInformation.LimitFlags=JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
   if(!SetInformationJobObject(job,JobObjectExtendedLimitInformation,&limits,sizeof limits))throw std::runtime_error("media-identity-launch-failed");
   STARTUPINFOW startup{sizeof startup};startup.dwFlags=STARTF_USESHOWWINDOW;startup.wShowWindow=SW_HIDE;PROCESS_INFORMATION child{};
   auto environment=identityEnvironment(root);
+  requireCommitCurrent(ports.commitCurrent);
   if(!ymcc::processEfficiency::createProcess(helper.c_str(),line.data(),nullptr,nullptr,FALSE,CREATE_NO_WINDOW|CREATE_SUSPENDED|IDLE_PRIORITY_CLASS|CREATE_UNICODE_ENVIRONMENT,environment.data(),helper.parent_path().c_str(),&startup,&child))throw std::runtime_error("media-identity-launch-failed");
   struct Child{PROCESS_INFORMATION p;~Child(){if(WaitForSingleObject(p.hProcess,0)==WAIT_TIMEOUT){TerminateProcess(p.hProcess,16);WaitForSingleObject(p.hProcess,2000);}CloseHandle(p.hThread);CloseHandle(p.hProcess);}} closeChild{child};
   if(!AssignProcessToJobObject(job,child.hProcess))throw std::runtime_error("media-identity-launch-failed");
@@ -177,12 +190,20 @@ inline Json identifyShortcut(const fs::path& root,const Json& target,const Ident
   };
   if(source)requireSource();
   const auto tick=GetTickCount64();const auto started=now();auto membershipAt=tick;
+  requireCommitCurrent(ports.commitCurrent);
   if(ResumeThread(child.hThread)==DWORD(-1))throw std::runtime_error("media-identity-launch-failed");
+  const HANDLE powerWait[]{ports.powerRevoked,child.hProcess};
+  const auto waitMs=DWORD((std::min)(uint64_t{1000},ports.timeoutMs));
   for(;;){
-    // Preserve the original one-second heartbeat and business timeout. The
-    // source-less custom-provider path retains its original single wait.
-    auto state=source?WaitForMultipleObjects(DWORD(waitHandles.size()),waitHandles.data(),FALSE,DWORD((std::min)(uint64_t{1000},ports.timeoutMs))):
-      WaitForSingleObject(child.hProcess,DWORD((std::min)(uint64_t{1000},ports.timeoutMs)));
+    DWORD state;
+    if(ports.powerRevoked&&!source){
+      state=WaitForMultipleObjects(DWORD(std::size(powerWait)),powerWait,FALSE,waitMs);
+      if(state==WAIT_OBJECT_0)throw std::runtime_error("media-power-superseded");
+      if(state==WAIT_OBJECT_0+1)state=WAIT_OBJECT_0;
+    }else{
+      state=source?WaitForMultipleObjects(DWORD(waitHandles.size()),waitHandles.data(),FALSE,waitMs):
+        WaitForSingleObject(child.hProcess,waitMs);
+    }
     if(source){
       // Lower source indices win a simultaneous child exit. Recheck also closes
       // revocation during/after a child-only wake, before accepting its output.
@@ -208,7 +229,9 @@ inline Json identifyShortcut(const fs::path& root,const Json& target,const Ident
     const bool regular=it->is_regular_file(ec);if(ec)break;
     if(!regular||it->path().filename()!=L"manifest.json")continue;
     ++manifests;heartbeat();ports.requireCurrent(target,root);
-    cached=store.rememberIdentity(exe,output/it->path().lexically_relative(scanRoot),started);if(cached.value("verified",false))return cached;
+    cached=store.rememberIdentity(exe,output/it->path().lexically_relative(scanRoot),started,ports.commitCurrent);
+    requireCommitCurrent(ports.commitCurrent);
+    if(cached.value("verified",false))return cached;
     // A valid lookup is not an identity rejection when its cache cannot be
     // read or committed. Reuse storage backoff without spending identity debt.
     // Keep other manifests eligible; malformed/foreign/future authority remains

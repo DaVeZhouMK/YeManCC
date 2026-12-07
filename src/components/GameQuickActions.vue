@@ -6,6 +6,7 @@ import GameTrainerMenu from '@/components/GameTrainerMenu.vue';
 import GameLosslessMenu from '@/components/GameLosslessMenu.vue';
 import losslessAppIcon from '@/assets/apps/lossless-scaling.png';
 import { OPTI_OFFLINE_GUIDE, optiAntiCheatWarning, optiMayOfferLaunch } from '@/bridge/optiImportPolicy';
+import { captureTaskBatchPower, executePowerScoped } from '@/bridge/yeman';
 import GameCustomProfilePanel from '@/components/GameCustomProfilePanel.vue';
 import GameRulePanel from '@/components/GameRulePanel.vue';
 import Dropdown from '@/components/Dropdown.vue';
@@ -13,7 +14,11 @@ import SwitchControl from '@/components/SwitchControl.vue';
 import {losslessToggleValue,type LosslessProgramState} from '@/bridge/losslessProgramState';
 import {retainLosslessObservation,readLosslessProgram} from '@/bridge/losslessRuntimeState';
 import { focusGamepadElement } from '@/gamepad/focus';
-import { captureKeyFeedbackPower, createPopupKeyFeedback } from '@/bridge/keyFeedback';
+import { gamepadTargetInCurrentLayer, isControlAvailable, topGamepadModal } from '@/gamepad/controlScope';
+import {
+  captureKeyFeedbackGamepadPower, captureKeyFeedbackPopupActivation, captureKeyFeedbackPower,
+  createPopupKeyFeedback, feedbackOnChange, sendKeyFeedback, type KeyFeedbackScope,
+} from '@/bridge/keyFeedback';
 import { getOptiDialogPlacement } from './optiDialogLayout';
 import { getCurrentGame, isCurrentGameTarget, isGameStatusCurrent, refreshGameStatusStrict, subscribeGameTargetReadiness, validateGameTarget, detectedGameName, type DetectedGame } from '@/bridge/gamedetect';
 import { GameTrainerCancelledError, openOrSearchGameTrainer, cancelGameTrainerPreparation, getReadyGameTrainer, getGameTrainerState, subscribeGameTrainerState } from '@/bridge/gameTrainer';
@@ -55,13 +60,14 @@ import { getSharedPowerLifecycle, isSharedPowerLifecycleAdmitted, onSharedPowerL
 const props = defineProps<{ game: DetectedGame | null; open: boolean }>();
 const emit = defineEmits<{
   (e: 'status', value: { message?: string; error?: string }): void;
-  (e: 'close-request'): void;
+  (e: 'close-request', power?: KeyFeedbackScope | null): void;
 }>();
 
 const locked = ref<LockedGameTarget | null>(getLockedGameTarget());
 const busy = ref(false);
 const trainerBusy = ref(false);
 const trainerMenuOpen = ref(false);
+let trainerMenuOrigin: KeyFeedbackScope | null = null;
 const trainerCancelRequested = ref(false);
 const trainerStateRevision = ref(0);
 let stopTrainerState: (() => void) | null = null;
@@ -76,10 +82,11 @@ let losslessReadEpoch = 0;
 let menuStateEpoch = 0;
 let menuStateRefreshPending = false;
 let taskViewSessionEpoch = 0;
-let controlStateRead: AbortController | null = null;
+let controlStateRead: { abort: AbortController; scope: string; readyConfirmed: boolean } | null = null;
 let resumePreflight: AbortController | null = null;
 let stopWakeGameRecovery: (() => void) | null = null;
 let wakeGameRecoveryRevision = 0;
+let failedPauseObservationScope: string | undefined;
 let pauseObservationScope: string | undefined;
 let targetEpoch = 0;
 let disposed = false;
@@ -89,7 +96,8 @@ let stopLosslessState: (() => void) | null = null;
 let stopLosslessObservation:(()=>void)|null=null;
 const losslessProgram=ref<LosslessProgramState|null>(null);
 const losslessHint=computed(()=>!losslessProgram.value?.known?'LosslessScaling状态待确认':losslessProgram.value.running?'LosslessScaling已运行':'LosslessScaling未运行');
-const losslessMenuTarget=ref<DetectedGame|null>(null);
+const losslessEntry = ref<HTMLButtonElement | null>(null);
+const losslessMenu = ref<{ target: DetectedGame; origin: KeyFeedbackScope | null } | null>(null);
 const losslessNext=computed(()=>losslessToggleValue(losslessState.value));
 
 let taskViewActionSequence = 0;
@@ -99,6 +107,7 @@ const pauseStateKnown = ref(false);
 const statusMsg = ref('');
 const errMsg = ref('');
 const speedFactor = ref<number|'unknown'>(1);
+const speedMenu = ref<InstanceType<typeof Dropdown> | null>(null);
 const rulesOpen = ref(false);
 const speedOptions = SPEED_PRESETS.map((value) => ({ value, label: `${value}×` }));
 
@@ -115,7 +124,8 @@ const fsrDialogPanelEl = ref<HTMLElement | null>(null);
 const fsrDialogMode = ref<'confirm' | 'backend'>('confirm');
 const fsrBackendChoice = ref<OptiAction>('fsr');
 const OPTI_BACKEND_CHOICES: OptiBackend[] = ['fsr', 'xess'];
-let fsrResolve: ((value: boolean | OptiAction | null) => void) | null = null;
+type OptiBackendDecision = { action: OptiAction; origin: KeyFeedbackScope | null };
+let fsrResolve: ((value: boolean | OptiAction | null, origin: KeyFeedbackScope | null) => void) | null = null;
 const fsrFeedback = createPopupKeyFeedback();
 
 // 打开前尝试同步暂存登记；不关闭客户端或游戏进程。
@@ -230,23 +240,54 @@ async function ensureTarget(): Promise<LockedGameTarget> {
   return checked;
 }
 
-async function refreshGame(): Promise<void> {
-  if (disabledForAction.value) return;
-  const epoch = ++menuStateEpoch;
+const refreshButton = ref<HTMLButtonElement | null>(null);
+let refreshingGame = false;
+
+function ownsRefreshButton(button: HTMLButtonElement): boolean {
+  if (!props.open || disposed || button !== refreshButton.value || !button.isConnected || !isControlAvailable(button)) return false;
+  const modal = topGamepadModal(document);
+  return !modal || modal.contains(button);
+}
+
+async function refreshGame(power: KeyFeedbackScope | null): Promise<void> {
+  const button = refreshButton.value;
+  if (refreshingGame || disabledForAction.value || !button || !ownsRefreshButton(button)) return;
+  refreshingGame = true;
+  // Recognition can validly change the target without closing this menu.
+  const epoch = menuStateEpoch;
+  const menuStillOpen = () => epoch === menuStateEpoch && props.open && !disposed;
+  const receiptStillCurrent = (target: DetectedGame | null) => menuStillOpen() && isGameStatusCurrent() &&
+    (target ? isCurrentGameTarget(target) : getCurrentGame() === null);
   status();
   try {
-    await refreshGameStatusStrict();
-    if (epoch !== menuStateEpoch || disposed) return;
-    const current = getCurrentGame();
+    const current = await refreshGameStatusStrict();
+    if (!receiptStillCurrent(current)) return;
     locked.value = getLockedGameTarget();
     await refreshSpeedState(current);
     await refreshControlState(current);
-    if (epoch !== menuStateEpoch || !isTargetCurrent(current)) return;
+    if (!receiptStillCurrent(current)) return;
     status(current ? '已刷新游戏识别' : '刷新完成，当前未识别游戏');
+    if (power && ownsRefreshButton(button)) sendKeyFeedback('DefaultOk', button, power);
   } catch (error) {
-    if (epoch === menuStateEpoch && !disposed) status('', '刷新游戏识别失败：' + (error as Error).message);
+    if (menuStillOpen()) status('', '刷新游戏识别失败：' + (error as Error).message);
+  } finally {
+    refreshingGame = false;
   }
 }
+
+function onRefreshClick(event: MouseEvent): void {
+  void refreshGame(captureKeyFeedbackPopupActivation(event));
+}
+
+function onCloseClick(event: MouseEvent): void {
+  const target = event.currentTarget;
+  const modal = topGamepadModal(document);
+  if (target instanceof HTMLElement && (!modal || modal.contains(target))) {
+    emit('close-request', captureKeyFeedbackPopupActivation(event));
+  }
+}
+
+defineExpose({ refreshGame });
 
 async function refreshSpeedState(target: DetectedGame | null): Promise<void> {
   if (!isTargetCurrent(target)) return;
@@ -255,23 +296,24 @@ async function refreshSpeedState(target: DetectedGame | null): Promise<void> {
 }
 
 function retireControlStateRead(): void {
+  failedPauseObservationScope = undefined;
   const read = controlStateRead;
   controlStateRead = null;
-  read?.abort();
+  read?.abort.abort();
 }
 
 async function refreshControlState(target: DetectedGame | null, targetReady = isGameStatusCurrent()): Promise<void> {
   if (!props.open || disposed || (targetReady && !isTargetCurrent(target))) return;
   retireControlStateRead();
-  const read = new AbortController();
-  controlStateRead = read;
   const wakeRevision = wakeGameRecoveryRevision;
   const powerScope = sharedPowerOperationKey(getSharedPowerLifecycle());
+  if (!powerScope) return;
+  const read = { abort: new AbortController(), scope: powerScope, readyConfirmed: false };
+  controlStateRead = read;
   try {
-    if (!powerScope) return;
     // Resume owns the saved record; only the per-target marker needs recognition.
     const readMarker = () => hasSuspendedState(targetReady ? target?.pid : undefined,
-      targetReady ? target?.processCreated : undefined, read.signal, true);
+      targetReady ? target?.processCreated : undefined, read.abort.signal, true);
     let state = await readMarker();
     if (state.unconfirmed && targetReady &&
         controlStateRead === read && props.open && !disposed && isGameStatusCurrent() && isTargetCurrent(target) &&
@@ -281,7 +323,12 @@ async function refreshControlState(target: DetectedGame | null, targetReady = is
     if (controlStateRead === read && props.open && !disposed &&
         (targetReady ? isGameStatusCurrent() && isTargetCurrent(target) : state.suspended)) {
       if (wakeRevision !== wakeGameRecoveryRevision || sharedPowerOperationKey(getSharedPowerLifecycle()) !== powerScope) return;
-      if (state.unconfirmed) { pauseStateKnown.value = false; return; }
+      if (state.unconfirmed) {
+        pauseStateKnown.value = false;
+        failedPauseObservationScope = powerScope;
+        if (read.readyConfirmed) refreshMenuState();
+        return;
+      }
       paused.value = state.suspended;
       pauseStateKnown.value = true;
     }
@@ -332,8 +379,13 @@ async function togglePause(): Promise<void> {
   }
 }
 
-async function closeCurrentGame(): Promise<void> {
+let closeFeedbackTarget: { target: LockedGameTarget; replaced: boolean } | null = null;
+
+async function closeCurrentGame(event: MouseEvent): Promise<void> {
   if (closeBusy.value) return;
+  const origin = captureKeyFeedbackPopupActivation(event);
+  const button = event.currentTarget;
+  const menuEpoch = menuStateEpoch;
   const epoch = targetEpoch;
   const scope = sharedPowerOperationKey(getSharedPowerLifecycle());
   let target: LockedGameTarget | null = null;
@@ -344,8 +396,17 @@ async function closeCurrentGame(): Promise<void> {
     assertActionTarget(target);
     if (sharedPowerOperationKey(getSharedPowerLifecycle()) !== scope)
       throw new Error('电源状态已变化，请重新操作');
+    const feedback = origin ? { target, replaced: false } : null;
+    closeFeedbackTarget = feedback;
     const result = await closeGame(target.pid, target.name, target.processCreated, target);
     if (!result.ok) throw new Error(result.msgs.join('；') || '关闭失败');
+    // The terminal receipt may arrive after recognition published no game.
+    // A replacement, unlike that expected exit, retires this button's cue.
+    if (origin && feedback && !feedback.replaced && props.open && !disposed && menuEpoch === menuStateEpoch &&
+        button instanceof HTMLElement && button.getClientRects().length && getComputedStyle(button).visibility === 'visible') {
+      const modal = topGamepadModal(document);
+      if (!modal || modal.contains(button)) sendKeyFeedback('DefaultOk', button, origin);
+    }
     if (isActionTargetCurrent(target)) status('已关闭 ' + target.name);
     releaseTarget(target);
     // Exit is published by the sole owner; never publish a local null target.
@@ -353,6 +414,7 @@ async function closeCurrentGame(): Promise<void> {
   } catch (error) {
     if (epoch === targetEpoch && !disposed && (!target || isTargetCurrent(target))) status('', '关闭游戏失败：' + (error as Error).message);
   } finally {
+    closeFeedbackTarget = null;
     closeBusy.value = false;
   }
 }
@@ -489,17 +551,18 @@ function syncCurrentTarget(next: DetectedGame | null): void {
   const session = getLockedGameTarget();
   if (session && !sameTarget(session, next)) releaseTarget(session);
   locked.value = getLockedGameTarget();
+  if (closeFeedbackTarget && next && !sameTarget(closeFeedbackTarget.target, next)) closeFeedbackTarget.replaced = true;
   if (fsrTargetGuard && !sameTarget(fsrTargetGuard.target, next) && !(fsrTargetGuard.allowExit && !next)) {
     fsrTargetGuard.invalidated = true;
   }
   if ((!previous && !next) || sameTarget(previous, next)) return;
   ++targetEpoch;
-  ++menuStateEpoch;
+  speedMenu.value?.closeMenu();
   retireControlStateRead();
   ++losslessReadEpoch;
   trainerCancelRequested.value = true;
   trainerMenuOpen.value = false;
-  losslessMenuTarget.value = null;
+  closeLosslessMenu();
   rulesOpen.value = false;
   pauseStateKnown.value = false;
   paused.value = false;
@@ -523,14 +586,25 @@ function onTargetLost(event: Event): void {
   syncCurrentTarget(getCurrentGame());
 }
 
+function openTrainerMenu(event: MouseEvent): void {
+  if (trainerMenuOpen.value || disabledForAction.value || !props.open || disposed) return;
+  const modal = topGamepadModal(document);
+  if (modal && !modal.contains(event.currentTarget as HTMLElement)) return;
+  trainerMenuOrigin = captureKeyFeedbackPopupActivation(event);
+  status('');
+  trainerMenuOpen.value = true;
+}
+
 function closeTrainerMenu(): void {
   trainerMenuOpen.value = false;
   if (trainerBusy.value) { trainerCancelRequested.value = true; status('已取消等待启动，已下载文件会保留'); }
 }
 
-async function runTrainer(): Promise<void> {
+async function runTrainer(accepted: () => void): Promise<void> {
   if (trainerBusy.value) {
+    if (trainerCancelRequested.value) return;
     trainerCancelRequested.value = true;
+    accepted();
     const target = trainerOperationTarget;
     if (target) await cancelGameTrainerPreparation(detectedGameName(target), target.path).catch(() => undefined);
     if (target && isActionTargetCurrent(target)) status('已取消修改器启动');
@@ -562,6 +636,7 @@ async function runTrainer(): Promise<void> {
       },
     });
     if (!trainerCancelRequested.value && isActionTargetCurrent(target)) {
+      if (result.action === 'opened' && result.launchConfirmed) accepted();
       status(result.notice || (result.action === 'opened' ? '已打开游戏修改器' : '修改器搜索已完成'));
     }
   } catch (error) {
@@ -591,24 +666,31 @@ async function refreshLosslessState(): Promise<void> {
     if (epoch === losslessReadEpoch) losslessState.value = null;
   } finally { if (epoch === losslessReadEpoch) losslessReading.value = false; }
 }
-function onLosslessClick(): void {
-  if (disabledForAction.value || !targetGame.value || losslessReading.value || losslessState.value?.pending || !losslessState.value?.controlAvailable) return;
-  if (losslessNext.value === 'off') losslessMenuTarget.value = { ...targetGame.value };
-  else void runLosslessScaling('on');
+function ownsLosslessEntry(): boolean {
+  const entry = losslessEntry.value;
+  if (disposed || !props.open || !entry?.isConnected || !entry.getClientRects().length || getComputedStyle(entry).visibility !== 'visible') return false;
+  const modal = topGamepadModal(document);
+  return !modal || modal.contains(entry);
 }
-function closeLosslessMenu(): void { losslessMenuTarget.value = null; }
-async function onLosslessMenuAction(action: 'off' | 'remove'): Promise<void> {
-  const target = losslessMenuTarget.value;
+function onLosslessClick(event: MouseEvent): void {
+  if (disabledForAction.value || !targetGame.value || losslessReading.value || losslessState.value?.pending || !losslessState.value?.controlAvailable || !ownsLosslessEntry()) return;
+  const origin = captureKeyFeedbackPopupActivation(event);
+  if (losslessNext.value === 'off') losslessMenu.value = { target: { ...targetGame.value }, origin };
+  else void runLosslessScaling('on', origin);
+}
+function closeLosslessMenu(): void { losslessMenu.value = null; }
+async function onLosslessMenuAction(action: 'off' | 'remove', origin: KeyFeedbackScope | null): Promise<void> {
+  const target = losslessMenu.value?.target;
   closeLosslessMenu();
   // Menu actions belong to the game for which it was opened, never a new target.
   if (!target || !isTargetCurrent(target)) return;
-  await runLosslessScaling(action);
+  await runLosslessScaling(action, origin);
   await nextTick();
-  if (props.open && isTargetCurrent(target) && document.activeElement === document.body && !document.querySelector('[data-gp-game-quick-dialog]')) {
-    focusGamepadElement(document.querySelector<HTMLElement>('[data-gp-game-control="lossless-scaling"]'));
+  if (isTargetCurrent(target) && document.activeElement === document.body && ownsLosslessEntry()) {
+    focusGamepadElement(losslessEntry.value);
   }
 }
-async function runLosslessScaling(action: 'on' | 'off' | 'remove'): Promise<void> {
+async function runLosslessScaling(action: 'on' | 'off' | 'remove', origin: KeyFeedbackScope | null): Promise<void> {
   const remove = action === 'remove';
   if (disabledForAction.value || !targetGame.value || losslessReading.value || losslessState.value?.pending || !losslessState.value?.controlAvailable || (remove && !losslessState.value.profile)) return;
   const enabled=action==='on';
@@ -627,6 +709,9 @@ async function runLosslessScaling(action: 'on' | 'off' | 'remove'): Promise<void
       ? await removeLosslessGameProfile(target.path, checkpoint, target)
       : await setLosslessScalingEnabled(target.path, enabled, checkpoint, target);
     checkpoint();
+    if (origin && result.confirmed && !result.pending && ownsLosslessEntry()) {
+      sendKeyFeedback(remove ? 'DefaultOk' : enabled ? 'ToggleOn' : 'ToggleOff', losslessEntry.value, origin);
+    }
     status(result.notice);
   } catch (error) {
     if (epoch === targetEpoch && !disposed && (!target || isActionTargetCurrent(target))) status('', (remove?'删除此游戏配置失败：':'小黄鸭开关操作失败：') + (error as Error).message);
@@ -637,7 +722,8 @@ async function runLosslessScaling(action: 'on' | 'off' | 'remove'): Promise<void
   }
 }
 
-function openDialog(title: string, description: string, confirmLabel = '确认', cancelLabel = '取消', confirmFirst = true): Promise<boolean> {
+function openDialog(title: string, description: string, confirmLabel = '确认', cancelLabel = '取消', confirmFirst = true,
+  origin = captureKeyFeedbackPower()): Promise<boolean> {
   fsrDialogMode.value = 'confirm';
   fsrDialogTitle.value = title;
   fsrDialogDescription.value = description;
@@ -647,15 +733,14 @@ function openDialog(title: string, description: string, confirmLabel = '确认',
   positionOptiDialog();
   return new Promise<boolean>((resolve) => {
     fsrResolve = (value) => resolve(value === true);
-    presentDialog(() => confirmFirst ? fsrDialogConfirmEl.value : fsrDialogCancelEl.value);
+    presentDialog(() => confirmFirst ? fsrDialogConfirmEl.value : fsrDialogCancelEl.value, origin);
   });
 }
 
-function presentDialog(focus: () => HTMLElement | null | undefined): void {
+function presentDialog(focus: () => HTMLElement | null | undefined, power: KeyFeedbackScope | null): void {
   const owner = fsrResolve;
-  const power = captureKeyFeedbackPower();
   void nextTick(() => {
-    if (disposed || !props.open || !fsrDialogOpen.value || fsrResolve !== owner) return;
+    if (fsrResolve !== owner || !ownsOptiDialog()) return;
     positionOptiDialog();
     focusGamepadElement(focus() ?? null);
     fsrFeedback.show(fsrDialogPanelEl.value, power);
@@ -675,7 +760,7 @@ function resizeOptiDialog(): void {
   if (fsrDialogOpen.value) nextTick(positionOptiDialog);
 }
 
-function openBackendDialog(): Promise<OptiAction | null> {
+function openBackendDialog(origin: KeyFeedbackScope | null): Promise<OptiBackendDecision | null> {
   fsrDialogMode.value = 'backend';
   fsrBackendChoice.value = 'fsr';
   fsrDialogTitle.value = '选择 OptiScaler 方案';
@@ -684,33 +769,66 @@ function openBackendDialog(): Promise<OptiAction | null> {
   fsrDialogCancelLabel.value = '取消';
   fsrDialogOpen.value = true;
   positionOptiDialog();
-  return new Promise<OptiAction | null>((resolve) => {
-    fsrResolve = (value) => resolve(value === 'fsr' || value === 'xess' || value === 'client' || value === 'uninstall' || value === 'help' ? value : null);
-    presentDialog(() => fsrDialogPanelEl.value?.querySelector<HTMLElement>('.quick-opti-option-btn'));
+  return new Promise<OptiBackendDecision | null>((resolve) => {
+    fsrResolve = (value, decisionOrigin) => resolve(typeof value === 'string' ? { action: value, origin: decisionOrigin } : null);
+    presentDialog(() => fsrDialogPanelEl.value?.querySelector<HTMLElement>('.quick-opti-option-btn'), origin);
   });
 }
 
-function closeDialog(value: boolean | OptiAction | null, userDismissed = false): void {
+function ownsOptiDialog(): boolean {
+  const panel = fsrDialogPanelEl.value;
+  return !disposed && props.open && fsrDialogOpen.value && !!panel?.isConnected && topGamepadModal(document) === panel;
+}
+
+function selectOptiBackend(event: MouseEvent, backend: OptiAction): void {
+  if (!ownsOptiDialog() || fsrDialogMode.value !== 'backend') return;
+  feedbackOnChange(event, 'DefaultOk', backend, () => fsrBackendChoice.value, () => { fsrBackendChoice.value = backend; });
+}
+
+function closeDialog(value: boolean | OptiAction | null, userDismissed = false, origin: KeyFeedbackScope | null = null): void {
   if (!fsrDialogOpen.value && !fsrResolve) return;
-  fsrFeedback.close(userDismissed && props.open && !disposed);
+  const active = document.activeElement;
+  const panel = fsrDialogPanelEl.value;
+  const restoreFocus = active === document.body || !!panel?.contains(active);
+  fsrFeedback.close(userDismissed && props.open && !disposed, origin);
+  if (panel) {
+    panel.inert = true;
+    panel.removeAttribute('data-gp-modal');
+  }
   fsrDialogOpen.value = false;
   const resolve = fsrResolve;
   fsrResolve = null;
-  resolve?.(value);
-  nextTick(() => {
-    if (disposed || !props.open || fsrDialogOpen.value) return;
-    focusGamepadElement(document.querySelector<HTMLElement>('[data-gp-game-quick-menu] button:not([data-gp-ignore]):not(:disabled)'));
+  resolve?.(value, origin);
+  void nextTick(async () => {
+    // Resolving the dialog releases busy in its caller, after this render flush.
+    await nextTick();
+    if (!restoreFocus || disposed || !props.open || fsrDialogOpen.value ||
+        (document.activeElement !== document.body && document.activeElement !== active)) return;
+    const target = document.querySelector<HTMLElement>('[data-gp-game-control="fsr-import"]:not(:disabled)');
+    if (target && gamepadTargetInCurrentLayer(target)) focusGamepadElement(target);
   });
 }
 
-function onGamepadBack(e: Event): void {
-  if (e.defaultPrevented || !props.open || !fsrDialogOpen.value || !fsrDialogPanelEl.value?.isConnected) return;
-  e.preventDefault();
-  closeDialog(false, true);
+function dismissOptiDialog(event: MouseEvent, value: boolean | OptiAction): void {
+  const target = event.currentTarget;
+  if (!(target instanceof HTMLElement) || !ownsOptiDialog() || !fsrDialogPanelEl.value?.contains(target)) return;
+  // Entering the guide is one presentation, not a dismiss followed by a second cue.
+  closeDialog(value, value !== 'help', captureKeyFeedbackPopupActivation(event));
 }
 
-async function runFsr(): Promise<void> {
+function onGamepadBack(e: Event): void {
+  if (e.defaultPrevented || !ownsOptiDialog()) return;
+  e.preventDefault();
+  closeDialog(false, true, captureKeyFeedbackGamepadPower());
+}
+
+function onOptiPageCommand(event: Event): void {
+  if ((event as CustomEvent<{ action?: string }>).detail?.action === 'back') onGamepadBack(event);
+}
+
+async function runFsr(event?: MouseEvent): Promise<void> {
   if (busy.value) return;
+  const origin = event ? captureKeyFeedbackPopupActivation(event) : null;
   const release = tryAcquireQuickAction('top-fsr');
   if (!release) { status('', '已有其它快捷操作正在执行，请稍候'); return; }
   busy.value = true;
@@ -735,10 +853,12 @@ async function runFsr(): Promise<void> {
     ? !!fsrTargetGuard && !fsrTargetGuard.invalidated && (!getCurrentGame() || isCurrentGameTarget(target))
     : epoch === targetEpoch);
   try {
-    const picked = await openBackendDialog();
-    if (!picked) { if (epoch === targetEpoch && !disposed) status('已取消 OptiScaler 操作'); return; }
+    const decision = await openBackendDialog(origin);
+    if (!decision) { if (epoch === targetEpoch && !disposed) status('已取消 OptiScaler 操作'); return; }
+    const picked = decision.action;
     if (picked === 'client') { await onOpenOptiConsole(); return; }
-    if (picked === 'help') { await openDialog('反作弊离线使用说明', OPTI_OFFLINE_GUIDE, '知道了', '关闭'); return; }
+    if (picked === 'help') { await openDialog('反作弊离线使用说明', OPTI_OFFLINE_GUIDE, '知道了', '关闭', true, decision.origin); return; }
+    const power = captureTaskBatchPower();
     if (targetGame.value) {
       target = await ensureTarget();
       fsrTargetGuard = { target, allowExit: false, invalidated: false };
@@ -783,6 +903,7 @@ async function runFsr(): Promise<void> {
         antiCheatAcknowledged = true;
       }
     }
+    const restartPower = !uninstall && !antiCheatAcknowledged ? power : undefined;
     if (target) {
       assertFsrContext();
       if (!await openDialog('需要结束当前游戏', `OptiScaler ${action}前需要结束「${selectedGameName}」。\n是否立即结束游戏并继续？`, '结束游戏并继续')) {
@@ -792,28 +913,37 @@ async function runFsr(): Promise<void> {
       const validated = await validateGameTarget(target);
       if (!validated || !sameTarget(validated, target)) throw new Error('游戏目标已变化，已停止后续步骤');
       assertFsrContext();
+      power.check();
       // Ending this captured game is an expected A -> none transition. A new
       // game (including A selected in a newer identity generation) cancels it.
       fsrTargetGuard!.allowExit = true;
-      const closed = await closeGame(target.pid, target.name, target.processCreated, target);
+      const closed = await closeGame(target.pid, target.name, target.processCreated, target, power);
       assertFsrContext();
       if (!closed.ok) throw new Error(closed.msgs?.join('；') || '关闭游戏失败');
-      if (!(await waitForProcessExit(target.pid, target.processCreated))) throw new Error('游戏进程仍未退出');
+      const exited = await waitForProcessExit(target.pid, target.processCreated, power);
+      power.check();
+      if (!exited) throw new Error('未确认原游戏进程已退出');
       await refreshGameStatusStrict();
       assertFsrContext();
     }
     assertFsrContext();
-    const result = await oneClickOptiScaler(gamePath, uninstall, selectedBackend, { acknowledgeAntiCheatRisk: antiCheatAcknowledged });
+    power.check();
+    const result = await oneClickOptiScaler(gamePath, uninstall, selectedBackend, { acknowledgeAntiCheatRisk: antiCheatAcknowledged, power });
     assertFsrContext();
     if (!result.ok) throw new Error(result.msgs?.join('；') || `${action}失败`);
+    power.check();
     const completedName = selectedGameName;
     if (canReportFsr()) status(`OptiScaler ${action}成功（${result.backend === 'xess' ? 'XeSS' : result.backend === 'fsr' ? 'FSR4' : '自动'}）${result.version ? ` · ${result.version}` : ''}${result.warnings?.length ? `\n${result.warnings.join('\n')}` : ''}${result.clientSyncMessage ? `\n${result.clientSyncMessage}` : ''}${antiCheatAcknowledged || result.antiCheat ? '\n未自动启动：请自行使用已确认的离线方式；未执行反作弊绕过。' : ''}`);
     if (target) releaseTarget(target);
-    if (canReportFsr() && !uninstall && optiMayOfferLaunch(antiCheatAcknowledged, result.antiCheat === true) && await openDialog('是否启动游戏', `「${completedName}」已安装完成，是否现在启动游戏？`, '启动游戏')) {
+    if (canReportFsr() && restartPower && optiMayOfferLaunch(antiCheatAcknowledged, result.antiCheat === true) && await openDialog('是否启动游戏', `「${completedName}」已安装完成，是否现在启动游戏？`, '启动游戏')) {
       assertFsrContext();
       if (!canReportFsr()) return;
-      await shell.executeGame(gamePath);
-      if (canReportFsr()) status(`已启动：${completedName}，请按 Y 刷新`);
+      try {
+        if (!await executePowerScoped(gamePath, [], canReportFsr, restartPower)) throw new Error('系统未接受启动请求');
+        if (canReportFsr()) status(`已启动：${completedName}，请按 Y 刷新`);
+      } catch (error) {
+        if (canReportFsr()) status('', `OptiScaler ${action}已完成，但未确认启动游戏：${(error as Error).message}`);
+      }
     }
   } catch (error) {
     if (canReportFsr()) status('', `OptiScaler 操作失败：${(error as Error).message}`);
@@ -824,9 +954,9 @@ async function runFsr(): Promise<void> {
   }
 }
 
-async function runSpeed(factor: number): Promise<void> {
-  if (speedBusy.value) return;
-  if (factor === 1 && speedFactor.value === 1) return;
+async function commitSpeed(value: string | number, accepted: () => void): Promise<void> {
+  const factor = Number(value);
+  if (!props.open || disabledForAction.value || factor === speedFactor.value) return;
   const release = tryAcquireQuickAction('top-speed');
   if (!release) { status('', '已有其它快捷操作正在执行，请稍候'); return; }
   const epoch = targetEpoch;
@@ -841,8 +971,13 @@ async function runSpeed(factor: number): Promise<void> {
       : await applyGameSpeed(target.pid, factor, target, 'user-factor');
     assertActionTarget(target);
     if (!result.ok || result.safeFallback || result.skipped) throw new Error(result.msgs.join('；') || '变速未应用');
-    speedFactor.value = factor === 1 ? 1 : factor;
+    const state = getGameSpeedState();
+    if (!state || !sameTarget(state, target) || !state.enabled || state.cleanupPending || state.factor !== factor) {
+      throw new Error('游戏变速结果与请求不一致');
+    }
+    speedFactor.value = factor;
     status(factor === 1 ? '已恢复 1×' : '已应用 ' + factor + '× 游戏变速');
+    accepted();
   } catch (error) {
     if (epoch === targetEpoch && !disposed && (!target || isActionTargetCurrent(target))) {
       await refreshSpeedState(targetGame.value);
@@ -869,6 +1004,13 @@ function onWakeGameRecovery(power: SharedPowerLifecycleSnapshot): void {
   if (scope) refreshMenuState();
 }
 
+function onWakeGameReadyRecheck(power: SharedPowerLifecycleSnapshot): void {
+  const scope = sharedPowerOperationKey(power);
+  if (!scope) return;
+  if (controlStateRead?.scope === scope) controlStateRead.readyConfirmed = true;
+  else if (scope === failedPauseObservationScope) refreshMenuState();
+}
+
 function onCustomStatus(value: { message?: string; error?: string }): void {
   status(value.message || '', value.error || '');
 }
@@ -885,7 +1027,7 @@ function onRulesChanged(value: { currentBlacklisted?: boolean }): void {
   }
 }
 
-watch(() => props.open, (open) => { ++menuStateEpoch; ++taskViewSessionEpoch; taskViewTouch.cancel(); if (open) { pauseStateKnown.value = false; refreshMenuState(); } else { menuStateRefreshPending = false; retireControlStateRead(); resumePreflight?.abort(); trainerMenuOpen.value = false; closeLosslessMenu(); } });
+watch(() => props.open, (open) => { ++menuStateEpoch; ++taskViewSessionEpoch; taskViewTouch.cancel(); if (open) { pauseStateKnown.value = false; refreshMenuState(); } else { menuStateRefreshPending = false; retireControlStateRead(); resumePreflight?.abort(); trainerMenuOpen.value = false; closeLosslessMenu(); speedMenu.value?.closeMenu(); } });
 watch(disabledForAction, (busy) => { if (!busy) flushMenuStateRefresh(); });
 watch(() => [props.open, targetGame.value?.pid, targetGame.value?.processCreated, targetGame.value?.path, targetGame.value?.identityGeneration], () => { stopLosslessObservation?.();stopLosslessObservation=props.open?retainLosslessObservation():null;void refreshLosslessState(); });
 
@@ -896,14 +1038,16 @@ onMounted(() => {
   stopTrainerState = subscribeGameTrainerState(() => { trainerStateRevision.value += 1; });
   stopPolicyGame = subscribePolicyGameStatus(syncCurrentTarget);
   stopTargetReadiness = subscribeGameTargetReadiness(onTargetReadiness);
+  // Claim the inner dialog before the enclosing recognition menu reserves legacy B.
+  window.addEventListener('gp:page-command', onOptiPageCommand);
   window.addEventListener('ipc:gamepad-back', onGamepadBack);
   window.addEventListener('resize', resizeOptiDialog);
   window.addEventListener(QUICKAPP_SUSPENDED_EVENT, onSuspendedStateSync as EventListener);
   stopWakeGameRecovery = onSharedPowerLifecycle(onWakeGameRecovery, {
     observeGameWakeRecovery: true, observeSuspendSerial: true, observeNotificationSequence: true,
+    onReadyRecheck: onWakeGameReadyRecheck,
   });
   window.addEventListener('game-quick-target-lost', onTargetLost);
-  window.addEventListener('game-quick-refresh', refreshGame);
   refreshMenuState();
 });
 onBeforeUnmount(() => {
@@ -921,12 +1065,12 @@ onBeforeUnmount(() => {
   stopTrainerState?.();
   stopTargetReadiness?.();
   stopPolicyGame?.();
+  window.removeEventListener('gp:page-command', onOptiPageCommand);
   window.removeEventListener('ipc:gamepad-back', onGamepadBack);
   window.removeEventListener('resize', resizeOptiDialog);
   window.removeEventListener(QUICKAPP_SUSPENDED_EVENT, onSuspendedStateSync as EventListener);
   stopWakeGameRecovery?.();
   window.removeEventListener('game-quick-target-lost', onTargetLost);
-  window.removeEventListener('game-quick-refresh', refreshGame);
   if (fsrResolve) closeDialog(false);
 });
 </script>
@@ -940,16 +1084,16 @@ onBeforeUnmount(() => {
     <!-- 视觉顺序即手柄横向顺序：data-gp-col 必须与按钮的 DOM 顺序一致（0 切换程序、
          1 返回桌面、2 暂停游戏、3 关闭游戏），否则手柄左右与看到的图标对不上。 -->
     <div class="quick-game-controls" data-gp-group="game-quick-game-controls" data-gp-game-row="controls">
-      <button type="button" data-gp-row="0" data-gp-col="0" data-gp-game-control="switch-program" :disabled="disabledForAction" @click="openTaskView">
+      <button type="button" data-gp-row="0" data-gp-col="0" data-gp-game-control="switch-program" data-key-feedback-own-cue :disabled="disabledForAction" @click="openTaskView">
         <AppIcon name="monitor" />切换程序
       </button>
-      <button type="button" data-gp-row="0" data-gp-col="1" data-gp-game-control="return-desktop" :disabled="disabledForAction" title="Win+D" @click="returnDesktop">
+      <button type="button" data-gp-row="0" data-gp-col="1" data-gp-game-control="return-desktop" data-key-feedback-own-cue :disabled="disabledForAction" title="Win+D" @click="returnDesktop">
         <AppIcon name="return-desktop" />返回桌面
       </button>
-      <button ref="pauseButtonEl" type="button" data-gp-row="0" data-gp-col="2" :disabled="disabledForAction || !pauseStateKnown || (!paused && !targetGame)" @click="togglePause">
+      <button ref="pauseButtonEl" type="button" data-gp-row="0" data-gp-col="2" data-key-feedback-own-cue :disabled="disabledForAction || !pauseStateKnown || (!paused && !targetGame)" @click="togglePause">
         <AppIcon :name="paused ? 'play' : 'pause'" />{{ paused ? '继续游戏' : '暂停游戏' }}
       </button>
-      <button type="button" class="danger" data-gp-row="0" data-gp-col="3" :disabled="disabledForAction || !targetGame" @click="closeCurrentGame">
+      <button type="button" class="danger" data-gp-row="0" data-gp-col="3" data-key-feedback-own-cue :disabled="disabledForAction || !targetGame" @click="closeCurrentGame">
         <AppIcon name="close" />关闭游戏
       </button>
     </div>
@@ -974,29 +1118,29 @@ onBeforeUnmount(() => {
       <button type="button" class="quick-action quick-fsr" data-gp-game-row="actions-1" data-gp-row="1" data-gp-col="0" data-gp-game-control="fsr-import" data-key-feedback-own-cue :disabled="disabledForAction" @click="runFsr">
         <AppIcon name="bolt" /><span><strong>FSR4.1.2/XeSS-OPT自动导入</strong><small>FSR4 / XeSS 自动套用 · OPT 客户端</small></span>
       </button>
-      <button type="button" class="quick-action quick-lossless" data-gp-game-row="actions-1" data-gp-row="1" data-gp-col="1" data-gp-game-control="lossless-scaling"
-        :disabled="disabledForAction || !targetGame || losslessReading || losslessState?.pending || !losslessState?.controlAvailable" :aria-expanded="!!losslessMenuTarget" :aria-haspopup="losslessNext==='off' ? 'dialog' : undefined" @click="onLosslessClick">
+      <button ref="losslessEntry" type="button" class="quick-action quick-lossless" data-gp-game-row="actions-1" data-gp-row="1" data-gp-col="1" data-gp-game-control="lossless-scaling" data-key-feedback-own-cue
+        :disabled="disabledForAction || !targetGame || losslessReading || losslessState?.pending || !losslessState?.controlAvailable" :aria-expanded="!!losslessMenu" :aria-haspopup="losslessNext==='off' ? 'dialog' : undefined" @click="onLosslessClick">
         <img class="lossless-app-icon" :src="losslessAppIcon" alt="" aria-hidden="true" /><span class="quick-lossless-text"><strong>一键插帧-小黄鸭</strong><small role="status" title="仅表示程序运行状态"><span class="lossless-program-dot" :class="{ running:losslessProgram?.known && losslessProgram.running,unknown:!losslessProgram?.known }" aria-hidden="true"></span>{{ losslessHint }}</small></span>
       </button>
-      <GameLosslessMenu v-if="losslessMenuTarget" :game-name="targetName" :removable="!!losslessState?.profile" :disabled="disabledForAction || losslessReading || !!losslessState?.pending || !losslessState?.controlAvailable" @close="closeLosslessMenu" @action="onLosslessMenuAction" />
-      <button type="button" class="quick-action" data-gp-game-row="actions-2" data-gp-row="2" data-gp-col="0" data-gp-game-control="trainer-menu" :disabled="disabledForAction" :aria-expanded="trainerMenuOpen" aria-haspopup="dialog" @click="status(''); trainerMenuOpen = true">
+      <GameLosslessMenu v-if="losslessMenu" :origin="losslessMenu.origin" :game-name="targetName" :removable="!!losslessState?.profile" :disabled="disabledForAction || losslessReading || !!losslessState?.pending || !losslessState?.controlAvailable" @close="closeLosslessMenu" @action="onLosslessMenuAction" />
+      <button type="button" class="quick-action" data-gp-game-row="actions-2" data-gp-row="2" data-gp-col="0" data-gp-game-control="trainer-menu" data-key-feedback-own-cue :disabled="disabledForAction" :aria-expanded="trainerMenuOpen" aria-haspopup="dialog" @click="openTrainerMenu">
         <AppIcon :name="trainerBusy ? 'close' : 'play'" /><span><strong>{{ trainerButtonLabel }}</strong><small>{{ trainerButtonHint }}</small></span>
       </button>
-      <GameTrainerMenu v-if="trainerMenuOpen" :game="targetGame" :game-name="targetName" :has-game="!!targetGame" :busy="trainerBusy" :hint="trainerButtonHint" :message="statusMsg" :error="errMsg" @close="closeTrainerMenu" @launch="runTrainer" @status="onCustomStatus" />
+      <GameTrainerMenu v-if="trainerMenuOpen" :origin="trainerMenuOrigin" :game="targetGame" :game-name="targetName" :has-game="!!targetGame" :busy="trainerBusy" :hint="trainerButtonHint" :message="statusMsg" :error="errMsg" @close="closeTrainerMenu" @launch="runTrainer" @status="onCustomStatus" />
       <div class="quick-speed" :class="{ 'is-disabled': disabledForAction || !targetGame }" data-gp-game-row="actions-2" data-gp-row="2" data-gp-col="1">
         <span class="quick-speed-title"><AppIcon name="speed" /> 游戏变速</span>
-        <Dropdown :model-value="speedFactor" :options="speedOptions" placeholder="待确认" :disabled="disabledForAction || !targetGame" aria-label="游戏变速倍率" gp-row="2" gp-col="1" @change="(v) => runSpeed(Number(v))" />
+        <Dropdown ref="speedMenu" :model-value="speedFactor" :options="speedOptions" :commit="commitSpeed" placeholder="待确认" :disabled="disabledForAction || !targetGame" aria-label="游戏变速倍率" gp-row="2" gp-col="1" />
       </div>
     </div>
 
     <div class="game-quick-footer" data-gp-group="game-quick-footer" data-gp-game-row="footer">
-      <button type="button" :disabled="disabledForAction" @click="refreshGame"><span class="controller-key quick-key-y" data-controller-key="Y">Y</span>刷新游戏获取</button>
-      <button type="button" class="cancel" @click="$emit('close-request')"><span class="controller-key quick-key-b" data-controller-key="B">B</span>关闭页面</button>
+      <button ref="refreshButton" type="button" data-key-feedback-own-cue :disabled="disabledForAction" @click="onRefreshClick"><span class="controller-key quick-key-y" data-controller-key="Y">Y</span>刷新游戏获取</button>
+      <button type="button" class="cancel" data-key-feedback-own-cue @click="onCloseClick"><span class="controller-key quick-key-b" data-controller-key="B">B</span>关闭页面</button>
     </div>
 
     <Teleport to="body">
       <Transition name="quick-dialog">
-        <div v-if="fsrDialogOpen" ref="fsrDialogPanelEl" class="quick-dialog" :class="{ above: fsrDialogAbove }" :style="fsrDialogStyle" data-gp-modal data-gp-game-quick-dialog role="alertdialog" aria-modal="true">
+        <div v-if="fsrDialogOpen" :key="fsrDialogMode" ref="fsrDialogPanelEl" class="quick-dialog" :class="{ above: fsrDialogAbove }" :style="fsrDialogStyle" data-gp-modal data-gp-game-quick-dialog role="alertdialog" aria-modal="true">
           <div class="quick-dialog-title"><AppIcon name="bolt" />{{ fsrDialogTitle }}</div>
           <p>{{ fsrDialogDescription }}</p>
           <template v-if="fsrDialogMode === 'backend'">
@@ -1008,24 +1152,26 @@ onBeforeUnmount(() => {
                 class="quick-opti-option-btn"
                 :class="{ selected: fsrBackendChoice === backend }"
                 :aria-pressed="fsrBackendChoice === backend"
-                @click="fsrBackendChoice = backend"
+                data-key-feedback-own-cue
+                @click="selectOptiBackend($event, backend)"
               >{{ backend === 'xess' ? 'XeSS' : 'FSR4' }}</button>
-              <button type="button" class="quick-opti-option-btn" :class="{ selected: fsrBackendChoice === 'client' }" :aria-pressed="fsrBackendChoice === 'client'" @click="fsrBackendChoice = 'client'">OPT 客户端</button>
+              <button type="button" class="quick-opti-option-btn" :class="{ selected: fsrBackendChoice === 'client' }" :aria-pressed="fsrBackendChoice === 'client'" data-key-feedback-own-cue @click="selectOptiBackend($event, 'client')">OPT 客户端</button>
             </div>
             <div class="quick-opti-anticheat-actions" role="group" aria-label="反作弊说明与还原">
-              <button type="button" class="quick-opti-option-btn" :class="{ selected: fsrBackendChoice === 'help' }" :aria-pressed="fsrBackendChoice === 'help'" @click="fsrBackendChoice = 'help'">反作弊离线说明</button>
+              <button type="button" class="quick-opti-option-btn" :class="{ selected: fsrBackendChoice === 'help' }" :aria-pressed="fsrBackendChoice === 'help'" data-key-feedback-own-cue @click="selectOptiBackend($event, 'help')">反作弊离线说明</button>
               <button
                 type="button"
                 class="quick-opti-option-btn uninstall"
                 :class="{ selected: fsrBackendChoice === 'uninstall' }"
                 :aria-pressed="fsrBackendChoice === 'uninstall'"
-                @click="fsrBackendChoice = 'uninstall'"
+                data-key-feedback-own-cue
+                @click="selectOptiBackend($event, 'uninstall')"
               >卸载并还原</button>
             </div>
           </template>
           <div class="quick-dialog-actions">
-            <button ref="fsrDialogConfirmEl" type="button" data-key-feedback-own-cue @click="closeDialog(fsrDialogMode === 'backend' ? fsrBackendChoice : true, true)">{{ fsrDialogConfirmLabel }}</button>
-            <button ref="fsrDialogCancelEl" type="button" data-key-feedback-own-cue @click="closeDialog(false, true)">{{ fsrDialogCancelLabel }}</button>
+            <button ref="fsrDialogConfirmEl" type="button" data-key-feedback-own-cue @click="dismissOptiDialog($event, fsrDialogMode === 'backend' ? fsrBackendChoice : true)">{{ fsrDialogConfirmLabel }}</button>
+            <button ref="fsrDialogCancelEl" type="button" data-key-feedback-own-cue @click="dismissOptiDialog($event, false)">{{ fsrDialogCancelLabel }}</button>
           </div>
         </div>
       </Transition>

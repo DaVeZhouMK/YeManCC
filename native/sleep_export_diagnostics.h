@@ -96,6 +96,10 @@ struct CaptureLoopTiming {
         std::uint32_t win32Error=0;
         std::uint64_t elapsedMs=0,userTime100ns=0,kernelTime100ns=0;
     } deadlineRoot;
+    struct PostWaitJobAccounting {
+        bool observed=false,available=false;
+        std::uint32_t win32Error=0,totalProcesses=0,activeProcesses=0;
+    } postWaitJob;
 };
 inline Json captureFinalizationEvidence(const CaptureFinalization& value) noexcept {
     try {

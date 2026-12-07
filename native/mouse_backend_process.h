@@ -6,6 +6,7 @@
 #include <new>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <string_view>
 #include <string>
@@ -22,6 +23,7 @@ struct Result {
     bool known = false;
     DWORD error = ERROR_SUCCESS;
     const char* reason = "unknown";
+    bool launchSubmitted = false;
 };
 struct Handle {
     HANDLE value = nullptr;
@@ -44,7 +46,8 @@ struct Snapshot {
     std::vector<Handle> processes;
 };
 inline bool samePath(HANDLE process, const std::wstring& executable) {
-    wchar_t path[32768]{};
+    // Only compare the characters written by a successful query.
+    wchar_t path[32768];
     DWORD length = static_cast<DWORD>(std::size(path));
     return QueryFullProcessImageNameW(process, 0, path, &length) &&
         CompareStringOrdinal(path, static_cast<int>(length), executable.c_str(),
@@ -115,17 +118,40 @@ inline Result observe(const std::wstring& executable) {
     return {snapshot.known, !snapshot.processes.empty(), snapshot.known,
         snapshot.error, snapshot.known ? "process-observed" : "process-query-failed"};
 }
-struct CloseWindowRequest { DWORD pid; };
+inline bool actionAllowed(const std::function<bool()>* current) noexcept {
+    try { return !current || !*current || (*current)(); }
+    catch (...) { return false; }
+}
+// Until the first successful close or termination, discovery can be retired
+// without changing the process.
+struct StopAdmission {
+    const std::function<bool()>* current;
+    bool submitted = false;
+    bool allowed() const noexcept {
+        return submitted || actionAllowed(current);
+    }
+};
+struct CloseWindowRequest { DWORD pid; StopAdmission& admission; bool deferred = false; };
 inline BOOL CALLBACK closeWindow(HWND window, LPARAM parameter) {
-    const auto* request = reinterpret_cast<const CloseWindowRequest*>(parameter);
+    auto* request = reinterpret_cast<CloseWindowRequest*>(parameter);
     DWORD pid = 0;
     GetWindowThreadProcessId(window, &pid);
-    if (pid == request->pid) PostMessageW(window, WM_CLOSE, 0, 0);
+    if (pid == request->pid) {
+        const bool checking = request->admission.current && !request->admission.submitted;
+        if (!request->admission.allowed()) { request->deferred = true; return FALSE; }
+        if (checking && (!GetWindowThreadProcessId(window, &pid) || pid != request->pid)) return TRUE;
+        if (PostMessageW(window, WM_CLOSE, 0, 0)) request->admission.submitted = true;
+    }
     return TRUE;
 }
 using ProcessCreator = decltype(&::CreateProcessW);
+using LaunchAdmission = bool(*)() noexcept;
+inline constexpr char LaunchDeferred[] = "launch-deferred";
+inline constexpr char LaunchRetired[] = "launch-retired";
+inline constexpr char StopDeferred[] = "stop-deferred";
 inline Result set(const std::wstring& executable, bool enabled,
-                  ProcessCreator create = &::CreateProcessW) {
+                  ProcessCreator create = &::CreateProcessW, LaunchAdmission launchAllowed = nullptr,
+                  const std::function<bool()>* actionCurrent = nullptr) {
     ymcc::processInventory::invalidate();
     auto before = inspect(executable);
     if (!before.known) return {false, !before.processes.empty(), false, before.error, "process-query-failed"};
@@ -140,25 +166,31 @@ inline Result set(const std::wstring& executable, bool enabled,
         // also overrides its first ShowWindow(settings), hiding a user-opened
         // settings dialog. CREATE_NO_WINDOW still avoids a console carrier.
         PROCESS_INFORMATION info{};
+        if (!actionAllowed(actionCurrent)) return {false, false, true, 0, LaunchRetired};
+        if (launchAllowed && !launchAllowed()) return {false, false, true, 0, LaunchDeferred};
         if (!create(executable.c_str(), buffer.data(), nullptr, nullptr, FALSE,
                     CREATE_NO_WINDOW, nullptr, directory.c_str(), &startup, &info))
             return {false, false, true, GetLastError(), "create-process-failed"};
         ymcc::processInventory::invalidate();
         Handle process(info.hProcess), thread(info.hThread);
         const DWORD wait = WaitForSingleObject(process.value, 300);
-        if (wait == WAIT_FAILED) return {false, false, false, GetLastError(), "startup-wait-failed"};
+        if (wait == WAIT_FAILED) return {false, false, false, GetLastError(), "startup-wait-failed", true};
         // A single-instance launcher may exit after handing off. Recheck the
         // exact path in the current session instead of trusting CreateProcess.
         auto actual = observe(executable);
-        if (!actual.known || !actual.running) {
+        actual.launchSubmitted = true;
+        if (!actual.known) return actual;
+        if (!actual.running) {
             actual.ok = false; actual.reason = "backend-exited-during-start"; return actual;
         }
         actual.reason = "process-started"; return actual;
     }
+    StopAdmission stop{actionCurrent};
     for (auto& process : before.processes) {
         if (WaitForSingleObject(process.value, 0) != WAIT_TIMEOUT) continue;
-        const CloseWindowRequest request{GetProcessId(process.value)};
-        EnumWindows(closeWindow, reinterpret_cast<LPARAM>(&request));
+        CloseWindowRequest request{GetProcessId(process.value), stop};
+        if (request.pid) EnumWindows(closeWindow, reinterpret_cast<LPARAM>(&request));
+        if (request.deferred) return {false, true, true, 0, StopDeferred};
     }
     const ULONGLONG deadline = GetTickCount64() + 1000;
     for (auto& process : before.processes) {
@@ -174,11 +206,13 @@ inline Result set(const std::wstring& executable, bool enabled,
             GetProcessTimes(process.value, &originalCreated, &exited, &kernel, &user) &&
             GetProcessTimes(terminate.value, &created, &exited, &kernel, &user) &&
             CompareFileTime(&created, &originalCreated) == 0 && samePath(terminate.value, executable);
+        if (sameInstance && !stop.allowed()) return {false, true, true, 0, StopDeferred};
         if (!sameInstance || !TerminateProcess(terminate.value, 0)) {
             const DWORD error = GetLastError();
             auto actual = observe(executable); actual.ok = false;
             actual.error = error; actual.reason = "stop-process-failed"; return actual;
         }
+        stop.submitted = true;
         if (WaitForSingleObject(terminate.value, 500) != WAIT_OBJECT_0) {
             auto actual = observe(executable); actual.ok = false;
             actual.reason = "stop-process-timeout"; return actual;

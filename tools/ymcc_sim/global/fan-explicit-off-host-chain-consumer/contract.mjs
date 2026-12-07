@@ -1,6 +1,15 @@
 import fs from 'node:fs';import path from 'node:path';import crypto from 'node:crypto';
 export const need=(condition,code)=>{if(!condition)throw Error(code);};
 export const hash=file=>crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
+export function projectFaultSource(fault,bytes){
+ const digest=value=>crypto.createHash('sha256').update(value).digest('hex');
+ need(digest(bytes)===fault.originalSourceSha256,'ORIGINAL_FAULT_SOURCE_IDENTITY');
+ const text=bytes.toString('utf8'),eol=text.includes('\r\n')?'\r\n':'\n';
+ need(text.split(fault.before).length===2,'SINGLE_REARM_FAULT_ANCHOR');
+ const projected=Buffer.from(text.replace(fault.before,()=>fault.before+eol+fault.addedLine));
+ need(digest(projected)===fault.privateFaultSha256,'PRIVATE_SOURCE_FAULT_IDENTITY');
+ return projected;
+}
 export const read=file=>JSON.parse(fs.readFileSync(file,'utf8').replace(/^\ufeff/,''));
 export function within(root,file){const relative=path.relative(path.resolve(root),path.resolve(file));return relative===''||!path.isAbsolute(relative)&&relative!=='..'&&!relative.startsWith('..'+path.sep);}
 export function verifyMode({managed,boundary,node,originalOutput,execution},spec,{mode,fault=false,hostSha256}){

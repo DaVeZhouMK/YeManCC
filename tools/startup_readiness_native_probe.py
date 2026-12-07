@@ -25,9 +25,6 @@ head=r'''
 #include "@ROOT@/native/virtual_start_protection.h"
 #include "@ROOT@/native/game_input_override.h"
 #include "@ROOT@/native/input_shortcut_toggle.h"
-#include "@ROOT@/native/desktop_mouse_deck_proof.h"
-using DesktopMouseDeckChange=ymcc::desktopMouse::DeckProof::Change;
-static ymcc::desktopMouse::DeckProof g_desktopMouseDeckProof;
 using json = nlohmann::json;
 using ULONGLONG = unsigned long long;
 using S = ymcc::StartupInputState;
@@ -44,6 +41,9 @@ static void appendNativeLifecycleLog(const char*, const json& data) { logs.push_
 static json settings = json::object();
 static std::mutex g_inputShortcutRuntimeMx;
 static ymcc::InputShortcutRuntime g_inputShortcutRuntime;
+// Desktop mouse proof publication is outside this startup observer fixture.
+static int g_desktopMouseDeckProof;
+struct DesktopMouseDeckChange { void begin(int&) {} };
 // Isolated owner-session boundary only; real override resolver comes from the header.
 static const std::string& gameInputOwnerSession() { static const std::string fixture; return fixture; }
 static json ymSettingsSection(const char*) { return settings; }

@@ -32,13 +32,20 @@ function extract(text, signature) {
 const mainFile = path.join(repo, 'native/main.cpp');
 const runtimeFile = path.join(repo, 'native/steam_game_link_runtime.h');
 const cppFile = path.join(repo, 'tools/ymcc_sim/global/consumer/steam-game-link-log-gate-selftest.cpp');
+const readerTest = path.join(repo, 'tools/ymcc_sim/global/consumer/steam-window-publication-reader-selftest.py');
+const readerFile = path.join(repo, 'tools/ai_log_reader.py');
 const runtime = fs.readFileSync(runtimeFile, 'utf8');
 const startupHeaderFile=path.join(repo,'native/steam_startup_handoff.h');
 const startupHeader=runtime.includes('struct StartupCaptureDiagnostic {')?fs.readFileSync(startupHeaderFile,'utf8'):'';
 const sourceBytes = fs.readFileSync(mainFile), current = sourceBytes.toString('utf8');
 const vcvars = 'C:\\Program Files (x86)\\Microsoft Visual Studio\\2022\\BuildTools\\VC\\Auxiliary\\Build\\vcvars64.bat';
 if (!fs.existsSync(vcvars)) throw new Error('Existing MSVC toolchain unavailable; no toolchain installation attempted.');
-const inputFiles = [mainFile, runtimeFile, cppFile, fileURLToPath(import.meta.url), ...(startupHeader?[startupHeaderFile]:[]), ...['sleep_fact_log_record.h', 'log_frequency_policy.h', 'log_snapshot_state.h', 'log_jsonl_boundary.h', 'sleep_steam_tracking.h', 'steam_overlay_provider_cache_diagnostic.h', 'steam_game_link_log_policy.h'].map(name => path.join(repo, 'native', name)), path.join(repo, 'deps/json/json.hpp')];
+const inputFiles = [mainFile, runtimeFile, cppFile, readerTest, readerFile, fileURLToPath(import.meta.url), ...(startupHeader?[startupHeaderFile]:[]), ...[
+  'sleep_fact_log_record.h', 'log_frequency_policy.h', 'log_snapshot_state.h', 'log_jsonl_boundary.h',
+  'sleep_steam_tracking.h', 'steam_overlay_provider_cache_diagnostic.h', 'steam_game_link_log_policy.h',
+  'gamepad_driver_setup.h', 'gamepad_driver_setup_notice.h', 'process_efficiency.h', 'process_handle_inheritance.h',
+  'hidhide_snapshot_target_log.h', 'oem_key_catalog_log.h', 'screen_touchpad_log_scope.h',
+].map(name => path.join(repo, 'native', name)), path.join(repo, 'deps/json/json.hpp')];
 const inputs = inputFiles.map(file => ({ file, sha256: sha(fs.readFileSync(file)), bytes: fs.statSync(file).size }));
 save(path.join(output, 'bound-main.cpp'), sourceBytes);
 save(path.join(output, 'bound-runtime.h'), fs.readFileSync(runtimeFile));
@@ -57,13 +64,21 @@ const signatures = ['static std::string nativeLifecycleTimestamp() {',
   'static bool nativeLifecycleRecordIsStreaming(const char* event, const json& detail) {',
   'static void appendNativeLifecyclePrepared(const char* event,const json& detail,bool baseEvent,const std::string* encoded) {',
   'static void appendNativeLifecycleLog(const char* event, const json& observed) {'];
+const streamHelpers = [
+  ['nativeCalibrationWaitIsStreaming(', 'static bool nativeCalibrationWaitIsStreaming('],
+  ['nativeLateHideOffIsStreaming(', 'static bool nativeLateHideOffIsStreaming('],
+];
 const results = [];
+let readerRoundTrip = null;
 for (const variant of variants) {
   const dir = path.join(output, variant.name); fs.mkdirSync(dir, { recursive: true });
   const extra = 'static json nativeSteamGameLinkLogDetail(const json& detail) {';
-  const selected = [...signatures.slice(0, 3), ...(variant.text.includes(extra) ? [extra] : []), ...signatures.slice(3)];
+  const requiredStreamHelpers = streamHelpers.filter(([call, definition]) =>
+    variant.text.includes(definition) || signatures.slice(3).some(signature => extract(variant.text, signature).includes(call)));
+  const selected = [...signatures.slice(0, 3), ...(variant.text.includes(extra) ? [extra] : []),
+    ...requiredStreamHelpers.map(([, definition]) => definition), ...signatures.slice(3)];
   const mainFunctions = selected.map(signature => extract(variant.text, signature));
-  const publishFunctions = ['struct Control {', 'static json base() {', 'static void publish(const std::shared_ptr<Control>& c,json value,bool logChange) {', 'static json get() {'].map(signature => extract(runtime, signature));
+  const publishFunctions = ['struct Control {', 'static json base() {', 'static void publish(const std::shared_ptr<Control>& c,json value,bool logChange) {', 'static json get(', 'static json steamGameLinkGet(){', 'static std::wstring steamGameLinkExportSnapshot(){'].map(signature => extract(runtime, signature));
   // The production struct closing semicolon is outside the brace extraction.
   publishFunctions[0] += ';';
   if(startupHeader){
@@ -93,11 +108,25 @@ for (const variant of variants) {
   const pass = variant.expectPass ? execution.status === 0 && observed.ok && !failedChecks.length : execution.status === 1 && !observed.ok && negativeWitness;
   results.push({ variant: variant.name, pass, expectedPass: variant.expectPass, exitCode: execution.status, checks: observed.checks.length, failedChecks,
     originalSha256: variant.originalSha256, executedFunctions: selected, exeSha256: sha(fs.readFileSync(exe)) });
+  if (variant.name === 'current' && pass) {
+    const check = spawnSync(process.env.PYTHON || 'python', ['-B', readerTest,
+      path.join(dir, 'logs', 'window-publication-roundtrip'), dir],
+    { cwd: dir, timeout: 30000, maxBuffer: 1024 * 1024, encoding: 'utf8' });
+    save(path.join(dir, 'reader-roundtrip.stdout.json'), check.stdout ?? '');
+    save(path.join(dir, 'reader-roundtrip.stderr.log'), check.stderr ?? '');
+    if (check.error || check.status !== 0) throw new Error(`AI reader round trip failed; see ${dir}; ${check.error ?? check.status}`);
+    readerRoundTrip = JSON.parse(check.stdout);
+    const expectedCases = ['paired', 'quiet', 'different-key', 'same-key-stage-conflict', 'same-key-distinct-lines'];
+    if (!Array.isArray(readerRoundTrip) || readerRoundTrip.length !== expectedCases.length ||
+        expectedCases.some((name, index) => readerRoundTrip[index]?.case !== name)) {
+      throw new Error('Missing or unexpected reader round-trip cases.');
+    }
+  }
 }
 const stable = inputs.every(item => sha(fs.readFileSync(item.file)) === item.sha256);
-const report = { schema: 'steam-ordinary-log-production-consumer.v1', at: new Date().toISOString(), ok: stable && results.every(result => result.pass),
-  output, inputs, sourcesStableDuringRun: stable, results,
-  boundary: 'Only extracted production logging/publish functions executed. Compiler and isolated offline fixture executable only; no YMCC/Steam launch, settings, devices, sleep, debug/private API or deployment. Contact-only publish(false) remains snapshot/history-only.' };
+const report = { schema: 'steam-ordinary-log-production-consumer.v1', at: new Date().toISOString(), ok: stable && readerRoundTrip !== null && results.every(result => result.pass),
+  output, inputs, sourcesStableDuringRun: stable, results, readerRoundTrip,
+  boundary: 'Extracted production logging/publish functions run in an isolated fixture. The AI reader checks fixture ZIPs with a synthetic export manifest, not the product export path. No YMCC/Steam launch, settings, devices, sleep, debug/private API or deployment.' };
 save(path.join(output, 'result.json'), JSON.stringify(report, null, 2));
 console.log(JSON.stringify(report, null, 2));
 process.exitCode = report.ok ? 0 : 1;

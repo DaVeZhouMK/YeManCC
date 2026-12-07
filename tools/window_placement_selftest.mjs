@@ -180,7 +180,7 @@ await check('native summon/maximize paths resample and cancel bounded taskbar ch
  assert(showing >= 0 && show.indexOf('focusReflowMainWindow();') >= 0 && show.indexOf('focusReflowMainWindow();') < showing, 'missing pre-show sample');
  assert(show.indexOf('focusReflowMainWindow();', showing) > showing, 'missing post-show sample');
  assert(show.includes('scheduleTaskbarLayoutRecheck();'));
- assert(block(native, 'static void bringToFront(HWND hwnd, bool maximizeWindow = false) {').includes('showWindowAnimated(hwnd,'));
+ assert(block(native, 'static void bringToFront(HWND hwnd, bool maximizeWindow = false,').includes('showWindowAnimated(hwnd,'));
  assert(block(native, 'static void hideWindowAnimated(HWND hwnd, bool preserveRestoreIntent) {').includes('stopTaskbarLayoutObserver();'));
  const wnd = block(native, 'static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {');
  assert(wnd.includes('if (w == TASKBAR_LAYOUT_RECHECK_TIMER_ID)'));

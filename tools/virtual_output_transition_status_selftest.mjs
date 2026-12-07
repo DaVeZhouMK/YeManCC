@@ -72,7 +72,18 @@ const masked=main.replace(/\/\/[^\r\n]*|\/\*[\s\S]*?\*\/|"(?:\\.|[^"\\])*"|'(?:\
 const ranges=[];
 function record(name,a,b){assert(a>=0&&b>a,'missing '+name);const code=main.slice(a,b);ranges.push({name,startLine:main.slice(0,a).split('\n').length,endLine:main.slice(0,b).split('\n').length,sha256:sha(code),code});return code;}
 function endBrace(a){assert.equal(masked[a],'{');let d=0;for(let i=a;i<masked.length;i++){if(masked[i]==='{')d++;if(masked[i]==='}'&&--d===0)return i+1;}throw Error('unclosed brace');}
-function extract(name,from=0){for(const m of main.matchAll(new RegExp('^static[^\\r\\n]*\\b'+name+'\\s*\\(','gm'))){if(m.index<from)continue;const a=masked.indexOf('{',m.index),semi=masked.indexOf(';',m.index);if(semi>=0&&semi<a)continue;return record(name,m.index,endBrace(a));}throw Error('missing '+name);}
+function extract(name,from=0){
+ for(const m of main.matchAll(new RegExp('^static[^\\r\\n]*\\b'+name+'\\s*\\(','gm'))){
+  if(m.index<from)continue;
+  let end=m.index+m[0].length,depth=1;
+  for(;end<masked.length&&depth;++end){if(masked[end]==='(')++depth;if(masked[end]===')')--depth;}
+  const suffix=/^\s*(?:noexcept\s*)?([;{])/.exec(masked.slice(end));
+  assert(!depth&&suffix,'Unexpected signature tail for '+name);
+  if(suffix[1]===';')continue;
+  return record(name,m.index,endBrace(end+suffix[0].length-1));
+ }
+ throw Error('missing '+name);
+}
 function between(name,a,b,from=0){const begin=main.indexOf(a,from),end=main.indexOf(b,begin);return record(name,begin,end);}
 const snapshot=extract('virtualOutputRuntimeSnapshot');
 const applicationSnapshot=extract('inputApplicationSnapshot');
@@ -128,6 +139,7 @@ const setter=between('request publication at config assignment','    g_realStick
 const playerDispatch=retiredPlayerCase?between('original queued-player dispatch','    ymcc::inputHost::queuedPlayerStart::Work playerWork;','    ymcc::inputHost::queuedPlayerStart::Scope playerStartScope(playerWork);',main.indexOf('static void inputHostRunQueuedLifecycleWork() {')):'';
 const startupAttempt=retiredPlayerCase?extract('recordStartupInputAttempt'):'';
 const hasColdFse=setter.includes('g_coldFseBootPending.load(');
+const hasDesktopMouseOwner=setter.includes('desktopMouseUpdateVirtualOwnerLocked();');
 const coldFseState=hasColdFse?between('cold FSE startup intent state','static std::string g_coldFseBootPersona;','static void inputHostRefreshPersonaMatchLocked() noexcept;'):'';
 const decisionStart=main.indexOf('            const auto admissionStatusRequest = inputHostPresentationRequest();');
 const decisionIf=main.indexOf('            if (!inputHostAdmitSelectedPhysicalSource() &&',decisionStart);
@@ -135,7 +147,10 @@ const firstEnd=endBrace(masked.indexOf('{',decisionIf));const elseStart=masked.i
 const decision=record('source deferred and queue handoff',decisionStart,endBrace(elseStart));
 const protectionEdge=between('actual state-feed protection edge','    // Event-only protection edges.','    const bool steamDeckSelfOutputBlocked =',main.indexOf('virtualOutputRuntimeSnapshot(live, statusSourceWindow);'));
 const publicationAt=main.indexOf('    if (g_gamepadStatePublished && externalPriorityRevision == publishedExternalPriorityRevision');
-const publicationStart=main.indexOf('(protectionLocked ? ymcc::virtualOutputPublicationEquivalent(',publicationAt),publicationEnd=main.indexOf(' && backendFault == publishedBackendFault',publicationStart);
+const publicationStart=main.indexOf('(protectionLocked ? ymcc::virtualOutputPublicationEquivalent(',publicationAt);
+const publicationTail=/^\(protectionLocked \? ymcc::virtualOutputPublicationEquivalent\(virtualOutput,publishedVirtualOutput\)\s*:\s*virtualOutput == publishedVirtualOutput\)/.exec(main.slice(publicationStart));
+assert(publicationAt>=0&&publicationStart>publicationAt&&publicationTail,'Missing virtual-output publication comparison');
+const publicationEnd=publicationStart+publicationTail[0].length;
 const publicationCompare=record('actual virtual-output publication comparison',publicationStart,publicationEnd);
 const publicationAssignStart=main.indexOf(snapshotVersionEnabled?'    publishedVirtualOutputCache.assign(':'    publishedVirtualOutput = virtualOutput;',publicationAt);
 const publicationAssign=record('actual virtual-output owning assignment',publicationAssignStart,main.indexOf('    publishedBackendFault =',publicationAssignStart));
@@ -230,9 +245,11 @@ ${protectionJson}
 ${protectionSnapshot}
 ${getRequest}
 ${setDeferred}
+${hasDesktopMouseOwner?'static bool g_desktopMouseVirtualRequested=false;\nstatic void desktopMouseUpdateVirtualOwnerLocked() {} // Device ownership is outside this fixture.':''}
 static void configureProduction(const std::string& configuredPersona,bool targetEnabled){
  const json input=json::object(); // Existing base-config fixture has no game overlay.
- ${hasColdFse?'const bool targetRequested=targetEnabled; // This fixture has no rejected raw request.':''}
+ ${hasColdFse||hasDesktopMouseOwner?'const bool targetRequested=targetEnabled; // This fixture has no rejected raw request.':''}
+ ${hasDesktopMouseOwner?'const bool personaAdmitted=ymcc::controllerPersona::currentOutput(configuredPersona);\n const char* targetMachineRejection=inputHostMachineTargetRejectionReason(configuredPersona);':''}
 ${setter}
 }
 ${applicationView}

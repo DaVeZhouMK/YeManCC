@@ -506,6 +506,7 @@ $FeatureAssetsSource = Join-Path $ProjectRoot 'PowerControl\feature-assets'
 $HcRuntimeSource = Join-Path $ProjectRoot 'PowerControl\handheldcompanion-runtime'
 $HcRuntimeFolderName = 'YMCC-DEVICECORE-20261018-v1'
 $CustomSteamLibrarySource = Join-Path $ProjectRoot 'CustomSteamLibrary'
+. (Join-Path $SourceToolRoot 'custom_steam_library_build_guard.ps1')
 $hidHideInstallerName = 'HidHide_1.5.230_x64.exe'
 $hidHideInstallerExpectedSha256 = 'F4BBBCB82E6258641B887C74BC81C4C5F66E4AA811808DFC304347687B7605F6'
 $hidHideCliName = 'HidHideCLI.exe'
@@ -686,13 +687,15 @@ foreach ($feature in @('gyro-motion', 'virtual-gamepad')) {
     throw "Feature asset directory is missing: $featurePath"
   }
 }
+$customManifest = (Get-Content -LiteralPath (Join-Path $CustomSteamLibrarySource 'package-manifest.json') -Raw -Encoding UTF8).TrimStart([char]0xFEFF) | ConvertFrom-Json
+$customShortcutLauncher = Get-CslShortcutLauncherFromManifest $customManifest
+if ($customShortcutLauncher) { $CustomSteamLibraryFiles += $customShortcutLauncher }
 foreach ($relative in $CustomSteamLibraryFiles) {
   $source = Join-Path $CustomSteamLibrarySource $relative
   if (-not (Test-Path -LiteralPath $source -PathType Leaf)) {
     throw "CustomSteamLibrary source file is missing: $source"
   }
 }
-$customManifest = (Get-Content -LiteralPath (Join-Path $CustomSteamLibrarySource 'package-manifest.json') -Raw -Encoding UTF8).TrimStart([char]0xFEFF) | ConvertFrom-Json
 if ([string]$customManifest.packageId -ne 'custom-steam-library' -or [string]$customManifest.packageType -ne 'green-child') {
   throw 'CustomSteamLibrary package identity is invalid'
 }
@@ -725,6 +728,7 @@ if ($IsolatedRoot) {
 } elseif (Get-Process -Name 'YeManCC','CustomSteamLibrary','SteamArtworkLab','YeManRecoveryService','YeManControllerVisibilityProbe' -ErrorAction SilentlyContinue) {
   throw 'YeManCC.exe, CustomSteamLibrary.exe, SteamArtworkLab.exe, YeManRecoveryService.exe or YeManControllerVisibilityProbe.exe is running. Exit them before deployment.'
 }
+if (!$IsolatedRoot) { Assert-CslShortcutLauncherIdle (Join-Path $InstallRoot 'CustomSteamLibrary') }
 
 $timestamp = Get-Date -Format 'yyyyMMdd-HHmmss'
 $BackupRoot = Join-Path $InstallRoot ".deployment-backup-$timestamp"

@@ -1,4 +1,5 @@
 using System.Reflection;
+using System.Linq.Expressions;
 using System.Text.Json;
 
 internal static class FanPublicPowerControlCases
@@ -18,6 +19,11 @@ internal static class FanPublicPowerControlCases
 
     internal static void Run(Assembly host, Func<object> create, Action<string, bool, string> check, Action<object> scenario, string selection)
     {
+        if (selection == "control-sealed-lease-intake")
+        {
+            RunSealedLeaseIntake(host, check, scenario);
+            return;
+        }
         if (selection == "control-queued-request-revocation")
         {
             RunQueuedRequestRevocation(host, check, scenario);
@@ -131,6 +137,57 @@ internal static class FanPublicPowerControlCases
             scenario(new { name, ok, writes, actualDutyDelegate = true, NativeAuthorityAndProcessAndSdkArePorts = true, physicalWrites = 0 });
             if (!ok) return;
         }
+    }
+
+    private static void RunSealedLeaseIntake(Assembly host, Action<string, bool, string> check, Action<object> scenario)
+    {
+        Type T(string name) => host.GetType("YeManFanHost." + name, true)!;
+        Type R(string name) => host.GetType("YeManCC.SharedSleepPower." + name, true)!;
+        var options = T("HostOptions").GetMethod("Parse", Flags)!.Invoke(null,
+            new object[] { new[] { "--mock-handshake", "--mock-zero-hardware-evidence" } })!;
+        var engine = Activator.CreateInstance(T("FanHostEngine"), Flags, null, new object?[] { options, null }, null)!;
+        using var source = FanPublicPowerScopePort.Create(host);
+        var bound = source.Binding;
+        var provider = bound.GetType().GetField("Provider")!.GetValue(bound);
+        object Offer(string pipe) => Activator.CreateInstance(R("RemotePowerOfferV1"), pipe, bound)!;
+        var offer = Offer("fixture");
+        IDisposable Enter(object value) => (IDisposable)Call(engine, "EnterAuthenticatedPower", value, provider, "fixture", source.Purpose)!;
+        bool Marked(Exception? e)
+        {
+            var details = e?.GetType().GetProperty("Details", Flags)?.GetValue(e);
+            return Code(e) == "FAN_PUBLIC_POWER_SUPERSEDED" &&
+                details?.GetType().GetProperty("offerFinalized")?.GetValue(details) is true;
+        }
+        var sends = 0;
+        Exception? inflight = null, mismatch = null;
+        Action duringSend = () =>
+        {
+            sends++;
+            inflight = Error(() => { using var request = Enter(offer); });
+            mismatch = Error(() => { using var request = Enter(Offer("mismatch")); });
+        };
+        var invoke = Expression.Parameter(R("RemotePowerSettlementV1"));
+        var delivery = R("RemoteSettlementDelivery");
+        var sender = Expression.Lambda(typeof(Func<,>).MakeGenericType(invoke.Type, delivery),
+            Expression.Block(Expression.Invoke(Expression.Constant(duringSend)), Expression.Constant(Enum.Parse(delivery, "Unknown"), delivery)), invoke).Compile();
+        var entry = Call(engine, "RegisterImportedPower", offer, source, sender)!;
+        var scope = Field(entry, "Scope")!;
+        using (Enter(offer))
+        {
+            Call(scope, "OweLease", "old-lease");
+            check("sealed lease: live exact offer enters without preparing a return", sends == 0, "");
+        }
+        source.Revoke();
+        var revoked = Error(() => { using var request = Enter(offer); });
+        check("sealed lease: ordinary revoked offer has no finalization marker", Code(revoked) == "FAN_PUBLIC_POWER_SUPERSEDED" && !Marked(revoked), "");
+        source.AllowSettlement = true;
+        Call(scope, "ReturnLease", "old-lease");
+        check("sealed lease: exact offer is marked before the return exchange completes", sends == 1 && Marked(inflight), Code(inflight));
+        check("sealed lease: mismatched offer is never marked", Code(mismatch) == "FAN_PUBLIC_POWER_SUPERSEDED" && !Marked(mismatch), "");
+        var terminal = Error(() => { using var request = Enter(offer); });
+        Call(engine, "DrainRemotePowerReturns");
+        check("sealed lease: unknown delivery remains terminal with no repeated settlement", Marked(terminal) && sends == 1 && source.Disposals == 1 && source.HandlesClosed, Code(terminal));
+        scenario(new { name = "control-sealed-lease-intake", sends, hardwareCalls = 0, actualHostIntake = true, delivery = "Unknown" });
     }
 
     private static void RunQueuedRequestRevocation(Assembly host, Action<string, bool, string> check, Action<object> scenario)

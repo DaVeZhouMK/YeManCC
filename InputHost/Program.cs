@@ -1081,14 +1081,15 @@ internal static partial class Program
     // target.  The stable identity is the HIDMaestro-marked root (the current
     // driver reports ROOT\\HIDCLASS + ROOT\\HIDMAESTRO) and exactly one started
     // HID descendant beneath it.
-    private static VirtualEndpointObservation WaitForVirtualEndpointRemoval(string? persona = null)
+    private static VirtualEndpointObservation WaitForVirtualEndpointRemoval(string? persona = null,
+        Func<VirtualEndpointObservation, bool>? confirmExactAbsence = null)
     {
         var deadline = Environment.TickCount64 + VirtualEndpointRemovalTimeoutMs;
         VirtualEndpointObservation observation;
         do
         {
-            observation = ObserveVirtualEndpoint(persona);
-            if (observation.IsAbsent) return observation;
+            observation = ObserveVirtualEndpoint(persona, requireInstanceIds: confirmExactAbsence is not null);
+            if (observation.IsAbsent && (confirmExactAbsence?.Invoke(observation) ?? true)) return observation;
             Thread.Sleep(VirtualEndpointPollIntervalMs);
         }
         while (Environment.TickCount64 < deadline);
@@ -1617,6 +1618,7 @@ internal static partial class Program
         // The raw Edge writer owns sequencing after the SDK input clock is joined.
         private HMController? _sonyRawReportOwner;
         private readonly PsEndpointOwnership _psEndpointOwnership = new();
+        private (PsEndpointOwnership.Evidence? Pin, string? Failure)? _orderedPsRelease;
         private readonly HostGameOutputObservation _gameOutputObservation = new();
         private HMController? _gameOutputController;
         private Action<HMController, HMOutputPacket>? _gameOutputCallback;
@@ -2501,7 +2503,7 @@ internal static partial class Program
                         timing?.Complete(false);
                         return false;
                     }
-                    var ok = ReleaseLocalLocked(out detail, timing);
+                    var ok = ReleaseLocalLocked(out detail, timing, orderedRelease: releaseRequest?.Command == "RELEASE_TARGET");
                     // Consume the same original final maintenance before the
                     // terminal receipt, including a completed Task borrower.
                     // No second cleanup loop or remote terminal replay.
@@ -2601,7 +2603,8 @@ internal static partial class Program
             return completed;
         }
 
-        private bool ReleaseLocalLocked(out string detail, HostReleaseTimingEvidence? releaseTiming = null)
+        private bool ReleaseLocalLocked(out string detail, HostReleaseTimingEvidence? releaseTiming = null,
+            bool orderedRelease = false)
         {
             if ((_controller is not null || _context is not null) && !TryCancelCloseRefresh(false, out detail))
             {
@@ -2609,6 +2612,9 @@ internal static partial class Program
                 return false;
             }
             _compactFrameReplies.Revoke();
+            if (orderedRelease && _tuple?.Persona == PsEndpointOwnership.Persona &&
+                (_controller is not null || _context is not null) && _orderedPsRelease is null)
+                _orderedPsRelease = (_psEndpointOwnership.ReleasePinForBinding(PsOwnershipBinding(_tuple)), null);
             _psEndpointOwnership.Invalidate("release-started");
             var gameOutputDetachDetail = DetachGameOutputObservation();
             if (_sdkDisposeFailure.Length != 0)
@@ -2620,6 +2626,12 @@ internal static partial class Program
                     _msiSteamDeckReleaseFence1726.ConfirmUnresolvedRelease(MsiSteamDeckReleaseFence1726.Read(
                         () => ObserveVirtualEndpoint("steamdeck", requireInstanceIds: true)));
                 detail = _sdkDisposeFailure;
+                return false;
+            }
+            // Null SDK objects cannot replace a failed exact observation.
+            if (_controller is null && _context is null && _orderedPsRelease is { } unresolvedPs)
+            {
+                detail = unresolvedPs.Failure ?? "ps-ordered-release-absence-unconfirmed";
                 return false;
             }
             _targetCreationLifetime?.ReleaseAttempt();
@@ -2740,6 +2752,16 @@ internal static partial class Program
             releaseTiming?.Begin(HostReleaseTimingEvidence.Stage.ReportChainClose);
             try { CloseReportChain1410Safely("release-local"); }
             finally { releaseTiming?.End(HostReleaseTimingEvidence.Stage.ReportChainClose); }
+            Func<VirtualEndpointObservation, bool>? confirmExactPsAbsence = null;
+            if (_orderedPsRelease is { } orderedPs)
+            {
+                // Use the full ID snapshot, not hardware-ID family classification.
+                confirmExactPsAbsence = observation => orderedPs.Pin is { Complete: true } pin &&
+                    observation.ProbeSucceeded && observation.PresentInstanceIds is { } present &&
+                    !present.Any(id => StringComparer.OrdinalIgnoreCase.Equals(id, pin.SdkRootInstanceId) ||
+                        pin.HidInstanceIds.Contains(id, StringComparer.OrdinalIgnoreCase));
+            }
+            bool psAbsenceConfirmed = false;
             if (_context is not null)
             {
                 try
@@ -2770,13 +2792,16 @@ internal static partial class Program
                     releaseTiming?.Begin(HostReleaseTimingEvidence.Stage.EndpointWaitAttempt1);
                     try
                     {
-                        endpointRemoval = msiFence is null ? WaitForVirtualEndpointRemoval() : msiFence.Wait(
+                        endpointRemoval = msiFence is null ? WaitForVirtualEndpointRemoval(confirmExactAbsence: confirmExactPsAbsence) : msiFence.Wait(
                             () => ObserveVirtualEndpoint("steamdeck", requireInstanceIds: true),
                             () => Environment.TickCount64, Thread.Sleep, VirtualEndpointRemovalTimeoutMs, VirtualEndpointPollIntervalMs);
                     }
                     finally { releaseTiming?.End(HostReleaseTimingEvidence.Stage.EndpointWaitAttempt1); }
                     ObserveMsiNonSdReleaseDiagnostic(endpointRemoval, diagnosticPollBegin);
-                    if (msiFence is null ? !endpointRemoval.IsAbsent : !msiFence.IsOwnedAbsent(endpointRemoval))
+                    bool RemovalObserved() => msiFence is null
+                        ? endpointRemoval.IsAbsent && (confirmExactPsAbsence?.Invoke(endpointRemoval) ?? true)
+                        : msiFence.IsOwnedAbsent(endpointRemoval);
+                    if (!RemovalObserved())
                     {
                         releaseTiming?.Begin(HostReleaseTimingEvidence.Stage.RemoveAllAttempt2);
                         try { HMContext.RemoveAllVirtualControllers(true); }
@@ -2785,7 +2810,7 @@ internal static partial class Program
                         releaseTiming?.Begin(HostReleaseTimingEvidence.Stage.EndpointWaitAttempt2);
                         try
                         {
-                            endpointRemoval = msiFence is null ? WaitForVirtualEndpointRemoval() : msiFence.Wait(
+                            endpointRemoval = msiFence is null ? WaitForVirtualEndpointRemoval(confirmExactAbsence: confirmExactPsAbsence) : msiFence.Wait(
                                 () => ObserveVirtualEndpoint("steamdeck", requireInstanceIds: true),
                                 () => Environment.TickCount64, Thread.Sleep, VirtualEndpointRemovalTimeoutMs, VirtualEndpointPollIntervalMs);
                         }
@@ -2793,8 +2818,14 @@ internal static partial class Program
                         ObserveMsiNonSdReleaseDiagnostic(endpointRemoval, diagnosticPollBegin);
                     }
                     if (msiFence is not null) ownedAfter = _virtualEndpoint = endpointRemoval;
-                    if (msiFence is null && !endpointRemoval.IsAbsent)
-                        errors.Add("virtual-endpoint-removal-timeout:" + endpointRemoval.Detail);
+                    if (msiFence is null)
+                    {
+                        var removalObserved = RemovalObserved();
+                        psAbsenceConfirmed = removalObserved;
+                        if (!removalObserved)
+                            errors.Add((confirmExactPsAbsence is null ? "virtual-endpoint-removal-timeout:"
+                                : "ps-ordered-release-absence-unconfirmed:") + endpointRemoval.Detail);
+                    }
                 }
                 catch (Exception ex) { errors.Add("virtual-endpoint-reconcile:" + ex.GetType().Name); }
                 releaseTiming?.Begin(HostReleaseTimingEvidence.Stage.ContextDispose);
@@ -2806,6 +2837,16 @@ internal static partial class Program
                 }
                 finally { releaseTiming?.End(HostReleaseTimingEvidence.Stage.ContextDispose); }
                 _context = null;
+            }
+            _psEndpointOwnership.ClearReleasePin();
+            if (_orderedPsRelease is { } pendingPs)
+            {
+                if (psAbsenceConfirmed) _orderedPsRelease = null;
+                else
+                {
+                    if (errors.Count == 0) errors.Add("ps-ordered-release-absence-unconfirmed");
+                    _orderedPsRelease = (pendingPs.Pin, string.Join(";", errors));
+                }
             }
             releaseTiming?.Begin(HostReleaseTimingEvidence.Stage.FinalObservation);
             try
@@ -3604,6 +3645,7 @@ internal static partial class Program
                         gen2 = GC.CollectionCount(2),
                         phase = _phase.ToString(),
                         steamDeckPadSubmissions = _tuple?.Persona == "steamdeck" ? ScreenPadSubmissionEvidence.Capture() : null,
+                        gameMotorOutput = _gameOutputObservation.CaptureMotorTrace(_controller),
                         usbipTransport = CaptureUsbipTransportSafely("cost-window", _costFlagEnabled)
                     });
                     HostCostLog.Append(CostStateDir, line);
@@ -3649,7 +3691,8 @@ internal static partial class Program
                     diagnostic.ControllerGeneration, controller, reader, _assetVerified)
                 {
                     SteamDeckPadSubmissions = _costFlagEnabled && _tuple?.Persona == "steamdeck"
-                        ? ScreenPadSubmissionEvidence.Capture() : null
+                        ? ScreenPadSubmissionEvidence.Capture() : null,
+                    GameMotorOutput = _costFlagEnabled ? _gameOutputObservation.CaptureMotorTrace(_controller) : null
                 });
             }
             catch { /* snapshot loss is diagnostic-only; never change frame success */ }

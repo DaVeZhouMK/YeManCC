@@ -1,8 +1,12 @@
 // Concatenated after the original export PRELUDE and exact main archive helper.
 #include "input_capture_log_evidence.h"
+#include "log_snapshot_state.h"
 #include <thread>
+static std::mutex g_nativeLifecycleLogMx;
+static std::ofstream g_nativeLifecycleLog;
+/* ACTUAL_NATIVE_LIFECYCLE_SOURCE_BOUNDARY */
 static std::mutex g_domainLogMx;
-static ymcc::logging::BufferedDomainLog g_domainLogStreams[4];
+static ymcc::logging::BufferedDomainLog g_domainLogStreams[5];
 /* ACTUAL_DOMAIN_LOG_SOURCE_BOUNDARY */
 static std::mutex g_inputCaptureMx;
 static std::ofstream g_inputCaptureLog;
@@ -76,6 +80,17 @@ int wmain(int argc,wchar_t** argv) {
     check("real-virtual-writer-has-an-unflushed-row",stream.append(gamepad.wstring(),firstRow,2000,false,512000,noRotate)&&
         stream.append(gamepad.wstring(),pendingRow,2001,false,512000,noRotate)&&stream.pendingRows()==1);
     const ymcc::logexport::SnapshotSourceSync gamepadBoundary=/* ACTUAL_VIRTUAL_GAMEPAD_SOURCE_BOUNDARY */;
+    const ymcc::logexport::SnapshotSourceSync samplesBoundary=/* ACTUAL_VIRTUAL_GAMEPAD_SAMPLES_SOURCE_BOUNDARY */;
+    const auto samples=root/L"virtual-gamepad-samples.log", sampleHistory=root/L"virtual-gamepad-samples.log.1";
+    const auto sampleRotated=root/L"fixture-samples-captured.log";
+    const std::string sampleRow=R"({"time":"2026-11-18T15:59:00.002","event":"input-idle-window"})";
+    const std::string historicalSample=R"({"time":"2026-11-18T15:58:59.000","event":"input-capture-ui-cost"})";
+    put(sampleHistory,historicalSample+'\n');
+    auto& samplingStream=g_domainLogStreams[4];
+    check("virtual sample and event streams both have pending rows",
+        samplingStream.append(samples.wstring(),firstRow,2000,false,512000,noRotate)&&
+        samplingStream.append(samples.wstring(),sampleRow,2001,false,512000,noRotate)&&
+        samplingStream.pendingRows()==1&&stream.pendingRows()==1);
     const auto captureDir=root/L"capture";
     fspath::create_directory(captureDir);
     const auto captureLog=captureDir/L"input-capture.jsonl";
@@ -103,6 +118,8 @@ int wmain(int argc,wchar_t** argv) {
         residentStream.pendingRows()==1&&detailStream.pendingRows()==1);
     put(tdpHistory,historicalTail);
     unsigned gamepadCalls=0,monitorCalls=0,captureCalls=0;
+    unsigned sampleCalls=0;
+    bool sampleStillPending=false,sampleWriterUnlocked=false;
     unsigned tdpDetailCalls=0;
     bool writerUnlocked=false,captureWriterUnlocked=false,tdpOnlyResident=false,tdpWriterUnlocked=false;
     const std::vector<ArchiveWriterSource> writers{
@@ -111,11 +128,22 @@ int wmain(int argc,wchar_t** argv) {
             ++gamepadCalls;const bool flushed=gamepadBoundary(capture);
             std::unique_lock<std::mutex> lock(g_domainLogMx,std::try_to_lock);
             if(lock){
+                sampleStillPending=samplingStream.pendingRows()==1;
                 writerUnlocked=true;stream.close();fspath::rename(gamepad,archivedWriter);
                 put(gamepad,"{\"later-rotation\":true}\n");
             }
             return flushed;
         },"virtualGamepadWriterBoundary"},
+        {samples.wstring(),[&](const auto& capture){
+            ++sampleCalls;const bool flushed=samplesBoundary(capture);
+            std::unique_lock<std::mutex> lock(g_domainLogMx,std::try_to_lock);
+            if(lock){
+                sampleWriterUnlocked=samplingStream.pendingRows()==0;
+                samplingStream.close();fspath::rename(samples,sampleRotated);
+                put(samples,"{\"later-samples\":true}\n");
+            }
+            return flushed;
+        },"virtualGamepadSamplesWriterBoundary"},
         {captureLog.wstring(),[&](const auto& capture){
             ++captureCalls;
             const bool flushed=inputCaptureExportSourceBoundary(capture);
@@ -152,14 +180,18 @@ int wmain(int argc,wchar_t** argv) {
         },"tdpDetailWriterBoundary"},
     };
     put(root/L"expected-virtual.log",firstRow+'\n'+pendingRow+'\n');
+    put(root/L"expected-virtual-samples.log",firstRow+'\n'+sampleRow+'\n');
+    put(root/L"expected-virtual-samples.log.1",historicalSample+'\n');
     put(root/L"expected-capture.jsonl",captureRow);
     put(root/L"expected-tdp.log",tdpSeed+'\n'+tdpResident+'\n');
     put(root/L"expected-tdp-detail.log",tdpSeed+'\n'+tdpBroken+'\n'+tdpDetail+'\n');
     const auto boundaryZip=root/L"writer-boundary.zip";
     const auto boundaryArchive=createTarArchiveWithRetry(boundaryZip.wstring(),
-        {gamepad.wstring(),previous.wstring(),monitor.wstring(),captureLog.wstring(),captureHistory.wstring(),
+        {gamepad.wstring(),previous.wstring(),samples.wstring(),sampleHistory.wstring(),monitor.wstring(),captureLog.wstring(),captureHistory.wstring(),
          tdpLog.wstring(),tdpDetailLog.wstring(),tdpHistory.wstring()}, {}, {}, nullptr, nullptr, &writers);
     check("active-callbacks-ran-once-and-virtual-writer-unlocked-before-copy",writerUnlocked&&gamepadCalls==1&&monitorCalls==1);
+    check("sample and event flushes are independent and only active source is synchronized",
+          sampleStillPending&&sampleWriterUnlocked&&sampleCalls==1&&fspath::exists(sampleRotated));
     check("rotating-virtual-source-and-partial-history-still-produce-one-archive",
         boundaryArchive.ok&&boundaryArchive.attempts==1&&boundaryArchive.cleanupOk&&boundaryArchive.snapshotBoundaryWarnings==3);
     check("tdp-lanes-flush-separately-and-detail-writer-unlocks-before-rotation",
@@ -278,11 +310,98 @@ int wmain(int argc,wchar_t** argv) {
         tdpFailures["failures"][0]["copyObservation"]["tdpFlushAtSourceOpen"]["flushReturned"]==true&&
         tdpCarried.contains("snapshotCopyFailureEvidence")&&tdpCarried["snapshotCopyFailureEvidence"]==tdpFailures);
 
+    const auto resident=root/L"native-lifecycle.log", residentHistory=root/L"native-lifecycle.log.1";
+    const auto residentRenamed=root/L"resident-open-handle.log";
+    const auto residentZip=root/L"resident.zip", residentBadZip=root/L"resident-flush-failed.zip";
+    const std::string residentBytes="{\"event\":\"display-topology-request-result\"}\n"
+                                    "{\"event\":\"rtss-stop-request-result\"}\n";
+    const auto nativeLifecycleLogPath=resident.wstring();
+    std::vector<ArchiveWriterSource> residentWriters{/* ACTUAL_NATIVE_LIFECYCLE_WRITER_SOURCE */};
+    put(root/L"expected-resident.log",residentBytes);
+    put(residentHistory,"{\"history\":true}\n");
+    g_nativeLifecycleLog.open(resident,std::ios::binary|std::ios::app);
+    g_nativeLifecycleLog<<residentBytes;
+    const auto originalResidentSync=residentWriters[0].lockAndFlush;
+    bool residentLocked=false,residentUnlocked=false;
+    unsigned residentCalls=0;
+    residentWriters[0].lockAndFlush=[&](const auto& capture){
+        ++residentCalls;
+        const bool ok=originalResidentSync([&]{
+            std::thread observe([&]{
+                std::unique_lock<std::mutex> lock(g_nativeLifecycleLogMx,std::try_to_lock);
+                residentLocked=!lock.owns_lock();
+            });
+            observe.join();
+            capture();
+        });
+        std::thread rotate([&]{
+            std::unique_lock<std::mutex> lock(g_nativeLifecycleLogMx,std::try_to_lock);
+            if(!lock)return;
+            g_nativeLifecycleLog<<"{\"after-capture\":true}\n";
+            g_nativeLifecycleLog.close();
+            std::error_code ec;
+            fspath::rename(resident,residentRenamed,ec);
+            if(ec)return;
+            put(resident,"{\"replacement\":true}\n");
+            residentUnlocked=true;
+        });
+        rotate.join();
+        return ok;
+    };
+    const auto residentPack=createTarArchiveWithRetry(residentZip.wstring(),{resident.wstring(),residentHistory.wstring()},
+        {},{},nullptr,nullptr,&residentWriters);
+    check("resident-captures-under-lock-then-copies-opened-prefix-after-unlock",
+        residentPack.ok&&residentPack.attempts==1&&residentPack.cleanupOk&&residentPack.snapshotWriterFlushFailures==0&&
+        residentCalls==1&&residentLocked&&
+        residentUnlocked&&fspath::file_size(residentRenamed)>residentBytes.size());
+    residentWriters[0].lockAndFlush=originalResidentSync;
+    put(resident,residentBytes);
+    g_nativeLifecycleLog.open(resident,std::ios::binary|std::ios::app);
+    g_nativeLifecycleLog.setstate(std::ios::badbit);
+    const auto badResidentPack=createTarArchiveWithRetry(residentBadZip.wstring(),{resident.wstring()},
+        {},{},nullptr,nullptr,&residentWriters);
+    g_nativeLifecycleLog.clear();g_nativeLifecycleLog.close();
+    check("resident-flush-failure-still-packs-readable-source",
+        badResidentPack.ok&&badResidentPack.attempts==1&&badResidentPack.cleanupOk&&badResidentPack.snapshotWriterFlushFailures==1&&
+        badResidentPack.snapshotBoundaryWarnings==0&&badResidentPack.snapshotInspectionFailures==0);
+
+    const auto missingResident=missingDir/L"native-lifecycle.log";
+    residentWriters[0].path=missingResident.wstring();
+    const auto missingResidentPack=createTarArchiveWithRetry((root/L"missing-resident.zip").wstring(),
+        {missingResident.wstring()}, {},{},nullptr,nullptr,&residentWriters);
+    const auto residentFailures=archiveSnapshotCopyFailureEvidence(missingResidentPack);
+    json residentCarried=json::object();
+    addPriorSnapshotCopyFailure(residentCarried,{{"ok",false},{"attempts",2},{"snapshotCopyFailureEvidence",residentFailures}});
+    check("resident-source-open-failure-keeps-both-attempts-and-prior-receipt",
+        !missingResidentPack.ok&&missingResidentPack.attempts==2&&residentFailures["failures"].size()==2&&
+        residentFailures["failures"][0]["copyObservation"]["nativeLifecycleWriterBoundary"]=="source-open-failed"&&
+        residentCarried.contains("snapshotCopyFailureEvidence")&&residentCarried["snapshotCopyFailureEvidence"]==residentFailures);
+    auto wrongResident=residentFailures;wrongResident["failures"][0]["entry"]="native-lifecycle.log.1";
+    json rejectedResident=json::object();
+    addPriorSnapshotCopyFailure(rejectedResident,{{"ok",false},{"attempts",2},{"snapshotCopyFailureEvidence",wrongResident}});
+    check("prior-copy-failure-rejects-resident-boundary-on-rotation",rejectedResident.empty());
+
     const auto stemLength=root.wstring().size()<230 ? 230-root.wstring().size() : 1;
     const auto longName=root/(std::wstring(stemLength,L'x')+L".zip");
     const auto longNamePack=createTarArchiveWithRetry(longName.wstring(),{active.wstring()});
     check("long-final-basename-does-not-inflate-the-staging-path",
         longNamePack.ok&&longNamePack.attempts==1&&longNamePack.cleanupOk&&fspath::exists(longName));
+    const auto fanBase=(root/L"fan-lifecycle.log").wstring();
+    std::vector<std::wstring> fanMembers;
+    unsigned fanGeneration=4;
+    for(const auto& [suffix,detail]:std::vector<std::pair<const wchar_t*,const char*>>{
+            {L"","compat-route-callback-returned-no-scope"},{L".1","transported"},
+            {L".prev","not-observed"},{L".previous","not-observed"}}) {
+        const auto file=fanBase+suffix;
+        put(file,json{{"event","lifecycle.resume-curve-restored"},{"caller","fanHost-lifecycle"},{"generation",fanGeneration--},
+            {"intentRevision",4},{"reason","current-control-write-receipt"},{"detail",detail},
+            {"ok",true},{"pid",12200},{"writerProcessCreation100ns","134409612382511832"},
+            {"time","2026-12-06T15:48:49.159"}}.dump()+'\n');
+        fanMembers.push_back(file);
+    }
+    const auto fanZip=root/L"fan-wake.zip";
+    const auto fanPack=createTarArchiveWithRetry(fanZip.wstring(),fanMembers);
+    check("fan-receipt-lane-packs-current-and-retained-rotations",fanPack.ok&&fanPack.attempts==1&&fanPack.cleanupOk);
     bool cleanup=true;
     for(const auto& entry:fspath::directory_iterator(root)) {
         const auto name=entry.path().filename().wstring();
@@ -294,6 +413,9 @@ int wmain(int argc,wchar_t** argv) {
         {"realApplicationSteamOrPowerActions",false},{"archive",W2U((root/L"rotation.zip").wstring())},
         {"writerBoundaryArchive",W2U(boundaryZip.wstring())},{"focusBoundaryArchive",W2U(focusZip.wstring())},
         {"tdpFlushFailureArchive",W2U(failedTdpZip.wstring())},
+        {"residentArchive",W2U(residentZip.wstring())},{"residentFlushFailureArchive",W2U(residentBadZip.wstring())},
+        {"residentCopyFailures",residentCarried},
+        {"fanWakeArchive",W2U(fanZip.wstring())},
         {"focusCopyFailures",carried},
         {"tdpCopyFailures",tdpCarried},
         {"initialArchiveOutcome",{{"ok",packed.ok},{"attempts",packed.attempts},{"reason",packed.reason},

@@ -16,7 +16,7 @@ export interface MonitorOutputApplyResult { ok: boolean; applied: AppliedMonitor
 // RTSS owns its OSD and does not read or change native Steam settings.
 // Global desktop scope owns only its native desktop window: it has no Steam
 // prerequisite and does not forge hidden/application ACKs for game overlays.
-// RTSS is still requested as a background backend, but cannot veto desktop visibility.
+// Only the RTSS monitor output can start RTSS here. Limiting owns its own backend.
 export function createMonitorOutputCoordinator(deps: MonitorOutputDeps) {
   let queue: Promise<unknown> = Promise.resolve();
   const run = async (raw: MonitorOutputPreferences, current?: MonitorOutputCurrent): Promise<MonitorOutputApplyResult> => {
@@ -53,8 +53,7 @@ export function createMonitorOutputCoordinator(deps: MonitorOutputDeps) {
         }
         if(prefs.enabled){phase='show-ymcc';ack(await owned(()=>deps.setYmcc(true,prefs,current)));}
         const warnings = new Set<string>();
-        // Save OFF before a cold launch, so the lock backend cannot start by
-        // displaying the last RTSS template. OSD errors do not stop lock startup.
+        // Persist OSD off separately from the limiter's backend lifecycle.
         phase='hide-rtss';
         try {
           const hidden = await owned(()=>deps.setRtss(false,prefs,current));
@@ -67,10 +66,7 @@ export function createMonitorOutputCoordinator(deps: MonitorOutputDeps) {
               warnings.size?'RTSS 游戏 OSD 关闭未确认：'+[...warnings].join('；'):'RTSS 游戏 OSD 已关闭'].join('；')};
           return {ok:true,applied:'off',phase:'done',reason:'YMCC 全局监控和 RTSS 游戏 OSD 已关闭；不修改 Steam，不启停 RTSS 后台。'};
         }
-        try { await owned(()=>deps.ensureRtss(current)); }
-        catch (error) { warnings.add(String(error instanceof Error ? error.message : error)); }
-        if(current)await requireCurrent();
-        return {ok:true,applied:'ymcc',phase:'done',reason:(prefs.ymcc.visibility==='game-running'?'自定义监控已启用，游戏开启时显示。':prefs.ymcc.visibility==='game-focused'?'自定义监控已启用，游戏对焦时显示。':'自定义监控已开启，常驻显示。')+(warnings.size?' RTSS 状态未全部确认：'+[...warnings].join('；'):' RTSS 后台保留，游戏 OSD 已关闭。')};
+        return {ok:true,applied:'ymcc',phase:'done',reason:(prefs.ymcc.visibility==='game-running'?'自定义监控已启用，游戏开启时显示。':prefs.ymcc.visibility==='game-focused'?'自定义监控已启用，游戏对焦时显示。':'自定义监控已开启，常驻显示。')+(warnings.size?' RTSS 状态未全部确认：'+[...warnings].join('；'):' RTSS 游戏 OSD 已关闭；不启停 RTSS 后台。')};
       }
       if(!prefs.enabled){
         // OFF has no target to enable. Release owned windows even when another
@@ -91,7 +87,7 @@ export function createMonitorOutputCoordinator(deps: MonitorOutputDeps) {
           {ok:true,applied:'off',phase:'done',reason:'监控显示已关闭；不启动或停止 RTSS 后台，不改变锁帧。'};
       }
       if (usesSteam&&!caps.steam&&(!caps.steamAbsent||prefs.output==='steam')) return { ok: false, applied: 'unknown', phase, reason: 'Steam 实时设置不可确认；为避免多路重叠，未切换输出。' };
-      phase = 'rtss-backend'; await owned(()=>deps.ensureRtss(current));
+      if (prefs.output === 'rtss') { phase = 'rtss-backend'; await owned(()=>deps.ensureRtss(current)); }
       const ack = (result: OutputAck, label: string) => { if (!result.confirmed) throw Error(result.reason || label + '未确认'); };
       if(usesSteam&&!caps.steamAbsent){phase='hide-steam';changed=true;ack(await owned(()=>deps.setSteam(0,current)), 'Steam 隐藏');}
       // Load RTSS targets directly after the other outputs acknowledge hiding.
@@ -105,7 +101,7 @@ export function createMonitorOutputCoordinator(deps: MonitorOutputDeps) {
       if (prefs.output === 'steam') ack(await owned(()=>deps.setSteam(prefs.steamPosition,current)), 'Steam 显示');
       else if (prefs.output === 'rtss') ack(await owned(()=>deps.setRtss(true, prefs,current)), 'RTSS 显示');
       else {const result=await owned(()=>deps.setYmcc(true,prefs,current));ack(result,'YMCC 显示');carrierReason=result.reason??'';}
-      return { ok: true, applied: prefs.output, phase: 'done', reason: prefs.output==='rtss'?'RTSS 监控模板已确认；不修改 Steam 设置。':'已确认单路输出；RTSS 后台保留。'+(carrierReason?' '+carrierReason:'') };
+      return { ok: true, applied: prefs.output, phase: 'done', reason: prefs.output==='rtss'?'RTSS 监控模板已确认；不修改 Steam 设置。':'已确认单路输出；不启停 RTSS 后台。'+(carrierReason?' '+carrierReason:'') };
     } catch (error) {
       return { ok: false, applied: 'unknown', phase, reason: (!prefs.enabled?'关闭未全部确认；':changed ? '切换中断，当前显示状态待核对；未继续启用目标。' : '未切换输出。') + String(error instanceof Error ? error.message : error) };
     }

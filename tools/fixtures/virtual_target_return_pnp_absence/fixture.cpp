@@ -79,8 +79,46 @@ int main(int argc,char** argv){
     for(std::size_t i=0;i<supported.size();++i)run("family/new-epoch-"+std::to_string(i),[&,i]{auto r=with(hw(supported[i]));expect(proof::verify({oldId},r),proof::State::Present,proof::Reason::SupportedFamilyPresent,1);shape(r);check(r.properties==1&&r.enums==1,"new family blocks without requiring old exact-id reuse");});
     run("family/after-unrelated-node",[]{Reader r;r.nodes={Node{},hw(L"ROOT\\HIDMAESTROXUSB",L"ROOT\\HIDMAESTROXUSB\\NEW",2)};expect(proof::verify({oldId},r),proof::State::Present,proof::Reason::SupportedFamilyPresent,2);shape(r);});
     run("family/multiple-hardware-values",[]{Node n=hw(L"IGNORED\\DEVICE");n.hardware=multi({L"PCI\\UNRELATED",L"ROOT\\HIDMAESTRO",L"HID\\UNRELATED"});auto r=with(n);expect(proof::verify({oldId},r),proof::State::Present,proof::Reason::SupportedFamilyPresent,1);shape(r);});
+    run("family/elite-field-reused-root",[]{
+        // G3E field200333 input-host-xbox-sdk.log:13,30: two Host epochs, same SWD ID and HardwareIds.
+        const std::string id="SWD\\HIDMAESTRO_VID_045E_PID_0B00&IG_00\\HM_0000";
+        auto root=hw(L"root\\HIDMaestro",wide(id));
+        root.hardware=multi({L"root\\VID_045E&PID_0B00&IG_00",L"root\\HIDMaestroGamepad",L"root\\HIDMaestro"});
+        auto unpinned=with(root);
+        const auto family=proof::verify({},unpinned);
+        expect(family,proof::State::Present,proof::Reason::SupportedFamilyPresent,1);shape(unpinned);
+        check(family.matchedHistoricalInstanceId.empty(),"the Elite family match does not identify a historical root");
+        auto replacement=with(root);
+        const auto exact=proof::verify({id},replacement);
+        expect(exact,proof::State::Present,proof::Reason::ExactIdPresent,1);shape(replacement);
+        check(exact.matchedHistoricalInstanceId==id,"a reused ID is present even when the current epoch differs");
+        auto physical=with(hw(L"HID\\VID_045E&PID_0B00&IG_00",L"HID\\VID_045E&PID_0B00&IG_00\\PHYSICAL"));
+        expect(proof::verify({id},physical),proof::State::Absent,proof::Reason::CompleteAbsence,1);shape(physical);
+    });
     run("exact/historical-root-case-insensitive",[]{Node n;n.id=wide(oldId);for(auto& c:n.id)if(c>=L'A'&&c<=L'Z')c=wchar_t(c-L'A'+L'a');n.propertyResult=CR_FAILURE;auto r=with(n);expect(proof::verify({oldId},r),proof::State::Present,proof::Reason::ExactIdPresent,1);shape(r);check(r.properties==0,"exact current identity suffices without unnecessary property read");});
     run("exact/historical-hid-nonfamily",[]{const std::string id="HID\\VID_054C&PID_0DF2\\OLD";Node n;n.id=wide(id);auto r=with(n);expect(proof::verify({oldId,id},r),proof::State::Present,proof::Reason::ExactIdPresent,1);shape(r);});
+    run("exact/win5-ps-edge-cold-return-match",[]{
+        const std::string root="ROOT\\HIDClass\\HM_0000", child="HID\\HIDCLASS\\1&74102611&0&0000";
+        const std::vector<std::string> known{root,child};
+        for(const auto& observed:std::vector<std::string>{"root\\hidclass\\hm_0000",child}){
+            Node n;n.id=wide(observed);n.propertyResult=CR_FAILURE;auto r=with(n);
+            const auto result=proof::verify(known,r);
+            expect(result,proof::State::Present,proof::Reason::ExactIdPresent,1);shape(r);
+            check(result.matchedHistoricalInstanceId==observed,"report the observed exact root or child, not the first historical ID");
+            check(r.ids==1&&r.properties==0&&r.enums==1,"match diagnostics do not read more PnP state");
+        }
+        auto foreign=with(hw(L"ROOT\\HIDMAESTRO"));
+        const auto family=proof::verify(known,foreign);
+        expect(family,proof::State::Present,proof::Reason::SupportedFamilyPresent,1);
+        check(family.matchedHistoricalInstanceId.empty(),"another family match is not an exact historical instance");
+        Reader empty;const auto absent=proof::verify(known,empty);
+        expect(absent,proof::State::Absent,proof::Reason::CompleteAbsence,0);
+        check(absent.matchedHistoricalInstanceId.empty(),"a fresh complete census does not retain a previous match");
+        Node n;n.id=wide(root);auto failed=with(n);failed.destroyFails=true;
+        const auto unknown=proof::verify(known,failed);
+        expect(unknown,proof::State::Unknown,proof::Reason::CleanupFailed,1,ERROR_INVALID_HANDLE);
+        check(unknown.matchedHistoricalInstanceId.empty(),"a failed set close overrides the match, without proving absence");
+    });
     const std::vector<std::string> invalid={"","ROOT\\ONLY","ROOT\\DEVICE\\","ROOT\\..\\X","ROOT\\A B\\X","ROOT\\A\\X\\MORE",std::string(ymcc::targetReturn::maxInstanceBytes+1,'A'),std::string("ROOT\\A\\X\0TRAIL",14),"ROOT\\A\\\xc3\xa9"};
     for(std::size_t i=0;i<invalid.size();++i)run("input/invalid-"+std::to_string(i),[&,i]{Reader r;expect(proof::verify({invalid[i]},r),proof::State::Unknown,proof::Reason::InvalidKnownIds,0);shape(r);check(r.opens==0,"invalid historical IDs never open a set");});
     run("input/duplicate-folded-history",[]{Reader r;expect(proof::verify({"ROOT\\A\\ONE","root\\a\\one"},r),proof::State::Unknown,proof::Reason::InvalidKnownIds,0);shape(r);});

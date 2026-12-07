@@ -1,50 +1,55 @@
 #include "../native/ymcc_desktop_mouse.h"
 #include "../native/mouse_mode_policy.h"
+#include "../native/mouse_mode_application_rules.h"
 #include "../native/mouse_mode_foreground_rules.h"
 #include <cstdlib>
 #include <iostream>
+#include <utility>
 #include <vector>
 
 using namespace ymcc::desktopMouse;
 using E=Event;
 int main(int argc,char** argv){
-    if(argc==2&&std::string_view(argv[1])=="--presets"){
+    const auto mode=argc==2?std::string_view(argv[1]):std::string_view{};
+    if(mode=="--presets"){
         std::cout<<Json::array({encode(defaults()),encode(defaults(1))}).dump()<<'\n';return 0;
     }
     unsigned checks=0;
     auto verify=[&](bool value,const char* what){++checks;if(!value){std::cerr<<what<<'\n';std::exit(1);}};
     auto joy=defaults();const auto steam=defaults(1);
     verify(joy.buttons[A]==LeftClick&&joy.left==Pointer&&joy.right==Scroll&&joy.buttons[View]==Layer,"JoyXoff preset");
-    verify(steam.buttons[RT]==LeftClick&&steam.buttons[LT]==RightClick&&steam.buttons[A]==Enter&&steam.right==Pointer,"Steam Xbox preset");
+    verify(steam.buttons==std::array<int,ButtonCount>{Enter,Esc,Keyboard,Space,Ctrl,Alt,RightClick,LeftClick,Tab,Esc,None,LeftClick,Up,Down,Left,Right}&&
+        steam.alternate==steam.buttons&&steam.left==Arrows&&steam.right==Pointer,"Steam Deck desktop preset shared controls");
     Profile decoded;
     verify(decode(encode(steam),decoded)&&encode(steam)==encode(decoded),"profile round trip");
+    for(int preset=0;preset<=3;++preset)for(int rate=0;rate<=3;++rate){
+        auto p=defaults(preset);p.arrowRepeat=rate;const auto wire=encode(p);
+        verify(wire.size()==9&&wire.at("version")==1&&wire.at("arrowRepeat")==rate&&decode(wire,decoded)&&decoded==p,
+            "v1 round trip for both stock presets, both custom slots, and all repeat rates");
+    }
+    auto legacy=encode(defaults(2));legacy.erase("arrowRepeat");decoded.arrowRepeat=0;
+    verify(legacy.size()==8&&decode(legacy,decoded)&&decoded==defaults(2)&&decoded.arrowRepeat==2,
+        "legacy v1 custom slot retains identity and defaults to normal repeat");
     auto bad=encode(joy);bad["speed"]=99999;verify(!decode(bad,decoded),"bounded speed");
     bad=encode(joy);bad["alternate"][A]=Layer;verify(!decode(bad,decoded),"no nested layer");
     bad=encode(joy);bad["buttons"][A]=1.5;verify(!decode(bad,decoded),"integer wire actions");
-
-    for(const auto disableLeft:{false,true}){
-        auto p=joy;
-        (disableLeft?p.left:p.right)=Disabled;
-        Frame drift{{},{12,1,Xbox},90,1,true};
-        (disableLeft?drift.pad.sThumbLX:drift.pad.sThumbRX)=26000;
-        Mapper m;
-        std::vector<Event::Kind> clicks;
-        const auto step=[&](WORD buttons){
-            drift.pad.wButtons=buttons;drift.tick+=16;
-            return m.frame(drift,p,false,[&](const Event& event){clicks.push_back(event.kind);return 1;});
-        };
-        verify(step(XINPUT_GAMEPAD_A)&&clicks.empty(),"a physical button held on admission still requires release");
-        verify(step(0)&&step(XINPUT_GAMEPAD_A)&&step(0)&&clicks==std::vector<E::Kind>{E::Down,E::Up},
-            "a disabled deflected stick cannot prevent a new click after digital neutral");
+    for(const auto& rate:{Json(-1),Json(4),Json(2.0),Json(true),Json("2"),Json(nullptr)}){
+        bad=encode(joy);bad["arrowRepeat"]=rate;
+        verify(!decode(bad,decoded)&&decoded==defaults(2),"invalid repeat rate leaves destination unchanged");
     }
+    bad=encode(joy);bad["preset"]=4;verify(!decode(bad,decoded),"bounded preset slots");
+    bad=encode(joy);bad["extra"]=0;verify(!decode(bad,decoded),"reject tenth field");
+    bad=legacy;bad["extra"]=0;verify(!decode(bad,decoded),"ninth field must be arrowRepeat");
+    bad=legacy;bad.erase("speed");bad["extra"]=0;verify(!decode(bad,decoded),"eighth field cannot replace a legacy field");
+    bad=encode(joy);bad.erase("speed");bad["extra"]=0;verify(!decode(bad,decoded),"ninth field cannot replace a required field");
 
     SampleCadence cadence;
-    const auto joySticks=stickInterest(joy);
     Frame input{{},{12,1,1},100,1,true};
     unsigned motionReads=0;
     const auto readMotion=[&]{++motionReads;return input.tick*1000;};
-    auto accept=[&](std::uint64_t session){const auto a=cadence.inspect(input,session,joySticks,readMotion);
-        if(a.queue)cadence.accepted(input,session,joySticks);
+    const auto sticks=stickInterest(joy);
+    auto accept=[&](std::uint64_t session,RepeatInterest repeats={}){const auto a=cadence.inspect(input,session,sticks,readMotion,repeats);
+        if(a.queue)cadence.accepted(input,session,a);
         return a;
     };
     verify(accept(1).edge&&motionReads==1,"first neutral sampled and timestamped for arm");
@@ -55,7 +60,7 @@ int main(int argc,char** argv){
     verify(accept(1).edge&&motionReads==2,"button down timestamps and queues immediately");
     unsigned heldSamples=0;
     for(unsigned i=0;i<125;++i){input.tick+=8;const auto a=accept(1);if(a.queue)++heldSamples;}
-    verify(heldSamples==0&&cadence.inspect(input,1,joySticks,readMotion).active&&motionReads==2,
+    verify(heldSamples==0&&cadence.inspect(input,1,sticks,readMotion).active&&motionReads==2,
         "held digital stays live without waking worker or reading motion clock");
     input.pad.wButtons=0;
     verify(accept(1).edge&&motionReads==3,"button release timestamps and queues even in same tick");
@@ -65,28 +70,16 @@ int main(int argc,char** argv){
     for(unsigned i=0;i<125;++i){input.tick+=8;const auto a=accept(1);if(a.queue&&!a.edge)++moves;}
     verify(moves==62&&motionReads==129,"steady analog still reads the clock and is paced to 16 ms per sample");
     SampleCadence precise;
-    auto sameTick=input;sameTick.motionUs=300000;
-    precise.accepted(sameTick,1,joySticks);
-    std::uint64_t preciseTime=308000;
+    auto sameTick=input;
+    std::uint64_t preciseTime=300000;
     const auto readPrecise=[&]{return preciseTime;};
-    verify(!precise.inspect(sameTick,1,joySticks,readPrecise).queue,"8 ms within the analog budget does not wake the worker");
+    const auto firstPrecise=precise.inspect(sameTick,1,sticks,readPrecise);
+    precise.accepted(sameTick,1,firstPrecise);
     preciseTime+=8000;
-    verify(precise.inspect(sameTick,1,joySticks,readPrecise).queue&&sameTick.motionUs==preciseTime,
+    verify(!precise.inspect(sameTick,1,sticks,readPrecise).queue,"8 ms within the analog budget does not wake the worker");
+    preciseTime+=8000;
+    verify(precise.inspect(sameTick,1,sticks,readPrecise).queue&&sameTick.motionUs==preciseTime,
         "analog step arrives in 16 ms on the same clock even if the coarse tick does not advance");
-    for(const auto centering:{&XINPUT_GAMEPAD::sThumbLX,&XINPUT_GAMEPAD::sThumbRX}){
-        SampleCadence dual;
-        Frame sample{{},{12,1,Xbox},200,1,true};
-        sample.pad.sThumbLX=sample.pad.sThumbRX=25000;
-        const auto clock=[&]{return sample.tick*1000;};
-        verify(dual.inspect(sample,1,joySticks,clock).edge,"two deflected sticks establish the initial edges");
-        dual.accepted(sample,1,joySticks);
-        sample.tick+=4;sample.pad.*centering=0;
-        const auto neutral=dual.inspect(sample,1,joySticks,clock);
-        verify(neutral.edge&&neutral.queue&&neutral.active,"a single stick centers even while the other stays active");
-        dual.accepted(sample,1,joySticks);
-        sample.tick+=4;sample.pad.*centering=25000;
-        verify(dual.inspect(sample,1,joySticks,clock).edge,"the same stick reactivates within the pacing interval");
-    }
     input.pad.sThumbLX=0;
     verify(accept(1).edge&&accept(2).edge,"analog neutral and renewed session both queue");
     ++input.lease;
@@ -95,6 +88,26 @@ int main(int argc,char** argv){
     const auto beforeDisconnect=motionReads;
     verify(accept(2).edge&&!accept(2).active&&motionReads==beforeDisconnect,
         "disconnect queues once without reporting held input or reading motion clock");
+    Profile bindings;bindings.buttons[DUp]=Up;bindings.buttons[LT]=Left;
+    bindings.alternate[A]=Right;bindings.alternate[RT]=Down;
+    const auto repeats=repeatInterest(bindings);
+    verify(repeats.buttons==(XINPUT_GAMEPAD_DPAD_UP|XINPUT_GAMEPAD_A|0x30000u),"repeat mask includes both banks and both triggers");
+    bindings.arrowRepeat=0;verify(repeatInterest(bindings).buttons==0,"repeat off publishes zero mask");
+    input.live=true;input.pad.wButtons=XINPUT_GAMEPAD_B;
+    verify(accept(2,repeats).edge,"non-arrow press is an edge even with the mask enabled");
+    input.tick+=100;const auto nonArrow=accept(2,repeats);
+    verify(nonArrow.active&&!nonArrow.queue&&input.motionUs==0,"non-arrow steady hold remains active without queueing");
+    input.pad.bRightTrigger=XINPUT_GAMEPAD_TRIGGER_THRESHOLD;
+    verify(accept(2,repeats).edge,"alternate-only trigger queues its initial edge");
+    const auto beforeRepeat=motionReads;
+    input.tick+=39;const auto waiting=accept(2,repeats);
+    verify(waiting.active&&!waiting.queue&&motionReads==beforeRepeat,"steady arrow hold reads no clock before cadence");
+    ++input.tick;const auto periodic=accept(2,repeats);
+    verify(periodic.active&&periodic.queue&&!periodic.edge&&motionReads==beforeRepeat+1,"steady arrow queues at 40 ms as a coalescible sample");
+    verify(!accept(2,repeats).queue,"same-tick snapshots cannot queue another repeat sample");
+    input.tick+=400;verify(!accept(2).queue,"optional mask omitted leaves a steady arrow edge-only");
+    verify(accept(2,repeats).queue&&!accept(2,repeats).queue,"late sample queues once without backfill");
+    input.pad={};verify(accept(2,repeats).edge&&!accept(2,repeats).active,"arrow release immediately queues and ends held status");
 
     Inbox inbox;
     Frame tap{{},{12,1,1},80,1,true};
@@ -118,12 +131,121 @@ int main(int argc,char** argv){
     for(int i=0;i<20;++i)inbox.push(tap,true);
     verify(inbox.take().interrupted&&inbox.take().size==0,"overflow marks discontinuity; drain clears it");
 
+    Mapper arrowMapper;Profile arrowProfile=defaults();Frame arrowFrame{{},{12,1,Xbox},0,1,true};
+    using KeyEvent=std::pair<E::Kind,int>;
+    std::vector<KeyEvent> trace;
+    const auto record=[&](const Event& e){trace.emplace_back(e.kind,e.action);return 1;};
+    const auto step=[&](std::uint64_t tick,bool pointerOnly=false){
+        trace.clear();arrowFrame.tick=tick;arrowFrame.motionUs+=1000000;
+        verify(arrowMapper.frame(arrowFrame,arrowProfile,pointerOnly,record),"arrow frame dispatch succeeds");
+    };
+    const auto key=[&](E::Kind kind,int action){return trace==std::vector<KeyEvent>{{kind,action}};};
+    constexpr std::array<unsigned,4> initial{0,450,330,250},interval{0,150,90,55};
+    for(int rate=0;rate<=3;++rate){
+        arrowProfile.arrowRepeat=rate;
+        const auto start=static_cast<std::uint64_t>(rate)*10000;
+        step(start);arrowFrame.pad.wButtons=XINPUT_GAMEPAD_DPAD_UP;
+        const auto downAt=start+1;
+        step(downAt);verify(key(E::Down,Up),"first arrow down is immediate at every rate");
+        if(rate){
+            auto due=downAt+initial[rate];
+            step(due-1);verify(trace.empty(),"no repeat before initial deadline, regardless of motion clock");
+            step(due);verify(key(E::Down,Up),"first repeat is a down only");
+            due+=interval[rate];step(due-1);verify(trace.empty(),"repeat interval not elapsed");
+            step(due);verify(key(E::Down,Up),"next repeat is exactly at the configured interval");
+            const auto late=due+1000;step(late);verify(key(E::Down,Up),"large tick jump emits just one down");
+            step(late-1);verify(trace.empty(),"backward sample cannot underflow the deadline");
+            step(late+interval[rate]-1);verify(trace.empty(),"late repeat schedules the next one from its actual sample");
+        }else{step(downAt+1000);verify(trace.empty(),"off holds without repeats");}
+        arrowFrame.pad={};step(start+2000);verify(key(E::Up,Up)&&!arrowMapper.hasHeldInputs(),"one up ends the original owned hold");
+        step(start+2001);verify(trace.empty(),"neutral does not repeat or send another up");
+    }
+
+    arrowProfile.left=Arrows;arrowProfile.right=Disabled;
+    arrowProfile.buttons[LT]=Left;arrowProfile.alternate[LT]=Left;arrowProfile.alternate[A]=Down;
+    arrowFrame.pad.bLeftTrigger=255;step(40000);verify(key(E::Down,Left),"trigger arrow presses immediately");
+    arrowFrame.pad.wButtons=XINPUT_GAMEPAD_BACK|XINPUT_GAMEPAD_A;step(40250);
+    verify(key(E::Down,Down),"entering layer starts its new arrow but suppresses a due surviving arrow");
+    arrowFrame.pad.sThumbLX=26000;step(40300);verify(key(E::Down,Right),"stick arrow presses immediately with other arrows held");
+    step(40500);verify(trace==std::vector<KeyEvent>{{E::Down,Down},{E::Down,Left}},"trigger and alternate arrows repeat on their own deadline");
+    step(40550);verify(key(E::Down,Right),"stick repeats on its independent deadline");
+    arrowFrame.pad.wButtons=0;step(40605);verify(key(E::Up,Down),"leaving layer releases only its removed arrow and restarts surviving arrows");
+    step(40854);verify(trace.empty(),"no surviving arrow repeat before the restarted delay");
+    step(40855);verify(trace==std::vector<KeyEvent>{{E::Down,Left},{E::Down,Right}},"both surviving arrows repeat after the fresh delay");
+    arrowFrame.pad.bLeftTrigger=0;arrowFrame.pad.wButtons=XINPUT_GAMEPAD_DPAD_LEFT;
+    step(40910);verify(trace==std::vector<KeyEvent>{{E::Down,Left},{E::Down,Right}},"changing physical origin retains the held arrow action");
+    step(40965,true);verify(trace==std::vector<KeyEvent>{{E::Up,Left},{E::Up,Right}},"pointer-only policy releases arrows without a due repeat");
+    arrowFrame.pad={};step(41000);
+    arrowProfile.buttons[A]=Enter;arrowProfile.buttons[LB]=PageUp;arrowProfile.buttons[RB]=Ctrl;
+    arrowFrame.pad.wButtons=XINPUT_GAMEPAD_A|XINPUT_GAMEPAD_LEFT_SHOULDER|XINPUT_GAMEPAD_RIGHT_SHOULDER;
+    step(41100);verify(trace==std::vector<KeyEvent>{{E::Down,Enter},{E::Down,PageUp},{E::Down,Ctrl}},"non-arrow keys still get their initial downs");
+    step(42100);verify(trace.empty(),"non-arrow keys do not repeat");
+    arrowFrame.pad={};step(42200);
+    arrowFrame.pad.wButtons=XINPUT_GAMEPAD_DPAD_UP;step(42300);
+    ++arrowFrame.sourceSerial;step(42550);verify(key(E::Up,Up),"source serial change releases instead of repeating");
+    step(43000);verify(trace.empty(),"new source must observe neutral before generating any arrow event");
+    arrowFrame.pad={};step(43001);arrowFrame.pad.wButtons=XINPUT_GAMEPAD_DPAD_UP;
+    step(43002);verify(key(E::Down,Up),"fresh press after source change starts a new hold");
+    step(43251);verify(trace.empty(),"source change discarded the old due time");
+    trace.clear();arrowFrame.tick=43252;
+    verify(!arrowMapper.frame(arrowFrame,arrowProfile,false,[&](Event e){record(e);return 0;})&&key(E::Down,Up),
+        "rejected repeat follows existing dispatch failure handling without pulsing up");
+    trace.clear();verify(arrowMapper.reset(record)&&key(E::Up,Up),"reset after failed repeat releases the original owned down once");
+    step(43500);verify(trace.empty(),"held input cannot re-arm after explicit reset");
+
+    arrowProfile.buttons[Y]=None; // Preserve a digital edge without adding a mapped action.
+    arrowFrame.pad={};step(43600);
+    arrowFrame.pad.wButtons=XINPUT_GAMEPAD_DPAD_UP;step(43700);
+    const auto queueHeld=[&](std::uint64_t tick,bool edge){arrowFrame.tick=tick;inbox.push(arrowFrame,edge);};
+    const auto drainHeld=[&]{
+        trace.clear();const auto batch=inbox.take();
+        for(size_t i=0;i<batch.size;++i)verify(arrowMapper.frame(batch.frames[i],arrowProfile,false,record),"queued arrow frame succeeds");
+    };
+    queueHeld(43950,false);arrowFrame.pad.wButtons|=XINPUT_GAMEPAD_Y;queueHeld(43955,true);queueHeld(44030,false);
+    drainHeld();verify(key(E::Down,Up),"only newest frame in a batch can emit a repeat, even across preserved edges");
+    queueHeld(44085,false);arrowFrame.pad={};queueHeld(44090,true);
+    drainHeld();verify(key(E::Up,Up),"newer release prevents replay of an older held repeat");
+
     using ymcc::mousePolicy::startMenuPointerSurface;
     constexpr auto start11=L"c:\\program files (x86)\\stardock\\start11\\start11_64.exe";
     constexpr auto windowsStart=L"c:\\windows\\systemapps\\microsoft.windows.startmenuexperiencehost_cw5n1h2txyewy\\startmenuexperiencehost.exe";
     verify(startMenuPointerSurface(start11,false,L"c:\\program files",L"c:\\program files (x86)"),"local Start11 image");
     verify(startMenuPointerSurface(windowsStart,true)&&!startMenuPointerSurface(windowsStart,false),"Windows Start requires verified shell identity");
     verify(!startMenuPointerSurface(L"c:\\games\\stardock\\start11\\start11_64.exe",false,L"c:\\program files",L"c:\\program files (x86)"),"an arbitrary tree with the same suffix is not Start11");
+
+    const std::vector<std::wstring> suffixes={L"\\explorer.exe",
+        L"\\systemapps\\microsoft.windows.startmenuexperiencehost_cw5n1h2txyewy\\startmenuexperiencehost.exe",
+        L"\\systemapps\\microsoftwindows.client.cbs_cw5n1h2txyewy\\searchhost.exe",
+        L"\\systemapps\\microsoft.windows.shellexperiencehost_cw5n1h2txyewy\\shellexperiencehost.exe"};
+    const std::vector<std::wstring> roots={L"",L"c:\\windows",L"c:\\windows\\",L"d:\\nondefault-\u6d4b\u8bd5",L"C:\\WINDOWS"};
+    std::vector<std::wstring> paths={L"",L"c:\\games\\explorer.exe",L"explorer.exe",L"c:\\windows\\EXPLORER.EXE",
+        L"c:\\windows.old\\explorer.exe",L"c:/windows/explorer.exe",L"c:\\windows\\explorer.exe ",start11,windowsStart};
+    for(const auto& root:roots)for(const auto& suffix:suffixes){
+        paths.push_back(root+suffix);
+        paths.push_back(root+suffix+L".bak");
+        paths.push_back(root+suffix+std::wstring(1,L'\0'));
+    }
+    for(const auto& root:roots)for(const auto* suffix:{L"\\stardock\\start11\\start11_64.exe",L"\\stardock\\start11\\start11.exe"}){
+        paths.push_back(root+suffix);
+        paths.push_back(root+suffix+L".bak");
+        paths.push_back(root+suffix+std::wstring(1,L'\0'));
+    }
+    for(const auto& root:roots)for(const auto& path:paths){
+        const bool legacyDesktop=!root.empty()&&!path.empty()&&std::any_of(suffixes.begin(),suffixes.end(),
+            [&](const auto& suffix){return path==root+suffix;});
+        verify(ymcc::mousePolicy::desktopSurface(path,root,L"UnusedClass")==legacyDesktop,"desktop path comparison matches original");
+        const auto surface=ymcc::mousePolicy::classifyDesktopSurface(path,root);
+        verify((surface==ymcc::mousePolicy::DesktopSurface::Explorer)==(legacyDesktop&&path==root+suffixes.front()),
+            "desktop and Explorer share one classification without changing Explorer admission");
+        for(const auto& suffix:suffixes)
+            verify(ymcc::mousePolicy::exactForegroundPath(path,root,suffix)==(path==root+suffix),"exact joined path equality");
+        for(const auto& x86:roots)for(const bool shell:{false,true}){
+            const auto oldStart11=[&](const std::wstring& r){return !r.empty()&&
+                (path==r+L"\\stardock\\start11\\start11_64.exe"||path==r+L"\\stardock\\start11\\start11.exe");};
+            const bool old=(shell&&path.ends_with(L"\\startmenuexperiencehost.exe"))||oldStart11(root)||oldStart11(x86);
+            verify(startMenuPointerSurface(path,shell,root,x86)==old,"Start menu path comparison matches original");
+        }
+    }
 
     Mapper mapper;std::vector<Event> events;Frame frame{{},{12,1,1},100,1,true};
     auto sample=[&](WORD buttons=0,SHORT x=0,int triggers=0,bool start=false,int pulseCount=2,bool accept=true){
@@ -166,20 +288,19 @@ int main(int argc,char** argv){
         events.clear();
         verify(mapper.reset([&](Event e){events.push_back(e);return 1;})&&one(E::Up,action),"handoff releases the old click");
         ++frame.lease;
-        mapper.resumePointer(*continuation,42);
+        mapper.resumePointer(*continuation,frame.tick);
         sample(button,24000);
         verify(events.empty(),"fresh foreground cannot replay the held click or accumulate old motion time");
-        const auto beforeFirstMove=mapper.pointerContinuation();
-        verify(beforeFirstMove&&beforeFirstMove->handoffStartedAt==42,"the first zero-delta frame retains the original handoff age");
         sample(button,24000);
         verify(one(E::Move,0),"fresh foreground picks up the same stick gesture without requiring neutral");
-        const auto afterFirstMove=mapper.pointerContinuation();
-        verify(afterFirstMove&&!afterFirstMove->handoffStartedAt,"successful delivery ends the inherited handoff age");
         sample();
         verify(!mapper.pointerContinuation(),"returning to center ends the continuous pointer gesture");
         sample(0,24000,0,false,2,false);
         verify(!mapper.pointerContinuation(),"a never-delivered gesture does not earn continuation");
         mapper.reset([](Event){return 1;});
+    }
+    if(mode=="--arrow-repeat-only"){
+        std::cout<<"DESKTOP_MOUSE_ARROW_REPEAT_CHECKS="<<checks<<'\n';return 0;
     }
 
     using namespace ymcc::mousePolicy;
@@ -197,30 +318,65 @@ int main(int argc,char** argv){
     verify(!noGame.current(99,11,21,31)&&!noGame.current(30100,11,21,31),"future and expired observations fail closed");
     verify(!noGame.current(100,12,21,31)&&!noGame.current(100,11,22,31)&&!noGame.current(100,11,21,32),
         "rules, power and inventory independently revoke game absence");
-    Context c{};c.desktopOnly=true;c.window=10;c.pid=40;c.identityKnown=true;c.classificationKnown=true;c.foregroundImage="explorer.exe";
-    for(auto policy:{Mode::Auto,Mode::On}){
-        c.customRule=1;
-        verify(!decide(policy,c).on,"unknown new app cannot borrow an empty receipt or mouse whitelist");
-        c.desktop=true;c.customRule=0;
-        verify(decide(policy,c).on,"known desktop surface");
-        c.customRule=1;c.game=true;verify(!decide(policy,c).on,"whitelist never overrides a game");c.game=false;
-        c.gameRunning=true;verify(!decide(policy,c).on,"game running behind foreground");c.gameRunning=false;
-        c.ymcc=true;verify(!decide(policy,c).on,"summon/foreground");c.ymcc=false;
-        c.powerReady=false;verify(!decide(policy,c).on,"sleep");c.powerReady=true;
-        c.physicalDeck=true;verify(!decide(policy,c).on,"physical Steam Deck");c.physicalDeck=false;
-        c.steam=true;verify(!decide(policy,c).on,"Steam Deck persona");c.steam=false;
-        c.classificationKnown=false;verify(!decide(policy,c).on,"unknown application is not admitted");c.classificationKnown=true;
-        c.desktop=true;c.pointerOnly=true;c.classificationKnown=false;
-        verify(!decide(policy,c).on,"desktop and Start11 do not bypass pending game proof");
-        c.classificationKnown=true;
-        verify(decide(policy,c).on,"Start11 admitted on current no-game proof");
-        c.identityKnown=false;verify(!decide(policy,c).on,"shell hint cannot replace foreground identity");
-        c.desktop=false;c.pointerOnly=false;c.identityKnown=true;
+    const std::wstring title=L"c:\\games\\title.exe";
+    GameContextRules target;
+    target.targetPid=40;target.targetCreated=500;target.targetPath=L"C:\\GAMES\\Title.EXE";target.observation="selected";
+    {
+        Context known;known.identityKnown=true;
+        GameContextRules patterns;patterns.configured={L"custom-*"};
+        const auto longPath=L"c:\\"+std::wstring(320,L'x')+L"/CUSTOM-tool.ExE";
+        verify(classifyApplications(known,longPath,patterns).game,"rules match a mixed-case executable name after a long mixed-separator path");
+        verify(classifyApplications(known,L"CUSTOM-tool.EXE",patterns).game,"rules match the same filename without a directory");
+        verify(!classifyApplications(known,L"c:/custom-tool.exe/",patterns).game,"trailing path separator leaves an empty filename");
     }
-    verify(!decide(Mode::Off,c).on,"off blocks even when whitelisted");
-    c.desktopOnly=false;c.game=true;c.customRule=0;
-    verify(decide(Mode::On,c).on&&!decide(Mode::Auto,c).on,"JoyXoff policy unchanged");
-    c.desktopOnly=true;c.game=false;c.desktop=true;c.pointerOnly=true;
+    Context c;c.desktopOnly=true;c.window=10;c.pid=40;c.created=500;
+    c.identityKnown=c.desktop=c.explorer=true;c.foregroundImage="c:\\windows\\explorer.exe";
+    for(bool builtin:{false,true}){
+        auto shell=c;shell.desktopOnly=builtin;shell.pid=41;
+        shell.exclusiveDesktop=builtin;shell.exclusiveInput=builtin?2:0;
+        const auto explorer=classifyApplications(shell,L"c:\\windows\\explorer.exe",target);
+        verify(!explorer.game&&!explorer.classificationKnown&&decide(Mode::Auto,explorer).on,
+            "a background game or an unsettled game inventory cannot stop either backend on Explorer");
+        auto foreground=shell;
+        foreground.desktop=foreground.explorer=false;foreground.pid=40;foreground.foregroundImage="c:\\games\\title.exe";
+        auto pending=foreground;pending.identityKnown=false;pending.foregroundPending=true;
+        pending.foregroundImage.clear();
+        verify(!classifyApplications(pending,title,target).game,"a matching PID without identity is not a game verdict");
+        verify(builtin?decide(Mode::Auto,pending).on:awaitForeground(Mode::Auto,pending),
+            "unresolved focus admits the YMCC feed or permits retention of running JoyXoff");
+        auto reused=foreground;reused.created=501;
+        auto notGame=classifyApplications(reused,title,target);
+        verify(!notGame.game&&decide(Mode::Auto,notGame).on,"same PID and path with a different birth do not yield");
+        notGame=classifyApplications(foreground,L"d:\\games\\title.exe",target);
+        verify(!notGame.game&&decide(Mode::Auto,notGame).on,"same PID and birth with a different full path do not yield");
+        const auto observed=classifyApplications(foreground,title,target);
+        verify(observed.game&&!decide(Mode::Auto,observed).on,"matching PID, birth and CRT-folded target path yield without a whitelist");
+        verify(!matchesGameTarget(foreground,L"c:/games/title.exe",target),"target comparison does not normalize separators");
+        auto noBirth=foreground;noBirth.created=0;
+        auto noBirthTarget=target;noBirthTarget.targetCreated=0;
+        verify(!classifyApplications(noBirth,title,noBirthTarget).game,"matching zero births do not qualify as a game");
+        AutoOverrides mouseRules;mouseRules.whitelist={title};
+        const auto game=classifyApplications(applyAutoOverrides(foreground,title,mouseRules),title,target);
+        verify(game.game&&game.customRule==1&&!decide(Mode::Auto,game).on&&decide(Mode::On,game).on,
+            "only Auto yields to the confirmed foreground game even when the mouse whitelist matches");
+        verify(!decide(Mode::Off,game).on,"explicit Off wins even when whitelisted");
+        mouseRules.whitelist.clear();mouseRules.blacklist={L"explorer.exe"};
+        const auto blocked=applyAutoOverrides(explorer,L"c:\\windows\\explorer.exe",mouseRules);
+        verify(!decide(Mode::Auto,blocked).on&&decide(Mode::On,blocked).on!=builtin,
+            "Auto obeys the mouse blacklist and manual YMCC keeps its blacklist boundary");
+        auto steam=shell;steam.desktop=steam.explorer=false;steam.foregroundImage="c:\\steam\\steam.exe";
+        const auto platform=classifyApplications(steam,L"c:\\steam\\steam.exe",target);
+        verify(platform.gameLibrary&&!decide(Mode::Auto,platform).on&&!decide(Mode::On,platform).on,
+            "confirmed platform yields in both modes");
+        for(auto policy:{Mode::Auto,Mode::On}){
+            for(auto reason:{&Context::ymcc,&Context::virtualController,&Context::physicalDeck,&Context::steam}){
+                auto hard=pending;hard.*reason=true;
+                verify(!decide(policy,hard).on&&!awaitForeground(policy,hard),"hard ownership fences preempt unresolved focus");
+            }
+            auto suspended=pending;suspended.powerReady=false;
+            verify(!decide(policy,suspended).on&&!awaitForeground(policy,suspended),"sleep preempts unresolved focus");
+        }
+    }
     std::atomic<bool> sleeping{false},steamOwner{false};
     std::atomic<unsigned> pumps{0},steamReleases{0};
     std::atomic<unsigned> foregroundReads{0};

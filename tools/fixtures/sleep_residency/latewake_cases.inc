@@ -23,7 +23,15 @@ static void addCompletedFields(const json& c){
 template<class F> static void lateScenario(const std::string& name,F body,const json& provenance=json::object()){
     lateReset();const auto first=sleepEvidenceChecks;
     try{body();check(monitorCalls==0,"late-wake shared sender requires tripleFALSE and zero monitor calls");for(const auto& values:apiArguments)check(values==std::array<BOOLEAN,3>{FALSE,FALSE,FALSE},"late-wake shared sender requires tripleFALSE and zero monitor calls");}
-    catch(...){lateScenarios.push_back({{"name",name},{"status","failed"},{"checks",sleepEvidenceChecks-first},{"mockSuspendCalls",apiCalls},{"monitorCalls",monitorCalls},{"sharedBudgetConsumed",g_sgAutomaticSleepBudget.requests()},{"provenance",provenance}});std::cerr<<"LATE_WAKE_SCENARIO: "<<name<<'\n';throw;}
+    catch(...){
+        const json failure={{"name",name},{"status","failed"},{"checks",sleepEvidenceChecks-first},
+            {"mockSuspendCalls",apiCalls},{"monitorCalls",monitorCalls},
+            {"sharedBudgetConsumed",g_sgAutomaticSleepBudget.requests()},{"timerWrites",timerWrites},
+            {"retryDueTick",g_sgRetryDueTick},{"facts",facts},{"provenance",provenance}};
+        lateScenarios.push_back(failure);
+        std::cerr<<"LATE_WAKE_SCENARIO: "<<name<<'\n'<<"LATE_WAKE_FAILURE: "<<failure.dump()<<'\n';
+        throw;
+    }
     check(sleepEvidenceChecks>first,name+": selected late-wake assertions executed");
     lateScenarios.push_back({{"name",name},{"status","passed"},{"checks",sleepEvidenceChecks-first},{"mockSuspendCalls",apiCalls},{"monitorCalls",monitorCalls},{"sharedBudgetConsumed",g_sgAutomaticSleepBudget.requests()},{"timerWrites",timerWrites},{"legacyFactMonitorPreference",g_sgFactMonitorEnabled.load()},{"provenance",provenance}});
 }
@@ -79,10 +87,76 @@ static unsigned lateWakeNativeTests(const json& payload){
     lateScenario("automatic-classic-pending-refuses-lateS0",[]{g_sgAutomaticSleepTarget=ymcc::sleeprequest::Mode::Sleep;observe507(5,1200000);check(!sgSleepRetryActive()&&!apiCalls&&!timerWrites,"original classic request retains ownership against stale S0messages");});
     lateScenario("late-delivery-does-not-inflate-short-sleep",[]{observe507(5,119999,1800000);check(!sgSleepRetryActive()&&!apiCalls&&!timerWrites,"original507 duration below120seconds does not become20minute sleep on delivery");});
     lateScenario("120seconds-inclusive-threshold-control",[]{observe507(5,120000);dispatch();requireSend();});
+    lateScenario("queued-short507-cannot-borrow-a-later-exit",[]{
+        for(const bool duringLog:{false,true}) {
+            lateReset();at(120000);
+            const auto early=fixtureFileTime-10000;
+            g_sgLastKernel507EventFileTime=duringLog?early:fixtureFileTime;
+            if(duringLog)afterLog=[](const char* event){
+                if(std::string_view(event)=="s0-wake-message")g_sgLastKernel507EventFileTime=fixtureFileTime;
+            };
+            s0WakeMessageNative(5,static_cast<LPARAM>(early));
+            check(!g_sgNonUserWakeObserved&&!sgSleepRetryActive()&&!timerWrites&&!apiCalls&&
+                g_sgAutomaticSleepBudget.requests()==0&&g_sgLastPowerButtonSleepIntentFileTime==epoch,
+                "queued short 507 cannot borrow a later exit or retire its button intent");
+            afterLog=nullptr;
+            s0WakeMessageNative(5,static_cast<LPARAM>(fixtureFileTime));
+            dispatch();requireSend();
+        }
+    });
+    lateScenario("nonmanual507-without-original-time-cannot-authorize-retry",[]{
+        for (const auto invalidTime : {0ULL, 1ULL}) {
+            lateReset();at(1200000);
+            g_sgLastKernel507EventFileTime=fixtureFileTime; // Another callback's cached timestamp is not this receipt.
+            s0WakeMessageNative(5,invalidTime ? static_cast<LPARAM>(fixtureFileTime+1) : 0);
+            dispatch();
+            check(!g_sgNonUserWakeObserved&&!sgSleepRetryActive()&&!timerWrites&&!apiCalls&&
+                g_sgAutomaticSleepBudget.requests()==0,"invalid current 507 timestamp never schedules or spends a retry");
+        }
+    });
     lateScenario("manual507-callback-before-UI-at-due-vetoes",[]{observe507(5,1200000);advanceMs(2000);manualCallback();sgDispatchSameModeRetry();check(!apiCalls&&!monitorCalls&&!sgSleepRetryActive(),"callback manual veto wins before queued UI wake branch");});
     lateScenario("manual507-within2second-grace-vetoes",[]{observe507(5,1200000);advanceMs(1999);manualCallback();s0WakeMessage(1,1);dispatch();check(!apiCalls&&!monitorCalls&&!sgSleepRetryActive(),"manual branch wins within original grace and cancels transaction");});
     lateScenario("manual507-after-shared-route-log-vetoes",[]{observe507(5,1200000);afterLog=[](const char* event){if(std::string(event)=="sleep-request-route")manualCallback();};dispatch();check(!apiCalls&&!monitorCalls,"callback before shared route preparation cannot be ignored");});
     lateScenario("manual507-after-shared-dispatch-log-vetoes",[]{observe507(5,1200000);afterLog=[](const char* event){if(std::string(event)=="sleep-request-dispatch")manualCallback();};dispatch();check(!apiCalls&&!monitorCalls,"final sender repeats human cancellation after ordinary log");});
+    lateScenario("late-short507-after-dispatch-log-vetoes-observed-retry",[]{
+        at(120000);
+        check(!sgObserveNonUserWake("pbt-resume-automatic")&&!g_sgRetryDueTick,
+            "bare broadcast cannot start a retry");
+        observe507(5,120000);
+        check(g_sgRetryDueTick,"original 507 starts the retry at the inclusive threshold");
+        bool published=false;
+        afterLog=[&](const char* event){
+            if(std::string_view(event)=="sleep-request-dispatch"){
+                g_sgLastKernel507EventFileTime=epoch+119999ULL*10000;
+                published=true;
+            }
+        };
+        dispatch();
+        check(published&&!apiCalls&&!monitorCalls&&!sgSleepRetryActive()&&!timers.count(retryTimerId),
+            "original short exit after the dispatch log must veto before the API without rearming");
+    });
+    lateScenario("unknown507-after-dispatch-log-vetoes-observed-retry",[]{
+        for(const int offset:{1,0,-1}){
+            lateReset();
+            at(120000);
+            const auto known=fixtureFileTime;
+            sgSleepTimeoutRecordKernel(507,5,known,currentPowerGeneration());
+            observe507(5,120000);
+            check(g_sgRetryDueTick,"known exit must first schedule a retry");
+            bool published=false;
+            afterLog=[&](const char* event){
+                if(std::string_view(event)=="sleep-request-dispatch"){
+                    const auto unknown=offset<0?known-1:known+offset;
+                    sgSleepTimeoutRecordKernel(507,-1,unknown,currentPowerGeneration());
+                    published=true;
+                }
+            };
+            dispatch();
+            check(published,"unknown exit was not published at the sender boundary");
+            if(offset>=0)check(!apiCalls&&!sgSleepRetryActive(),"unknown newer or tied exit must veto the old retry");
+            else requireSend();
+        }
+    });
     lateScenario("manual507-during-privilege-preparation-vetoes",[]{observe507(5,1200000);afterPrivilege=[]{manualCallback();};dispatch();check(!apiCalls&&!monitorCalls,"privilege boundary cannot overtake callback manual veto");});
     lateScenario("manual507-during-detection-log-vetoes",[]{afterLog=[](const char* event){if(std::string(event)=="external-device-wake-evaluated")manualCallback();};observe507(5,1200000);dispatch();check(!sgSleepRetryActive()&&!apiCalls&&!monitorCalls,"actual dispatcher rejects callback human wake even if Evaluate had already cached eligible age before logging");});
     lateScenario("manual-original-before-request-but-late-callback-vetoes",[]{observe507(5,1200000);const auto originalWake=fixtureFileTime+1999*10000;afterLog=[=](const char* event){if(std::string(event)=="sleep-request-dispatch")manualWakeCallback(originalWake,originalWake);};dispatch();check(!apiCalls&&!monitorCalls,"original manual wake before sender start still cancels original intent");});

@@ -19,6 +19,9 @@ public:
         unsigned bufferedRows=0;
         int errorCode=0;
     };
+    struct RotationObservations {
+        std::uint64_t attempts=0,reopenedBelowLimit=0,reopenedAtOrAboveLimit=0;
+    };
     struct Evidence {
         std::uint64_t failureObservations=0;
         FailureRecord first,last;
@@ -26,10 +29,11 @@ public:
         bool streamOpen=false,streamGood=false;
         std::uint64_t tailSeparators=0,lastTailSeparatorTick=0,lastTailSeparatorOffset=0;
         JsonLineTailWitness lastTailWitness;
+        RotationObservations rotation;
     };
     Evidence evidenceSnapshot() const noexcept {
         return {failureObservations_,firstFailure_,lastFailure_,pending_,stream_.is_open(),stream_.good(),
-            tailSeparators_,lastTailSeparatorTick_,lastTailSeparatorOffset_,lastTailWitness_};
+            tailSeparators_,lastTailSeparatorTick_,lastTailSeparatorOffset_,lastTailWitness_,rotation_};
     }
     template<class Rotate>
     bool append(const std::wstring& path, std::string_view line, std::uint64_t now,
@@ -88,8 +92,14 @@ private:
             close();
             lastRotationTick_ = now;
             rotationAttempted_ = true;
+            if(rotation_.attempts < CounterLimit) ++rotation_.attempts;
             rotate(path_, maxBytes);
-            if (!open(now)) return false;
+            bool reopenedSizeKnown=false;
+            if (!open(now,&reopenedSizeKnown)) return false;
+            if(reopenedSizeKnown){
+                auto& count=bytes_ < maxBytes ? rotation_.reopenedBelowLimit : rotation_.reopenedAtOrAboveLimit;
+                if(count < CounterLimit) ++count;
+            }
             if (bytes_ < maxBytes) rotationAttempted_ = false; // success has no retry delay
             else rememberFailure("rotation-size-still-at-limit",now,true);
         }
@@ -109,7 +119,7 @@ private:
         if (!stream_.good()) { close(); return false; }
         return true;
     }
-    bool open(std::uint64_t tick) {
+    bool open(std::uint64_t tick,bool* sizeKnown=nullptr) {
         if (stream_.is_open()) {
             if (stream_.good()) return true;
             // An explicit flush can leave the file open with its error bits set.
@@ -131,6 +141,7 @@ private:
         }
         std::error_code ec;
         const auto size = std::filesystem::file_size(std::filesystem::path(path_), ec);
+        if(sizeKnown) *sizeKnown=!ec;
         if(ec)rememberFailure("file-size",tick,true,ec.value());
         bytes_ = ec ? 0 : size;
         return true;
@@ -139,6 +150,7 @@ private:
     std::uint64_t tailSeparators_=0,lastTailSeparatorTick_=0,lastTailSeparatorOffset_=0;
     JsonLineTailWitness lastTailWitness_;
     FailureRecord firstFailure_,lastFailure_;
+    RotationObservations rotation_;
     std::ofstream stream_;
     std::wstring path_;
     std::uint64_t bytes_ = 0;

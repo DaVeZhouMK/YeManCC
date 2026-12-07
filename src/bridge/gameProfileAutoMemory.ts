@@ -18,7 +18,7 @@ export interface GameProfileAutoMemoryDeps {
   load: (admit: () => boolean, signal: AbortSignal) => Promise<GameCustomConfig>;
   subscribeConfig: (listener: (config: GameCustomConfig) => void) => () => void;
   subscribeGame: (listener: () => void) => () => void;
-  subscribeReady: (listener: () => void) => () => void;
+  subscribeReady: (listener: () => void, onReadyRecheck: () => void) => () => void;
   confirmReady?: (listener: () => void) => () => void;
   subscribeWriteSettled?: (listener: (ticket: number) => void) => () => void;
   confirmWriteSettled: (ticket: number, signal: AbortSignal) => Promise<boolean>;
@@ -31,13 +31,14 @@ const LOST_WRITE_HINT_RECHECK_MS = [1000, 2000, 4000] as const;
 /** Duplicate observations never create or rewrite a profile. */
 export function createGameProfileAutoMemory(deps: GameProfileAutoMemoryDeps) {
   type Candidate = { target: GameCustomProfileTarget; name: string; key: string; admission: string; lifetime: number; optInEpoch: number; controller: AbortController };
-  type ConfigRead = { lifetime: number; generation: number; revision: number; powerScope: string; controller: AbortController };
+  type ConfigRead = { lifetime: number; generation: number; revision: number; powerScope: string; controller: AbortController; started: boolean; rechecked: boolean };
   type ConfigReadConfirmation = { read: ConfigRead; cancel?: () => void };
   type WriteDebt = { ticket: number; checks: number };
   type Attempt = { key: string; failedIn?: string; debt?: WriteDebt };
   type RestoreDebt = { key: string; exe: string };
   type WriteProbe = { debt: WriteDebt; controller: AbortController; timer?: ReturnType<typeof setTimeout> };
   let active = false, lifetime = 0, enabled = false, configGeneration = -1;
+  let excluded = new Set<string>();
   let observed = '', handled: Attempt | null = null, loading: ConfigRead | null = null;
   let pending: Candidate | null = null, inFlight: Candidate | null = null;
   let restoreDebt: RestoreDebt | null = null;
@@ -47,10 +48,14 @@ export function createGameProfileAutoMemory(deps: GameProfileAutoMemoryDeps) {
   let writeProbe: WriteProbe | null = null;
   let settledThrough = 0, readRetriedThrough = 0, createRetriedThrough = 0;
   let stops: Array<() => void> = [];
-  const keyFor = (game: DetectedGame | null) => game && game.pid > 0 && game.processCreated && game.path
-    ? JSON.stringify(captureGameCustomProfileTarget(game, deps.generation())) : '';
+  const targetFor = (game: DetectedGame | null) => game && game.pid > 0 && game.processCreated && game.path
+    ? captureGameCustomProfileTarget(game, deps.generation()) : null;
+  const keyFor = (game: DetectedGame | null) => {
+    const target = targetFor(game);
+    return target ? JSON.stringify(target) : '';
+  };
   const admitted = (candidate: Candidate) => !candidate.controller.signal.aborted && active && lifetime === candidate.lifetime && enabled && candidate.optInEpoch === optInEpoch &&
-    deps.ready() && candidate.admission === deps.admissionKey() &&
+    !excluded.has(candidate.target.exe) && deps.ready() && candidate.admission === deps.admissionKey() &&
     configGeneration === candidate.target.generation && deps.generation() === candidate.target.generation &&
     keyFor(deps.game()) === candidate.key;
   const configReadCurrent = (read: ConfigRead) => !read.controller.signal.aborted && active && read.lifetime === lifetime &&
@@ -75,8 +80,10 @@ export function createGameProfileAutoMemory(deps: GameProfileAutoMemoryDeps) {
     return typeof ticket === 'number' && Number.isSafeInteger(ticket) && ticket > 0 ? ticket : undefined;
   }
   function currentCreateDebt() {
-    return active && enabled && !inFlight && configGeneration === deps.generation() && deps.ready() &&
-      handled?.failedIn === deps.admissionKey() && handled?.key === keyFor(deps.game()) ? handled.debt : undefined;
+    if (!active || !enabled || inFlight || configGeneration !== deps.generation() || !deps.ready()) return;
+    const target = targetFor(deps.game());
+    return target && !excluded.has(target.exe) &&
+      handled?.failedIn === deps.admissionKey() && handled?.key === JSON.stringify(target) ? handled.debt : undefined;
   }
   function currentWriteDebt(): WriteDebt | undefined {
     if (!loading && readDebt && readDebt.ticket > Math.max(settledThrough, readRetriedThrough) && configReadCurrent(readDebt.read))
@@ -199,21 +206,23 @@ export function createGameProfileAutoMemory(deps: GameProfileAutoMemoryDeps) {
     // under the next admission. The original create still checks the file.
     if (handled?.failedIn !== undefined && (!deps.powerReady() || handled.failedIn !== deps.admissionKey())) handled = null;
     if (configGeneration !== deps.generation()) { reload(); syncWriteProbe(); return; }
-    const game = deps.game(), key = keyFor(game);
+    const game = deps.game(), target = targetFor(game), key = target ? JSON.stringify(target) : '';
     if (key !== observed) { observed = key; handled = null; pending = null; restoreDebt = null; }
     if (pending && !admitted(pending)) pending = null;
     releaseSettledCreateDebt();
     syncWriteProbe();
-    if (!enabled || !game || !key || !deps.ready() || key === handled?.key || pending) return;
-    pending = { target: captureGameCustomProfileTarget(game, deps.generation()),
+    if (!enabled || !game || !target || excluded.has(target.exe) || !deps.ready() || key === handled?.key || pending) return;
+    pending = { target,
       name: detectedGameName(game) || game.name, key, admission: deps.admissionKey(), lifetime, optInEpoch, controller: new AbortController() };
     launch();
   }
   function accept(config: GameCustomConfig) {
     ++configRevision;
     cancelReadConfirmation();
-    const next = config.autoMemory === true;
-    if (restoreDebt && (!next || !config.entries[restoreDebt.exe] || config.entries[restoreDebt.exe].enabled === false)) restoreDebt = null;
+    const raw = config.autoMemoryExcluded;
+    const next = config.autoMemory === true && (raw === undefined || Array.isArray(raw));
+    excluded = new Set(Array.isArray(raw) ? raw.filter((key): key is string => typeof key === 'string').map(key => key.toLowerCase()) : []);
+    if (restoreDebt && (!next || excluded.has(restoreDebt.exe) || !config.entries[restoreDebt.exe] || config.entries[restoreDebt.exe].enabled === false)) restoreDebt = null;
     if (next !== enabled) { ++optInEpoch; enabled = next; handled = null; pending = null; }
     configGeneration = deps.generation();
     // Config saves alone do not re-create a deleted profile in the same game.
@@ -222,23 +231,28 @@ export function createGameProfileAutoMemory(deps: GameProfileAutoMemoryDeps) {
   function reload(canConfirm = true): void {
     if (loading || readDebt || readConfirmation || !active || !deps.powerReady()) return;
     const read: ConfigRead = { lifetime, generation: deps.generation(), revision: configRevision,
-      powerScope: deps.admissionKey(), controller: new AbortController() };
+      powerScope: deps.admissionKey(), controller: new AbortController(), started: false, rechecked: false };
     loading = read;
     const admit = () => configReadCurrent(read);
-    let needsConfirmation = false;
-    void Promise.resolve().then(() => admit() ? deps.load(admit, read.controller.signal) : undefined).then(config => {
+    let readFailed = false;
+    void Promise.resolve().then(() => {
+      if (!admit()) return;
+      read.started = true;
+      return deps.load(admit, read.controller.signal);
+    }).then(config => {
       if (config && configReadCurrent(read)) { loading = null; lastError = ''; accept(config); }
     }).catch(error => {
       if (configReadCurrent(read)) {
         const ticket = pendingTicket(error);
         if (ticket !== undefined) readDebt = { read, ticket, checks: 0 };
-        else needsConfirmation = canConfirm;
+        else readFailed = true;
         lastError = String((error as Error).message || error);
       }
     }).finally(() => {
       if (loading !== read) return;
       loading = null;
-      if (needsConfirmation && admit() && deps.confirmReady) {
+      if (readFailed && admit() && read.rechecked) reload(false);
+      else if (readFailed && canConfirm && admit() && deps.confirmReady) {
         // The retry belongs to the failed read. A write ticket has its own owner.
         const confirmation: ConfigReadConfirmation = { read };
         readConfirmation = confirmation;
@@ -257,7 +271,13 @@ export function createGameProfileAutoMemory(deps: GameProfileAutoMemoryDeps) {
       if (active) return;
       active = true; ++lifetime; configGeneration = -1; enabled = false; observed = ''; handled = null;
       settledThrough = readRetriedThrough = createRetriedThrough = 0;
-      stops = [deps.subscribeConfig(accept), deps.subscribeGame(observe), deps.subscribeReady(observe)];
+      stops = [deps.subscribeConfig(accept), deps.subscribeGame(observe), deps.subscribeReady(observe, () => {
+        if (configGeneration === deps.generation()) return;
+        if (loading) {
+          // A confirmation that queued this read is not a second opportunity.
+          if (loading.started && configReadCurrent(loading)) loading.rechecked = true;
+        } else reload(false);
+      })];
       if (deps.subscribeWriteSettled) stops.push(deps.subscribeWriteSettled(ticket => {
         settledThrough = Math.max(settledThrough, ticket);
         resumeAfterWrite();
@@ -291,9 +311,9 @@ const autoMemory = createGameProfileAutoMemory({
   confirmReady: requestSharedPowerLifecycleReadyConfirmation,
   confirmWriteSettled: confirmRunningGameCustomWriteSettled,
   subscribeGame: listener => subscribePolicyGameStatus(listener),
-  subscribeReady: listener => {
+  subscribeReady: (listener, onReadyRecheck) => {
     const stops = [subscribeGameTargetReadiness(listener),
-      onSharedPowerLifecycle(listener, { observeNotificationSequence: true, observeSuspendSerial: true })];
+      onSharedPowerLifecycle(listener, { observeNotificationSequence: true, observeSuspendSerial: true, onReadyRecheck })];
     return () => { for (const stop of stops) stop(); };
   },
   create: createGameCustomProfile,
