@@ -1,4 +1,12 @@
-{
-  "version": "0.0.46",
-  "notes": "YeManCC v0.0.46"
+﻿{
+    "version":  "0.0.46",
+    "notes":  "YeManCC v0.0.46",
+    "sha256":  "E52A75AA551FDB56D699DAE791E7E7137753580C5E837AFFDE691A1851F599DB",
+    "publishedAt":  "2026-12-07",
+    "buildId":  "27116f6ed67336ffa2eb1ed98cbdb523ba3e7c7ff92b0f1ce62d326d2cec3e47",
+    "nativeSha256":  "d3bad40af2f6dfc7dd6e4da8311ba52acd1260f15bed8ebc6d3437c1f9a75c2d",
+    "pluginSha256":  "607c96766b1c3cacd3e38c8dae7bdd77167b15833e462c76c15b613386b49208",
+    "package":  "Packages/YeManCC.zip",
+    "releaseMode":  "fast",
+    "fixtureValidation":  "NOT_RUN"
 }
